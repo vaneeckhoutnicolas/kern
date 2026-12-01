@@ -187,14 +187,16 @@ class Storage:
 
     def save_state(self, state: dict, level: int = -1) -> None:
         """Persist a full state snapshot, tagged with the level it was
-        taken at (-1 = unknown/legacy)."""
+        taken at (-1 = unknown/legacy).
+
+        The state and its level are written by one request, which SQLite
+        commits whole: a node that stops while it writes keeps the snapshot
+        it had, or has the new one. Written apart, each of the two is
+        committed on its own on this connection, and a stop between them
+        leaves the state of one level under the number of another."""
         self.conn.execute(
-            "INSERT OR REPLACE INTO state(key, json) VALUES ('head', ?)",
-            (json.dumps(state),),
-        )
-        self.conn.execute(
-            "INSERT OR REPLACE INTO state(key, json) VALUES ('head_level', ?)",
-            (json.dumps(level),),
+            "INSERT OR REPLACE INTO state(key, json) VALUES ('head', ?), ('head_level', ?)",
+            (json.dumps(state), json.dumps(level)),
         )
 
     def maybe_save_state(self, state: dict, level: int) -> bool:

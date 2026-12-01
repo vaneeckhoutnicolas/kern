@@ -164,7 +164,12 @@ def load_chain(storage: Storage) -> Chain:
     at most `snapshot_interval` blocks are replayed through apply_block —
     the same pure function that produced the state in the first place.
     Legacy databases (snapshot level -1, written by pre-snapshot nodes at
-    head) are loaded as-is with no replay."""
+    head) are loaded as-is with no replay.
+
+    A replayed block is checked as a received block is: the state it
+    leaves has the state root of its header. A snapshot that is not the
+    state of its level stops the node here, instead of starting it on a
+    state that no other node has."""
     genesis = storage.get_block_by_level(0)
     if genesis is None:
         raise RuntimeError("storage has no genesis block; run `init` first")
@@ -178,6 +183,13 @@ def load_chain(storage: Storage) -> Chain:
         if b is None:
             raise RuntimeError(f"missing block at level {level} during replay")
         state, _ = apply_block(state, b)
+        if state_root_hex(state) != b.header.state_root:
+            raise RuntimeError(
+                f"replay of block {level} from the snapshot of level {snap_level} "
+                "does not give the state root of its header: the stored snapshot "
+                "and the stored blocks do not agree. The node does not start on "
+                "that state; synchronise it again from its peers, or restore a "
+                "copy of its data directory.")
     chain = Chain(genesis, state.get("validators", []), initial_state=state)
     for level in range(1, head + 1):
         b = storage.get_block_by_level(level)
