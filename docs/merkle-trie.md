@@ -166,7 +166,7 @@ The v0.4 release ships the trie as an importable module with full tests, but doe
 
 The swap is staged for v0.5, alongside the launch of on-chain governance, so that the migration itself can be governed: the protocol-amendment cycle votes on the trie swap before it activates. This is what governance is for.
 
-The current `kern/trie.py::state_root_trie_hex(state)` is a drop-in replacement for `kern/chain.py::state_root_hex(state)`. When the swap happens, it is a one-line change in `chain.py`.
+`kern/trie.py::state_root_trie_hex(state)` is the root of the accounts: it holds `balances`, `nonces` and `contracts`, and nothing else of the state. With the function `trie`, `kern/chain.py::state_root_hex(state)` hashes the state with that root in the place of the three tables, so that every other field stays under the state root. A proof of an account is checked against the root of the accounts.
 
 ## Comparison with other chains
 

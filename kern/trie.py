@@ -441,6 +441,9 @@ def trie_from_state(state: dict) -> MerkleTrie:
 
 
 def state_root_trie_hex(state: dict) -> str:
-    """Drop-in replacement for the v0.1-v0.3 state_root_hex, computed via
-    the Merkle trie. Same property: deterministic, blake2b-256."""
+    """The root of the accounts: the three tables of a state that are keyed
+    by address, `balances`, `nonces` and `contracts`, and nothing else of
+    the state. With the function `trie`, `kern.chain.state_root_hex` hashes
+    the state with this root in the place of these tables. Deterministic,
+    blake2b-256."""
     return trie_from_state(state).root_hex()

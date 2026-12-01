@@ -105,7 +105,7 @@ BlockHeader = {
 
 ### 2.4 State-root commitment
 
-The function `state_root_hex(state)` is governance-amendable (the `state_root_function` field in state, with values `"json"` or `"trie"`). The node starts with `"json"`; `"trie"`, the binary Merkle trie of [`kern/trie.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/trie.py), is selected by a protocol amendment. Structure version 1 states both again (section 9.13).
+The function `state_root_hex(state)` is governance-amendable (the `state_root_function` field in state, with values `"json"` or `"trie"`). The node starts with `"json"`; `"trie"`, the binary Merkle trie of [`kern/trie.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/trie.py), is selected by a protocol amendment. With `"trie"`, the root of that trie stands for the three tables keyed by address, `balances`, `nonces` and `contracts`, and the state is hashed with it in their place: every other field is under the root with both functions. Structure version 1 states both again (section 9.13).
 
 **Frozen**: the dispatch mechanism (state field → function selection). The trie implementation itself is **stable** — its keying, hashing, and proof format are part of the interoperability contract for any future light client.
 

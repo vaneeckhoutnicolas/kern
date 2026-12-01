@@ -61,15 +61,23 @@ class ApplyResult:
     extra: Optional[dict] = None
 
 
+# The three tables of the state that are keyed by address. With the function
+# `trie`, one hash stands for them: the root of the trie of the accounts.
+_ACCOUNT_TABLES = ("balances", "nonces", "contracts")
+
+
 def state_root_hex(state: dict) -> str:
     """Commit to the entire state with a single hash.
 
     The function used is governance-controlled. By default ('json' mode),
     we hash the canonical JSON of the state. After a successful
     `swap state_root_function → trie` governance amendment, the state
-    encodes `state_root_function: "trie"` and we dispatch to the binary
-    Merkle trie implementation in `kern.trie`, which produces a different
-    commitment scheme that also supports light-client proofs.
+    encodes `state_root_function: "trie"`: the three tables keyed by
+    address leave the object that is hashed, and one hash stands for
+    them, `accounts_root`, the root of the binary Merkle trie of
+    `kern.trie`, which also supports light-client proofs of an account.
+    Every other field of the state is hashed as it is, with both
+    functions.
 
     The active mode is read from `state["state_root_function"]` (a key
     that the governance activation sets). Absent → JSON for backward
@@ -78,11 +86,18 @@ def state_root_hex(state: dict) -> str:
     mode = state.get("state_root_function", "json")
     if mode == "trie":
         from .trie import state_root_trie_hex
-        return state_root_trie_hex(state)
-    # Default: JSON hash. We exclude the mode key from the hashed payload
-    # so that the absence/presence of the key doesn't itself change the
-    # root in a confusing way; the mode is implicit in the function used.
-    payload = {k: v for k, v in state.items() if k != "state_root_function"}
+        if "accounts_root" in state:
+            raise ValueError("accounts_root is not a field of the state: "
+                             "it names the root of the accounts in what is hashed")
+        # This object names its function, and the object of the function
+        # `json` never does: the two functions cannot hash the same object.
+        payload = {k: v for k, v in state.items() if k not in _ACCOUNT_TABLES}
+        payload["accounts_root"] = state_root_trie_hex(state)
+    else:
+        # Default: JSON hash. We exclude the mode key from the hashed payload
+        # so that the absence/presence of the key doesn't itself change the
+        # root in a confusing way; the mode is implicit in the function used.
+        payload = {k: v for k, v in state.items() if k != "state_root_function"}
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return blake2b256(canonical, key=b"kern.state").hex()
 
