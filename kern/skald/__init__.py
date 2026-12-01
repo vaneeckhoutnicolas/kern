@@ -25,8 +25,9 @@ What a contract computes is bounded (see "Bounds" below): an integer is 64
 bits, a text is 4,096 bytes, an execution is 10,000 steps, and the code and
 its execution are 64 levels deep at most.
 
-The grammar implemented here is a subset of the full Skald spec; see
-`docs/skald-language.md` for the complete syntax and semantics.
+The reader takes the grammar that `docs/skald-language.md` writes, its
+words included, and nothing else; see that page for the complete syntax
+and semantics.
 
 Example contract
 ----------------
@@ -116,14 +117,30 @@ def _bounded(value: Any) -> Any:
 # ---------------------------------------------------------------------------
 # Lexer
 # ---------------------------------------------------------------------------
+#
+# Every character of a code belongs to a word, to a space or to a comment
+# (docs/skald-language.md, "Words"). Outside a text and a comment the
+# alphabet is a part of ASCII: the digits are 0 to 9 and the spaces are the
+# space, the tabulation, the carriage return and the line feed, whatever
+# the Unicode table of the Python that runs the node calls a digit or a
+# space. Two nodes under two versions of Python read the same code.
+
+# The operators, the longest first: `==` is one word, not two.
+OPERATORS: Tuple[str, ...] = (
+    "==", "!=", "<=", ">=", "&&", "||", "->",
+    "+", "-", "*", "/", "%", "<", ">", "=", "!", ",", ";", ":", "{", "}", "(", ")", ".",
+)
+
+# What a reverse solidus writes in a text, by the character that follows it.
+ESCAPES: Dict[str, str] = {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}
 
 TOKEN_SPEC: List[Tuple[str, str]] = [
     ("COMMENT",  r"//[^\n]*"),
-    ("NUMBER",   r"-?\d+"),
+    ("NUMBER",   r"[0-9]+"),
     ("STRING",   r'"(?:\\.|[^"\\])*"'),
     ("ID",       r"[A-Za-z_][A-Za-z0-9_]*"),
-    ("OP",       r"==|!=|<=|>=|&&|\|\||->|[+\-*/%<>=!,;:{}().]"),
-    ("WS",       r"\s+"),
+    ("OP",       "|".join(re.escape(operator) for operator in OPERATORS)),
+    ("WS",       r"[ \t\r\n]+"),
 ]
 
 _TOKEN_RE = re.compile(
@@ -143,9 +160,28 @@ class Token:
     pos: int
 
 
+# A surrogate that stands alone is not a character.
+_SURROGATE = re.compile("[%s-%s]" % (chr(0xD800), chr(0xDFFF)))
+
+
+def _unexpected(src: str, pos: int) -> SkaldError:
+    # The code point and not the character: how Python prints a character
+    # depends on its version.
+    return SkaldError(f"unexpected character at pos {pos}: U+{ord(src[pos]):04X}")
+
+
 def tokenize(src: str) -> List[Token]:
+    # Refused wherever it stands, in a text and in a comment too.
+    alone = _SURROGATE.search(src)
+    if alone is not None:
+        raise _unexpected(src, alone.start())
     tokens: List[Token] = []
-    for m in _TOKEN_RE.finditer(src):
+    pos = 0
+    while pos < len(src):
+        m = _TOKEN_RE.match(src, pos)
+        if m is None:
+            raise _unexpected(src, pos)
+        pos = m.end()
         kind = m.lastgroup
         assert kind is not None  # every alternative in _TOKEN_RE is a named group
         val = m.group()
@@ -218,6 +254,9 @@ class _Parser:
         # of the tree that the last parse_* call returned.
         self._open = 0
         self._depth = 0
+        # The blocks of an `if` being read: in a block, an expression that
+        # is a statement always ends with a semicolon.
+        self._blocks = 0
 
     def _down(self) -> None:
         self._open += 1
@@ -283,7 +322,7 @@ class _Parser:
                 functions[f.name] = f
             else:
                 t = self.peek()
-                raise SkaldError(f"unexpected token at pos {t.pos}: {t.value!r}")
+                raise SkaldError(f"unexpected token at pos {t.pos}: {t.value!a}")
         return Contract(storage_schema, invariants, functions)
 
     def parse_storage(self) -> List[Param]:
@@ -292,7 +331,11 @@ class _Parser:
         params: List[Param] = []
         while not self.accept("}"):
             params.append(self.parse_param())
-            self.accept(",")
+            # A comma stands between two fields, and one more may follow
+            # the last.
+            if not self.accept(","):
+                self.eat("}")
+                break
         return params
 
     def parse_param(self) -> Param:
@@ -356,10 +399,12 @@ class _Parser:
             self.eat(";")
             return ("assign", name, e)
         e = self.parse_expr()
-        # allow expression statements (e.g., bare function calls)
-        if self.accept(";"):
-            return ("expr", e)
-        # bare trailing expression (view body): caller will detect it
+        # An expression that is a statement ends with a semicolon. Only the
+        # last statement of a function may do without it, and not in a block
+        # of an `if`. With or without its semicolon, the last statement of a
+        # function gives it its value when it is an expression.
+        if self.peek().value != "}" or self._blocks:
+            self.eat(";")
         return ("expr", e)
 
     def parse_require(self):
@@ -381,6 +426,7 @@ class _Parser:
         deepest = self._depth
         self.eat(")")
         self.eat("{")
+        self._blocks += 1
         then_stmts: list = []
         while not self.accept("}"):
             then_stmts.append(self.parse_stmt())
@@ -391,6 +437,7 @@ class _Parser:
             while not self.accept("}"):
                 else_stmts.append(self.parse_stmt())
                 deepest = max(deepest, self._depth)
+        self._blocks -= 1
         self._depth = deepest
         return ("if", cond, then_stmts, else_stmts)
 
@@ -438,6 +485,13 @@ class _Parser:
             left = ("bin", op, left, right)
 
     def parse_unary(self):
+        if self.peek().value == "-" and self.peek(1).kind == "NUMBER":
+            # A minus sign before a number is the sign of that number: the
+            # lowest integer is written this way.
+            number = self.peek(1)
+            self.i += 2
+            self._depth = 1
+            return ("num", _number("-" + number.value))
         if self.accept("-"):
             return self._prefix("-")
         if self.accept("!"):
@@ -503,13 +557,34 @@ def _number(text: str) -> int:
     return -int(digits or "0") if text.startswith("-") else int(digits or "0")
 
 
+_ESCAPE = re.compile(r"\\(.?)", re.DOTALL)
+
+
+def _escaped(match: "re.Match[str]") -> str:
+    character = match.group(1)
+    if character not in ESCAPES:
+        raise SkaldError(f"unknown escape in a text: \\{character}")
+    return ESCAPES[character]
+
+
 def _unescape(s: str) -> str:
-    return s.encode("utf-8").decode("unicode_escape")
+    """The text that `s` writes between its marks: its characters as they
+    are written, and what its escapes write. The escapes are the four of
+    `ESCAPES`, not those of Python, some of which name a character by a
+    name of the Unicode table of the Python that reads them."""
+    if "\\" not in s:
+        return s
+    return _ESCAPE.sub(_escaped, s)
 
 
 def parse(src: str) -> Contract:
-    tokens = tokenize(src)
-    return _Parser(tokens).parse_contract()
+    parser = _Parser(tokenize(src))
+    contract = parser.parse_contract()
+    # Nothing follows a contract but spaces and comments.
+    after = parser.peek()
+    if after.kind != "EOF":
+        raise SkaldError(f"unexpected token after the contract at pos {after.pos}: {after.value!a}")
+    return contract
 
 
 # ---------------------------------------------------------------------------
@@ -691,6 +766,10 @@ class _Interp:
                 break
             last = r
         self.locals = saved_locals
+        # What a view or an internal function returns is of the type it
+        # declares. What an entry point returns goes nowhere.
+        if fn.return_type is not None and fn.kind != "entry":
+            _typecheck(last, fn.return_type, where=f"{fn.name}()")
         return last
 
     def check_invariants(self) -> None:

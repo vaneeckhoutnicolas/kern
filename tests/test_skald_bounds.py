@@ -445,7 +445,10 @@ def random_term(rng, depth: int) -> str:
     if shape == "parentheses":
         return "(" + random_expression(rng, depth - 1) + ")"
     if shape == "prefix":
-        return rng.choice(["!", "- "]) + random_term(rng, depth - 1)
+        operator, operand = rng.choice(["!", "- "]), random_term(rng, depth - 1)
+        # A minus sign before a number is the sign of that number, and no level:
+        # the operator stands before a name instead.
+        return operator + ("n" if operator == "- " and operand.isdigit() else operand)
     arguments = [random_expression(rng, depth - 1)]
     arguments += [random_expression(rng, rng.randint(1, min(3, depth - 1))) for _ in range(rng.randint(0, 2))]
     rng.shuffle(arguments)
