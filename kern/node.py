@@ -156,6 +156,13 @@ def build_genesis_block(genesis: dict) -> Block:
     return Block(header=header, transactions=[], commits=[])
 
 
+# How load_chain ends when it refuses what is stored: what is wrong, and
+# what the operator does about it.
+_NO_START = ("the stored snapshot and the stored blocks do not agree. The node does "
+             "not start on that state; synchronise it again from its peers, or "
+             "restore a copy of its data directory.")
+
+
 def load_chain(storage: Storage) -> Chain:
     """Load the chain from storage: latest state snapshot, then
     deterministic replay of the stored blocks above the snapshot level.
@@ -164,12 +171,23 @@ def load_chain(storage: Storage) -> Chain:
     at most `snapshot_interval` blocks are replayed through apply_block —
     the same pure function that produced the state in the first place.
     Legacy databases (snapshot level -1, written by pre-snapshot nodes at
-    head) are loaded as-is with no replay.
+    head) note no level: their snapshot is taken for the state of their
+    head, and nothing is replayed.
 
-    A replayed block is checked as a received block is: the state it
-    leaves has the state root of its header. A snapshot that is not the
-    state of its level stops the node here, instead of starting it on a
-    state that no other node has."""
+    What is stored is checked before the node starts on it. The snapshot
+    first: the level it is taken for is not above the head of the stored
+    chain, and the snapshot has the state root of the header of the block
+    of that level. A node that was stopped cleanly wrote its snapshot at
+    its head and replays nothing: this is the check its snapshot gets.
+    Then every replayed block, as a received block is checked: the state
+    it leaves has the state root of its header.
+
+    Level 0 stands apart. The header of the genesis block does not commit
+    to the whole state `init` writes, so a snapshot of level 0 is not
+    compared with it: the first block replayed above it checks it.
+
+    A database that fails one of these checks stops the node here,
+    instead of starting it on a state that no other node has."""
     genesis = storage.get_block_by_level(0)
     if genesis is None:
         raise RuntimeError("storage has no genesis block; run `init` first")
@@ -178,6 +196,20 @@ def load_chain(storage: Storage) -> Chain:
     head = storage.head_level()
     if snap_level < 0:
         snap_level = head
+    if snap_level > head:
+        raise RuntimeError(
+            f"the stored snapshot is taken for the state of level {snap_level}, "
+            f"above the head of the stored chain, level {head}: {_NO_START}")
+    if snap_level > 0:
+        b = storage.get_block_by_level(snap_level)
+        if b is None:
+            raise RuntimeError(
+                f"missing block at level {snap_level}, the level of the stored snapshot")
+        if state_root_hex(state) != b.header.state_root:
+            raise RuntimeError(
+                f"the stored snapshot is taken for the state of level {snap_level}, "
+                f"and it does not have the state root of the header of block {snap_level}: "
+                f"{_NO_START}")
     for level in range(snap_level + 1, head + 1):
         b = storage.get_block_by_level(level)
         if b is None:
@@ -186,10 +218,7 @@ def load_chain(storage: Storage) -> Chain:
         if state_root_hex(state) != b.header.state_root:
             raise RuntimeError(
                 f"replay of block {level} from the snapshot of level {snap_level} "
-                "does not give the state root of its header: the stored snapshot "
-                "and the stored blocks do not agree. The node does not start on "
-                "that state; synchronise it again from its peers, or restore a "
-                "copy of its data directory.")
+                f"does not give the state root of its header: {_NO_START}")
     chain = Chain(genesis, state.get("validators", []), initial_state=state)
     for level in range(1, head + 1):
         b = storage.get_block_by_level(level)

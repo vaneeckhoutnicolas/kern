@@ -3,8 +3,8 @@
 """A node that restarts is on the state of its chain, or it does not start.
 
 The node keeps a snapshot of its state with the level it was taken at, and
-on start-up it replays the stored blocks above that level. Two rules hold
-that together.
+on start-up it replays the stored blocks above that level. Three rules
+hold that together.
 
 The snapshot and its level are written at once. They were written by two
 requests, each committed on its own: a node that stopped between the two
@@ -12,12 +12,22 @@ kept the state of the new level under the number of the old one, replayed
 blocks its state already held, and paid their rewards a second time. It
 started without an error, on a state no other node had.
 
+The snapshot is checked before anything is replayed. The level it is taken
+for is not above the head of the stored chain, and the snapshot has the
+state root of the header of the block of that level. A node that was
+stopped cleanly wrote its snapshot at its head and replays nothing: its
+snapshot used to be compared with nothing, and a database whose snapshot
+had been changed started the node on a state no other node had. Level 0
+stands apart: the header of the genesis block does not commit to the whole
+state `init` writes, and a snapshot of level 0 is not compared with it.
+
 A replayed block is checked as a received block is: the state it leaves
-has the state root of its header. A database whose snapshot is not the
-state of its level stops the node instead of starting it.
+has the state root of its header. That is also what checks a snapshot of
+level 0, at the first block above it.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import time
 from pathlib import Path
@@ -28,7 +38,7 @@ from kern.block import Block, BlockHeader, txs_merkle_root_hex
 from kern.chain import Chain, apply_block, state_root_hex
 from kern.consensus import propose_block
 from kern.crypto import KernKeypair
-from kern.node import load_chain
+from kern.node import cmd_init, load_chain
 from kern.storage import Storage
 from kern.transaction import make_transfer
 
@@ -118,6 +128,41 @@ def _note_level(directory, level):
     storage.close()
 
 
+def _forget_the_level(directory):
+    """Leave the stored snapshot as an old database holds it: with no level
+    beside it."""
+    storage = Storage(str(directory), snapshot_interval=INTERVAL)
+    storage.conn.execute("DELETE FROM state WHERE key = 'head_level'")
+    assert storage.load_state() is not None and storage.load_state_level() == -1
+    storage.close()
+
+
+def _change_a_balance(directory, address):
+    """Add one unit to a balance of the stored snapshot, and leave the
+    snapshot under the level it was under."""
+    storage = Storage(str(directory), snapshot_interval=INTERVAL)
+    snapshot = storage.load_state()
+    snapshot["balances"][address] = snapshot["balances"].get(address, 0) + 1
+    storage.save_state(snapshot, storage.load_state_level())
+    storage.close()
+
+
+def _initialised(directory):
+    """A data directory as `init` leaves it, for a genesis of one validator.
+    Returns that directory and the key of the validator."""
+    validator = KernKeypair.generate()
+    genesis = {
+        "timestamp": 1_794_000_000,
+        "genesis_proposer": {"address": validator.address, "pubkey": validator.public_key_b58},
+        "validators": [{"address": validator.address, "pubkey": validator.public_key_b58, "stake": STAKE}],
+        "balances": {validator.address: BALANCE + STAKE},
+    }
+    path = directory / "genesis.json"
+    path.write_text(json.dumps(genesis), encoding="utf-8")
+    assert cmd_init(argparse.Namespace(genesis=str(path), data_dir=str(directory / "node"))) == 0
+    return directory / "node", validator
+
+
 class _Stopped(Exception):
     """The node stops here."""
 
@@ -189,13 +234,128 @@ def test_a_node_stopped_while_it_writes_a_snapshot_restarts_on_the_state_of_its_
 
 
 # ---------------------------------------------------------------------------
-# 2. A replayed block is checked as a received block is
+# 2. The snapshot is checked before anything is replayed
 # ---------------------------------------------------------------------------
+
+def test_restart_refuses_a_snapshot_of_the_head_that_is_not_the_state_of_the_head(tmp_path):
+    """A snapshot taken at the head has no block above it: nothing is
+    replayed, and nothing used to be checked. With one balance changed in
+    it, the node started on a state no other node had."""
+    storage, chain, _, alice = _build(tmp_path, 8)
+    assert storage.load_state_level() == 8 == storage.head_level()
+    storage.close()
+    _change_a_balance(tmp_path, alice.address)
+
+    with pytest.raises(RuntimeError) as refusal:
+        _restart(tmp_path)
+    message = str(refusal.value)
+    assert "the stored snapshot is taken for the state of level 8" in message
+    assert "it does not have the state root of the header of block 8" in message
+    assert "the stored snapshot and the stored blocks do not agree" in message
+    assert "The node does not start on that state" in message
+
+
+@pytest.mark.parametrize("levels", [1, 3, 10])
+def test_restart_refuses_it_after_a_clean_stop(tmp_path, levels):
+    """A node that is stopped writes its snapshot at its head, whatever the
+    level: after every clean stop the restart replays nothing."""
+    storage, chain, _, alice = _build(tmp_path, levels)
+    storage.save_state(chain.state, chain.height)      # what the node does when it is stopped
+    assert storage.load_state_level() == levels == storage.head_level()
+    storage.close()
+    _change_a_balance(tmp_path, alice.address)
+
+    with pytest.raises(RuntimeError, match=f"taken for the state of level {levels}, and it does not have "
+                                           f"the state root of the header of block {levels}:"):
+        _restart(tmp_path)
+
+
+def test_restart_refuses_the_snapshot_of_an_earlier_level_noted_at_the_head(tmp_path):
+    """The state of level 8 under the number 10: nothing is replayed, and
+    the node started at height 10 on the state of level 8."""
+    storage, chain, _, _ = _build(tmp_path, 10)
+    assert storage.load_state_level() == 8
+    storage.close()
+    _note_level(tmp_path, 10)
+
+    with pytest.raises(RuntimeError, match="taken for the state of level 10, and it does not have "
+                                           "the state root of the header of block 10"):
+        _restart(tmp_path)
+
+
+@pytest.mark.parametrize("noted", [9, 12, 2**40])
+def test_restart_refuses_a_snapshot_noted_above_the_head(tmp_path, noted):
+    """The database says it holds the state of a block it does not hold.
+    The state is the one of the head here, and the node still does not
+    start: a snapshot above the head can be compared with nothing."""
+    storage, chain, _, _ = _build(tmp_path, 8)
+    assert storage.head_level() == 8
+    storage.close()
+    _note_level(tmp_path, noted)
+
+    with pytest.raises(RuntimeError) as refusal:
+        _restart(tmp_path)
+    message = str(refusal.value)
+    assert (f"the stored snapshot is taken for the state of level {noted}, "
+            "above the head of the stored chain, level 8") in message
+    assert "The node does not start on that state" in message
+
+
+def test_restart_refuses_an_old_database_whose_snapshot_is_not_the_state_of_its_head(tmp_path):
+    """An old database notes no level: its snapshot is taken for the state
+    of its head, and compared with the header of the head. It used to be
+    loaded as it was."""
+    storage, chain, _, alice = _build(tmp_path, 8)
+    storage.close()
+    _change_a_balance(tmp_path, alice.address)
+    _forget_the_level(tmp_path)
+
+    with pytest.raises(RuntimeError, match="taken for the state of level 8, and it does not have "
+                                           "the state root of the header of block 8"):
+        _restart(tmp_path)
+
+
+def test_restart_refuses_an_old_database_whose_snapshot_is_the_state_of_an_earlier_level(tmp_path):
+    """The state of level 8 in a database whose head is block 10, with no
+    level beside it: the node started at height 10 on the state of level 8."""
+    storage, chain, _, _ = _build(tmp_path, 10)
+    assert storage.load_state_level() == 8
+    storage.close()
+    _forget_the_level(tmp_path)
+
+    with pytest.raises(RuntimeError, match="taken for the state of level 10, and it does not have "
+                                           "the state root of the header of block 10"):
+        _restart(tmp_path)
+
+
+def test_restart_refuses_a_database_that_holds_blocks_and_no_snapshot(tmp_path):
+    """The node started at height 8 on a state that held nothing."""
+    storage, chain, _, _ = _build(tmp_path, 8)
+    storage.conn.execute("DELETE FROM state")
+    assert storage.load_state() is None and storage.load_state_level() == -1
+    storage.close()
+
+    with pytest.raises(RuntimeError, match="does not have the state root of the header of block 8"):
+        _restart(tmp_path)
+
+
+def test_restart_refuses_a_database_without_the_block_of_its_snapshot(tmp_path):
+    """The snapshot of level 8 cannot be compared with a block that is not
+    there. Blocks 9 and 10 were replayed, and the node started on a chain
+    with a hole."""
+    storage, chain, _, _ = _build(tmp_path, 10)
+    assert storage.load_state_level() == 8
+    storage.conn.execute("DELETE FROM blocks WHERE level = 8")
+    storage.close()
+
+    with pytest.raises(RuntimeError, match="missing block at level 8, the level of the stored snapshot"):
+        _restart(tmp_path)
+
 
 def test_restart_refuses_a_snapshot_noted_at_another_level(tmp_path):
     """The database a node could leave when it wrote the two apart: the
-    state of level 8, noted 4. Replayed on it, block 5 pays a second time
-    and does not leave the state of its header."""
+    state of level 8, noted 4. It is not the state of block 4, and the node
+    stops before it replays block 5 on it."""
     storage, chain, _, _ = _build(tmp_path, 8)
     assert storage.load_state_level() == 8
     storage.close()
@@ -204,37 +364,21 @@ def test_restart_refuses_a_snapshot_noted_at_another_level(tmp_path):
     with pytest.raises(RuntimeError) as refusal:
         _restart(tmp_path)
     message = str(refusal.value)
-    assert "replay of block 5 from the snapshot of level 4" in message
-    assert "does not give the state root of its header" in message
+    assert "the stored snapshot is taken for the state of level 4" in message
+    assert "it does not have the state root of the header of block 4" in message
+    assert "replay" not in message
 
 
 def test_restart_refuses_a_snapshot_whose_state_is_not_the_state_of_its_level(tmp_path):
     """The level is right and one balance is not. Blocks 9 and 10 are above
-    the snapshot: the first one replayed stops the node."""
+    the snapshot, and neither is replayed: the snapshot is refused first."""
     storage, chain, _, alice = _build(tmp_path, 10)
     assert storage.load_state_level() == 8
-    snapshot = storage.load_state()
-    snapshot["balances"][alice.address] += 1
-    storage.save_state(snapshot, 8)
     storage.close()
+    _change_a_balance(tmp_path, alice.address)
 
-    with pytest.raises(RuntimeError, match="replay of block 9 from the snapshot of level 8"):
-        _restart(tmp_path)
-
-
-def test_restart_refuses_a_stored_block_that_does_not_leave_the_state_of_its_header(tmp_path):
-    """Every replayed block is checked, not the first one alone: block 9
-    leaves the state of its header, and the header stored for block 10
-    declares another state."""
-    storage, chain, _, _ = _build(tmp_path, 10)
-    row = storage.conn.execute("SELECT json FROM blocks WHERE level = 10").fetchone()
-    stored = json.loads(row[0])
-    assert stored["header"]["state_root"] == chain.head.header.state_root
-    stored["header"]["state_root"] = "00" * 32
-    storage.conn.execute("UPDATE blocks SET json = ? WHERE level = 10", (json.dumps(stored),))
-    storage.close()
-
-    with pytest.raises(RuntimeError, match="replay of block 10 from the snapshot of level 8"):
+    with pytest.raises(RuntimeError, match="taken for the state of level 8, and it does not have "
+                                           "the state root of the header of block 8"):
         _restart(tmp_path)
 
 
@@ -242,9 +386,8 @@ def test_restart_refuses_a_snapshot_noted_at_another_level_when_the_replay_chang
     """Without a supply no block pays a reward, and a transfer that is
     replayed fails on its nonce: replayed on the state of level 8, the
     blocks 5 to 8 leave it as it is, and it is the state of the chain. The
-    snapshot is still not the state of level 4, and block 5 does not leave
-    the state of its header: the node does not start on a database that
-    says otherwise."""
+    snapshot is still not the state of level 4: the node does not start on
+    a database that says otherwise."""
     storage, chain, _, _ = _build(tmp_path, 8, supply=False)
     storage.close()
     _note_level(tmp_path, 4)
@@ -254,12 +397,84 @@ def test_restart_refuses_a_snapshot_noted_at_another_level_when_the_replay_chang
         state, _ = apply_block(state, block)
     assert state_root_hex(state) == state_root_hex(chain.state)     # the replay changes nothing
 
-    with pytest.raises(RuntimeError, match="replay of block 5 from the snapshot of level 4"):
+    with pytest.raises(RuntimeError, match="taken for the state of level 4, and it does not have "
+                                           "the state root of the header of block 4"):
         _restart(tmp_path)
 
 
 # ---------------------------------------------------------------------------
-# 3. Controls: what was right stays right
+# 3. A replayed block is checked as a received block is
+# ---------------------------------------------------------------------------
+
+def _declare_another_state(storage, level):
+    """Change the state root that the header stored for `level` declares."""
+    row = storage.conn.execute("SELECT json FROM blocks WHERE level = ?", (level,)).fetchone()
+    stored = json.loads(row[0])
+    assert len(stored["header"]["state_root"]) == 64
+    stored["header"]["state_root"] = "00" * 32
+    storage.conn.execute("UPDATE blocks SET json = ? WHERE level = ?", (json.dumps(stored), level))
+
+
+def test_restart_refuses_a_stored_block_that_does_not_leave_the_state_of_its_header(tmp_path):
+    """Every replayed block is checked, not the first one alone: block 9
+    leaves the state of its header, and the header stored for block 10
+    declares another state."""
+    storage, chain, _, _ = _build(tmp_path, 10)
+    _declare_another_state(storage, 10)
+    storage.close()
+
+    with pytest.raises(RuntimeError, match="replay of block 10 from the snapshot of level 8"):
+        _restart(tmp_path)
+
+
+def test_control_every_replayed_block_is_checked_and_not_the_last_one_alone(tmp_path):
+    """The header stored for block 9 declares another state, and block 10
+    leaves the state of its own."""
+    storage, chain, _, _ = _build(tmp_path, 10)
+    _declare_another_state(storage, 9)
+    storage.close()
+
+    with pytest.raises(RuntimeError, match="replay of block 9 from the snapshot of level 8"):
+        _restart(tmp_path)
+
+
+def test_control_a_snapshot_of_level_0_is_checked_by_the_first_block_replayed(tmp_path):
+    """Level 0 stands apart: its snapshot is not compared with the header
+    of the genesis block. With one balance changed in it, block 1 does not
+    leave the state of its header."""
+    storage, chain, _, alice = _build(tmp_path, 3)
+    assert storage.load_state_level() == 0 and storage.head_level() == 3
+    storage.close()
+    _change_a_balance(tmp_path, alice.address)
+
+    with pytest.raises(RuntimeError) as refusal:
+        _restart(tmp_path)
+    message = str(refusal.value)
+    assert "replay of block 1 from the snapshot of level 0" in message
+    assert "does not give the state root of its header" in message
+    assert "The node does not start on that state" in message
+
+
+def test_control_a_state_noted_0_is_refused_even_when_the_replay_changes_nothing(tmp_path):
+    """The state of level 3, noted 0, without a supply: replayed on it, the
+    blocks 1 to 3 leave it as it is, and it is the state of the chain.
+    Block 1 still does not leave the state of its header: a restart that
+    looked at the last replayed block alone would start."""
+    storage, chain, _, _ = _build(tmp_path, 3, supply=False)
+    storage.save_state(chain.state, 0)
+    storage.close()
+
+    state = chain.state
+    for block in chain.blocks[1:]:
+        state, _ = apply_block(state, block)
+    assert state_root_hex(state) == state_root_hex(chain.state)     # the replay changes nothing
+
+    with pytest.raises(RuntimeError, match="replay of block 1 from the snapshot of level 0"):
+        _restart(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# 4. Controls: what was right stays right
 # ---------------------------------------------------------------------------
 
 def test_control_every_block_of_these_chains_pays_a_reward(tmp_path):
@@ -290,14 +505,15 @@ def test_control_a_node_stopped_after_its_last_snapshot_replays_up_to_the_state_
     assert [block.hash_hex() for block in restarted.blocks] == [block.hash_hex() for block in chain.blocks]
 
 
-def test_control_a_clean_stop_leaves_nothing_to_replay(tmp_path):
-    storage, chain, _, _ = _build(tmp_path, 10)
+@pytest.mark.parametrize("levels", [1, 3, 10])
+def test_control_a_clean_stop_leaves_nothing_to_replay(tmp_path, levels):
+    storage, chain, _, _ = _build(tmp_path, levels)
     storage.save_state(chain.state, chain.height)      # what the node does when it is stopped
-    assert storage.load_state_level() == 10
+    assert storage.load_state_level() == levels == storage.head_level()
     storage.close()
 
     restarted = _restart(tmp_path)
-    assert restarted.height == 10
+    assert restarted.height == levels
     assert state_root_hex(restarted.state) == state_root_hex(chain.state)
 
 
@@ -318,16 +534,106 @@ def test_control_a_snapshot_is_read_back_with_its_level(tmp_path):
     storage.close()
 
 
+def test_control_a_snapshot_taken_at_the_head_starts_the_node(tmp_path):
+    """Level 8 is due a snapshot: the node that stops there replays nothing,
+    and its snapshot has the state root of the header of block 8."""
+    storage, chain, _, _ = _build(tmp_path, 8)
+    assert storage.load_state_level() == 8 == storage.head_level()
+    assert state_root_hex(storage.load_state()) == chain.head.header.state_root
+    storage.close()
+
+    restarted = _restart(tmp_path)
+    assert restarted.height == 8
+    assert state_root_hex(restarted.state) == state_root_hex(chain.state)
+
+
+def test_control_an_old_database_starts_on_the_state_of_its_head(tmp_path):
+    storage, chain, _, _ = _build(tmp_path, 8)
+    storage.close()
+    _forget_the_level(tmp_path)
+
+    restarted = _restart(tmp_path)
+    assert restarted.height == 8
+    assert state_root_hex(restarted.state) == state_root_hex(chain.state)
+    assert restarted.state["total_supply"] == chain.state["total_supply"]
+
+
+def test_control_a_new_node_starts_on_a_state_the_header_of_its_genesis_block_does_not_commit_to(tmp_path):
+    """Why level 0 stands apart. `init` bonds the stake of a validator out
+    of its balance and writes the supply, the consensus set and more: the
+    header of the genesis block counts four tables, as the genesis file
+    declares them. Compared with it, the snapshot of every new node would
+    be refused."""
+    directory, validator = _initialised(tmp_path)
+    storage = Storage(str(directory), snapshot_interval=INTERVAL)
+    assert storage.load_state_level() == 0 == storage.head_level()
+    written = storage.load_state()
+    genesis = storage.get_block_by_level(0)
+    storage.close()
+    assert written["balances"][validator.address] == BALANCE          # the stake is bonded
+    assert written["total_supply"] == BALANCE + STAKE
+    assert state_root_hex(written) != genesis.header.state_root
+
+    restarted = _restart(directory)
+    assert restarted.height == 0
+    assert restarted.state == written
+
+
+def test_control_a_new_node_replays_its_first_blocks_from_level_0(tmp_path):
+    """Three blocks above the snapshot `init` wrote: each one is replayed
+    and leaves the state of its header."""
+    directory, validator = _initialised(tmp_path)
+    alice = KernKeypair.generate()
+    storage = Storage(str(directory), snapshot_interval=INTERVAL)
+    chain = load_chain(storage)
+    for level in range(1, 4):
+        transfer = make_transfer(validator, recipient=alice.address,
+                                 amount=1000, nonce=level - 1, fee=0)
+        block = propose_block(
+            parent=chain.head,
+            mempool=[transfer],
+            proposer_keypair=validator,
+            proposer_pubkey_b58=validator.public_key_b58,
+            state_before=chain.state,
+            round_=chain.head.header.payload_round + 1,
+        )
+        chain.append(block, require_quorum=True)
+        storage.save_block(block)
+        storage.maybe_save_state(chain.state, level)
+    assert storage.load_state_level() == 0 and storage.head_level() == 3
+    storage.close()
+    assert chain.state["total_supply"] > BALANCE + STAKE               # every block paid a reward
+
+    restarted = _restart(directory)
+    assert restarted.height == 3
+    assert state_root_hex(restarted.state) == state_root_hex(chain.state)
+    assert restarted.state["balances"][alice.address] == 3 * 1000
+
+
 # ---------------------------------------------------------------------------
-# 4. The page says both rules
+# 5. The page says the three rules
 # ---------------------------------------------------------------------------
 
 def test_the_page_says_how_a_snapshot_is_written_and_what_a_restart_checks():
     page = (ROOT / "docs" / "consensus-wire.md").read_text(encoding="utf-8")
     persistence = " ".join(page.split("## Persistence")[1].split("\n## ")[0].split())
     assert "A snapshot and its level are written by one request" in persistence
-    assert ("`load_chain` checks every block it replays as a received block is checked: "
-            "the state it leaves has the state root of its header") in persistence
+    assert ("The snapshot first: the level it is taken for is not above the head of the stored chain, "
+            "and, above level 0, the snapshot has the state root of the header of the block of that "
+            "level.") in persistence
+    assert ("A node that was stopped cleanly wrote its snapshot at its head and has nothing to replay: "
+            "this is the check its snapshot gets.") in persistence
+    assert ("Then every block it replays, as a received block is checked: "
+            "the state it leaves has the state root of its header.") in persistence
+    assert ("A snapshot of level 0 is the state `init` wrote; the first block replayed above it "
+            "checks it.") in persistence
+    assert "When the snapshot or a block fails its check" in persistence
     assert "the node does not start" in persistence
+    assert ("Legacy databases note no snapshot level: their snapshot is taken for the state of "
+            "their head.") in persistence
+    assert "load as-is" not in persistence
     coverage = " ".join(page.split("## Test coverage")[1].split("\n## ")[0].split())
-    assert "`tests/test_snapshot_restart.py`" in coverage
+    assert ("`tests/test_snapshot_restart.py` pins the three rules of persistence: a node stopped while "
+            "it writes a snapshot restarts on the state of its chain, a restart refuses a snapshot above "
+            "level 0 that is not the state of its level, and it refuses a replayed block that does not "
+            "leave the state of its header.") in coverage
