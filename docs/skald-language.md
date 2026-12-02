@@ -193,7 +193,7 @@ Storage is declared once per contract. Each storage field has a name and a type.
 | `string`  | `""`             |
 | `address` | `kn1` + 33 zeros |
 
-Storage assignments are type-checked at runtime. (A future static type checker will enforce this at compile time.) A value given from outside, an initial value or a parameter, is checked the same way, and a type takes nothing else: `true` and `false` are not integers, and `1` is not a boolean.
+Storage assignments are type-checked twice: by the static type checker before a contract is originated ([typecheck.md](typecheck.md)), and at runtime, value by value. A value given from outside, an initial value or a parameter, is checked the same way, and a type takes nothing else: `true` and `false` are not integers, and `1` is not a boolean.
 
 ## Invariants
 
@@ -290,7 +290,6 @@ These features are part of the Skald design but are deliberately left out of the
 
 - **Compound types** — `map<K, V>`, `list<T>`, `option<T>`, `(a, b)` tuples. Currently storage fields must be primitive.
 - **Cross-contract calls** — Skald can only mutate `self`'s storage in v0.1. Inter-contract messages will arrive via an explicit `emit` statement that produces internal transactions.
-- **Static type checking** — types are checked at runtime; a separate compile step will catch errors before origination.
 - **Gas metering** — a fixed gas cost is charged per entry call, whatever the call computes within the bounds above. The bounds limit what a call can ask of a node; they are not a price. Per-operation metering is not implemented.
 - **Cryptographic primitives** — `blake2b`, `ed25519_verify`, etc., as Skald built-ins.
 

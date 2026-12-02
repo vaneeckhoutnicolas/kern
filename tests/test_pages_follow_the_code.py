@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
+"""Three pages say what the code does, and no more.
+
+- docs/merkle-trie.md said that a verifier needs a root taken from a block
+  header and a proof, and nothing else of the state. A proof of an account
+  is checked against the root of the accounts, which no header carries.
+- docs/skald-language.md and the head of kern/skald/__init__.py said that
+  a static type checker was to come. It reads every contract before it is
+  originated.
+- docs/attestations.md said that a Skald contract reads attestations with
+  a built-in function. Skald has no such function.
+
+Each page is tested next to the code it describes.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+import kern.skald
+from kern.chain import empty_state, state_root_hex
+from kern.crypto import blake2b256
+from kern.skald import SkaldError, interpret_origination, parse
+from kern.skald.typecheck import type_check
+from kern.trie import state_root_trie_hex, trie_from_state, verify_proof
+
+ROOT = Path(__file__).resolve().parent.parent
+ZERO = "kn1" + "0" * 33
+ALICE = "kn1" + "a" * 33
+BOB = "kn1" + "b" * 33
+
+
+def _page(name: str) -> str:
+    return " ".join((ROOT / "docs" / name).read_text(encoding="utf-8").split())
+
+
+def a_state(function: str) -> dict:
+    state = empty_state()
+    state["state_root_function"] = function
+    state["balances"] = {ALICE: 5, BOB: 7}
+    state["nonces"] = {ALICE: 1}
+    state["total_supply"] = 12
+    return state
+
+
+# ---------------------------------------------------------------------------
+# 1. A proof of an account, and what a block header carries
+# ---------------------------------------------------------------------------
+
+def test_the_page_of_the_trie_says_what_a_proof_is_checked_against():
+    page = _page("merkle-trie.md")
+    assert ("It is the v0.4 piece that commits to the accounts with a root against which an account can be "
+            "proved.") in page
+    assert "The verifier needs: - The root of the accounts, `root_hex` - The `Proof` object" in page
+    assert ("That is enough to verify \"the accounts under this root hold an account at this address with this "
+            "balance and nonce\", without trusting the node that produced the proof and without the other "
+            "accounts.") in page
+    assert "A block header does not carry that root." in page
+    assert ("With the function `trie`, the `state_root` of a header is the hash of the state in which the root of "
+            "the accounts stands for the three tables of accounts: to tie a proof to a header, a verifier also "
+            "needs every other field of that state, hashes them with the root of the accounts as "
+            "`kern/chain.py::state_root_hex` does, and compares the result with `state_root`.") in page
+    assert ("With the function `json`, the default, a header commits to no trie, and a proof of an account cannot "
+            "be tied to it.") in page
+    assert "No light client exists today." in page
+    assert "(an account can be proved against a root)" in page
+    for gone in ("(from a block header)", "no need to download the rest of the state", "any state read can be proved",
+                 "a real state commitment scheme that supports light-client proofs"):
+        assert gone not in page, gone
+
+
+@pytest.mark.parametrize("function", ["json", "trie"])
+def test_control_a_proof_of_an_account_is_checked_against_the_root_of_the_accounts_and_no_other(function):
+    state = a_state(function)
+    proof, account = trie_from_state(state).prove_account(ALICE)
+    assert account["balance"] == 5 and account["nonce"] == 1
+    assert verify_proof(state_root_trie_hex(state), proof)
+    assert not verify_proof(state_root_hex(state), proof)           # what a header carries
+
+
+def test_control_with_the_other_fields_of_the_state_a_proof_is_tied_to_the_state_root_of_the_trie():
+    """What the page tells a verifier to do: the root of the accounts, the
+    proof, every other field of the state, and the hash the chain makes."""
+    state = a_state("trie")
+    accounts_root = state_root_trie_hex(state)
+    proof, _ = trie_from_state(state).prove_account(ALICE)
+    assert verify_proof(accounts_root, proof)
+    others = {name: value for name, value in state.items() if name not in ("balances", "nonces", "contracts")}
+    hashed = json.dumps({**others, "accounts_root": accounts_root}, sort_keys=True, separators=(",", ":"))
+    assert blake2b256(hashed.encode("utf-8"), key=b"kern.state").hex() == state_root_hex(state)
+    # Another supply under the same accounts is another state root: the other fields are needed.
+    richer = copy.deepcopy(state)
+    richer["total_supply"] += 1
+    assert state_root_trie_hex(richer) == accounts_root and state_root_hex(richer) != state_root_hex(state)
+
+
+# ---------------------------------------------------------------------------
+# 2. The type checker of Skald reads a contract before it is originated
+# ---------------------------------------------------------------------------
+
+def test_the_page_of_the_language_says_that_the_type_checker_reads_a_contract_first():
+    page = _page("skald-language.md")
+    assert ("Storage assignments are type-checked twice: by the static type checker before a contract is "
+            "originated ([typecheck.md](typecheck.md)), and at runtime, value by value.") in page
+    assert "A future static type checker" not in page
+    assert "a separate compile step will catch errors before origination" not in page
+    left_out = page.split("## What's not in v0.1")[1].split("## Implementation notes")[0]
+    assert "Static type checking" not in left_out and "**Compound types**" in left_out
+
+
+def test_the_head_of_the_interpreter_says_the_same():
+    head = " ".join(kern.skald.__doc__.split())
+    assert ("It is statically typed: a type checker (kern.skald.typecheck) reads a contract before it is "
+            "originated, and this interpreter checks each value again at runtime.") in head
+    assert "would type-check at compile time" not in head and "MVP interpreter" not in head
+
+
+def test_control_a_contract_with_a_type_error_is_refused_before_anything_runs():
+    """The entry point that holds the error is never called: the type
+    checker read it at the origination."""
+    code = 'contract C { storage { n: int, } entry f() { n = "x"; } }'
+    assert [str(error) for error in type_check(code)] != []
+    with pytest.raises(SkaldError, match="cannot assign string to n of type int"):
+        interpret_origination(code, {}, sender=ZERO, self_addr=ZERO, balance=0)
+    sound = 'contract C { storage { n: int, } entry f() { n = 1; } }'
+    assert interpret_origination(sound, {}, sender=ZERO, self_addr=ZERO, balance=0) == {"n": 0}
+
+
+# ---------------------------------------------------------------------------
+# 3. Skald does not read the attestation registry
+# ---------------------------------------------------------------------------
+
+def test_the_page_of_attestations_says_that_a_contract_does_not_read_them_yet():
+    page = _page("attestations.md")
+    section = page.split("## 9. Composing with Skald contracts")[1].split("## 10.")[0]
+    assert ("A Skald contract cannot read the attestation registry yet: Skald has four built-in identifiers, "
+            "`sender`, `amount`, `self` and `balance`, and no built-in function "
+            "([`skald-language.md`](skald-language.md)).") in section
+    assert ("A built-in that reads the latest attestation of an issuer for a subject, `attestation_latest`, is "
+            "planned and not written.") in section
+    assert "It is not Skald of today: the reader refuses it." in section
+    assert "is introduced in v1.1-rc" not in page and "full builtin reference" not in page
+    assert "can read attestations via the standard storage-access pattern" not in page
+
+
+def test_every_contract_the_page_of_attestations_gives_as_skald_is_read():
+    text = (ROOT / "docs" / "attestations.md").read_text(encoding="utf-8")
+    blocks = [block for language, block in re.findall(r"```([a-zA-Z]*)\n(.*?)```", text, re.DOTALL)
+              if language == "skald"]
+    sketches = [block for language, block in re.findall(r"```([a-zA-Z]*)\n(.*?)```", text, re.DOTALL)
+                if language != "skald" and "attestation_latest" in block]
+    assert len(sketches) == 1                                   # the sketch is there, and not given as Skald
+    for block in blocks:
+        parse(block)
+        assert type_check(block) == [], block[:60]
+    with pytest.raises(SkaldError):
+        parse(sketches[0])
+
+
+def test_control_skald_has_no_function_named_attestation_latest():
+    code = 'contract C { storage { n: int, } entry f() { n = attestation_latest(1); } }'
+    with pytest.raises(SkaldError, match="call to unknown function 'attestation_latest'"):
+        interpret_origination(code, {}, sender=ZERO, self_addr=ZERO, balance=0)

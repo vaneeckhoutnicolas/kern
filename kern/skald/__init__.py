@@ -4,9 +4,9 @@
 kern.skald
 ==========
 
-Skald is the contract language for Kern. It is statically typed in spirit
-(this MVP interpreter performs runtime checking; a real implementation
-would type-check at compile time) and features:
+Skald is the contract language for Kern. It is statically typed: a type
+checker (kern.skald.typecheck) reads a contract before it is originated,
+and this interpreter checks each value again at runtime. It features:
 
 - Resource-typed storage: declared schema, no shadowing, atomic update.
 - Declarative invariants: predicates that must hold after every entry call.
