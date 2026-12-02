@@ -16,9 +16,10 @@ link to the inventory, where that status is stated. The design note on
 hybrid signatures is the one other page allowed to discuss the subject,
 for as long as it says at its top that nothing in it is implemented.
 
-The signature mechanism of that note and the functions of its profile are
-written, in kern/composite.py and kern/keys.py. They count here as what
-they are: code the node does not use. A test fails the day something
+The signature mechanism of that note, the functions of its profile and
+the schemas of what is signed and what travels are written, in
+kern/composite.py, kern/keys.py and kern/schemas.py. They count here as
+what they are: code the node does not use. A test fails the day something
 imports them, which is the day the inventory and the status change.
 """
 
@@ -204,7 +205,7 @@ def test_hash_algorithms_and_unkeyed_uses_are_the_documented_ones():
     calls = _hash_calls()
     assert {c["algo"] for c in calls} == {"blake2b", "sha256", "sha3_256", "ripemd160", "sha512", "sha3_384"}
     # The last two are the functions of the release in preparation. Each is called in one
-    # place, in the two modules that the node does not use (section 1.7 of the inventory).
+    # place, in two of the modules that the node does not use (section 1.7 of the inventory).
     assert {(c["file"], c["function"]) for c in calls if c["algo"] == "sha512"} == {
         ("kern/composite.py", "message_representative")}
     assert {(c["file"], c["function"]) for c in calls if c["algo"] == "sha3_384"} == {("kern/keys.py", "H")}
@@ -287,27 +288,32 @@ def test_only_the_listed_libraries_do_cryptography():
 
 
 def test_the_node_does_not_use_the_modules_of_the_release_in_preparation():
-    """kern/composite.py and kern/keys.py are in the repository and the
-    chain still signs with Ed25519 and hashes with BLAKE2b: nothing
-    imports them, apart from the second one using the first. The day this
-    fails is the day the formats change, and the inventory with them."""
+    """kern/composite.py, kern/keys.py and kern/schemas.py are in the
+    repository and the chain still signs with Ed25519 and hashes with
+    BLAKE2b: nothing imports them, apart from each one using the one
+    before it. The day this fails is the day the formats change, and the
+    inventory with them."""
+    preparation = ("kern/composite.py", "kern/keys.py", "kern/schemas.py")
     users: dict[str, set[str]] = {}
     sources = _sources("kern", "kern_explorer", "scripts", "networks", "kern_site")
-    assert len(sources) > 40
+    assert len(sources) > 40 and set(preparation) <= {_rel(path) for path in sources}
     for path in sources:
-        for module in _kern_modules(path) & {"composite", "keys"}:
+        for module in _kern_modules(path) & {"composite", "keys", "schemas"}:
             users.setdefault(module, set()).add(_rel(path))
-        if _rel(path) not in ("kern/composite.py", "kern/keys.py"):      # nor by a name built at run time
+        if _rel(path) not in preparation:                                # nor by a name built at run time
             text = path.read_text(encoding="utf-8")
-            assert "kern.composite" not in text and "kern.keys" not in text, _rel(path)
-    assert users == {"composite": {"kern/keys.py"}}
+            for name in ("kern.composite", "kern.keys", "kern.schemas"):
+                assert name not in text, (_rel(path), name)
+    assert users == {"composite": {"kern/keys.py"}, "keys": {"kern/schemas.py"}}
     # The helper sees the imports the node really makes, in each of their spellings.
     assert {"crypto", "transaction"} <= _kern_modules(ROOT / "kern" / "block.py")           # from .crypto import
     assert "failpoints" in _kern_modules(ROOT / "kern" / "node.py")                         # from . import
     assert "evm" in _kern_modules(ROOT / "kern" / "fuzzing.py")                             # from kern.evm import
     assert _kern_modules(ROOT / "kern" / "keys.py") == {"composite", "nesting"}       # and a helper of the node
+    assert _kern_modules(ROOT / "kern" / "schemas.py") == {"keys", "nesting"}
     section = _section(_inventory(), "### 1.7 ")
-    assert "kern/composite.py" in section and "kern/keys.py" in section
+    assert all(name in section for name in preparation)
+    assert "Three modules of the release in preparation are in the repository." in section
     assert "Nothing in the node, the wallet, the explorer or the scripts imports them" in section
     assert "Nothing of the plan is in the node." in _inventory().split("\n## ", 1)[0]
     assert STATUS in _inventory()
