@@ -248,20 +248,27 @@ State snapshots are periodic, not per-block: `Storage.maybe_save_state`
 writes every `snapshot_interval` blocks (default 16) and the node writes
 a final exact snapshot on clean shutdown. On startup, `load_chain` loads
 the latest snapshot and deterministically replays the stored blocks
-above it through `apply_block`. Legacy databases without a snapshot
-level load as-is. This bounds the per-block persistence cost; state-root
+above it through `apply_block`. Legacy databases note no snapshot
+level: their snapshot is taken for the state of their head. This
+bounds the per-block persistence cost; state-root
 computation itself remains O(state) per block under the default `json`
 root function and is bounded by the governance-swappable `trie` root
 (see `docs/merkle-trie.md`).
 
 A snapshot and its level are written by one request, which SQLite
 commits whole: a node that stops while it writes keeps the snapshot it
-had, or has the new one. `load_chain` checks every block it replays as a
-received block is checked: the state it leaves has the state root of its
-header. When a block does not leave that state, the stored snapshot and
-the stored blocks do not agree, and the node does not start: it is
-synchronised again from its peers, or its data directory is restored
-from a copy.
+had, or has the new one. On startup `load_chain` checks what is stored
+before the node runs on it. The snapshot first: the level it is taken
+for is not above the head of the stored chain, and, above level 0, the
+snapshot has the state root of the header of the block of that level. A
+node that was stopped cleanly wrote its snapshot at its head and has
+nothing to replay: this is the check its snapshot gets. Then every block
+it replays, as a received block is checked: the state it leaves has the
+state root of its header. A snapshot of level 0 is the state `init`
+wrote; the first block replayed above it checks it. When the snapshot or
+a block fails its check, the stored snapshot and the stored blocks do
+not agree, and the node does not start: it is synchronised again from
+its peers, or its data directory is restored from a copy.
 
 ## Test coverage
 
@@ -274,10 +281,11 @@ forged-commit hard rejection, non-validator rejection, 3-validator
 engine round trip to an accepted QC, 2-of-3 equal-stake insufficiency,
 duplicate-entry dedup, network consensus relay + catch-up sync over
 localhost sockets, and snapshot + replay state equality.
-`tests/test_snapshot_restart.py` pins the two rules of persistence: a
+`tests/test_snapshot_restart.py` pins the three rules of persistence: a
 node stopped while it writes a snapshot restarts on the state of its
-chain, and a restart refuses a snapshot that is not the state of its
-level.
+chain, a restart refuses a snapshot above level 0 that is not the state
+of its level, and it refuses a replayed block that does not leave the
+state of its header.
 
 
 ## Phase C: certificate binding, equivocation slashing, one validator set
