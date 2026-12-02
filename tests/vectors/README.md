@@ -21,6 +21,9 @@ the same files.
 - `tests/test_schema_vectors.py` runs `kern/schemas.json` through
   `tests/schema_reference.py`, which is section 9 of `docs/api-stability.md`
   as executable text.
+- `tests/test_schemas.py` runs the vectors of the first chapter of that file
+  through `kern.schemas`, and compares that module with the reference on
+  objects drawn at random.
 - `kern/profile_check.go` does the same with the Go standard library alone.
   The continuous integration runs it on every pull request, on the vectors
   of `kern/` and, with `-official`, on the official files.

@@ -1,0 +1,787 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
+"""
+kern.schemas
+------------
+
+The schemas of structure version 1 for what is signed and what travels
+(docs/api-stability.md, sections 9.2 to 9.8): transactions, consensus
+messages, certificates, headers, blocks and the frames peers exchange.
+
+A schema says, for one kind of object, which members it has, what each one
+may hold and which rules tie them together. An object is a value of
+canonical JSON: this module says whether it is of its schema and, when it
+is not, which rule refuses it and where. It also computes what the profile
+derives from an object: what is signed, identifiers, hashes, the two roots
+of a block.
+
+    check(schema, value, network_id)     raises Refused unless the value is an object of the schema
+    receive(schema, data, network_id)    the same for bytes received from outside, which it decodes
+    SCHEMAS, LIMITS, RULES               the nine schemas, the eleven limits, the twelve rules a refusal names
+
+It reads no state. Which key is the key of an address at a level is a
+question for the key registry, and whether a certificate carries two
+thirds of the stake is one for the consensus: a signature is verified
+here only with a key that is given.
+
+Every table here is held by the vectors of tests/vectors/kern/schemas.json
+and compared with the section as executable text, a reference that is
+kept with the tests and that this module does not read.
+
+Nothing in the node uses this module yet: it still writes the formats of
+sections 2.1 to 2.7 of that document. The schemas of what is kept and of
+what is hashed outside blocks are not written here.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Callable, Mapping, Optional, Sequence
+
+from . import keys
+from .nesting import json_depth, nests_beyond
+
+INT_MAX = 2**63 - 1
+INT_MIN = -(2**63)
+ROUND_MAX = 2**32 - 1
+
+# The limits of structure version 1 that bound what is signed and what travels.
+LIMITS = {
+    "json_nesting": 64,
+    "transaction_nesting": 32,
+    "frame_bytes": 16_777_216,
+    "transaction_bytes": 131_072,
+    "block_bytes": 8_388_608,
+    "certificate_signatures": 1_024,
+    "code_bytes": 65_536,
+    "value_bytes": 4_096,
+    "contract_fields": 256,
+    "claim_bytes": 16_384,
+    "recipients": 64,
+}
+
+# The rule a refusal names, as the vectors name it.
+RULES = ("not_canonical", "too_deep", "too_long", "wrong_type", "unknown_field", "missing_field",
+         "out_of_range", "bad_text", "bad_address", "bad_key", "bad_signature", "inconsistent")
+
+
+class Refused(ValueError):
+    """A value is not what its schema says: the rule that is broken, and
+    where in the value, as a path of member names and positions."""
+
+    def __init__(self, rule: str, where: str = "", detail: str = "") -> None:
+        assert rule in RULES, rule
+        super().__init__(f"{rule} at {where or 'the value itself'}" + (f": {detail}" if detail else ""))
+        self.rule, self.where, self.detail = rule, where, detail
+
+    def under(self, step: object) -> "Refused":
+        """The same refusal, seen from the object or the list that holds the value."""
+        return Refused(self.rule, f"{step}.{self.where}" if self.where else str(step), self.detail)
+
+
+# ---------------------------------------------------------------------------
+# Types. A type checks a value and raises Refused; the path is added by
+# whatever holds the value, and only when a value is refused.
+# ---------------------------------------------------------------------------
+
+Check = Callable[[Any, bytes], None]                # (value, network identifier)
+
+
+def _text(value: Any) -> str:
+    if not isinstance(value, str):
+        raise Refused("wrong_type", detail="a string")
+    return value
+
+
+def integer(low: int, high: int) -> Check:
+    def check(value: Any, network_id: bytes) -> None:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise Refused("wrong_type", detail="an integer")
+        if not low <= value <= high:
+            raise Refused("out_of_range", detail=f"{low} to {high}")
+    return check
+
+
+def boolean(value: Any, network_id: bytes) -> None:
+    if not isinstance(value, bool):
+        raise Refused("wrong_type", detail="true or false")
+
+
+def choice(*values: str) -> Check:
+    def check(value: Any, network_id: bytes) -> None:
+        if _text(value) not in values:
+            raise Refused("bad_text", detail="one of " + ", ".join(values))
+    return check
+
+
+def text(low: int, high: int, pattern: str) -> Check:
+    """A string over an alphabet, with a length in characters."""
+    matches = re.compile(pattern).fullmatch
+
+    def check(value: Any, network_id: bytes) -> None:
+        if not low <= len(_text(value)) <= high or not matches(value):
+            raise Refused("bad_text", detail=f"{low} to {high} characters of {pattern}")
+    return check
+
+
+def free_text(low: int, high: int) -> Check:
+    """Any string, with a length in bytes of UTF-8."""
+    def check(value: Any, network_id: bytes) -> None:
+        try:
+            size = len(_text(value).encode("utf-8"))
+        except UnicodeEncodeError:
+            raise Refused("bad_text", detail="a string that is not valid Unicode") from None
+        if not low <= size <= high:
+            raise Refused("bad_text", detail=f"{low} to {high} bytes of UTF-8")
+    return check
+
+
+def address(value: Any, network_id: bytes) -> None:
+    written = _text(value)                           # a refusal of its own, not a ValueError to translate
+    try:
+        keys.hash_from_address(network_id, written)
+    except ValueError as exc:
+        raise Refused("bad_address", detail=str(exc)) from None
+
+
+def key(value: Any, network_id: bytes) -> None:
+    written = _text(value)                           # a refusal of its own, not a ValueError to translate
+    try:
+        keys.public_key_from_text(written)
+    except ValueError as exc:
+        raise Refused("bad_key", detail=str(exc)) from None
+
+
+def signature(value: Any, network_id: bytes) -> None:
+    written = _text(value)                           # a refusal of its own, not a ValueError to translate
+    try:
+        keys.signature_from_text(written)
+    except ValueError as exc:
+        raise Refused("bad_signature", detail=str(exc)) from None
+
+
+def list_of(item: Check, low: int, high: Optional[int]) -> Check:
+    def check(value: Any, network_id: bytes) -> None:
+        if not isinstance(value, list):
+            raise Refused("wrong_type", detail="an array")
+        if len(value) < low or (high is not None and len(value) > high):
+            raise Refused("out_of_range", detail=f"{low} to {high} items")
+        for position, element in enumerate(value):
+            try:
+                item(element, network_id)
+            except Refused as refusal:
+                raise refusal.under(position) from None
+    check.item = item                               # type: ignore[attr-defined]
+    return check
+
+
+def map_of(name: Check, item: Check, low: int, high: Optional[int]) -> Check:
+    def check(value: Any, network_id: bytes) -> None:
+        if not isinstance(value, dict):
+            raise Refused("wrong_type", detail="an object")
+        if len(value) < low or (high is not None and len(value) > high):
+            raise Refused("out_of_range", detail=f"{low} to {high} entries")
+        for member, element in value.items():
+            try:
+                name(member, network_id)
+                item(element, network_id)
+            except Refused as refusal:
+                raise refusal.under(member) from None
+    check.item = item                               # type: ignore[attr-defined]
+    return check
+
+
+_VALUE_INT = integer(INT_MIN, INT_MAX)
+_VALUE_TEXT = free_text(0, LIMITS["value_bytes"])
+
+
+def value(value: Any, network_id: bytes) -> None:
+    """What a contract holds in a field or takes as a parameter."""
+    if isinstance(value, bool):
+        return
+    if isinstance(value, int):
+        _VALUE_INT(value, network_id)
+    elif isinstance(value, str):
+        _VALUE_TEXT(value, network_id)
+    else:
+        raise Refused("wrong_type", detail="an integer, a boolean or a string")
+
+
+def claim(value: Any, network_id: bytes) -> None:
+    """What an attestation states: an object the protocol does not read."""
+    if not isinstance(value, dict):
+        raise Refused("wrong_type", detail="an object")
+    try:
+        size = len(keys.canonical_json(value))
+    except ValueError as exc:
+        raise Refused("wrong_type", detail=str(exc)) from None
+    if size > LIMITS["claim_bytes"]:
+        raise Refused("too_long", detail=f"a claim of {size} bytes")
+
+
+Rule = Callable[[dict, bytes], None]
+Field = tuple[str, Check, bool]                     # name, type, required
+
+
+def obj(name: str, fields: Sequence[Field], rules: Sequence[Rule] = ()) -> Check:
+    """An object with fixed fields: a member that is not a field is
+    refused, and so is a required field that is absent."""
+    known = frozenset(field for field, _, _ in fields)
+
+    def check(value: Any, network_id: bytes) -> None:
+        if not isinstance(value, dict):
+            raise Refused("wrong_type", detail="an object")
+        for member in value:
+            if member not in known:
+                raise Refused("unknown_field", str(member), f"not a field of {name}")
+        for field, type_, required in fields:
+            if field in value:
+                try:
+                    type_(value[field], network_id)
+                except Refused as refusal:
+                    raise refusal.under(field) from None
+            elif required:
+                raise Refused("missing_field", field, f"required in {name}")
+        for rule in rules:
+            rule(value, network_id)
+    check.fields = tuple(fields)                    # type: ignore[attr-defined]
+    check.name = name                               # type: ignore[attr-defined]
+    return check
+
+
+def variants(name: str, by: str, each: Mapping[str, Check]) -> Check:
+    """An object whose fields depend on one of them."""
+    def check(value: Any, network_id: bytes) -> None:
+        if not isinstance(value, dict):
+            raise Refused("wrong_type", detail="an object")
+        if by not in value:
+            raise Refused("missing_field", by, f"required in {name}")
+        try:
+            chosen = each.get(_text(value[by]))
+        except Refused as refusal:
+            raise refusal.under(by) from None
+        if chosen is None:
+            raise Refused("bad_text", by, "one of " + ", ".join(each))
+        chosen(value, network_id)
+    check.variants = dict(each)                     # type: ignore[attr-defined]
+    return check
+
+
+# ---------------------------------------------------------------------------
+# The types of section 9.2
+# ---------------------------------------------------------------------------
+
+LEVEL = NONCE = AMOUNT = GAS = TIME = integer(0, INT_MAX)
+ROUND = integer(0, ROUND_MAX)
+POSITIVE = integer(1, INT_MAX)
+HASH = text(96, 96, r"[0-9a-f]{96}")
+NETWORK = text(64, 64, r"[0-9a-f]{64}")
+CHAIN = text(1, 64, r"[a-z][a-z0-9-]*")
+NAME = text(1, 64, r"[A-Za-z_][A-Za-z0-9_]*")
+SCHEMA_NAME = text(1, 128, r"[A-Za-z0-9._-]+")
+SUBJECT = text(1, 256, r"[\x20-\x7e]+")
+CODE = free_text(1, LIMITS["code_bytes"])
+MEMO = free_text(1, 256)
+FIELDS = map_of(NAME, value, 0, LIMITS["contract_fields"])
+
+# ---------------------------------------------------------------------------
+# Section 9.6: consensus messages and certificates
+# ---------------------------------------------------------------------------
+
+PURPOSES = {"propose": "kern.propose", "preendorse": "kern.preendorse", "endorse": "kern.endorse"}
+
+
+def _valid_round_below_round(message: dict, network_id: bytes) -> None:
+    if "valid_round" in message and message["valid_round"] >= message["round"]:
+        raise Refused("inconsistent", "valid_round", "not lower than the round")
+
+
+VOTE = obj("vote", [
+    ("kind", choice("preendorse", "endorse"), True),
+    ("level", LEVEL, True),
+    ("round", ROUND, True),
+    ("block_hash", HASH, True),
+    ("validator", address, True),
+    ("signature", signature, True),
+])
+PROPOSE = obj("propose message", [
+    ("kind", choice("propose"), True),
+    ("level", LEVEL, True),
+    ("round", ROUND, True),
+    ("block_hash", HASH, True),
+    ("validator", address, True),
+    ("valid_round", ROUND, False),
+    ("signature", signature, True),
+], [_valid_round_below_round])
+CERTIFICATE = obj("certificate", [
+    ("kind", choice("preendorse", "endorse"), True),
+    ("level", LEVEL, True),
+    ("round", ROUND, True),
+    ("block_hash", HASH, True),
+    ("signatures", map_of(address, signature, 1, LIMITS["certificate_signatures"]), True),
+])
+
+
+def signed_message(message: Mapping[str, Any]) -> bytes:
+    """What a validator signs in a vote or a proposal: every field but the
+    signature, as canonical JSON, in the context of its kind."""
+    return keys.canonical_json({name: item for name, item in message.items() if name != "signature"})
+
+
+def vote_of(certificate: Mapping[str, Any], validator: str) -> dict:
+    """The vote that the signature under `validator` in a certificate is
+    the signature of: the four fields the votes share, and that address."""
+    return {"kind": certificate["kind"], "level": certificate["level"], "round": certificate["round"],
+            "block_hash": certificate["block_hash"], "validator": validator,
+            "signature": certificate["signatures"][validator]}
+
+
+# ---------------------------------------------------------------------------
+# Section 9.5: transactions
+# ---------------------------------------------------------------------------
+
+WITNESS_FIELDS = ("signature", "public_key", "second_signature")
+PPM = integer(0, 1_000_000)
+
+
+def _a_parameter(parameters: dict, network_id: bytes) -> None:
+    if not parameters:
+        raise Refused("inconsistent", detail="no parameter")
+
+
+def _a_change(payload: dict, network_id: bytes) -> None:
+    if "params" not in payload and "swap" not in payload:
+        raise Refused("inconsistent", detail="neither params nor swap")
+
+
+def _to_with_swap(payload: dict, network_id: bytes) -> None:
+    if ("swap" in payload) != ("to" in payload):
+        raise Refused("inconsistent", detail="swap and to go together")
+
+
+def _total_in_range(payload: dict, network_id: bytes) -> None:
+    if sum(recipient["amount"] for recipient in payload["recipients"]) > INT_MAX:
+        raise Refused("out_of_range", "recipients", "the amounts add up beyond 2^63 - 1")
+
+
+PARAMETERS = obj("parameters", [
+    ("i_min_ppm", PPM, False),
+    ("i_max_ppm", PPM, False),
+    ("target_staking_ratio_ppm", PPM, False),
+    ("target_block_time_ms", integer(1, 3_600_000), False),
+    ("treasury_share_ppm", PPM, False),
+    ("fee_floor_enabled", boolean, False),
+    ("fee_floor_base", integer(0, 10**12), False),
+    ("fee_floor_per_byte", integer(0, 10**9), False),
+    ("max_block_bytes", integer(LIMITS["transaction_bytes"], LIMITS["block_bytes"]), False),
+], [_a_parameter])
+PROTOCOL_PAYLOAD = obj("protocol payload", [
+    ("params", PARAMETERS, False),
+    ("swap", choice("state_root_function"), False),
+    ("to", choice("json", "trie"), False),
+], [_a_change, _to_with_swap])
+RECIPIENT = obj("recipient", [("address", address, True), ("amount", POSITIVE, True)])
+TREASURY_PAYLOAD = obj("treasury payload", [
+    ("recipients", list_of(RECIPIENT, 1, LIMITS["recipients"]), True),
+    ("memo", MEMO, False),
+], [_total_in_range])
+_TRACK = choice("protocol", "treasury")
+PROPOSAL = variants("proposal", "track", {
+    "protocol": obj("proposal", [("track", _TRACK, True), ("payload", PROTOCOL_PAYLOAD, True),
+                                 ("salt", integer(0, INT_MAX), True)]),
+    "treasury": obj("proposal", [("track", _TRACK, True), ("payload", TREASURY_PAYLOAD, True),
+                                 ("salt", integer(0, INT_MAX), True)]),
+})
+
+# For each kind, the fields it has besides the common ones.
+KINDS: dict[str, list[tuple[str, Check]]] = {
+    "transfer": [("recipient", address), ("amount", AMOUNT)],
+    "originate": [("code", CODE), ("initial_storage", FIELDS)],
+    "call": [("recipient", address), ("amount", AMOUNT), ("entry", NAME), ("params", FIELDS)],
+    "governance_propose": [("params", PROPOSAL)],
+    "governance_vote": [("params", obj("governance_vote", [
+        ("track", _TRACK, True), ("proposal_id", HASH, True), ("vote", choice("yes", "no", "abstain"), True)]))],
+    "release_payment": [("params", obj("release_payment", [("proposal_id", HASH, True)]))],
+    "cancel_payment": [("params", obj("cancel_payment", [("proposal_id", HASH, True)]))],
+    "slash_equivocation": [("params", obj("slash_equivocation", [
+        ("proposal_id", HASH, True), ("equivocator", address, True)]))],
+    "slash_consensus_equivocation": [("params", obj("slash_consensus_equivocation", [
+        ("msg_a", VOTE, True), ("msg_b", VOTE, True)]))],
+    "delegate_stake": [("amount", POSITIVE), ("params", obj("delegate_stake", [("validator", address, True)]))],
+    "undelegate_stake": [],
+    "attest": [("amount", AMOUNT), ("params", obj("attest", [
+        ("schema_id", SCHEMA_NAME, True), ("subject", SUBJECT, True), ("claim", claim, True)]))],
+    "revoke_attestation": [("params", obj("revoke_attestation", [("attestation_id", HASH, True)]))],
+    "slash_attestation_equivocation": [("params", obj("slash_attestation_equivocation", [
+        ("attestation_id_1", HASH, True), ("attestation_id_2", HASH, True)]))],
+    "rotate_key": [("params", obj("rotate_key", [("new_public_key", key, True)]))],
+}
+
+
+def _transaction_size(tx: dict, network_id: bytes) -> None:
+    size = len(keys.canonical_json(tx))
+    if size > LIMITS["transaction_bytes"]:
+        raise Refused("too_long", detail=f"a transaction of {size} bytes")
+
+
+def _transaction_of(kind: str) -> Check:
+    fields: list[Field] = [
+        ("kind", choice(*KINDS), True),
+        ("sender", address, True),
+        ("nonce", NONCE, True),
+        ("fee", AMOUNT, True),
+        ("gas_limit", GAS, True),
+        ("chain_id", CHAIN, True),
+    ]
+    fields += [(name, type_, True) for name, type_ in KINDS[kind]]
+    fields += [("signature", signature, True), ("public_key", key, False)]
+    if kind == "rotate_key":
+        fields.append(("second_signature", signature, True))
+    return obj("transaction", fields, [_transaction_size])
+
+
+_TRANSACTION_BY_KIND = variants("transaction", "kind", {kind: _transaction_of(kind) for kind in KINDS})
+
+
+def TRANSACTION(value: Any, network_id: bytes) -> None:
+    """A transaction as it travels: what its sender signs, and its witness.
+    Its nesting is measured first, so that nothing deeper than the bound is
+    ever walked."""
+    if nests_beyond(value, LIMITS["transaction_nesting"]):
+        raise Refused("too_deep", detail=f"a transaction nested more than {LIMITS['transaction_nesting']} deep")
+    _TRANSACTION_BY_KIND(value, network_id)
+
+
+TRANSACTION.variants = _TRANSACTION_BY_KIND.variants      # type: ignore[attr-defined]
+
+
+def signed_transaction(tx: Mapping[str, Any]) -> bytes:
+    """What the sender signs, and what the identifier is the hash of: the
+    transaction without its witness, as canonical JSON."""
+    return keys.canonical_json({name: item for name, item in tx.items() if name not in WITNESS_FIELDS})
+
+
+def transaction_id(network_id: bytes, tx: Mapping[str, Any]) -> bytes:
+    return keys.H("kern.tx", network_id, signed_transaction(tx))
+
+
+def transaction_size(tx: Mapping[str, Any]) -> int:
+    """The bytes of its canonical encoding, witness included: what the fee
+    floor and the size of a block count."""
+    return len(keys.canonical_json(tx))
+
+
+def witness_leaf(network_id: bytes, tx: Mapping[str, Any]) -> bytes:
+    """H("kern.witness", identifier || flags || [public key] || signature
+    || [second signature]). Bit 0 of the flags says that the public key is
+    carried, bit 1 that a second signature is."""
+    public_key = keys.public_key_from_text(tx["public_key"]) if "public_key" in tx else b""
+    second = keys.signature_from_text(tx["second_signature"]) if "second_signature" in tx else b""
+    flags = (1 if public_key else 0) | (2 if second else 0)
+    return keys.H("kern.witness", network_id, transaction_id(network_id, tx) + bytes([flags]) + public_key
+                  + keys.signature_from_text(tx["signature"]) + second)
+
+
+def proposal_id(network_id: bytes, tx: Mapping[str, Any]) -> bytes:
+    """The identifier of the proposal a `governance_propose` submits."""
+    return keys.H("kern.gov.id", network_id, keys.canonical_json(
+        {"submitter": tx["sender"], "payload": tx["params"]["payload"], "salt": tx["params"]["salt"]}))
+
+
+def attestation_id(network_id: bytes, tx: Mapping[str, Any]) -> bytes:
+    """The identifier of the attestation an `attest` records."""
+    return keys.H("kern.attestation.id", network_id, keys.canonical_json(
+        {"issuer": tx["sender"], "schema_id": tx["params"]["schema_id"], "subject": tx["params"]["subject"],
+         "claim": tx["params"]["claim"], "attest_nonce": tx["nonce"]}))
+
+
+# ---------------------------------------------------------------------------
+# Section 9.7: headers and blocks
+# ---------------------------------------------------------------------------
+
+HEADER = obj("header", [
+    ("version", integer(1, 1), True),
+    ("level", LEVEL, True),
+    ("payload_round", ROUND, True),
+    ("timestamp", TIME, True),
+    ("parent_hash", HASH, True),
+    ("state_root", HASH, True),
+    ("txs_root", HASH, True),
+    ("witness_root", HASH, True),
+    ("proposer", address, True),
+    ("signature", signature, True),
+])
+
+
+def signed_header(header: Mapping[str, Any]) -> bytes:
+    """What the proposer signs, and what the hash of the block is the hash
+    of: the header without its signature, as canonical JSON."""
+    return keys.canonical_json({name: item for name, item in header.items() if name != "signature"})
+
+
+def block_hash(network_id: bytes, header: Mapping[str, Any]) -> bytes:
+    return keys.H("kern.block", network_id, signed_header(header))
+
+
+def txs_root(network_id: bytes, transactions: Sequence[Mapping[str, Any]]) -> bytes:
+    return keys.merkle_root(network_id, [transaction_id(network_id, tx) for tx in transactions])
+
+
+def witness_root(network_id: bytes, transactions: Sequence[Mapping[str, Any]]) -> bytes:
+    return keys.merkle_root(network_id, [witness_leaf(network_id, tx) for tx in transactions])
+
+
+def _block_size(block: dict, network_id: bytes) -> None:
+    size = sum(transaction_size(tx) for tx in block["transactions"])
+    if size > LIMITS["block_bytes"]:
+        raise Refused("too_long", "transactions", f"transactions of {size} bytes")
+
+
+def _roots(block: dict, network_id: bytes) -> None:
+    if block["header"]["txs_root"] != txs_root(network_id, block["transactions"]).hex():
+        raise Refused("inconsistent", "header.txs_root", "not the root of the identifiers")
+    if block["header"]["witness_root"] != witness_root(network_id, block["transactions"]).hex():
+        raise Refused("inconsistent", "header.witness_root", "not the root of the witness leaves")
+
+
+BLOCK = obj("block", [("header", HEADER, True), ("transactions", list_of(TRANSACTION, 0, None), True)],
+            [_block_size, _roots])
+
+
+def _certificate_of(pair: dict, network_id: bytes) -> None:
+    header, certificate = pair["block"]["header"], pair["certificate"]
+    if certificate["kind"] != "endorse":
+        raise Refused("inconsistent", "certificate", "not a certificate of endorsements")
+    if certificate["level"] != header["level"]:
+        raise Refused("inconsistent", "certificate", "not the level of the block")
+    if certificate["block_hash"] != block_hash(network_id, header).hex():
+        raise Refused("inconsistent", "certificate", "not the hash of the block")
+    if certificate["round"] < header["payload_round"]:
+        raise Refused("inconsistent", "certificate", "a round before the payload round")
+
+
+FINAL_BLOCK = obj("final block", [("block", BLOCK, True), ("certificate", CERTIFICATE, True)], [_certificate_of])
+
+# ---------------------------------------------------------------------------
+# Section 9.8: frames
+# ---------------------------------------------------------------------------
+
+
+def _proposal_names_block(frame: dict, network_id: bytes) -> None:
+    header, message = frame["block"]["header"], frame["proposal"]
+    if message["level"] != header["level"]:
+        raise Refused("inconsistent", "proposal.level", "not the level of the block")
+    if message["block_hash"] != block_hash(network_id, header).hex():
+        raise Refused("inconsistent", "proposal.block_hash", "not the hash of the block")
+
+
+def _proof_with_valid_round(frame: dict, network_id: bytes) -> None:
+    if ("valid_round" in frame["proposal"]) != ("proof" in frame):
+        raise Refused("inconsistent", detail="valid_round and proof go together")
+
+
+def _new_payload(frame: dict, network_id: bytes) -> None:
+    message = frame["proposal"]
+    if "valid_round" not in message and frame["block"]["header"]["payload_round"] != message["round"]:
+        raise Refused("inconsistent", "proposal.round", "a new payload is proposed at its payload round")
+
+
+def _payload_proposed_again(frame: dict, network_id: bytes) -> None:
+    message = frame["proposal"]
+    if "valid_round" not in message:
+        return
+    if frame["block"]["header"]["payload_round"] > message["valid_round"]:
+        raise Refused("inconsistent", "proposal.valid_round", "a valid round before the payload round")
+    proof = frame["proof"]
+    if (proof["kind"], proof["level"], proof["round"], proof["block_hash"]) != (
+            "preendorse", message["level"], message["valid_round"], message["block_hash"]):
+        raise Refused("inconsistent", "proof", "not the certificate of pre-endorsements of the valid round")
+
+
+def _levels_follow(frame: dict, network_id: bytes) -> None:
+    levels = [pair["block"]["header"]["level"] for pair in frame["blocks"]]
+    if any(after != before + 1 for before, after in zip(levels, levels[1:])):
+        raise Refused("inconsistent", "blocks", "levels that do not follow one another")
+
+
+def _range(frame: dict, network_id: bytes) -> None:
+    if frame["to"] < frame["from"]:
+        raise Refused("inconsistent", "to", "lower than from")
+
+
+FRAME_KINDS = ("hello", "proposal", "consensus", "block", "transaction", "get_blocks", "blocks")
+_KIND: Field = ("kind", choice(*FRAME_KINDS), True)
+_FRAME_BY_KIND = variants("frame", "kind", {
+    "hello": obj("hello", [_KIND, ("network_id", NETWORK, True), ("level", LEVEL, True)]),
+    "proposal": obj("proposal", [_KIND, ("block", BLOCK, True), ("proposal", PROPOSE, True),
+                                 ("proof", CERTIFICATE, False)],
+                    [_proposal_names_block, _proof_with_valid_round, _new_payload, _payload_proposed_again]),
+    "consensus": obj("consensus", [_KIND, ("msg", VOTE, True)]),
+    "block": obj("block", [_KIND, ("block", BLOCK, True), ("certificate", CERTIFICATE, True)], [_certificate_of]),
+    "transaction": obj("transaction", [_KIND, ("tx", TRANSACTION, True)]),
+    "get_blocks": obj("get_blocks", [_KIND, ("from", POSITIVE, True), ("to", POSITIVE, True)], [_range]),
+    "blocks": obj("blocks", [_KIND, ("blocks", list_of(FINAL_BLOCK, 0, None), True)], [_levels_follow]),
+})
+
+
+def FRAME(value: Any, network_id: bytes) -> None:
+    """A frame between peers. Its size is that of its canonical encoding,
+    checked before anything else is."""
+    if isinstance(value, dict):
+        try:
+            size = len(keys.canonical_json(value))
+        except ValueError as exc:
+            raise Refused("wrong_type", detail=str(exc)) from None
+        if size > LIMITS["frame_bytes"]:
+            raise Refused("too_long", detail=f"a frame of {size} bytes")
+    _FRAME_BY_KIND(value, network_id)
+
+
+FRAME.variants = _FRAME_BY_KIND.variants                  # type: ignore[attr-defined]
+
+
+def ANY_JSON(value: Any, network_id: bytes) -> None:
+    try:
+        keys.canonical_json(value)
+    except ValueError as exc:
+        raise Refused("wrong_type", detail=str(exc)) from None
+
+
+SCHEMAS: dict[str, Check] = {
+    "json": ANY_JSON,
+    "transaction": TRANSACTION,
+    "vote": VOTE,
+    "propose message": PROPOSE,
+    "certificate": CERTIFICATE,
+    "header": HEADER,
+    "block": BLOCK,
+    "final block": FINAL_BLOCK,
+    "frame": FRAME,
+}
+
+
+def check(schema: str, value: Any, network_id: bytes) -> None:
+    """Raises Refused unless `value` is an object of `schema` on this network."""
+    SCHEMAS[schema](value, network_id)
+
+
+# Section 9.4: what a node does with bytes received from outside.
+_LONGEST = {"frame": LIMITS["frame_bytes"], "transaction": LIMITS["transaction_bytes"]}
+
+
+def receive(schema: str, data: bytes, network_id: bytes) -> Any:
+    """The value of bytes received from outside, a frame or the body of a
+    request that injects a transaction, or Refused: their length, then
+    their nesting, measured before anything is decoded, then the canonical
+    encoding, then the schema."""
+    longest = _LONGEST.get(schema)
+    if longest is not None and len(data) > longest:
+        raise Refused("too_long", detail=f"{len(data)} bytes")
+    if json_depth(data) > LIMITS["json_nesting"]:
+        raise Refused("too_deep", detail=f"a text nested more than {LIMITS['json_nesting']} deep")
+    try:
+        value = keys.decode_canonical(data)
+    except ValueError as exc:
+        raise Refused("not_canonical", detail=str(exc)) from None
+    check(schema, value, network_id)
+    return value
+
+
+# The four bytes of a frame (section 9.8).
+
+def frame_prefix(size: int) -> bytes:
+    """The four bytes that travel before a frame of `size` bytes."""
+    return size.to_bytes(4, "big")
+
+
+def announced(prefix: bytes) -> int:
+    """How many bytes follow the four bytes `prefix`, or Refused when they
+    announce more than a frame can hold."""
+    size = int.from_bytes(prefix, "big")
+    if size > LIMITS["frame_bytes"]:
+        raise Refused("too_long", detail=f"a frame of {size} bytes")
+    return size
+
+
+# A request for blocks and its answer (section 9.8).
+BLOCKS_FRAME_BYTES = len(keys.canonical_json({"kind": "blocks", "blocks": []}))
+
+
+def answer(held: Mapping[int, int], first: int, last: int) -> list[int]:
+    """The levels of the blocks a node sends in answer to a `get_blocks`
+    from `first` to `last`, given the bytes of each final block it holds:
+    the longest run that starts at `first`, has no gap, goes no further
+    than `last` and keeps the frame within its bound."""
+    levels: list[int] = []
+    size = BLOCKS_FRAME_BYTES
+    level = first
+    while level <= last and level in held:
+        more = held[level] + (1 if levels else 0)
+        if size + more > LIMITS["frame_bytes"]:
+            break
+        levels.append(level)
+        size += more
+        level += 1
+    return levels
+
+
+def answers(first: int, last: int, levels: Sequence[int]) -> bool:
+    """Whether blocks of these levels are an answer to a `get_blocks` from
+    `first` to `last`, as the node that asked can tell: the levels follow
+    one another, the first one is `first`, and none is above `last`."""
+    return (all(after == before + 1 for before, after in zip(levels, levels[1:]))
+            and (not levels or levels[0] == first) and all(level <= last for level in levels))
+
+
+def check_answer(request: dict, reply: dict, network_id: bytes) -> None:
+    """Raises Refused unless `reply`, a `blocks` frame, is an answer to
+    `request`, a `get_blocks` frame, on this network."""
+    check("frame", request, network_id)
+    check("frame", reply, network_id)
+    if request["kind"] != "get_blocks" or reply["kind"] != "blocks":
+        raise Refused("inconsistent", "kind", "not a request for blocks and its answer")
+    levels = [pair["block"]["header"]["level"] for pair in reply["blocks"]]
+    if not answers(request["from"], request["to"], levels):
+        raise Refused("inconsistent", "blocks", "not an answer to that request")
+
+
+# ---------------------------------------------------------------------------
+# Signing and verifying with a given key (note, section 6.2). Which key is
+# the key of an address at a level is a question for the key registry.
+# ---------------------------------------------------------------------------
+
+def sign_transaction(keypair: keys.Keypair, tx: Mapping[str, Any], purpose: str = "kern.tx") -> str:
+    """The text of the signature of what a transaction signs: by its
+    sender in the context `kern.tx`, or by the new key of a `rotate_key`
+    in the context `kern.rotate`."""
+    assert purpose in ("kern.tx", "kern.rotate")
+    return keys.signature_text(keypair.sign(signed_transaction(tx), purpose))
+
+
+def verify_transaction(network_id: bytes, tx: Mapping[str, Any], public_key: bytes) -> bool:
+    return keys.verify(public_key, signed_transaction(tx), keys.signature_from_text(tx["signature"]),
+                       "kern.tx", network_id)
+
+
+def verify_rotation(network_id: bytes, tx: Mapping[str, Any]) -> bool:
+    """Whether the new key of a `rotate_key` signed it, in the context `kern.rotate`."""
+    return keys.verify(keys.public_key_from_text(tx["params"]["new_public_key"]), signed_transaction(tx),
+                       keys.signature_from_text(tx["second_signature"]), "kern.rotate", network_id)
+
+
+def sign_message(keypair: keys.Keypair, message: Mapping[str, Any]) -> str:
+    return keys.signature_text(keypair.sign(signed_message(message), PURPOSES[message["kind"]]))
+
+
+def verify_message(network_id: bytes, message: Mapping[str, Any], public_key: bytes) -> bool:
+    return keys.verify(public_key, signed_message(message), keys.signature_from_text(message["signature"]),
+                       PURPOSES[message["kind"]], network_id)
+
+
+def sign_header(keypair: keys.Keypair, header: Mapping[str, Any]) -> str:
+    return keys.signature_text(keypair.sign(signed_header(header), "kern.header"))
+
+
+def verify_header(network_id: bytes, header: Mapping[str, Any], public_key: bytes) -> bool:
+    return keys.verify(public_key, signed_header(header), keys.signature_from_text(header["signature"]),
+                       "kern.header", network_id)

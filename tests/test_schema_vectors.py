@@ -4,8 +4,8 @@
 
 docs/api-stability.md, section 9, gives every object that is signed, that
 travels or that is kept its fields, their types and their bounds, before
-any of them is implemented. Three things hold that section, and this file
-ties them together:
+the node implements any of them. Three things hold that section, and this
+file ties them together:
 
 - tests/schema_reference.py, the section as executable text: every table
   and every rule of the document is compared with it here;
@@ -693,7 +693,13 @@ def test_the_section_says_what_it_is():
     assert "> **Status.** Draft for review, in three chapters: what is signed and what travels, what is kept, "\
         "and what is hashed outside blocks." in opening
     assert "Structure version 1 migrates nothing." in opening
-    assert "Nothing in this section is implemented." in opening
+    # What is written is said, and no more: one module holds the schemas of the first chapter, and the node
+    # does not use it (tests/test_crypto_inventory.py keeps it so).
+    assert "Nothing in this section is used by the node, which writes the formats of sections 2.1 to 2.7, and no "\
+        "network uses the schemas below." in opening
+    assert "The schemas of the first chapter are written in `kern/schemas.py`, a module that nothing in the node "\
+        "imports ([cryptographic inventory](cryptographic-inventory.md), section 1.7)." in opening
+    assert "Nothing in this section is implemented." not in opening
     assert "Structure version 1 is not version 1.0 of the software." in opening
     assert "hybrid-signatures.md" in opening
     # The formats of today stay described where they were, and say where their successors are written.
