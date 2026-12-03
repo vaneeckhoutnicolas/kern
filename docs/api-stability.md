@@ -402,7 +402,7 @@ The standard `kern.governance` workflow handles cases 3 and 4 cleanly: the valid
 
 ## 9. Structure version 1
 
-> **Status.** Draft for review, in three chapters: what is signed and what travels, what is kept, and what is hashed outside blocks. Nothing in this section is used by the node, which writes the formats of sections 2.1 to 2.7, and no network uses the schemas below. The schemas of the first chapter are written in `kern/schemas.py`, a module that nothing in the node imports ([cryptographic inventory](cryptographic-inventory.md), section 1.7).
+> **Status.** Draft for review, in three chapters: what is signed and what travels, what is kept, and what is hashed outside blocks. Nothing in this section is used by the node, which writes the formats of sections 2.1 to 2.7, and no network uses the schemas below. The schemas of the first chapter are written in `kern/schemas.py`, and the state, its accounts, the key registry and the genesis (sections 9.12 to 9.15) in `kern/state.py`: two modules that nothing in the node imports ([cryptographic inventory](cryptographic-inventory.md), section 1.7).
 
 Structure version 1 is not version 1.0 of the software. It is the value of the field `version` of a block header in release 1.2, the release that implements the [signature profile](hybrid-signatures.md), called the note in this section. The note fixes what every object shares: canonical JSON, the hash function `H`, Merkle trees, the text forms of keys and signatures, addresses. It leaves one thing to this document (its section 4.3): the fields of each object, their types and their bounds, written before any format is implemented, each with its vectors, and reviewed as the note was.
 

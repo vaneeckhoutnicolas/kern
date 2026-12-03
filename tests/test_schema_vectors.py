@@ -95,7 +95,7 @@ def test_the_file_is_what_its_builder_writes():
 
 
 def test_every_accepted_object_is_accepted_and_is_the_object_the_file_pins(read):
-    assert len(read["accepted"]) == 123
+    assert len(read["accepted"]) == 125
     for record, value in read["accepted"]:
         assert sch.verdict(record["schema"], value, NETWORK) == "accepted", record["name"]
         encoding = ref.canonical_json(value)
@@ -693,12 +693,13 @@ def test_the_section_says_what_it_is():
     assert "> **Status.** Draft for review, in three chapters: what is signed and what travels, what is kept, "\
         "and what is hashed outside blocks." in opening
     assert "Structure version 1 migrates nothing." in opening
-    # What is written is said, and no more: one module holds the schemas of the first chapter, and the node
-    # does not use it (tests/test_crypto_inventory.py keeps it so).
+    # What is written is said, and no more: one module holds the schemas of the first chapter, another one
+    # the state, and the node uses neither (tests/test_crypto_inventory.py keeps it so).
     assert "Nothing in this section is used by the node, which writes the formats of sections 2.1 to 2.7, and no "\
         "network uses the schemas below." in opening
-    assert "The schemas of the first chapter are written in `kern/schemas.py`, a module that nothing in the node "\
-        "imports ([cryptographic inventory](cryptographic-inventory.md), section 1.7)." in opening
+    assert "The schemas of the first chapter are written in `kern/schemas.py`, and the state, its accounts, the "\
+        "key registry and the genesis (sections 9.12 to 9.15) in `kern/state.py`: two modules that nothing in the "\
+        "node imports ([cryptographic inventory](cryptographic-inventory.md), section 1.7)." in opening
     assert "Nothing in this section is implemented." not in opening
     assert "Structure version 1 is not version 1.0 of the software." in opening
     assert "hybrid-signatures.md" in opening
@@ -806,7 +807,7 @@ def test_the_root_of_a_state_is_the_one_of_the_note(read):
     the state is hashed as it is; with `trie` the three tables keyed by
     address leave the object, and one hash stands for them."""
     states = _kept(read, "state")
-    assert len(states) == 22
+    assert len(states) == 23
     for name, state in states.items():
         record = by_name(name)
         assert record["accounts_root"] == ref.accounts_root(NETWORK, state).hex(), name
@@ -1027,7 +1028,7 @@ def test_a_weight_is_never_more_than_what_backs_it(read):
 
 def test_a_genesis_is_its_first_state_and_the_block_of_level_0_is_computed_from_it(read):
     files = _kept(read, "genesis")
-    assert len(files) == 4
+    assert len(files) == 5
     nothing = ref.merkle_root(NETWORK, []).hex()
     assert nothing == PROFILE["merkle"][0]["root"] and PROFILE["merkle"][0]["items"] == []
     assert [name.strip("`") for name, _ in sch.FIRST_HEADER] == list(sch.HEADER_FIELDS)
@@ -1055,8 +1056,16 @@ def test_a_genesis_is_its_first_state_and_the_block_of_level_0_is_computed_from_
         assert sch.verdict("genesis", genesis, bytes(32)) == "accepted"
         assert sch.verdict("state", state, bytes(32)) == "bad_address"
         assert sch.nesting(genesis) == 5
-    assert len(hashes) == 4                             # another state root or another moment, another block
+    assert len(hashes) == 5                             # another state root or another moment, another block
     assert by_name("genesis")["hashed"] != by_name("genesis_trie")["hashed"]
+    # The name of the chain is in the first state: the same genesis on a chain of another name has another
+    # state root, hence another block of level 0.
+    first, renamed = files["genesis"], files["genesis_other_chain"]
+    assert renamed["state"]["chain_id"] != first["state"]["chain_id"]
+    assert {**renamed, "state": {**renamed["state"], "chain_id": first["state"]["chain_id"]}} == first
+    roots = [json.loads(by_name(name)["hashed"])["state_root"] for name in ("genesis", "genesis_other_chain")]
+    assert roots[0] != roots[1] == by_name("state_first_other_chain")["state_root"]
+    assert by_name("genesis_other_chain")["block_hash"] != by_name("genesis")["block_hash"]
     assert (sch.STATE.depth(), sch.GENESIS.depth()) == (33, 34)
     assert "A genesis holds no attestation, and nests 5 deep." in PARTS["Nesting"]
     # Refused: what the document names.

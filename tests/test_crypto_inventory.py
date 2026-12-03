@@ -16,11 +16,12 @@ link to the inventory, where that status is stated. The design note on
 hybrid signatures is the one other page allowed to discuss the subject,
 for as long as it says at its top that nothing in it is implemented.
 
-The signature mechanism of that note, the functions of its profile and
-the schemas of what is signed and what travels are written, in
-kern/composite.py, kern/keys.py and kern/schemas.py. They count here as
-what they are: code the node does not use. A test fails the day something
-imports them, which is the day the inventory and the status change.
+The signature mechanism of that note, the functions of its profile, the
+schemas of what is signed and what travels and the state of structure
+version 1 are written, in kern/composite.py, kern/keys.py, kern/schemas.py
+and kern/state.py. They count here as what they are: code the node does
+not use. A test fails the day something imports them, which is the day
+the inventory and the status change.
 """
 
 from __future__ import annotations
@@ -288,32 +289,38 @@ def test_only_the_listed_libraries_do_cryptography():
 
 
 def test_the_node_does_not_use_the_modules_of_the_release_in_preparation():
-    """kern/composite.py, kern/keys.py and kern/schemas.py are in the
-    repository and the chain still signs with Ed25519 and hashes with
-    BLAKE2b: nothing imports them, apart from each one using the one
-    before it. The day this fails is the day the formats change, and the
-    inventory with them."""
-    preparation = ("kern/composite.py", "kern/keys.py", "kern/schemas.py")
+    """kern/composite.py, kern/keys.py, kern/schemas.py and kern/state.py
+    are in the repository and the chain still signs with Ed25519 and
+    hashes with BLAKE2b: nothing imports them, apart from each one using
+    those before it. The day this fails is the day the formats change, and
+    the inventory with them."""
+    preparation = ("kern/composite.py", "kern/keys.py", "kern/schemas.py", "kern/state.py")
     users: dict[str, set[str]] = {}
     sources = _sources("kern", "kern_explorer", "scripts", "networks", "kern_site")
     assert len(sources) > 40 and set(preparation) <= {_rel(path) for path in sources}
     for path in sources:
-        for module in _kern_modules(path) & {"composite", "keys", "schemas"}:
+        for module in _kern_modules(path) & {"composite", "keys", "schemas", "state"}:
             users.setdefault(module, set()).add(_rel(path))
         if _rel(path) not in preparation:                                # nor by a name built at run time
             text = path.read_text(encoding="utf-8")
-            for name in ("kern.composite", "kern.keys", "kern.schemas"):
+            # `kern.state` is also the key under which the chain of today hashes its state. That key is a
+            # string of bytes, written once, and no name of a module.
+            text = text.replace('b"kern.state"', "")
+            for name in ("kern.composite", "kern.keys", "kern.schemas", "kern.state"):
                 assert name not in text, (_rel(path), name)
-    assert users == {"composite": {"kern/keys.py"}, "keys": {"kern/schemas.py"}}
+    assert users == {"composite": {"kern/keys.py"}, "keys": {"kern/schemas.py", "kern/state.py"},
+                     "schemas": {"kern/state.py"}}
+    assert [_rel(path) for path in sources if 'b"kern.state"' in path.read_text(encoding="utf-8")] == ["kern/chain.py"]
     # The helper sees the imports the node really makes, in each of their spellings.
     assert {"crypto", "transaction"} <= _kern_modules(ROOT / "kern" / "block.py")           # from .crypto import
     assert "failpoints" in _kern_modules(ROOT / "kern" / "node.py")                         # from . import
     assert "evm" in _kern_modules(ROOT / "kern" / "fuzzing.py")                             # from kern.evm import
     assert _kern_modules(ROOT / "kern" / "keys.py") == {"composite", "nesting"}       # and a helper of the node
     assert _kern_modules(ROOT / "kern" / "schemas.py") == {"keys", "nesting"}
+    assert _kern_modules(ROOT / "kern" / "state.py") == {"keys", "nesting", "schemas"}
     section = _section(_inventory(), "### 1.7 ")
     assert all(name in section for name in preparation)
-    assert "Three modules of the release in preparation are in the repository." in section
+    assert "Four modules of the release in preparation are in the repository." in section
     assert "Nothing in the node, the wallet, the explorer or the scripts imports them" in section
     assert "Nothing of the plan is in the node." in _inventory().split("\n## ", 1)[0]
     assert STATUS in _inventory()
