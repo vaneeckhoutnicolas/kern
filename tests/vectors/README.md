@@ -24,6 +24,9 @@ the same files.
 - `tests/test_schemas.py` runs the vectors of the first chapter of that file
   through `kern.schemas`, and compares that module with the reference on
   objects drawn at random.
+- `tests/test_state.py` runs its states, its accounts and its genesis, and
+  the state roots and the state trie of `kern/profile.json`, through
+  `kern.state`, and compares that module with the reference the same way.
 - `kern/profile_check.go` does the same with the Go standard library alone.
   The continuous integration runs it on every pull request, on the vectors
   of `kern/` and, with `-official`, on the official files.

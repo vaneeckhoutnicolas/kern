@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
-"""Three pages say what the code does, and no more.
+"""Four pages say what the code does, and no more.
 
 - docs/merkle-trie.md said that a verifier needs a root taken from a block
   header and a proof, and nothing else of the state. A proof of an account
@@ -10,6 +10,8 @@
   originated.
 - docs/attestations.md said that a Skald contract reads attestations with
   a built-in function. Skald has no such function.
+- docs/consensus-wire.md says what computing a state root costs: O(state)
+  per block.
 
 Each page is tested next to the code it describes.
 """
@@ -166,3 +168,18 @@ def test_control_skald_has_no_function_named_attestation_latest():
     code = 'contract C { storage { n: int, } entry f() { n = attestation_latest(1); } }'
     with pytest.raises(SkaldError, match="call to unknown function 'attestation_latest'"):
         interpret_origination(code, {}, sender=ZERO, self_addr=ZERO, balance=0)
+
+
+# ---------------------------------------------------------------------------
+# 4. What computing a state root costs
+# ---------------------------------------------------------------------------
+
+def test_the_page_of_the_wire_says_that_a_state_root_is_computed_from_the_state():
+    """The root of a state covers every field of the state, with either
+    function (tests/test_state_root_fields.py). The page says that its
+    computation is O(state) per block, and nothing else of its cost."""
+    page = _page("consensus-wire.md")
+    assert ("This bounds the per-block persistence cost; state-root computation itself remains O(state) per "
+            "block.") in page
+    assert "bounded by" not in page.split("This bounds the per-block persistence cost;")[1].split(". ")[0]
+    assert "is bounded by the governance-swappable" not in page

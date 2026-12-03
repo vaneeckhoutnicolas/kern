@@ -251,9 +251,7 @@ the latest snapshot and deterministically replays the stored blocks
 above it through `apply_block`. Legacy databases note no snapshot
 level: their snapshot is taken for the state of their head. This
 bounds the per-block persistence cost; state-root
-computation itself remains O(state) per block under the default `json`
-root function and is bounded by the governance-swappable `trie` root
-(see `docs/merkle-trie.md`).
+computation itself remains O(state) per block.
 
 A snapshot and its level are written by one request, which SQLite
 commits whole: a node that stops while it writes keeps the snapshot it

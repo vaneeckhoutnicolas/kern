@@ -736,6 +736,8 @@ class Builder(Vectors):
                  first, mutate=True, maps=maps)
         self.yes("state_first_trie", "state", "the same state under the function trie: another object is hashed",
                  {**first, "state_root_function": "trie"})
+        self.yes("state_first_other_chain", "state", "the same state on a chain of another name: another state root",
+                 {**first, "chain_id": "kern-devnet-2"})
 
         full = self.full_state()
         votes = [f"governance.protocol.{i}.{name}" for i in range(4)
@@ -1146,6 +1148,9 @@ class Builder(Vectors):
                  "moment, and the first state", first, mutate=True, maps=maps)
         self.yes("genesis_trie", "genesis", "the same genesis with a first state under the function trie: another "
                  "state root, another block of level 0", {**first, "state": {"$ref": "state_first_trie"}})
+        self.yes("genesis_other_chain", "genesis", "the same genesis with a first state that names another chain: "
+                 "another state root, another block of level 0",
+                 {**first, "state": {"$ref": "state_first_other_chain"}})
         self.yes("genesis_earliest", "genesis", "the lowest value of every range, at the first second there is",
                  {**first, "timestamp": 0, "state": {"$ref": "state_lowest"}})
         self.yes("genesis_1024_validators", "genesis", "a genesis with as many validators as a network can have",

@@ -23,6 +23,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from kern import node
+from kern.chain import initial_state_from_genesis
 from kern.crypto import KernKeypair
 from kern.node import build_genesis_block, cmd_init
 from kern.storage import Storage
@@ -131,3 +132,18 @@ def test_the_genesis_of_the_repository_is_not_one_a_node_starts_from():
     assert "timestamp" not in genesis and "genesis_proposer" not in genesis
     with pytest.raises((ValueError, KeyError)):
         build_genesis_block(genesis)
+
+
+def test_a_genesis_names_no_root_function_since_a_node_reads_none_there():
+    """A chain starts under the function `json`, and a protocol amendment
+    is what changes it: a node reads no root function in its genesis. The
+    genesis of the repository and its builder name none, then. A file
+    that names one starts the chain the file without it starts."""
+    assert "state_root_function" not in json.loads((ROOT / "genesis.json").read_text(encoding="utf-8"))
+    assert "state_root_function" not in (ROOT / "scripts" / "build_v1_genesis.py").read_text(encoding="utf-8")
+    plain = a_genesis()
+    assert initial_state_from_genesis(plain)["state_root_function"] == "json"
+    for function in ("trie", "json", "anything"):
+        named = {**plain, "state_root_function": function}
+        assert initial_state_from_genesis(named) == initial_state_from_genesis(plain)
+        assert build_genesis_block(named).hash_hex() == build_genesis_block(plain).hash_hex()
