@@ -179,6 +179,14 @@ class Storage:
         row = self.conn.execute("SELECT MAX(level) FROM blocks").fetchone()
         return row[0] if row and row[0] is not None else -1
 
+    def iter_block_rows(self) -> Iterator[Tuple[int, str, str]]:
+        """Every stored block as it is stored, in the order of the levels:
+        the level and the hash it is stored under, and its text. Nothing is
+        decoded here, so that the caller can say which row it cannot read."""
+        for level, block_hash, text in self.conn.execute(
+                "SELECT level, hash, json FROM blocks ORDER BY level"):
+            yield level, block_hash, text
+
     def iter_blocks(self) -> Iterator[Block]:
         for row in self.conn.execute("SELECT json FROM blocks ORDER BY level"):
             yield Block.from_dict(json.loads(row[0]))

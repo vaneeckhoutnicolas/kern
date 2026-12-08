@@ -42,7 +42,7 @@ from .bft import (BftEngine, ConsensusMessage, MAX_ROUND_DISTANCE, MsgKind,
                   QuorumCertificate)
 from .block import Block, BlockHeader, txs_merkle_root_hex
 from .chain import (
-    DROP, Chain, admission_error, apply_block, fee_params, mempool_pass, mempool_verdict, state_root_hex,
+    DROP, Chain, admission_error, fee_params, mempool_pass, mempool_verdict, state_root_hex,
     validate_and_apply,
 )
 from . import failpoints
@@ -140,6 +140,11 @@ def build_genesis_block(genesis: dict) -> Block:
         "contracts": {},
         "validators": list(genesis.get("validators", [])),
     }
+    proposer = genesis.get("genesis_proposer")
+    if not (isinstance(proposer, dict) and isinstance(proposer.get("address"), str)
+            and isinstance(proposer.get("pubkey"), str)):
+        raise ValueError("genesis has no usable `genesis_proposer`: an object with an "
+                         "`address` and a `pubkey` is required")
     header = BlockHeader(
         level=0,
         payload_round=0,
@@ -147,8 +152,8 @@ def build_genesis_block(genesis: dict) -> Block:
         parent_hash="0" * 64,
         state_root=state_root_hex(state),
         txs_root=txs_merkle_root_hex([]),
-        proposer=genesis["genesis_proposer"]["address"],
-        proposer_pubkey=genesis["genesis_proposer"]["pubkey"],
+        proposer=proposer["address"],
+        proposer_pubkey=proposer["pubkey"],
         signature=genesis.get("genesis_signature", "ksig" + "0" * 95),
     )
     # The genesis block's "signature" is a magic placeholder — every node
@@ -163,67 +168,126 @@ _NO_START = ("the stored snapshot and the stored blocks do not agree. The node d
              "restore a copy of its data directory.")
 
 
+# How load_chain ends when the stored blocks are not a chain.
+_NOT_A_CHAIN = ("the stored blocks are not one chain from level 0 to the head. The node "
+                "does not start on them; synchronise it again from its peers, or restore "
+                "a copy of its data directory.")
+
+
+def _stored_blocks(storage: Storage) -> List[Block]:
+    """The stored blocks, from level 0 to the head, checked as a chain of
+    headers: every level is there, stored under its own level and its own
+    hash; and from level 1 on, the header carries a signature that holds,
+    names the stored block of the level before as its parent, and has the
+    transactions root of the transactions stored with it.
+
+    A block is not applied here. The signatures of its transactions, the
+    turn of its proposer and the quorum that endorsed it are checked when a
+    block is replayed, as they were when the node took the block: for a
+    block that is not replayed, they are not checked again."""
+    blocks: List[Block] = []
+    parent_hash = ""
+    for level, stored_hash, text in storage.iter_block_rows():
+        if level != len(blocks):
+            if not blocks:
+                break
+            raise RuntimeError(f"missing block at level {len(blocks)}: {_NOT_A_CHAIN}")
+        try:
+            b = Block.from_dict(json.loads(text))
+        except ValueError as exc:
+            raise RuntimeError(
+                f"the stored block of level {level} cannot be read ({exc}): {_NOT_A_CHAIN}") from None
+        block_hash = b.hash_hex()
+        if b.header.level != level or block_hash != stored_hash:
+            raise RuntimeError(
+                f"the block stored at level {level} is not stored under its own level "
+                f"and its own hash: {_NOT_A_CHAIN}")
+        if level > 0:
+            if not b.header.verify_signature():
+                raise RuntimeError(
+                    f"the header of the stored block {level} carries a signature that "
+                    f"does not hold: {_NOT_A_CHAIN}")
+            if b.header.parent_hash != parent_hash:
+                raise RuntimeError(
+                    f"the stored block {level} does not name the stored block {level - 1} "
+                    f"as its parent: {_NOT_A_CHAIN}")
+            if b.header.txs_root != txs_merkle_root_hex(b.transactions):
+                raise RuntimeError(
+                    f"the stored block {level} does not have the transactions root of "
+                    f"its transactions: {_NOT_A_CHAIN}")
+        blocks.append(b)
+        parent_hash = block_hash
+    if not blocks:
+        raise RuntimeError("storage has no genesis block; run `init` first")
+    return blocks
+
+
 def load_chain(storage: Storage) -> Chain:
-    """Load the chain from storage: latest state snapshot, then
-    deterministic replay of the stored blocks above the snapshot level.
+    """Load the chain from storage: the stored blocks, the latest state
+    snapshot, then the replay of the stored blocks above the snapshot level.
 
     Snapshots are periodic (Storage.maybe_save_state), so after a crash
-    at most `snapshot_interval` blocks are replayed through apply_block —
-    the same pure function that produced the state in the first place.
-    Legacy databases (snapshot level -1, written by pre-snapshot nodes at
-    head) note no level: their snapshot is taken for the state of their
-    head, and nothing is replayed.
+    at most `snapshot_interval` blocks are replayed. Legacy databases
+    (snapshot level -1, written by pre-snapshot nodes at head) note no
+    level: their snapshot is taken for the state of their head, and
+    nothing is replayed.
 
-    What is stored is checked before the node starts on it. The snapshot
-    first: the level it is taken for is not above the head of the stored
-    chain, and the snapshot has the state root of the header of the block
-    of that level. A node that was stopped cleanly wrote its snapshot at
-    its head and replays nothing: this is the check its snapshot gets.
-    Then every replayed block, as a received block is checked: the state
-    it leaves has the state root of its header.
+    What is stored is checked before the node starts on it.
 
-    Level 0 stands apart. The header of the genesis block does not commit
-    to the whole state `init` writes, so a snapshot of level 0 is not
-    compared with it: the first block replayed above it checks it.
+    The stored blocks first, as a chain of headers (_stored_blocks): every
+    level from 0 to the head is there, and each block is the block the one
+    after it was built on. No block is applied there: of a block that is
+    not replayed, this is all that is checked.
+
+    Then the snapshot. A database that holds blocks and no state is
+    refused. The level the snapshot is taken for is not above the head of
+    the stored chain, and the snapshot has the state root of the header of
+    the block of that level. A node that was stopped cleanly wrote its
+    snapshot at its head and replays nothing: this is the check its
+    snapshot gets.
+
+    Then every replayed block, as a received block is checked, with the
+    quorum that endorsed it (Chain.append): the node stored the block after
+    that check, and the state it leaves has the state root of its header.
+
+    Level 0 stands apart. The header of the genesis block carries no real
+    signature and does not commit to the whole state `init` writes, so a
+    snapshot of level 0 is not compared with it: the first block replayed
+    above it checks it.
 
     A database that fails one of these checks stops the node here,
-    instead of starting it on a state that no other node has."""
-    genesis = storage.get_block_by_level(0)
-    if genesis is None:
-        raise RuntimeError("storage has no genesis block; run `init` first")
-    state = storage.load_state() or {}
+    instead of starting it on a state that no other node has, or on
+    stored blocks that are not one chain."""
+    blocks = _stored_blocks(storage)
+    head = len(blocks) - 1
+    state = storage.load_state()
+    if state is None:
+        raise RuntimeError(
+            f"the data directory holds blocks up to level {head} and no state. The node "
+            "does not start on an empty state; if `init` was stopped before its end, "
+            "remove the data directory and run `init` again, and otherwise synchronise "
+            "the node again from its peers, or restore a copy of its data directory.")
     snap_level = storage.load_state_level()
-    head = storage.head_level()
     if snap_level < 0:
         snap_level = head
     if snap_level > head:
         raise RuntimeError(
             f"the stored snapshot is taken for the state of level {snap_level}, "
             f"above the head of the stored chain, level {head}: {_NO_START}")
-    if snap_level > 0:
-        b = storage.get_block_by_level(snap_level)
-        if b is None:
+    if snap_level > 0 and state_root_hex(state) != blocks[snap_level].header.state_root:
+        raise RuntimeError(
+            f"the stored snapshot is taken for the state of level {snap_level}, "
+            f"and it does not have the state root of the header of block {snap_level}: "
+            f"{_NO_START}")
+    chain = Chain(blocks[0], state.get("validators", []), initial_state=state)
+    chain.blocks = blocks[:snap_level + 1]
+    for b in blocks[snap_level + 1:]:
+        try:
+            chain.append(b, require_quorum=True)
+        except ValueError as exc:
             raise RuntimeError(
-                f"missing block at level {snap_level}, the level of the stored snapshot")
-        if state_root_hex(state) != b.header.state_root:
-            raise RuntimeError(
-                f"the stored snapshot is taken for the state of level {snap_level}, "
-                f"and it does not have the state root of the header of block {snap_level}: "
-                f"{_NO_START}")
-    for level in range(snap_level + 1, head + 1):
-        b = storage.get_block_by_level(level)
-        if b is None:
-            raise RuntimeError(f"missing block at level {level} during replay")
-        state, _ = apply_block(state, b)
-        if state_root_hex(state) != b.header.state_root:
-            raise RuntimeError(
-                f"replay of block {level} from the snapshot of level {snap_level} "
-                f"does not give the state root of its header: {_NO_START}")
-    chain = Chain(genesis, state.get("validators", []), initial_state=state)
-    for level in range(1, head + 1):
-        b = storage.get_block_by_level(level)
-        if b is not None:
-            chain.blocks.append(b)
+                f"replay of block {b.header.level} from the snapshot of level {snap_level} "
+                f"is refused ({exc}): {_NO_START}") from None
     return chain
 
 
@@ -1207,8 +1271,12 @@ def cmd_init(args: argparse.Namespace) -> int:
         genesis.get("validators", []),
         initial_state=initial_state,
     )
-    storage.save_block(genesis_block)
+    # The state first, then the block. A stored block is what says that a
+    # data directory is initialised: a process that stops between the two
+    # writes leaves a directory that `init` takes again, and never one
+    # that holds a genesis block and no state.
     storage.save_state(chain.state, 0)
+    storage.save_block(genesis_block)
     storage.close()
     print(f"Initialized node at {args.data_dir}")
     print(f"  Genesis hash: {genesis_block.hash_hex()}")
