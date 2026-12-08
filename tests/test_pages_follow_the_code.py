@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
-"""Four pages say what the code does, and no more.
+"""Five pages say what the code does, and no more.
 
 - docs/merkle-trie.md said that a verifier needs a root taken from a block
   header and a proof, and nothing else of the state. A proof of an account
@@ -12,6 +12,9 @@
   a built-in function. Skald has no such function.
 - docs/consensus-wire.md says what computing a state root costs: O(state)
   per block.
+- README.md gave `init` the genesis file of the repository, from which no
+  node starts. Its quick start builds a genesis first, and its commands
+  run as the page writes them.
 
 Each page is tested next to the code it describes.
 """
@@ -19,7 +22,11 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -27,8 +34,10 @@ import pytest
 import kern.skald
 from kern.chain import empty_state, state_root_hex
 from kern.crypto import blake2b256
+from kern.node import load_chain
 from kern.skald import SkaldError, interpret_origination, parse
 from kern.skald.typecheck import type_check
+from kern.storage import Storage
 from kern.trie import state_root_trie_hex, trie_from_state, verify_proof
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -183,3 +192,58 @@ def test_the_page_of_the_wire_says_that_a_state_root_is_computed_from_the_state(
             "block.") in page
     assert "bounded by" not in page.split("This bounds the per-block persistence cost;")[1].split(". ")[0]
     assert "is bounded by the governance-swappable" not in page
+
+
+# ---------------------------------------------------------------------------
+# 5. The quick start of the README
+# ---------------------------------------------------------------------------
+
+def _quick_start() -> list[str]:
+    """The commands of the first block of the quick start, one per entry: a
+    line that ends with a backslash goes with the next, and a comment is
+    left out."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    block = readme.split("## Quick start")[1].split("```bash\n")[1].split("```")[0].replace("\\\n", " ")
+    lines = [" ".join(line.split("#")[0].split()) for line in block.splitlines()]
+    return [line for line in lines if line]
+
+
+def test_the_quick_start_of_the_readme_runs_as_it_is_written(tmp_path):
+    """The quick start gave `init` the genesis file of the repository, which
+    names no moment and no proposer: no node is initialised from it
+    (tests/test_genesis_block.py). It builds a genesis first. Its commands
+    are run here as the page writes them, up to the one that starts the
+    node, in a directory of their own."""
+    python = [command for command in _quick_start() if command.startswith("python ")]
+    assert [command.split(" --")[0] for command in python] == [
+        "python scripts/generate_keys.py", "python scripts/build_genesis.py",
+        "python -m kern.node init", "python -m kern.node start"]
+
+    for command in python[:3]:
+        words = shlex.split(command)[1:]
+        if words[0].startswith("scripts/"):
+            words[0] = str(ROOT / words[0])
+        done = subprocess.run([sys.executable, *words], cwd=tmp_path, capture_output=True, text=True,
+                              env={**os.environ, "PYTHONPATH": str(ROOT)})
+        assert done.returncode == 0, (command, done.stderr)
+
+    key, built, init, start = (shlex.split(command) for command in python)
+    genesis = init[init.index("--genesis") + 1]
+    assert genesis == built[built.index("--out") + 1] != "genesis.json"     # not the file of the repository
+    assert built[built.index("--validator") + 1].split(":")[0] == key[key.index("--out") + 1]
+    assert start[start.index("--baker-key") + 1] == key[key.index("--out") + 1]
+    assert start[start.index("--data-dir") + 1] == init[init.index("--data-dir") + 1]
+
+    storage = Storage(str(tmp_path / init[init.index("--data-dir") + 1]))
+    try:
+        chain = load_chain(storage)
+    finally:
+        storage.close()
+    assert chain.height == 0 and len(chain.validators) == 1
+
+
+def test_the_readme_does_not_call_the_genesis_of_the_repository_a_file_a_node_starts_from():
+    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    assert "executable [`genesis.json`]" not in readme
+    assert ("This table now matches [`genesis.json`](genesis.json), the source of truth for the planned "
+            "distribution. A node does not start from that file: the quick start builds one.") in readme

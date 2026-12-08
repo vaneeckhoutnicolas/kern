@@ -248,25 +248,39 @@ State snapshots are periodic, not per-block: `Storage.maybe_save_state`
 writes every `snapshot_interval` blocks (default 16) and the node writes
 a final exact snapshot on clean shutdown. On startup, `load_chain` loads
 the latest snapshot and deterministically replays the stored blocks
-above it through `apply_block`. Legacy databases note no snapshot
+above it. Legacy databases note no snapshot
 level: their snapshot is taken for the state of their head. This
 bounds the per-block persistence cost; state-root
 computation itself remains O(state) per block.
 
 A snapshot and its level are written by one request, which SQLite
 commits whole: a node that stops while it writes keeps the snapshot it
-had, or has the new one. On startup `load_chain` checks what is stored
-before the node runs on it. The snapshot first: the level it is taken
-for is not above the head of the stored chain, and, above level 0, the
-snapshot has the state root of the header of the block of that level. A
-node that was stopped cleanly wrote its snapshot at its head and has
-nothing to replay: this is the check its snapshot gets. Then every block
-it replays, as a received block is checked: the state it leaves has the
-state root of its header. A snapshot of level 0 is the state `init`
-wrote; the first block replayed above it checks it. When the snapshot or
-a block fails its check, the stored snapshot and the stored blocks do
-not agree, and the node does not start: it is synchronised again from
-its peers, or its data directory is restored from a copy.
+had, or has the new one. `init` writes the state, then the genesis
+block: a stored block is what says that a data directory is
+initialised, and a process that stops between the two writes leaves a
+directory that `init` takes again.
+
+On startup `load_chain` checks what is stored before the node runs on
+it. The stored blocks first, as a chain of headers: every level from 0
+to the head is there, stored under its own level and its own hash, and
+from level 1 on the header carries a signature that holds, names the
+stored block of the level before as its parent, and has the
+transactions root of the transactions stored with it. A database that
+holds blocks and no state is refused. Then the snapshot: the level it
+is taken for is not above the head of the stored chain, and, above
+level 0, the snapshot has the state root of the header of the block of
+that level. A node that was stopped cleanly wrote its snapshot at its
+head and has nothing to replay: this is the check its snapshot gets.
+Then every block it replays, checked as a received block is, with the
+quorum that endorsed it: the state it leaves has the state root of its
+header. A snapshot of level 0 is the state `init` wrote; the first
+block replayed above it checks it. What a restart does not check: a
+block it does not replay is not applied again. The signatures of its
+transactions, the turn of its proposer and the quorum that endorsed it
+were checked when the node took the block, and are not checked again.
+When the stored blocks, the snapshot or a replayed block fail their
+check, the node does not start: it is synchronised again from its
+peers, or its data directory is restored from a copy.
 
 ## Test coverage
 
@@ -279,11 +293,12 @@ forged-commit hard rejection, non-validator rejection, 3-validator
 engine round trip to an accepted QC, 2-of-3 equal-stake insufficiency,
 duplicate-entry dedup, network consensus relay + catch-up sync over
 localhost sockets, and snapshot + replay state equality.
-`tests/test_snapshot_restart.py` pins the three rules of persistence: a
+`tests/test_snapshot_restart.py` pins the four rules of persistence: a
 node stopped while it writes a snapshot restarts on the state of its
-chain, a restart refuses a snapshot above level 0 that is not the state
-of its level, and it refuses a replayed block that does not leave the
-state of its header.
+chain, a restart refuses stored blocks that are not one chain of
+headers, it refuses a snapshot above level 0 that is not the state of
+its level, and it refuses a replayed block that no node would take from
+a peer.
 
 
 ## Phase C: certificate binding, equivocation slashing, one validator set
