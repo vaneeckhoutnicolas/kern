@@ -7,7 +7,7 @@ the same files.
 | Directory | What | From |
 |---|---|---|
 | `rfc10073/` | Composite ML-DSA, every combination of the standard; Kern uses `id-MLDSA65-Ed25519-SHA512` | IETF, LAMPS working group |
-| `nist-acvp/` | ML-DSA key generation and signature verification (FIPS 204); Kern uses the ML-DSA-65 groups, and for verification the external, pure interface | NIST, ACVP Server |
+| `nist-acvp/` | ML-DSA key generation and signature verification (FIPS 204); Kern uses the ML-DSA-65 groups, and for verification the external, pure interface. SLH-DSA key generation, signature generation and signature verification (FIPS 205), as three extracts: the test groups of the two parameter sets of `kern/slhdsa.py` | NIST, ACVP Server |
 | `wycheproof/` | ML-DSA-65 (verification, and signing from seeds) and Ed25519, with many malformed inputs | Project Wycheproof, C2SP |
 | `kern/` | The reference vectors of the signature profile (`docs/hybrid-signatures.md`, section 17): its byte rules, the Ed25519 cases on which implementations disagree, composite signatures exchanged between two programs. The vectors of the schemas of structure version 1 (`docs/api-stability.md`, section 9). And the Go program that recomputes them | This repository |
 
@@ -27,19 +27,36 @@ the same files.
 - `tests/test_state.py` runs its states, its accounts and its genesis, and
   the state roots and the state trie of `kern/profile.json`, through
   `kern.state`, and compares that module with the reference the same way.
+- `tests/test_slhdsa.py` runs the three extracts of `nist-acvp/` through
+  `kern.slhdsa`: every key, every signature and every verdict of the test
+  groups they keep. The Go program does not run them: the standard library
+  of Go has no SLH-DSA.
 - `kern/profile_check.go` does the same with the Go standard library alone.
   The continuous integration runs it on every pull request, on the vectors
   of `kern/` and, with `-official`, on the official files.
 
-## Unchanged copies
+## Unchanged copies, and three extracts
 
-Every file that comes from elsewhere is the original, byte for byte: its
+A file that comes from elsewhere is the original, byte for byte: its
 SHA-256 can be compared with the file at the commit named in
-`SOURCES.json`. Nothing is extracted or reformatted. `.gitattributes`
-keeps git from converting line endings in the three directories of
-official files, and `tests/test_vectors.py` refuses a file of this
-directory that `SOURCES.json` does not list, and an official file whose
-size or SHA-256 differs.
+`SOURCES.json`. Nothing in it is extracted or reformatted.
+
+Three files of `nist-acvp/` are the exception. The official files of NIST
+for SLH-DSA hold twelve parameter sets, and weigh 69 megabytes together.
+`kern/slhdsa.py` has two of these sets, and not the pre-hash mode. Each
+file `SLH-DSA-*.json` is an extract: the test groups of these two sets
+where the mode is not pre-hash, each as NIST writes it, character for
+character and in its order, between the text that precedes the first
+group of the official file and the text that follows its last one.
+`scripts/extract_vectors.py` draws an extract from an official file, and
+gives the same extract again when it is run on an extract. `SOURCES.json`
+records the official file an extract is drawn from, with its commit, its
+size and its SHA-256, and the size and the SHA-256 of the extract.
+
+`.gitattributes` keeps git from converting line endings in the three
+directories of official files, and `tests/test_vectors.py` refuses a file
+of this directory that `SOURCES.json` does not list, and an official file
+or an extract whose size or SHA-256 differs.
 
 The files of `kern/` are built in this repository by the programs
 `SOURCES.json` names. They are text for git, which may convert their line
@@ -61,7 +78,8 @@ draft under review, and the file is rebuilt with them.
 ## Licences
 
 - `rfc10073/`: IETF Trust, see `rfc10073/NOTICE.md`.
-- `nist-acvp/`: NIST, see `nist-acvp/NOTICE.md`.
+- `nist-acvp/`: NIST, see `nist-acvp/NOTICE.md`, which also says how the
+  three extracts differ from the official files.
 - `wycheproof/`: Apache License 2.0, see `wycheproof/LICENSE`.
 - `kern/`: Apache License 2.0, like the rest of this repository.
 
@@ -76,7 +94,10 @@ change when cases are added, and rarely when one is corrected.
 2. Read the difference. These files fix the verdicts of consensus code.
 3. Replace the file with the new original, update its entry in
    `SOURCES.json` (commit, date, size, SHA-256), run the tests and the Go
-   program, which assert the number of cases of each file.
+   program, which assert the number of cases of each file. For an extract,
+   the new original is not kept: run `scripts/extract_vectors.py` on it,
+   replace the extract, and update both records of its entry, those of the
+   official file and those of the extract.
 
 The list of errata on the page of FIPS 204 is read at each release
 (`docs/release-tagging.md`).
