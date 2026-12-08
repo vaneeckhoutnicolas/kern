@@ -70,6 +70,12 @@ CREATE TABLE IF NOT EXISTS mempool (
     fee   INTEGER NOT NULL DEFAULT 0,
     size  INTEGER NOT NULL DEFAULT 0
 );
+CREATE TRIGGER IF NOT EXISTS note_chain_head AFTER INSERT ON blocks
+WHEN NEW.level = (SELECT MAX(level) FROM blocks)
+BEGIN
+    INSERT OR REPLACE INTO state(key, json)
+    VALUES ('chain_head', '{"level": ' || NEW.level || ', "hash": "' || NEW.hash || '"}');
+END;
 """
 
 # Default mempool bounds. A single sender cannot hold more than
@@ -193,7 +199,7 @@ class Storage:
 
     # --- State ---------------------------------------------------------------
 
-    def save_state(self, state: dict, level: int = -1) -> None:
+    def save_state(self, state: dict, level: int = -1, first_root: Optional[str] = None) -> None:
         """Persist a full state snapshot, tagged with the level it was
         taken at (-1 = unknown/legacy).
 
@@ -201,10 +207,17 @@ class Storage:
         commits whole: a node that stops while it writes keeps the snapshot
         it had, or has the new one. Written apart, each of the two is
         committed on its own on this connection, and a stop between them
-        leaves the state of one level under the number of another."""
+        leaves the state of one level under the number of another.
+
+        `init` gives `first_root`, the state root of the state it writes:
+        it is noted by the same request, and a restart compares a snapshot
+        of level 0 with it (load_first_state_root)."""
+        rows = [("head", json.dumps(state)), ("head_level", json.dumps(level))]
+        if first_root is not None:
+            rows.append(("first_state_root", json.dumps(first_root)))
         self.conn.execute(
-            "INSERT OR REPLACE INTO state(key, json) VALUES ('head', ?), ('head_level', ?)",
-            (json.dumps(state), json.dumps(level)),
+            "INSERT OR REPLACE INTO state(key, json) VALUES " + ", ".join(["(?, ?)"] * len(rows)),
+            [value for row in rows for value in row],
         )
 
     def maybe_save_state(self, state: dict, level: int) -> bool:
@@ -232,6 +245,35 @@ class Storage:
         if not row:
             return -1
         return int(json.loads(row[0]))
+
+    def load_first_state_root(self) -> Optional[str]:
+        """The state root that `init` noted for the state it wrote, or None
+        for a database initialised before `init` noted it."""
+        row = self.conn.execute(
+            "SELECT json FROM state WHERE key = 'first_state_root'"
+        ).fetchone()
+        if not row:
+            return None
+        return str(json.loads(row[0]))
+
+    def load_head_mark(self) -> Optional[Tuple[int, str]]:
+        """The level and the hash of the block the node noted as the head
+        of its stored chain, or None for a database written before the head
+        was noted.
+
+        The note is not written here: a trigger of the schema writes it in
+        the request that stores a block, when that block is the highest
+        stored one. SQLite commits the two together, so a node that stops
+        has the block and its note, or neither; and a block stored again
+        under the head does not move the note. Nothing removes it: a stored
+        chain that lost its last blocks keeps the note of the head it had."""
+        row = self.conn.execute(
+            "SELECT json FROM state WHERE key = 'chain_head'"
+        ).fetchone()
+        if not row:
+            return None
+        noted = json.loads(row[0])
+        return int(noted["level"]), str(noted["hash"])
 
     # --- Mempool -------------------------------------------------------------
 
