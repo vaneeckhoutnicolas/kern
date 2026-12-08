@@ -258,7 +258,10 @@ commits whole: a node that stops while it writes keeps the snapshot it
 had, or has the new one. `init` writes the state, then the genesis
 block: a stored block is what says that a data directory is
 initialised, and a process that stops between the two writes leaves a
-directory that `init` takes again.
+directory that `init` takes again. With the state, `init` notes its
+state root. With each block it stores, the node notes the level and
+the hash of that block as the head of its stored chain: one request
+writes the block and the note.
 
 On startup `load_chain` checks what is stored before the node runs on
 it. The stored blocks first, as a chain of headers: every level from 0
@@ -273,14 +276,25 @@ that level. A node that was stopped cleanly wrote its snapshot at its
 head and has nothing to replay: this is the check its snapshot gets.
 Then every block it replays, checked as a received block is, with the
 quorum that endorsed it: the state it leaves has the state root of its
-header. A snapshot of level 0 is the state `init` wrote; the first
-block replayed above it checks it. What a restart does not check: a
-block it does not replay is not applied again. The signatures of its
-transactions, the turn of its proposer and the quorum that endorsed it
-were checked when the node took the block, and are not checked again.
-When the stored blocks, the snapshot or a replayed block fail their
-check, the node does not start: it is synchronised again from its
-peers, or its data directory is restored from a copy.
+header. A snapshot of level 0 is the state `init` wrote: it has the
+state root that `init` noted with it, and the first block replayed
+above it checks it as well. Last, the head: the last stored block is
+the block the node noted as its head, by its level and its hash. A
+stored chain that lost its last blocks is refused. What a restart does
+not check: a block it does not replay is not applied again. The
+signatures of its transactions, the turn of its proposer and the
+quorum that endorsed it were checked when the node took the block, and
+are not checked again. The snapshot is the state a node starts from,
+and the node trusts it: of the blocks at its level and under it, a
+restart checks the chain of headers, and nothing of what made them
+valid. These checks hold a database that was damaged, or restored in
+part. They do not hold a data directory that was rewritten whole. A
+database written before the node noted its head, or before `init`
+noted a state root, has no such note: it starts as before, and gets
+its head note with the next block it stores. When the stored blocks,
+the snapshot or a replayed block fail their check, the node does not
+start: it is synchronised again from its peers, or its data directory
+is restored from a copy.
 
 ## Test coverage
 
@@ -293,12 +307,14 @@ forged-commit hard rejection, non-validator rejection, 3-validator
 engine round trip to an accepted QC, 2-of-3 equal-stake insufficiency,
 duplicate-entry dedup, network consensus relay + catch-up sync over
 localhost sockets, and snapshot + replay state equality.
-`tests/test_snapshot_restart.py` pins the four rules of persistence: a
+`tests/test_snapshot_restart.py` pins the six rules of persistence: a
 node stopped while it writes a snapshot restarts on the state of its
 chain, a restart refuses stored blocks that are not one chain of
 headers, it refuses a snapshot above level 0 that is not the state of
-its level, and it refuses a replayed block that no node would take from
-a peer.
+its level, it refuses a replayed block that no node would take from a
+peer, it refuses a stored chain whose last block is not the head the
+node noted, and it refuses a state of level 0 that is not the one
+`init` wrote.
 
 
 ## Phase C: certificate binding, equivocation slashing, one validator set

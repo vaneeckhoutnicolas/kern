@@ -252,8 +252,22 @@ def load_chain(storage: Storage) -> Chain:
 
     Level 0 stands apart. The header of the genesis block carries no real
     signature and does not commit to the whole state `init` writes, so a
-    snapshot of level 0 is not compared with it: the first block replayed
-    above it checks it.
+    snapshot of level 0 is not compared with it: it is compared with the
+    state root that `init` noted with the state, and the first block
+    replayed above it checks it as well. A database initialised before
+    `init` noted that root has the second check alone.
+
+    Last, the head. With each block it stores, the node notes the level
+    and the hash of that block (Storage.load_head_mark): the last stored
+    block is the block that was noted, so a stored chain that lost its
+    last blocks does not start the node at a lower height. A database
+    written before the head was noted has no note, and this check is not
+    made.
+
+    The snapshot is what the node trusts. Of the blocks at its level and
+    under it, only the chain of headers is checked; and these checks hold
+    a database that was damaged or restored in part, not a data directory
+    that was rewritten whole, notes included.
 
     A database that fails one of these checks stops the node here,
     instead of starting it on a state that no other node has, or on
@@ -274,6 +288,13 @@ def load_chain(storage: Storage) -> Chain:
         raise RuntimeError(
             f"the stored snapshot is taken for the state of level {snap_level}, "
             f"above the head of the stored chain, level {head}: {_NO_START}")
+    first_root = storage.load_first_state_root()
+    if snap_level == 0 and first_root is not None and state_root_hex(state) != first_root:
+        raise RuntimeError(
+            "the stored snapshot of level 0 does not have the state root that `init` noted "
+            "for the state it wrote: it is not the state this node was initialised with. "
+            "The node does not start on that state; synchronise it again from its peers, "
+            "or restore a copy of its data directory.")
     if snap_level > 0 and state_root_hex(state) != blocks[snap_level].header.state_root:
         raise RuntimeError(
             f"the stored snapshot is taken for the state of level {snap_level}, "
@@ -288,6 +309,17 @@ def load_chain(storage: Storage) -> Chain:
             raise RuntimeError(
                 f"replay of block {b.header.level} from the snapshot of level {snap_level} "
                 f"is refused ({exc}): {_NO_START}") from None
+    try:
+        noted = storage.load_head_mark()
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(
+            "the note of the head of the stored chain cannot be read "
+            f"({type(exc).__name__}): {_NOT_A_CHAIN}") from None
+    if noted is not None and noted != (head, blocks[head].hash_hex()):
+        raise RuntimeError(
+            f"the node noted block {noted[0]} as the head of its stored chain, under the hash "
+            f"{noted[1]}, and the last stored block is block {head}, under the hash "
+            f"{blocks[head].hash_hex()}: {_NOT_A_CHAIN}")
     return chain
 
 
@@ -1275,7 +1307,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     # data directory is initialised: a process that stops between the two
     # writes leaves a directory that `init` takes again, and never one
     # that holds a genesis block and no state.
-    storage.save_state(chain.state, 0)
+    # With the state, its state root: the header of the genesis block does
+    # not commit to this state, so a restart has nothing else to compare a
+    # snapshot of level 0 with.
+    storage.save_state(chain.state, 0, first_root=state_root_hex(chain.state))
     storage.save_block(genesis_block)
     storage.close()
     print(f"Initialized node at {args.data_dir}")
