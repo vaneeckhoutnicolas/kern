@@ -40,8 +40,10 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
 import sqlite3
 import time
+import urllib.parse
 from contextlib import contextmanager
 from functools import partial
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -114,6 +116,71 @@ _SQLITE_INTEGER_MAX = 2**63 - 1
 STORAGE_FORMAT = 1
 
 
+def other_format(number: int) -> str:
+    """What a node says of a database that holds a block under another
+    format number than its own: what it is, and what the operator does
+    about it. The node does not start on such a database, and the storage
+    refuses it before anything is written in it.
+
+    A number under the one of the node is the number of an earlier version,
+    and it is also what a database restored from an export in SQL has: such
+    an export does not keep the number, which is in the header of the file."""
+    if number < STORAGE_FORMAT:
+        what = ("an earlier version of the node wrote it, or it was restored from an export that does "
+                "not keep that number")
+        how = "run the version of the node that wrote it, restore a copy of the database file itself, or "
+    else:
+        what = "a later version of the node wrote it"
+        how = "run the version of the node that wrote it, or "
+    return (f"the data directory has the format number {number}, and this node reads the format "
+            f"{STORAGE_FORMAT}: {what}. The node does not start on it, and writes nothing in its database: "
+            f"{how}initialise a new data directory with `init` and synchronise it from its peers. "
+            "The signing journal of a validator is in this data directory: keep it.")
+
+
+def _read_only_uri(file: pathlib.PurePath) -> str:
+    """The address by which SQLite opens the database file at the absolute
+    path `file` without being able to write in it.
+
+    The path is written with forward slashes and percent-encoded: a `?`, a
+    `#` or a `%` of a directory name is then part of the name, and not of
+    the address. A drive letter takes a slash before it. The path of a
+    network share keeps its two slashes behind an empty authority: SQLite
+    refuses an address that names a server."""
+    slashed = file.as_posix()
+    if not slashed.startswith("/"):
+        slashed = "/" + slashed
+    return "file://" + urllib.parse.quote(slashed, safe="/:") + "?mode=ro"
+
+
+def _refuse_another_format(path: str) -> None:
+    """Look at the database file at `path` without writing in it, and
+    refuse it when it holds a block under another format number.
+
+    Opening a database applies the schema of this node and brings its
+    mempool to the columns of today: a database that a node of another
+    version wrote must receive neither, since that version is what runs it
+    afterwards. The look is made by a connection that cannot write: the
+    file stays as it is, and so does the write-ahead log that a node
+    stopped dead left beside it. A file that does not exist yet, or a
+    database that holds no block, is not an initialised directory: it is
+    opened."""
+    if not os.path.exists(path):
+        return
+    conn = sqlite3.connect(_read_only_uri(pathlib.Path(path).resolve()), uri=True)
+    try:
+        number = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if number == STORAGE_FORMAT:
+            return
+        has_blocks = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'blocks'").fetchone() is not None
+        if not has_blocks or conn.execute("SELECT 1 FROM blocks LIMIT 1").fetchone() is None:
+            return
+    finally:
+        conn.close()
+    raise RuntimeError(other_format(number))
+
+
 class Storage:
     def __init__(
         self,
@@ -127,6 +194,7 @@ class Storage:
         self.max_mempool_size = max_mempool_size
         self.max_mempool_per_sender = max_mempool_per_sender
         self.snapshot_interval = max(1, snapshot_interval)
+        _refuse_another_format(self.path)
         self.conn = sqlite3.connect(self.path, isolation_level=None)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
@@ -300,7 +368,12 @@ class Storage:
         if not row:
             return None
         noted = json.loads(row[0])
-        return int(noted["level"]), str(noted["hash"])
+        level, block_hash = noted["level"], noted["hash"]      # TypeError for what is not an object
+        if type(level) is not int:
+            raise TypeError("the level of the head is an integer")
+        if not isinstance(block_hash, str):
+            raise TypeError("the hash of the head is a text")
+        return level, block_hash
 
     # --- Mempool -------------------------------------------------------------
 

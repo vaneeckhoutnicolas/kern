@@ -52,7 +52,7 @@ from .crypto import KernKeypair
 from .network import Network
 from .rpc import build_app
 from .signing_journal import JOURNAL_FILE, JournalError, SigningJournal
-from .storage import MEMPOOL_FULL, STORAGE_FORMAT, Storage
+from .storage import MEMPOOL_FULL, STORAGE_FORMAT, Storage, other_format
 from .transaction import Transaction
 
 LOG = logging.getLogger("kern.node")
@@ -168,12 +168,6 @@ _NO_START = ("the stored snapshot and the stored blocks do not agree. The node d
              "restore a copy of its data directory.")
 
 
-# How load_chain ends on a data directory that a node of another version wrote.
-_OTHER_VERSION = ("The node does not start on it: run the version of the node that wrote it, or "
-                  "initialise a new data directory with `init` and synchronise it from its peers. "
-                  "The signing journal of a validator is in this data directory: keep it.")
-
-
 # How load_chain ends on a database that holds a note it cannot read.
 _DAMAGED_NOTE = ("the data directory is damaged. The node does not start on it; synchronise it "
                  "again from its peers, or restore a copy of its data directory.")
@@ -265,7 +259,11 @@ def load_chain(storage: Storage) -> Chain:
     The format number first (Storage.format_number), for a directory that
     holds a block: `init` writes that number before anything else, so a
     database with another number, or none, was written by a node of
-    another version. Nothing more of it is read.
+    another version, or restored from an export that does not keep the
+    number. Nothing more of it is read, and nothing is written in it: the
+    storage refuses such a database when it opens it, before it applies
+    its schema (kern.storage.other_format), and the check is made here
+    again for a storage that is already open.
 
     Then the stored blocks, as a chain of headers (_stored_blocks): every
     level from 0 to the head is there, and each block is the block the one
@@ -309,10 +307,7 @@ def load_chain(storage: Storage) -> Chain:
     stored blocks that are not one chain."""
     number = storage.format_number()
     if number != STORAGE_FORMAT and storage.head_level() >= 0:
-        raise RuntimeError(
-            f"the data directory has the format number {number}, and this node reads the "
-            f"format {STORAGE_FORMAT}: {'an earlier' if number < STORAGE_FORMAT else 'a later'} "
-            f"version of the node wrote it. {_OTHER_VERSION}")
+        raise RuntimeError(other_format(number))
     blocks = _stored_blocks(storage)
     head = len(blocks) - 1
     state = storage.load_state()
@@ -1330,7 +1325,12 @@ def cmd_init(args: argparse.Namespace) -> int:
         return 1
 
     os.makedirs(args.data_dir, exist_ok=True)
-    storage = Storage(args.data_dir)
+    try:
+        storage = Storage(args.data_dir)
+    except RuntimeError as exc:
+        # A data directory that a node of another version initialised: nothing is written in it.
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     if storage.head_level() >= 0:
         print(f"data-dir already initialized at level {storage.head_level()}", file=sys.stderr)

@@ -266,9 +266,11 @@ its snapshot, the state root of its first state and the head of its
 stored chain.
 
 On startup `load_chain` checks what is stored before the node runs on
-it. The format number comes before anything else: a data directory
-that has another number, or none, was written by a node of another
-version, and the node reads nothing more of it. Then the stored
+it. The format number comes before anything else, and before the node
+writes anything: a data directory that has another number, or none,
+was written by a node of another version, or was restored from an
+export that does not keep the number. The node reads nothing more of
+it, and leaves its database as it is. Then the stored
 blocks, as a chain of headers: every level from 0 to the head is
 there, stored under its own level and its own hash, and
 from level 1 on the header carries a signature that holds, names the
@@ -295,7 +297,11 @@ are not checked again. The snapshot is the state a node starts from,
 and the node trusts it: of the blocks at its level and under it, a
 restart checks the chain of headers, and nothing of what made them
 valid. These checks hold a database that was damaged, or restored in
-part. They do not hold a data directory that was rewritten whole. A
+part. They do not hold a data directory that was rewritten whole. The
+notes are in that directory: a state of level 0 that was rewritten
+together with the state root `init` noted starts a node that holds no
+block above level 0, and is refused by the first block replayed above
+it. A
 data directory that an earlier version of the node wrote is not
 migrated: that version runs it, or it is initialised again with `init`
 and synchronised from its peers. When the stored blocks,
@@ -314,7 +320,7 @@ forged-commit hard rejection, non-validator rejection, 3-validator
 engine round trip to an accepted QC, 2-of-3 equal-stake insufficiency,
 duplicate-entry dedup, network consensus relay + catch-up sync over
 localhost sockets, and snapshot + replay state equality.
-`tests/test_snapshot_restart.py` pins the eight rules of persistence: a
+`tests/test_snapshot_restart.py` pins the nine rules of persistence: a
 node stopped while it writes a snapshot restarts on the state of its
 chain, a restart refuses stored blocks that are not one chain of
 headers, it refuses a snapshot above level 0 that is not the state of
@@ -322,7 +328,9 @@ its level, it refuses a replayed block that no node would take from a
 peer, it refuses a stored chain whose last block is not the head the
 node noted, it refuses a state of level 0 that is not the one `init`
 wrote, it refuses a data directory that a node of another version
-wrote, and it refuses a database that lost one of its three notes.
+wrote, before anything is written in it, it refuses a database that
+lost one of its three notes, and it refuses a note that is not what
+the node writes.
 
 
 ## Phase C: certificate binding, equivocation slashing, one validator set
