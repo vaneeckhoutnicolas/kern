@@ -71,8 +71,12 @@ def test_state_root_after_governance_swap():
     state["state_root_function"] = "trie"
     root_after = state_root_hex(state)
 
-    # The new root should equal the trie-based root.
-    assert root_after == state_root_trie_hex(state)
+    # The new root is not the root of the accounts alone: the state is
+    # hashed with that root in the place of its three tables of accounts.
+    assert root_after != state_root_trie_hex(state)
+    state["total_supply"] += 1
+    assert state_root_hex(state) != root_after
+    state["total_supply"] -= 1
 
     # And it should differ from the pre-swap root.
     assert root_before != root_after
@@ -113,7 +117,11 @@ def test_e2e_governance_drives_swap():
 
     # State-root function is now trie-based.
     assert state["state_root_function"] == "trie"
-    assert state_root_hex(state) == state_root_trie_hex(state)
+    # The validators that voted the swap are still under the root.
+    root = state_root_hex(state)
+    assert root != state_root_trie_hex(state)
+    state["validators"] = vs[:2]
+    assert state_root_hex(state) != root
 
 
 def test_rejected_swap_keeps_old_root():

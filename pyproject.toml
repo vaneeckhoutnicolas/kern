@@ -18,7 +18,7 @@ dependencies = [
     "pynacl>=1.6.2",
     "aiohttp>=3.14.5",
     "py_ecc>=8.0.0",
-    "cryptography>=50.0.2",             # ML-DSA for kern.composite: in the package from version 48
+    "cryptography>=51.0.1",             # ML-DSA for kern.composite: in the package from version 48
 ]
 
 [project.optional-dependencies]
@@ -38,7 +38,7 @@ explorer = [
 ]
 docs = [
     "mkdocs>=1.6.1",
-    "mkdocs-material>=9.8.1",
+    "mkdocs-material>=9.8.2",
     "pymdown-extensions>=13.1",
 ]
 

@@ -1,0 +1,545 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
+"""A node that does not start says why on one line.
+
+`init` and `start` end in two ways when they do not start a node. A refusal
+is what the node says of what it was given: a data directory it does not
+start on, a key file or a genesis file it cannot read. The command prints
+it on one line of the error output, after `error:`, and ends with the code
+1. Anything else is a defect of the node, and keeps the trace of the
+interpreter.
+
+`start` printed the refusals of `load_chain` and of the storage at the end
+of a trace of the interpreter, where `init` printed one line. A database
+file that SQLite refuses, a data directory that is a file, a key file or a
+genesis file that cannot be read stopped both commands by an error of the
+interpreter.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import kern.node
+import kern.storage
+from kern.crypto import KernKeypair
+from kern.node import cmd_init, cmd_start, load_chain
+from kern.storage import Storage
+
+ROOT = Path(__file__).resolve().parent.parent
+STAKE = 1_000_000_000
+DEEP = "[" * 100_000 + "]" * 100_000        # nested without end: decoding it can take a process down
+
+
+def _files(directory):
+    """A genesis of one validator and the key file of that validator.
+    Returns the two paths."""
+    validator = KernKeypair.generate()
+    genesis = {
+        "timestamp": 1_794_000_000,
+        "genesis_proposer": {"address": validator.address, "pubkey": validator.public_key_b58},
+        "validators": [{"address": validator.address, "pubkey": validator.public_key_b58, "stake": STAKE}],
+        "balances": {validator.address: 10 * STAKE},
+    }
+    (directory / "genesis.json").write_text(json.dumps(genesis), encoding="utf-8")
+    (directory / "baker.json").write_text(json.dumps({"seed_hex": validator.seed.hex()}), encoding="utf-8")
+    return directory / "genesis.json", directory / "baker.json"
+
+
+def _init(genesis, node):
+    return cmd_init(argparse.Namespace(genesis=str(genesis), data_dir=str(node)))
+
+
+def _start(node, key=None):
+    return cmd_start(argparse.Namespace(
+        data_dir=str(node), baker_key=None if key is None else str(key), rpc_port=0, p2p_port=0, peer=[],
+        block_time=1.0, rpc_bind="127.0.0.1", p2p_bind="127.0.0.1"))
+
+
+def _initialised(directory):
+    """A data directory as `init` leaves it. Returns that directory, the
+    genesis file and the key file."""
+    genesis, key = _files(directory)
+    assert _init(genesis, directory / "node") == 0
+    return directory / "node", genesis, key
+
+
+def _row(node, table, where, value, text):
+    """Rewrite one row of the database, or remove it when `text` is None."""
+    conn = sqlite3.connect(str(node / "kern.sqlite"), isolation_level=None)
+    try:
+        if text is None:
+            assert conn.execute(f"DELETE FROM {table} WHERE {where} = ?", (value,)).rowcount == 1
+        else:
+            assert conn.execute(f"UPDATE {table} SET json = ? WHERE {where} = ?", (text, value)).rowcount == 1
+    finally:
+        conn.close()
+
+
+def _settled(node):
+    """Bring the write-ahead log into the database file and remove the
+    working files of SQLite: the file then holds the whole database."""
+    conn = sqlite3.connect(str(node / "kern.sqlite"), isolation_level=None)
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    for name in ("kern.sqlite-wal", "kern.sqlite-shm"):
+        if (node / name).exists():
+            (node / name).unlink()
+
+
+def _refusal_of(node):
+    """What the node says of this directory when it does not start on it."""
+    with pytest.raises(RuntimeError) as refusal:
+        storage = Storage(str(node))
+        try:
+            load_chain(storage)
+        finally:
+            storage.close()
+    assert type(refusal.value) is kern.storage.Refusal
+    return str(refusal.value)
+
+
+def _one_line(said, words):
+    """`said` is one line of the error output: `error:`, then `words`."""
+    assert said.out == ""
+    assert said.err.startswith(f"error: {words}"), said.err
+    assert said.err.endswith("\n") and said.err.count("\n") == 1 and "Traceback" not in said.err
+
+
+# ---------------------------------------------------------------------------
+# 1. `start` says a refusal of the data directory as `init` does
+# ---------------------------------------------------------------------------
+
+DAMAGED = [
+    ("state", "key", "chain_head", None, "the data directory does not hold the note of the head of its stored chain"),
+    ("state", "key", "head_level", '"zero"', "the note of the level of the stored snapshot cannot be read (TypeError)"),
+    ("state", "key", "head", '{"balances": ', "the stored snapshot cannot be read (JSONDecodeError)"),
+    ("state", "key", "head", "[]", "the stored snapshot cannot be read (TypeError)"),
+    ("state", "key", "head", None, "the data directory holds blocks up to level 0 and no state"),
+    ("blocks", "level", 0, "{not json", "the stored block of level 0 cannot be read"),
+]
+
+
+@pytest.mark.parametrize("table, where, value, text, words", DAMAGED,
+                         ids=[f"{value}={text}" for _, _, value, text, _ in DAMAGED])
+def test_start_says_a_refusal_of_the_data_directory_on_one_line(tmp_path, capsys, table, where, value, text, words):
+    """The refusal was the last line of a trace of the interpreter, 15 to
+    27 lines long."""
+    node, _, key = _initialised(tmp_path)
+    _row(node, table, where, value, text)
+    refusal = _refusal_of(node)
+    assert refusal.startswith(words)
+    capsys.readouterr()
+
+    assert _start(node, key) == 1
+    said = capsys.readouterr()
+    _one_line(said, words)
+    assert said.err == f"error: {refusal}\n"
+
+
+def test_start_says_the_refusal_of_another_format_as_init_says_it(tmp_path, capsys):
+    node, genesis, key = _initialised(tmp_path)
+    conn = sqlite3.connect(str(node / "kern.sqlite"), isolation_level=None)
+    conn.execute("PRAGMA user_version = 0")
+    conn.close()
+    capsys.readouterr()
+
+    assert _start(node, key) == 1
+    by_start = capsys.readouterr()
+    assert _init(genesis, node) == 1
+    by_init = capsys.readouterr()
+    assert by_start.err == by_init.err == f"error: {kern.storage.other_format(0)}\n"
+    assert by_start.out == by_init.out == ""
+
+
+def test_start_closes_the_storage_of_a_directory_it_refuses(tmp_path, capsys, monkeypatch):
+    node, _, key = _initialised(tmp_path)
+    _row(node, "state", "key", "head", "[]")
+    closed, close = [], Storage.close
+    monkeypatch.setattr(Storage, "close", lambda storage: (closed.append(storage), close(storage))[1])
+
+    assert _start(node, key) == 1
+    assert len(closed) == 1
+
+
+def test_control_start_on_a_directory_that_is_not_initialised_says_so_as_before(tmp_path, capsys):
+    assert _start(tmp_path / "node") == 1
+    said = capsys.readouterr()
+    assert said.err == "data-dir not initialized; run `init` first\n" and said.out == ""
+
+
+def test_control_init_on_an_initialised_directory_says_so_as_before(tmp_path, capsys):
+    node, genesis, _ = _initialised(tmp_path)
+    capsys.readouterr()
+    assert _init(genesis, node) == 1
+    said = capsys.readouterr()
+    assert said.err == "data-dir already initialized at level 0\n" and said.out == ""
+
+
+def test_start_closes_the_storage_of_a_directory_that_is_not_initialised(tmp_path, capsys, monkeypatch):
+    closed, close = [], Storage.close
+    monkeypatch.setattr(Storage, "close", lambda storage: (closed.append(storage), close(storage))[1])
+    assert _start(tmp_path / "node") == 1
+    assert len(closed) == 1 and capsys.readouterr().err == "data-dir not initialized; run `init` first\n"
+
+
+def test_init_closes_the_storage_of_a_directory_that_is_initialised(tmp_path, capsys, monkeypatch):
+    node, genesis, _ = _initialised(tmp_path)
+    closed, close = [], Storage.close
+    monkeypatch.setattr(Storage, "close", lambda storage: (closed.append(storage), close(storage))[1])
+    capsys.readouterr()
+    assert _init(genesis, node) == 1
+    assert len(closed) == 1 and capsys.readouterr().err == "data-dir already initialized at level 0\n"
+
+
+@pytest.mark.parametrize("where", ["Storage", "load_chain"])
+@pytest.mark.parametrize("defect", [RuntimeError("a defect"), RecursionError("a defect"), KeyError("a defect")])
+def test_control_an_error_that_is_not_a_refusal_keeps_its_trace(tmp_path, capsys, monkeypatch, defect, where):
+    """What `start` does not turn into one line: an error that is not a
+    refusal is a defect of the node, and the operator must see where it
+    comes from. A RuntimeError is not a refusal, and neither is the
+    RecursionError that is one of its kinds."""
+    node, _, key = _initialised(tmp_path)
+
+    def broken(*arguments, **more):
+        raise defect
+
+    monkeypatch.setattr(kern.node, where, broken)
+    with pytest.raises(type(defect)) as raised:
+        _start(node, key)
+    assert raised.value is defect
+
+
+def test_init_does_not_say_as_a_refusal_an_error_that_is_not_one(tmp_path, capsys, monkeypatch):
+    """`init` printed any RuntimeError of the storage after `error:`."""
+    genesis, _ = _files(tmp_path)
+    defect = RuntimeError("a defect")
+
+    def broken(*arguments, **more):
+        raise defect
+
+    monkeypatch.setattr(kern.node, "Storage", broken)
+    with pytest.raises(RuntimeError) as raised:
+        _init(genesis, tmp_path / "node")
+    assert raised.value is defect and capsys.readouterr().err == ""
+
+
+# ---------------------------------------------------------------------------
+# 2. A database file that SQLite refuses, and a directory that cannot be used
+# ---------------------------------------------------------------------------
+
+def _not_a_database(node):
+    _settled(node)
+    (node / "kern.sqlite").write_bytes(b"this is not a database\n" * 400)
+
+
+def _cut_short(node):
+    _settled(node)
+    whole = (node / "kern.sqlite").read_bytes()
+    (node / "kern.sqlite").write_bytes(whole[:len(whole) // 2])
+
+
+def _a_directory(node):
+    _settled(node)
+    (node / "kern.sqlite").unlink()
+    (node / "kern.sqlite").mkdir()
+
+
+SQLITE = "SQLite refuses the database of the data directory ("
+SQLITE_END = ("the file is not a database, it is damaged, the node may not write it, or another process holds it. "
+              "The node does not start on it, and repairs nothing in it: free the file, or give the node the "
+              "right to write it; and otherwise synchronise the node again from its peers, or restore a copy of "
+              "its data directory.\n")
+
+
+@pytest.mark.parametrize("damage", [_not_a_database, _cut_short, _a_directory])
+def test_start_and_init_say_on_one_line_that_sqlite_refuses_the_database(tmp_path, capsys, damage):
+    """Each of them stopped by an error of SQLite, at the end of a trace.
+    The words of SQLite are in the refusal, and no test holds them: they
+    are not the same on every system."""
+    node, genesis, key = _initialised(tmp_path)
+    damage(node)
+    capsys.readouterr()
+
+    assert _start(node, key) == 1
+    by_start = capsys.readouterr()
+    _one_line(by_start, SQLITE)
+    assert by_start.err.endswith("): " + SQLITE_END)
+    assert _init(genesis, node) == 1
+    by_init = capsys.readouterr()
+    _one_line(by_init, SQLITE)
+    assert by_init.err.endswith("): " + SQLITE_END)
+
+
+def test_start_says_on_one_line_that_another_process_holds_the_database(tmp_path, capsys):
+    """A connection that holds the whole database, as a process that
+    locked it does: SQLite waits five seconds, then refuses."""
+    node, _, key = _initialised(tmp_path)
+    holder = sqlite3.connect(str(node / "kern.sqlite"), isolation_level=None)
+    holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+    holder.execute("BEGIN EXCLUSIVE")
+    capsys.readouterr()
+    try:
+        assert _start(node, key) == 1
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    _one_line(capsys.readouterr(), SQLITE)
+
+
+@pytest.mark.parametrize("command", ["start", "init"])
+def test_what_sqlite_refuses_once_the_database_is_open_is_said_on_one_line_too(tmp_path, capsys, monkeypatch, command):
+    node, genesis, key = _initialised(tmp_path)
+    closed, close = [], Storage.close
+    monkeypatch.setattr(Storage, "close", lambda storage: (closed.append(storage), close(storage))[1])
+
+    def broken(storage):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(Storage, "head_level", broken)
+    capsys.readouterr()
+    assert (_start(node, key) if command == "start" else _init(genesis, node)) == 1
+    said = capsys.readouterr()
+    assert said.err == "error: " + SQLITE + "database disk image is malformed): " + SQLITE_END and said.out == ""
+    assert len(closed) == 1
+
+
+@pytest.mark.parametrize("write", ["note_format", "save_state", "save_block"])
+def test_init_says_on_one_line_that_sqlite_refuses_what_it_writes(tmp_path, capsys, monkeypatch, write):
+    """`init` writes the format number, the state, then the block of
+    level 0. A database that opens and that the node may not write, or a
+    disk that is full, stopped it at the end of a trace. What a refused
+    `init` wrote holds no block, and `init` takes the directory again."""
+    genesis, _ = _files(tmp_path)
+    closed, close = [], Storage.close
+
+    def broken(storage, *arguments, **more):
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Storage, "close", lambda storage: (closed.append(storage), close(storage))[1])
+        patch.setattr(Storage, write, broken)
+        assert _init(genesis, tmp_path / "node") == 1
+    said = capsys.readouterr()
+    assert said.err == "error: " + SQLITE + "attempt to write a readonly database): " + SQLITE_END and said.out == ""
+    assert len(closed) == 1
+
+    assert _init(genesis, tmp_path / "node") == 0
+    assert capsys.readouterr().out.startswith(f"Initialized node at {tmp_path / 'node'}\n")
+    storage = Storage(str(tmp_path / "node"))
+    try:
+        assert load_chain(storage).height == 0
+    finally:
+        storage.close()
+
+
+def test_load_chain_refuses_what_sqlite_cannot_read_of_the_stored_blocks(tmp_path, monkeypatch):
+    """SQLite reads the pages of a table when the rows are asked for: a
+    database that opens can still hold a page it cannot read."""
+    node, _, _ = _initialised(tmp_path)
+
+    def broken(storage):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+        yield
+
+    monkeypatch.setattr(Storage, "iter_block_rows", broken)
+    refusal = _refusal_of(node)
+    assert refusal == (SQLITE + "database disk image is malformed): " + SQLITE_END).rstrip("\n")
+
+
+@pytest.mark.parametrize("command", ["start", "init"])
+def test_a_data_directory_that_is_a_file_is_refused_on_one_line(tmp_path, capsys, command):
+    """The words of the system are in the refusal: they are read here from
+    the system itself."""
+    genesis, key = _files(tmp_path)
+    (tmp_path / "node").write_text("not a directory", encoding="utf-8")
+    with pytest.raises(OSError) as of_the_system:
+        os.makedirs(str(tmp_path / "node"), exist_ok=True)
+    capsys.readouterr()
+
+    assert (_start(tmp_path / "node", key) if command == "start" else _init(genesis, tmp_path / "node")) == 1
+    said = capsys.readouterr()
+    assert said.out == "" and said.err == (
+        f"error: the data directory {tmp_path / 'node'} cannot be used ({of_the_system.value}). The node does not "
+        "start: give `--data-dir` the path of a directory the node may write in.\n")
+    assert (tmp_path / "node").read_text(encoding="utf-8") == "not a directory"
+
+
+def test_the_storage_closes_what_it_opened_of_a_file_sqlite_refuses(tmp_path, monkeypatch):
+    """The look opens the file, then the storage does: when SQLite
+    refuses something once the storage has its connection, that
+    connection is closed, so that nothing holds a file the operator
+    replaces."""
+    node, _, _ = _initialised(tmp_path)
+
+    def broken(storage):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(Storage, "_migrate_mempool", broken)
+    opened, connect = [], sqlite3.connect
+
+    class Watched:
+        def __init__(self, connection):
+            self.connection, self.closed = connection, 0
+
+        def close(self):
+            self.closed += 1
+            self.connection.close()
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+    def watched(*arguments, **more):
+        opened.append(Watched(connect(*arguments, **more)))
+        return opened[-1]
+
+    monkeypatch.setattr(sqlite3, "connect", watched)
+    with pytest.raises(RuntimeError, match="SQLite refuses the database"):
+        Storage(str(node))
+    assert [connection.closed for connection in opened] == [1, 1]
+
+
+def test_the_storage_refuses_by_a_refusal_what_it_cannot_open(tmp_path):
+    node, _, _ = _initialised(tmp_path)
+    _not_a_database(node)
+    with pytest.raises(RuntimeError) as refusal:
+        Storage(str(node))
+    assert type(refusal.value) is kern.storage.Refusal and str(refusal.value).startswith(SQLITE)
+    assert issubclass(kern.storage.Refusal, RuntimeError)
+
+
+# ---------------------------------------------------------------------------
+# 3. The key file of a validator, and the genesis file
+# ---------------------------------------------------------------------------
+
+KEY_FILES = [None, "not json", "{}", "[]", '{"seed_hex": 12}', '{"seed_hex": "zz"}', '{"seed_hex": "00ff"}', DEEP]
+
+
+@pytest.mark.parametrize("text", KEY_FILES, ids=["absent", "not json", "{}", "[]", "a number", "not hexadecimal",
+                                                 "two bytes", "nested without end"])
+def test_start_says_on_one_line_that_it_cannot_read_the_key_file(tmp_path, capsys, monkeypatch, text):
+    """A key file that is not there, that is not JSON, that holds no seed
+    or holds a seed that is not one: each stopped `start` by its own error
+    of the interpreter, after the chain was loaded."""
+    node, _, key = _initialised(tmp_path)
+    if text is None:
+        key.unlink()
+    else:
+        key.write_text(text, encoding="utf-8")
+    closed, close = [], Storage.close
+    monkeypatch.setattr(Storage, "close", lambda storage: (closed.append(storage), close(storage))[1])
+    capsys.readouterr()
+
+    assert _start(node, key) == 1
+    _one_line(capsys.readouterr(), f"the key file {key} cannot be read: ")
+    assert len(closed) == 1
+
+
+def test_start_names_what_a_key_file_lacks(tmp_path, capsys):
+    node, _, key = _initialised(tmp_path)
+    key.write_text('{"seed": "00"}', encoding="utf-8")
+    capsys.readouterr()
+    assert _start(node, key) == 1
+    assert capsys.readouterr().err == f"error: the key file {key} cannot be read: it holds no `seed_hex` in text\n"
+
+
+GENESIS_FILES = [
+    (None, "the genesis file cannot be read: "),
+    ("not json", "invalid genesis: "),
+    ("[]", "invalid genesis: a genesis is an object\n"),
+    (DEEP, "invalid genesis: "),
+    ('{"chain_id": "kern-mainnet", "placeholder_keys": true}', "invalid genesis: genesis 'kern-mainnet' is marked"),
+]
+
+
+@pytest.mark.parametrize("text, words", GENESIS_FILES, ids=["absent", "not json", "[]", "nested without end",
+                                                            "refused for a mainnet"])
+def test_init_says_on_one_line_that_it_cannot_read_the_genesis_file(tmp_path, capsys, text, words):
+    """And writes nothing: the genesis is read before the data directory
+    is made."""
+    genesis = tmp_path / "genesis.json"
+    if text is not None:
+        genesis.write_text(text, encoding="utf-8")
+
+    assert _init(genesis, tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), words)
+    assert not (tmp_path / "node").exists()
+
+
+def test_control_a_key_file_and_a_genesis_file_that_read_start_a_node_as_before(tmp_path, capsys, monkeypatch):
+    """`start` goes on to build the node: the test stops it there."""
+    node, _, key = _initialised(tmp_path)
+    built = []
+
+    class Built(Exception):
+        pass
+
+    def node_of(**arguments):
+        built.append(arguments)
+        raise Built()
+
+    monkeypatch.setattr(kern.node, "Node", node_of)
+    with pytest.raises(Built):
+        _start(node, key)
+    assert built[0]["baker"].keypair.seed.hex() == json.loads(key.read_text(encoding="utf-8"))["seed_hex"]
+    assert built[0]["chain"].height == 0
+    built[0]["storage"].close()
+
+
+# ---------------------------------------------------------------------------
+# 4. From outside the process, where a trace is seen
+# ---------------------------------------------------------------------------
+
+def _process(*words):
+    return subprocess.run([sys.executable, "-m", "kern.node", *words], capture_output=True, text=True, timeout=120,
+                          env=dict(os.environ, PYTHONPATH=str(ROOT)))
+
+
+def test_a_node_process_that_does_not_start_ends_with_one_line_and_the_code_1(tmp_path):
+    node, _, key = _initialised(tmp_path)
+    _row(node, "state", "key", "head", "[]")
+
+    done = _process("start", "--data-dir", str(node), "--baker-key", str(key))
+    assert done.returncode == 1 and done.stdout == ""
+    lines = done.stderr.splitlines()
+    assert len(lines) == 1 and lines[0].startswith("error: the stored snapshot cannot be read (TypeError): ")
+    assert "Traceback" not in done.stderr
+
+
+def test_an_init_process_that_cannot_read_its_genesis_ends_with_one_line_and_the_code_1(tmp_path):
+    done = _process("init", "--genesis", str(tmp_path / "absent.json"), "--data-dir", str(tmp_path / "node"))
+    assert done.returncode == 1 and done.stdout == ""
+    lines = done.stderr.splitlines()
+    assert len(lines) == 1 and lines[0].startswith("error: the genesis file cannot be read: ")
+    assert not (tmp_path / "node").exists()
+
+
+# ---------------------------------------------------------------------------
+# 5. The pages say it
+# ---------------------------------------------------------------------------
+
+def test_the_pages_say_what_a_node_says_when_it_does_not_start():
+    guide = " ".join((ROOT / "docs" / "running-a-node.md").read_text(encoding="utf-8").split())
+    assert "**When a node does not start**" in guide
+    assert ("`init` and `start` say why on one line of the error output, and end with the code 1. After `error:`, "
+            "the line says what is wrong and what to do about it: a data directory the node does not start on, a "
+            "database file that SQLite refuses, a key file or a genesis file that cannot be read.") in guide
+    assert ("Two lines come without `error:`: `start` on a data directory that is not initialised, and `init` on "
+            "one that already is.") in guide
+    assert "A trace of the interpreter is not such a message: it is a defect of the node" in guide
+    page = (ROOT / "docs" / "consensus-wire.md").read_text(encoding="utf-8")
+    persistence = " ".join(page.split("## Persistence")[1].split("\n## ")[0].split())
+    assert ("`start` and `init` say such a refusal on one line, after `error:`, and end with the code 1; so they "
+            "do of a database file that SQLite refuses to open, to read or to write.") in persistence
+    coverage = " ".join(page.split("## Test coverage")[1].split("\n## ")[0].split())
+    assert ("`tests/test_start_refusals.py` pins what `init` and `start` say when they do not start a node: a "
+            "refusal of the data directory, of a database file that SQLite refuses, of a key file or of a "
+            "genesis file is one line after `error:` and the code 1, from inside the process and from outside "
+            "it, and an error that is not a refusal keeps its trace.") in coverage

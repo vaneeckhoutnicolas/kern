@@ -16,6 +16,7 @@ the interpreter.
 
     json_depth(text)            the nesting of a JSON text, read on its bytes
     decode(text)                the value of a JSON text in UTF-8, refused when it nests too deep
+    decode(text, limit)         the same, for a text that has a limit of its own
     nests_beyond(value, limit)  the same question for a value already in memory
 """
 
@@ -74,14 +75,14 @@ def json_depth(text: bytes) -> int:
     return max(accumulate(memoryview(steps).cast("b"), initial=0))
 
 
-def decode(text: bytes) -> Any:
+def decode(text: bytes, limit: int = MAX_JSON_DEPTH) -> Any:
     """The value of a JSON text in UTF-8. Raises ValueError when the text
-    nests arrays and objects more than MAX_JSON_DEPTH deep, which is
-    settled before anything is decoded, when it is not UTF-8, and when
-    it is not JSON."""
+    nests arrays and objects more than `limit` deep, MAX_JSON_DEPTH when
+    no limit is given, which is settled before anything is decoded, when
+    it is not UTF-8, and when it is not JSON."""
     # No more levels than opening brackets: most texts are settled by counting them.
-    if text.count(b"[") + text.count(b"{") > MAX_JSON_DEPTH and json_depth(text) > MAX_JSON_DEPTH:
-        raise ValueError(f"arrays and objects nested more than {MAX_JSON_DEPTH} deep")
+    if text.count(b"[") + text.count(b"{") > limit and json_depth(text) > limit:
+        raise ValueError(f"arrays and objects nested more than {limit} deep")
     return json.loads(text.decode("utf-8"))
 
 
