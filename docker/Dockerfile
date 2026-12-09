@@ -7,7 +7,7 @@ WORKDIR /app
 # a node or the explorer (tests/test_devnet_bootstrap.py keeps them equal).
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
- && pip install --no-cache-dir "fastapi>=0.141.1" "uvicorn[standard]>=0.53.0" "httpx>=0.28.1" "jinja2>=3.1.6"
+ && pip install --no-cache-dir "fastapi>=0.162.2" "uvicorn[standard]>=0.55.0" "httpx>=0.29.0" "jinja2>=3.1.6"
 
 # Copy the rest of the source.
 COPY kern/ ./kern/
