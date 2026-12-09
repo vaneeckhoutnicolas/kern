@@ -84,14 +84,17 @@ The genesis distribution is specified: **100 000 000 KRN** genesis supply, broad
 
 ## What's in this repository
 
-This is a **working reference implementation** in Python: **~33 000 lines of code, ~70 markdown specifications, 2776 tests passing.**
+This is a **working reference implementation** in Python: **~33 000 lines of code, ~70 markdown specifications, 3470 tests passing.**
 
 ```
 kern/
 ├── kern/                       # Core protocol (L1)
 │   ├── crypto.py               # Ed25519, blake2b-256, base58check
 │   ├── composite.py            # Composite ML-DSA signatures (RFC 10073); not used by the node yet
+│   ├── slhdsa.py               # SLH-DSA signatures (FIPS 205), two parameter sets; not used by the node yet
 │   ├── keys.py                 # Signature profile: hash, encoding, key derivation, addresses; not used by the node yet
+│   ├── schemas.py              # Schemas of structure version 1: what is signed and what travels; not used by the node yet
+│   ├── state.py                # State of structure version 1: accounts, key registry, genesis; not used by the node yet
 │   ├── transaction.py          # 12 OpKinds incl. v1.1-rc attestations
 │   ├── block.py                # BlockHeader, Block, merkle root
 │   ├── chain.py                # State machine + governance tick + delegation
@@ -139,7 +142,7 @@ kern/
 │   ├── build_genesis.py
 │   ├── build_v1_genesis.py     # v1.0 distribution: 70/10/14/3/2/1
 │   └── kern_wallet.py
-├── tests/                      # 2776 tests, none skipped
+├── tests/                      # 3470 tests, none skipped
 ├── docker/
 ├── genesis.json                # 100M KRN, Ethereum-style distribution
 └── genesis_vesting.json        # Off-chain vesting schedules
@@ -159,7 +162,7 @@ kern/
 | Bootstrap baker | 1 000 000 | 1% | Genesis validator stake (bonded at genesis) |
 | **Total** | **100 000 000** | **100%** | |
 
-> **Allocation notes (reconcile before genesis).** This table now matches the executable [`genesis.json`](genesis.json), which is the source of truth. The on-chain **treasury** is not one of these pools: it has an address of its own, for which nobody has a key, holds nothing at genesis and fills from its share of each block reward. What it holds leaves it by a treasury vote, and the node refuses a transaction sent by that address. It used to share the address of the Foundation pool (14M). One item still needs a decision before the genesis ceremony: the **Bootstrap baker** holds the only genesis validator stake (1M) and is therefore a single point of control at launch — the validator-onboarding plan in [`docs/setup-validator.md`](docs/setup-validator.md) should bring independent validators in as early as possible. Earlier drafts described a flat 70/10/15/3/2 split; the 1M baker line was carved out of the Foundation share, which is why Foundation reads 14% here.
+> **Allocation notes (reconcile before genesis).** This table now matches [`genesis.json`](genesis.json), the source of truth for the planned distribution. A node does not start from that file: the quick start builds one. The on-chain **treasury** is not one of these pools: it has an address of its own, for which nobody has a key, holds nothing at genesis and fills from its share of each block reward. What it holds leaves it by a treasury vote, and the node refuses a transaction sent by that address. It used to share the address of the Foundation pool (14M). One item still needs a decision before the genesis ceremony: the **Bootstrap baker** holds the only genesis validator stake (1M) and is therefore a single point of control at launch — the validator-onboarding plan in [`docs/setup-validator.md`](docs/setup-validator.md) should bring independent validators in as early as possible. Earlier drafts described a flat 70/10/15/3/2 split; the 1M baker line was carved out of the Foundation share, which is why Foundation reads 14% here.
 
 See [`docs/tokenomics.md`](docs/tokenomics.md) §4 for full rationale and [`docs/contributors-program.md`](docs/contributors-program.md) for the contributor compensation structure.
 
@@ -175,8 +178,12 @@ pip install -r requirements.txt   # pynacl, aiohttp, py_ecc, cryptography
 # Generate a baker keypair
 python scripts/generate_keys.py --out keys/baker1.json
 
-# Initialize a node from genesis
-python -m kern.node init --genesis genesis.json --data-dir ./data/node1
+# Build a genesis with that baker as its validator. The genesis.json of the
+# repository describes the planned distribution: a node does not start from it.
+python scripts/build_genesis.py --validator keys/baker1.json:1000000000 --out data/genesis.json
+
+# Initialize a node from that genesis
+python -m kern.node init --genesis data/genesis.json --data-dir ./data/node1
 
 # Start the node (with the baker)
 python -m kern.node start \
@@ -200,7 +207,7 @@ Run the test suite:
 
 ```bash
 pytest tests/
-# 2776 passed in about 3 minutes (the multi-process consensus tests start real nodes)
+# 3470 passed in several minutes (the multi-process consensus tests start real nodes)
 ```
 
 ### A multi-node devnet in one command (Docker)
@@ -383,6 +390,7 @@ print(f"Pairing identity holds: {result[-1] == 1}")    # True
 | **v1.1-rc Phase D** | **Consensus weight backed by slashable collateral: bonded own stake and delegations with an unbonding period, evidence window, bounded BFT state ([details](docs/phase-d-changes.md))** | **✅** |
 | **v1.1-rc Phase E** | **Undelegation lowers weight at once, slashing limited to exposed stake; consensus fork reproduced in a network harness and closed by a Tendermint-style lock and valid round with a persistent signing journal; crash recovery of the journal, the locked blocks and their pre-endorsement certificates, after review of the implementation; validated on the simulator and on real node processes on one machine, including crashes of a dominant validator and of the whole cluster ([details](docs/phase-e-changes.md), [design](docs/consensus-locking.md))** | **🟡 in progress (this version): multi-machine devnet** |
 | kern-go | Go client in a sibling repo — this repo remains the executable specification; kern-go becomes the operator reference after differential testing ([details](docs/roadmap.md)) | 🔵 announced |
+| kern-agent-mcp | Agent track, in parallel, in a sibling repo: an MCP (Model Context Protocol) server through which AI agents read the chain and prepare transactions that the user signs. Tooling around the node, as the Docker devnet is: no change to consensus or to the formats, no key in reach of an agent ([details](docs/roadmap.md)) | 🔵 announced |
 | v1.0 | First stable release after audit cycle 1 | 🔵 |
 | Yggdrasil testnet | Public testnet, permissionless validators | 🔵 |
 | Midgard mainnet | Production launch with 100M KRN distribution | 🔵 |

@@ -1,11 +1,22 @@
 # NIST notice
 
-The two files of this directory come from the ACVP Server of the National
+The files of this directory come from the ACVP Server of the National
 Institute of Standards and Technology (NIST), which is acknowledged here as
-their source: <https://github.com/usnistgov/ACVP-Server>. They are copied
-unchanged; `../SOURCES.json` gives the commit, the path and the SHA-256 of
-each. The notice below is the license section of that repository, kept
-intact as it asks.
+their source: <https://github.com/usnistgov/ACVP-Server>. `../SOURCES.json`
+gives the commit, the path and the SHA-256 of each official file.
+
+The two files `ML-DSA-*.json` are copied unchanged.
+
+The three files `SLH-DSA-*.json` are changed, and this is the notice of
+that change. Each is a part of an official file, drawn from it on
+8 December 2026 by `scripts/extract_vectors.py` of this repository. It keeps
+the test groups of two parameter sets, SLH-DSA-SHAKE-192s and
+SLH-DSA-SHAKE-192f, where the mode is not pre-hash, each as NIST writes it,
+character for character, and leaves the other test groups out. Nothing
+else is changed.
+
+The notice below is the license section of that repository, kept intact
+as it asks.
 
 > NIST-developed software is provided by NIST as a public service. You may use, copy, and distribute copies of the software in any medium, provided that you keep intact this entire notice. You may improve, modify, and create derivative works of the software or any portion of the software, and you may copy and distribute such modifications or works. Modified works should carry a notice stating that you changed the software and should note the date and nature of any such change. Please explicitly acknowledge the National Institute of Standards and Technology as the source of the software.
 >

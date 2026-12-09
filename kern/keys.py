@@ -22,8 +22,9 @@ Every byte rule here is held by the vectors of tests/vectors/kern, which
 tests/profile_reference.py and a Go program reproduce independently.
 
 Nothing in the node uses this module yet: it still hashes with BLAKE2b and
-signs with Ed25519 (docs/cryptographic-inventory.md). The object formats
-that go with the profile, and the key registry, come with the node.
+signs with Ed25519 (docs/cryptographic-inventory.md). The schemas of what
+is signed and what travels are in kern.schemas, which the node does not use
+either; the state and the key registry are not written yet.
 
 A component key is never used outside the composite (RFC 10073, sections
 3.1 and 9.3). No function here signs with one component, and none returns
@@ -62,10 +63,11 @@ _INT_MIN, _INT_MAX = -(2**63), 2**63 - 1
 # Arrays and objects inside one another: 64 levels at most. The note sets no
 # bound on nesting, and a decoder needs one of its own: how deep an
 # interpreter follows changes with its version and with the state of the
-# process, and bytes received must get the same answer everywhere. This is a
-# limit of this implementation, far above what any object of the protocol
-# holds, until the schemas give each object its bound. It is checked on the
-# bytes before they are decoded, and on a value before it is encoded.
+# process, and bytes received must get the same answer everywhere. Structure
+# version 1 makes this bound one of its limits, `json_nesting`, and gives a
+# transaction a lower one (docs/api-stability.md, section 9.3; kern.schemas).
+# It is checked on the bytes before they are decoded, and on a value before
+# it is encoded.
 MAX_NESTING = 64
 
 

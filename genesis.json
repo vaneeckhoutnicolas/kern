@@ -27,7 +27,6 @@
     "public_sale": "kn1QtCF6n4zmShWdecJKMrAUhwTvCo7L97tB",
     "validator_bootstrap": "kn1Mxpj91W2k3u5jbaSu5Eh2F9Zc5dQjwuuV"
   },
-  "state_root_function": "trie",
   "total_supply": 100000000000000,
   "treasury_address": "kn1LEjxRGejJ111fCTSJmQa7sVdm8Zmt6n5Y",
   "validators": [

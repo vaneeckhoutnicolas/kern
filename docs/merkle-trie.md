@@ -1,6 +1,6 @@
 # Merkle-Patricia Trie — state commitments with proofs
 
-This document describes Kern's binary Merkle trie, implemented in [`kern/trie.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/trie.py). It is the v0.4 piece that replaces the placeholder "hash the JSON of the state" with a real state commitment scheme that supports light-client proofs.
+This document describes Kern's binary Merkle trie, implemented in [`kern/trie.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/trie.py). It is the v0.4 piece that commits to the accounts with a root against which an account can be proved. A node hashes its state with the function `json` by default; with the function `trie`, which a governance amendment activates, the state root covers the root of this trie. The part "Proofs" says what a proof is checked against, and what a block header carries.
 
 ---
 
@@ -25,7 +25,7 @@ Ethereum's Merkle-Patricia trie is **hex** (4-bit nibbles, 17-element branch nod
 | Lookup time | O(log₂ n) | O(log₁₆ n) |
 | Insertion logic | clean (binary tree) | complex (path compression + nibble alignment) |
 
-Kern picks the binary variant: the protocol's value is in the *property* (any state read can be proved), not in matching Ethereum's specific layout. The 30% size difference is a cheap price for a much simpler implementation and audit surface.
+Kern picks the binary variant: the protocol's value is in the *property* (an account can be proved against a root), not in matching Ethereum's specific layout. The 30% size difference is a cheap price for a much simpler implementation and audit surface.
 
 ## Design
 
@@ -130,11 +130,13 @@ def verify_proof(root_hex, proof):
     # 4. Compare reconstructed root to root_hex.
 ```
 
-The verifier only needs:
-- The `root_hex` (from a block header)
+The verifier needs:
+- The root of the accounts, `root_hex`
 - The `Proof` object
 
-That's enough to verify "the chain state at this root contains an account at this address with this balance and nonce". No need to trust the node that produced the proof; no need to download the rest of the state.
+That is enough to verify "the accounts under this root hold an account at this address with this balance and nonce", without trusting the node that produced the proof and without the other accounts.
+
+A block header does not carry that root. With the function `trie`, the `state_root` of a header is the hash of the state in which the root of the accounts stands for the three tables of accounts: to tie a proof to a header, a verifier also needs every other field of that state, hashes them with the root of the accounts as `kern/chain.py::state_root_hex` does, and compares the result with `state_root`. With the function `json`, the default, a header commits to no trie, and a proof of an account cannot be tied to it. No light client exists today.
 
 ### Proof sizes
 
@@ -166,7 +168,7 @@ The v0.4 release ships the trie as an importable module with full tests, but doe
 
 The swap is staged for v0.5, alongside the launch of on-chain governance, so that the migration itself can be governed: the protocol-amendment cycle votes on the trie swap before it activates. This is what governance is for.
 
-The current `kern/trie.py::state_root_trie_hex(state)` is a drop-in replacement for `kern/chain.py::state_root_hex(state)`. When the swap happens, it is a one-line change in `chain.py`.
+`kern/trie.py::state_root_trie_hex(state)` is the root of the accounts: it holds `balances`, `nonces` and `contracts`, and nothing else of the state. With the function `trie`, `kern/chain.py::state_root_hex(state)` hashes the state with that root in the place of the three tables, so that every other field stays under the state root. A proof of an account is checked against the root of the accounts.
 
 ## Comparison with other chains
 

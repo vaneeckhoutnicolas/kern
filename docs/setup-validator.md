@@ -422,6 +422,8 @@ curl -s http://127.0.0.1:8732/chain/head | jq
 
 If the upgrade includes a database schema migration, the node will run it automatically at startup (see [api-stability.md](api-stability.md) §3.4).
 
+A node does not start on a data directory whose format number is not its own: that is not a migration, and nothing is converted (same section). The version that wrote the directory runs it, or the directory is initialised again and synchronised from its peers. The signing journal of a validator is in that directory: read what is said of it above before removing anything.
+
 ---
 
 ## Common issues

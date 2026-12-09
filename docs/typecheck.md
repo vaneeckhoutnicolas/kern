@@ -25,7 +25,8 @@ The motivation: a contract that contains type errors must never be deployed. Cat
 | `if` conditions are bool | `if condition must be bool, got int` |
 | Invariant bodies are bool | `invariant must be bool, got int` |
 | Views declare a return type | `view function must declare a return type` |
-| View bodies match the declared return type | `return type bool but body yields int` |
+| Every `return` matches the declared return type | `return string but function returns int` |
+| The last expression of a view or of an internal function matches the declared return type | `return type bool but body yields int` |
 | Views do not mutate storage | `view function cannot mutate storage field 'n'` |
 | Calls have the right arity | `add expects 2 args, got 1` |
 | Call argument types match parameters | `add() arg 0 (n): expected int, got string` |
@@ -77,11 +78,11 @@ The checker enforces that:
 
 - An `entry` function may mutate storage but cannot be called from inside an expression.
 - A `view` function must declare a return type, must not mutate storage, and its body's last expression must match the return type.
-- An `internal` function may or may not mutate storage; it can be called from any context within the same contract.
+- An `internal` function may or may not mutate storage; it can be called from any context within the same contract. When it declares a return type and its body ends with an expression, that expression must match the type.
 
 ## Integration with origination
 
-The function `interpret_origination` in [`kern/skald/__init__.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/skald/__init__.py) calls the type-checker as its first step:
+The function `interpret_origination` in [`kern/skald/__init__.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/skald/__init__.py) calls the type-checker before it does anything with the code:
 
 ```python
 def interpret_origination(code, initial_storage):

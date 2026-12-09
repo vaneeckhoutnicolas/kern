@@ -40,8 +40,10 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
 import sqlite3
 import time
+import urllib.parse
 from contextlib import contextmanager
 from functools import partial
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -70,6 +72,12 @@ CREATE TABLE IF NOT EXISTS mempool (
     fee   INTEGER NOT NULL DEFAULT 0,
     size  INTEGER NOT NULL DEFAULT 0
 );
+CREATE TRIGGER IF NOT EXISTS note_chain_head AFTER INSERT ON blocks
+WHEN NEW.level = (SELECT MAX(level) FROM blocks)
+BEGIN
+    INSERT OR REPLACE INTO state(key, json)
+    VALUES ('chain_head', '{"level": ' || NEW.level || ', "hash": "' || NEW.hash || '"}');
+END;
 """
 
 # Default mempool bounds. A single sender cannot hold more than
@@ -99,6 +107,122 @@ CREATE INDEX IF NOT EXISTS mempool_sender ON mempool(sender);
 """
 _SQLITE_INTEGER_MAX = 2**63 - 1
 
+# The format number of a database: an integer that SQLite keeps in the header
+# of the file, outside every table (PRAGMA user_version). A database no node
+# wrote a number in has the number 0. `init` writes this one before anything
+# else. Format 1 is a database that holds three notes in its table `state`,
+# from `init` on: the level of its snapshot, the state root of its first
+# state, and the head of its stored chain.
+STORAGE_FORMAT = 1
+
+# How deep the stored snapshot of a state may nest: four times what a frame
+# may. A state holds what its genesis gave it, a file that nests as deep as
+# a frame at most (kern.node.load_genesis), what transactions carried, which
+# nest 32 deep at most (kern.transaction), and what contracts computed: the
+# integers, texts and truth values of Skald. The rows of the database are
+# measured before they are decoded, as frames are (kern.nesting): decoding a
+# text nested without end takes the process down under an interpreter whose
+# recursion limit a library has raised, and a node loads one that raises it.
+MAX_SNAPSHOT_DEPTH = 4 * nesting.MAX_JSON_DEPTH
+
+
+class Refusal(RuntimeError):
+    """What a node says when it does not start: what is wrong with what it
+    was given, and what the operator does about it. `init` and `start`
+    print a refusal on one line, after `error:`, and end with the code 1.
+    Anything else that stops them is a defect of the node, and keeps its
+    trace."""
+
+
+def row_value(text: object, limit: int = nesting.MAX_JSON_DEPTH) -> Any:
+    """The value a row of the database holds. Its text is measured before
+    it is decoded: raises ValueError when it nests more than `limit` deep,
+    when it is not UTF-8 and when it is not JSON."""
+    return nesting.decode(text if isinstance(text, bytes) else str(text).encode("utf-8"), limit)
+
+
+def refused_by_sqlite(error: sqlite3.Error) -> str:
+    """What a node says of a database that SQLite refuses to open, to read
+    or to write: the words of SQLite, what they can mean, and what the
+    operator does about it."""
+    return (f"SQLite refuses the database of the data directory ({error}): the file is not a database, "
+            "it is damaged, the node may not write it, or another process holds it. The node does not "
+            "start on it, and repairs nothing in it: free the file, or give the node the right to write "
+            "it; and otherwise synchronise the node again from its peers, or restore a copy of its data "
+            "directory.")
+
+
+def no_directory(data_dir: str, error: OSError) -> str:
+    """What a node says of a data directory it can neither find nor
+    make."""
+    return (f"the data directory {data_dir} cannot be used ({error}). The node does not start: give "
+            "`--data-dir` the path of a directory the node may write in.")
+
+
+def other_format(number: int) -> str:
+    """What a node says of a database that holds a block under another
+    format number than its own: what it is, and what the operator does
+    about it. The node does not start on such a database, and the storage
+    refuses it before anything is written in it.
+
+    A number under the one of the node is the number of an earlier version,
+    and it is also what a database restored from an export in SQL has: such
+    an export does not keep the number, which is in the header of the file."""
+    if number < STORAGE_FORMAT:
+        what = ("an earlier version of the node wrote it, or it was restored from an export that does "
+                "not keep that number")
+        how = "run the version of the node that wrote it, restore a copy of the database file itself, or "
+    else:
+        what = "a later version of the node wrote it"
+        how = "run the version of the node that wrote it, or "
+    return (f"the data directory has the format number {number}, and this node reads the format "
+            f"{STORAGE_FORMAT}: {what}. The node does not start on it, and writes nothing in its database: "
+            f"{how}initialise a new data directory with `init` and synchronise it from its peers. "
+            "The signing journal of a validator is in this data directory: keep it.")
+
+
+def _read_only_uri(file: pathlib.PurePath) -> str:
+    """The address by which SQLite opens the database file at the absolute
+    path `file` without being able to write in it.
+
+    The path is written with forward slashes and percent-encoded: a `?`, a
+    `#` or a `%` of a directory name is then part of the name, and not of
+    the address. A drive letter takes a slash before it. The path of a
+    network share keeps its two slashes behind an empty authority: SQLite
+    refuses an address that names a server."""
+    slashed = file.as_posix()
+    if not slashed.startswith("/"):
+        slashed = "/" + slashed
+    return "file://" + urllib.parse.quote(slashed, safe="/:") + "?mode=ro"
+
+
+def _refuse_another_format(path: str) -> None:
+    """Look at the database file at `path` without writing in it, and
+    refuse it when it holds a block under another format number.
+
+    Opening a database applies the schema of this node and brings its
+    mempool to the columns of today: a database that a node of another
+    version wrote must receive neither, since that version is what runs it
+    afterwards. The look is made by a connection that cannot write: the
+    file stays as it is, and so does the write-ahead log that a node
+    stopped dead left beside it. A file that does not exist yet, or a
+    database that holds no block, is not an initialised directory: it is
+    opened."""
+    if not os.path.exists(path):
+        return
+    conn = sqlite3.connect(_read_only_uri(pathlib.Path(path).resolve()), uri=True)
+    try:
+        number = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if number == STORAGE_FORMAT:
+            return
+        has_blocks = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'blocks'").fetchone() is not None
+        if not has_blocks or conn.execute("SELECT 1 FROM blocks LIMIT 1").fetchone() is None:
+            return
+    finally:
+        conn.close()
+    raise Refusal(other_format(number))
+
 
 class Storage:
     def __init__(
@@ -108,16 +232,30 @@ class Storage:
         max_mempool_per_sender: int = MAX_MEMPOOL_PER_SENDER,
         snapshot_interval: int = 16,
     ):
-        os.makedirs(data_dir, exist_ok=True)
+        try:
+            os.makedirs(data_dir, exist_ok=True)
+        except OSError as error:
+            raise Refusal(no_directory(data_dir, error)) from None
         self.path = os.path.join(data_dir, "kern.sqlite")
         self.max_mempool_size = max_mempool_size
         self.max_mempool_per_sender = max_mempool_per_sender
         self.snapshot_interval = max(1, snapshot_interval)
-        self.conn = sqlite3.connect(self.path, isolation_level=None)
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.executescript(_SCHEMA)
-        self._migrate_mempool()
+        # What SQLite refuses of the file is a refusal of the node, as
+        # another format is: a file that is not a database, a damaged one,
+        # one the node may not write, one another process holds.
+        try:
+            _refuse_another_format(self.path)
+            self.conn = sqlite3.connect(self.path, isolation_level=None)
+            try:
+                self.conn.execute("PRAGMA journal_mode=WAL")
+                self.conn.execute("PRAGMA synchronous=NORMAL")
+                self.conn.executescript(_SCHEMA)
+                self._migrate_mempool()
+            except sqlite3.Error:
+                self.conn.close()
+                raise
+        except sqlite3.Error as error:
+            raise Refusal(refused_by_sqlite(error)) from None
 
     def _migrate_mempool(self) -> None:
         """Bring the mempool of an older database to the present columns,
@@ -151,6 +289,19 @@ class Storage:
     def close(self) -> None:
         self.conn.close()
 
+    # --- Format --------------------------------------------------------------
+
+    def format_number(self) -> int:
+        """The format number in the header of the database file: 0 when no
+        node wrote one. Removing rows, or a table, does not change it."""
+        return int(self.conn.execute("PRAGMA user_version").fetchone()[0])
+
+    def note_format(self) -> None:
+        """Write the format number of this node. `init` does it before it
+        writes anything else, so a database that holds a block has its
+        number."""
+        self.conn.execute(f"PRAGMA user_version = {STORAGE_FORMAT}")
+
     # --- Blocks --------------------------------------------------------------
 
     def save_block(self, block: Block) -> None:
@@ -179,22 +330,39 @@ class Storage:
         row = self.conn.execute("SELECT MAX(level) FROM blocks").fetchone()
         return row[0] if row and row[0] is not None else -1
 
+    def iter_block_rows(self) -> Iterator[Tuple[int, str, str]]:
+        """Every stored block as it is stored, in the order of the levels:
+        the level and the hash it is stored under, and its text. Nothing is
+        decoded here, so that the caller can say which row it cannot read."""
+        for level, block_hash, text in self.conn.execute(
+                "SELECT level, hash, json FROM blocks ORDER BY level"):
+            yield level, block_hash, text
+
     def iter_blocks(self) -> Iterator[Block]:
         for row in self.conn.execute("SELECT json FROM blocks ORDER BY level"):
             yield Block.from_dict(json.loads(row[0]))
 
     # --- State ---------------------------------------------------------------
 
-    def save_state(self, state: dict, level: int = -1) -> None:
+    def save_state(self, state: dict, level: int, first_root: Optional[str] = None) -> None:
         """Persist a full state snapshot, tagged with the level it was
-        taken at (-1 = unknown/legacy)."""
+        taken at.
+
+        The state and its level are written by one request, which SQLite
+        commits whole: a node that stops while it writes keeps the snapshot
+        it had, or has the new one. Written apart, each of the two is
+        committed on its own on this connection, and a stop between them
+        leaves the state of one level under the number of another.
+
+        `init` gives `first_root`, the state root of the state it writes:
+        it is noted by the same request, and a restart compares a snapshot
+        of level 0 with it (load_first_state_root)."""
+        rows = [("head", json.dumps(state)), ("head_level", json.dumps(level))]
+        if first_root is not None:
+            rows.append(("first_state_root", json.dumps(first_root)))
         self.conn.execute(
-            "INSERT OR REPLACE INTO state(key, json) VALUES ('head', ?)",
-            (json.dumps(state),),
-        )
-        self.conn.execute(
-            "INSERT OR REPLACE INTO state(key, json) VALUES ('head_level', ?)",
-            (json.dumps(level),),
+            "INSERT OR REPLACE INTO state(key, json) VALUES " + ", ".join(["(?, ?)"] * len(rows)),
+            [value for row in rows for value in row],
         )
 
     def maybe_save_state(self, state: dict, level: int) -> bool:
@@ -207,21 +375,68 @@ class Storage:
         return False
 
     def load_state(self) -> Optional[dict]:
+        """The stored snapshot, or None when the database holds none. A
+        row that is not JSON, or that nests more than MAX_SNAPSHOT_DEPTH
+        deep, raises ValueError, and a value that is not an object raises
+        TypeError: load_chain refuses that database."""
         row = self.conn.execute("SELECT json FROM state WHERE key = 'head'").fetchone()
         if not row:
             return None
-        return json.loads(row[0])
+        state = row_value(row[0], MAX_SNAPSHOT_DEPTH)
+        if not isinstance(state, dict):
+            raise TypeError("a state is an object")
+        return state
 
     def load_state_level(self) -> int:
-        """Level at which the persisted snapshot was taken, or -1 if the
-        snapshot predates leveled snapshots (legacy databases: treat the
-        snapshot as the head state, which is what those nodes wrote)."""
+        """Level at which the persisted snapshot was taken, or -1 when the
+        database does not hold that note: it holds no snapshot yet, or it
+        lost the note (load_chain refuses that database)."""
         row = self.conn.execute(
             "SELECT json FROM state WHERE key = 'head_level'"
         ).fetchone()
         if not row:
             return -1
-        return int(json.loads(row[0]))
+        level = row_value(row[0])
+        if type(level) is not int:
+            raise TypeError("the level of a snapshot is an integer")
+        return level
+
+    def load_first_state_root(self) -> Optional[str]:
+        """The state root that `init` noted for the state it wrote, or None
+        when the database does not hold that note."""
+        row = self.conn.execute(
+            "SELECT json FROM state WHERE key = 'first_state_root'"
+        ).fetchone()
+        if not row:
+            return None
+        root = row_value(row[0])
+        if not isinstance(root, str):
+            raise TypeError("a state root is a text")
+        return root
+
+    def load_head_mark(self) -> Optional[Tuple[int, str]]:
+        """The level and the hash of the block the node noted as the head
+        of its stored chain, or None when the database does not hold that
+        note.
+
+        The note is not written here: a trigger of the schema writes it in
+        the request that stores a block, when that block is the highest
+        stored one. SQLite commits the two together, so a node that stops
+        has the block and its note, or neither; and a block stored again
+        under the head does not move the note. Nothing removes it: a stored
+        chain that lost its last blocks keeps the note of the head it had."""
+        row = self.conn.execute(
+            "SELECT json FROM state WHERE key = 'chain_head'"
+        ).fetchone()
+        if not row:
+            return None
+        noted = row_value(row[0])
+        level, block_hash = noted["level"], noted["hash"]      # TypeError for what is not an object
+        if type(level) is not int:
+            raise TypeError("the level of the head is an integer")
+        if not isinstance(block_hash, str):
+            raise TypeError("the hash of the head is a text")
+        return level, block_hash
 
     # --- Mempool -------------------------------------------------------------
 
