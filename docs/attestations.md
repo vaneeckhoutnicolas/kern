@@ -262,9 +262,11 @@ Light clients and historical queries need the data. Marking-as-consumed is suffi
 
 ## 9. Composing with Skald contracts
 
-A Skald contract can read attestations via the standard storage-access pattern. Pattern:
+A Skald contract cannot read the attestation registry yet: Skald has four built-in identifiers, `sender`, `amount`, `self` and `balance`, and no built-in function ([`skald-language.md`](skald-language.md)).
 
-```skald
+A built-in that reads the latest attestation of an issuer for a subject, `attestation_latest`, is planned and not written. The sketch below shows what a contract could look like with it. It is not Skald of today: the reader refuses it.
+
+```text
 contract PriceConsumer {
     storage {
         oracle_issuer: address,
@@ -283,8 +285,6 @@ contract PriceConsumer {
     }
 }
 ```
-
-(The `attestation_latest` Skald builtin is introduced in v1.1-rc as part of the standard library. See [`skald-language.md`](skald-language.md) for the full builtin reference.)
 
 ---
 

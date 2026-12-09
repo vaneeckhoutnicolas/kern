@@ -210,9 +210,6 @@ def build_genesis(chain_id: str = DEFAULT_CHAIN_ID) -> dict:
             "treasury_share": 0.10,
             "proposer_bonus": 0.15,
         },
-        # State-root function selection (json or trie). v1.0-rc launches
-        # with trie active for light-client proof support.
-        "state_root_function": "trie",
         # Pool address registry — useful for explorers and audits to label
         # the genesis pool addresses. Not consumed by the protocol.
         "pool_addresses": {

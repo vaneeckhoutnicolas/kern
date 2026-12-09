@@ -32,9 +32,10 @@ import json
 import logging
 import os
 import signal
+import sqlite3
 import sys
 import time
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple, TypeVar
 
 from aiohttp import web
 
@@ -42,17 +43,17 @@ from .bft import (BftEngine, ConsensusMessage, MAX_ROUND_DISTANCE, MsgKind,
                   QuorumCertificate)
 from .block import Block, BlockHeader, txs_merkle_root_hex
 from .chain import (
-    DROP, Chain, admission_error, apply_block, fee_params, mempool_pass, mempool_verdict, state_root_hex,
+    DROP, Chain, admission_error, fee_params, mempool_pass, mempool_verdict, state_root_hex,
     validate_and_apply,
 )
-from . import failpoints
+from . import failpoints, nesting
 from .consensus import (BakerConfig, propose_block, round_timeout, select_proposer,
                         DEFAULT_BLOCK_TIME_S)
 from .crypto import KernKeypair
 from .network import Network
 from .rpc import build_app
 from .signing_journal import JOURNAL_FILE, JournalError, SigningJournal
-from .storage import MEMPOOL_FULL, Storage
+from .storage import MEMPOOL_FULL, STORAGE_FORMAT, Refusal, Storage, other_format, refused_by_sqlite, row_value
 from .transaction import Transaction
 
 LOG = logging.getLogger("kern.node")
@@ -85,8 +86,14 @@ PEER_RETRY_SECONDS = 5.0
 # ---------------------------------------------------------------------------
 
 def load_genesis(path: str) -> dict:
-    with open(path, encoding="utf-8") as f:
-        genesis = json.load(f)
+    """The genesis a file holds. Raises OSError when the file cannot be
+    read, and ValueError when it does not hold a genesis a node may run:
+    the file is measured before it is decoded, as a frame is
+    (kern.nesting)."""
+    with open(path, "rb") as f:
+        genesis = nesting.decode(f.read())
+    if not isinstance(genesis, dict):
+        raise ValueError("a genesis is an object")
     check_genesis_safety(genesis)
     return genesis
 
@@ -140,6 +147,11 @@ def build_genesis_block(genesis: dict) -> Block:
         "contracts": {},
         "validators": list(genesis.get("validators", [])),
     }
+    proposer = genesis.get("genesis_proposer")
+    if not (isinstance(proposer, dict) and isinstance(proposer.get("address"), str)
+            and isinstance(proposer.get("pubkey"), str)):
+        raise ValueError("genesis has no usable `genesis_proposer`: an object with an "
+                         "`address` and a `pubkey` is required")
     header = BlockHeader(
         level=0,
         payload_round=0,
@@ -147,8 +159,8 @@ def build_genesis_block(genesis: dict) -> Block:
         parent_hash="0" * 64,
         state_root=state_root_hex(state),
         txs_root=txs_merkle_root_hex([]),
-        proposer=genesis["genesis_proposer"]["address"],
-        proposer_pubkey=genesis["genesis_proposer"]["pubkey"],
+        proposer=proposer["address"],
+        proposer_pubkey=proposer["pubkey"],
         signature=genesis.get("genesis_signature", "ksig" + "0" * 95),
     )
     # The genesis block's "signature" is a magic placeholder — every node
@@ -156,33 +168,242 @@ def build_genesis_block(genesis: dict) -> Block:
     return Block(header=header, transactions=[], commits=[])
 
 
+# How load_chain ends when it refuses what is stored: what is wrong, and
+# what the operator does about it.
+_NO_START = ("the stored snapshot and the stored blocks do not agree. The node does "
+             "not start on that state; synchronise it again from its peers, or "
+             "restore a copy of its data directory.")
+
+
+# How load_chain ends on a database that holds a note or a snapshot it cannot
+# read.
+_DAMAGED_NOTE = ("the data directory is damaged. The node does not start on it; synchronise it "
+                 "again from its peers, or restore a copy of its data directory.")
+
+
+# How load_chain ends on a database that lacks a note the node writes with
+# what it stores.
+_LOST_NOTE = ("A database of this format holds its three notes from `init` on: this one has "
+              "lost one or more. The node does not start on it; synchronise it again from its "
+              "peers, or restore a copy of its data directory.")
+
+
+# How load_chain ends when the stored blocks are not a chain.
+_NOT_A_CHAIN = ("the stored blocks are not one chain from level 0 to the head. The node "
+                "does not start on them; synchronise it again from its peers, or restore "
+                "a copy of its data directory.")
+
+
+def _stored_blocks(storage: Storage) -> List[Block]:
+    """The stored blocks, from level 0 to the head, checked as a chain of
+    headers: every level is there, stored under its own level and its own
+    hash; and from level 1 on, the header carries a signature that holds,
+    names the stored block of the level before as its parent, and has the
+    transactions root of the transactions stored with it.
+
+    A block is not applied here. The signatures of its transactions, the
+    turn of its proposer and the quorum that endorsed it are checked when a
+    block is replayed, as they were when the node took the block: for a
+    block that is not replayed, they are not checked again."""
+    blocks: List[Block] = []
+    parent_hash = ""
+    for level, stored_hash, text in storage.iter_block_rows():
+        if level != len(blocks):
+            if not blocks:
+                break
+            raise Refusal(f"missing block at level {len(blocks)}: {_NOT_A_CHAIN}")
+        try:
+            b = Block.from_dict(row_value(text))
+        except KeyError as exc:
+            # The one object that is not a block and that the reading of a
+            # block does not refuse by an error of its own: no header.
+            raise Refusal(
+                f"the stored block of level {level} cannot be read (it has no {exc}): {_NOT_A_CHAIN}") from None
+        except ValueError as exc:
+            raise Refusal(
+                f"the stored block of level {level} cannot be read ({exc}): {_NOT_A_CHAIN}") from None
+        block_hash = b.hash_hex()
+        if b.header.level != level or block_hash != stored_hash:
+            raise Refusal(
+                f"the block stored at level {level} is not stored under its own level "
+                f"and its own hash: {_NOT_A_CHAIN}")
+        if level > 0:
+            if not b.header.verify_signature():
+                raise Refusal(
+                    f"the header of the stored block {level} carries a signature that "
+                    f"does not hold: {_NOT_A_CHAIN}")
+            if b.header.parent_hash != parent_hash:
+                raise Refusal(
+                    f"the stored block {level} does not name the stored block {level - 1} "
+                    f"as its parent: {_NOT_A_CHAIN}")
+            if b.header.txs_root != txs_merkle_root_hex(b.transactions):
+                raise Refusal(
+                    f"the stored block {level} does not have the transactions root of "
+                    f"its transactions: {_NOT_A_CHAIN}")
+        blocks.append(b)
+        parent_hash = block_hash
+    if not blocks:
+        raise Refusal("storage has no genesis block; run `init` first")
+    return blocks
+
+
+_Note = TypeVar("_Note")
+
+
+def _read_note(what: str, load: Callable[[], _Note], advice: str) -> _Note:
+    """A note of the database, as the storage reads it. A note that cannot
+    be read stops the node by a refusal, as the other checks do, and not by
+    an error of the interpreter."""
+    try:
+        return load()
+    except (KeyError, TypeError, ValueError) as exc:
+        raise Refusal(f"the note of {what} cannot be read ({type(exc).__name__}): {advice}") from None
+
+
+def _read_snapshot(storage: Storage) -> Optional[dict]:
+    """The stored snapshot, or None when the database holds none. A
+    snapshot that cannot be read stops the node as a note does: a text
+    that is not JSON, a value that is not an object, a text nested deeper
+    than a state is."""
+    try:
+        return storage.load_state()
+    except (TypeError, ValueError) as exc:
+        raise Refusal(f"the stored snapshot cannot be read ({type(exc).__name__}): {_DAMAGED_NOTE}") from None
+
+
+def _snapshot_root(state: dict) -> str:
+    """The state root of the stored snapshot. An object whose state root
+    cannot be computed is not a state: it stops the node by a refusal too.
+    Such an object raises one of these two errors; any other error is a
+    defect of the node, and keeps its trace."""
+    try:
+        return state_root_hex(state)
+    except (AttributeError, ValueError) as exc:
+        raise Refusal(f"the state root of the stored snapshot cannot be computed ({type(exc).__name__}): "
+                      f"{_DAMAGED_NOTE}") from None
+
+
 def load_chain(storage: Storage) -> Chain:
-    """Load the chain from storage: latest state snapshot, then
-    deterministic replay of the stored blocks above the snapshot level.
+    """Load the chain from storage: the stored blocks, the latest state
+    snapshot, then the replay of the stored blocks above the snapshot level.
 
     Snapshots are periodic (Storage.maybe_save_state), so after a crash
-    at most `snapshot_interval` blocks are replayed through apply_block —
-    the same pure function that produced the state in the first place.
-    Legacy databases (snapshot level -1, written by pre-snapshot nodes at
-    head) are loaded as-is with no replay."""
-    genesis = storage.get_block_by_level(0)
-    if genesis is None:
-        raise RuntimeError("storage has no genesis block; run `init` first")
-    state = storage.load_state() or {}
-    snap_level = storage.load_state_level()
-    head = storage.head_level()
-    if snap_level < 0:
-        snap_level = head
-    for level in range(snap_level + 1, head + 1):
-        b = storage.get_block_by_level(level)
-        if b is None:
-            raise RuntimeError(f"missing block at level {level} during replay")
-        state, _ = apply_block(state, b)
-    chain = Chain(genesis, state.get("validators", []), initial_state=state)
-    for level in range(1, head + 1):
-        b = storage.get_block_by_level(level)
-        if b is not None:
-            chain.blocks.append(b)
+    at most `snapshot_interval` blocks are replayed.
+
+    What is stored is checked before the node starts on it.
+
+    The format number first (Storage.format_number), for a directory that
+    holds a block: `init` writes that number before anything else, so a
+    database with another number, or none, was written by a node of
+    another version, or restored from an export that does not keep the
+    number. Nothing more of it is read, and nothing is written in it: the
+    storage refuses such a database when it opens it, before it applies
+    its schema (kern.storage.other_format), and the check is made here
+    again for a storage that is already open.
+
+    Then the stored blocks, as a chain of headers (_stored_blocks): every
+    level from 0 to the head is there, and each block is the block the one
+    after it was built on. No block is applied there: of a block that is
+    not replayed, this is all that is checked.
+
+    Then the snapshot. A database that holds blocks and no state is
+    refused. So is a database that lacks one of the three notes the node
+    writes with what it stores: the level of its snapshot, the state root
+    that `init` noted, and the head of its stored chain. A database of
+    this format holds them from `init` on, so one that lacks a note has
+    lost it: it is not taken for a database that an older node wrote.
+    The level the snapshot is taken for is not above the head of
+    the stored chain, and the snapshot has the state root of the header of
+    the block of that level. A node that was stopped cleanly wrote its
+    snapshot at its head and replays nothing: this is the check its
+    snapshot gets.
+
+    Then every replayed block, as a received block is checked, with the
+    quorum that endorsed it (Chain.append): the node stored the block after
+    that check, and the state it leaves has the state root of its header.
+
+    Level 0 stands apart. The header of the genesis block carries no real
+    signature and does not commit to the whole state `init` writes, so a
+    snapshot of level 0 is not compared with it: it is compared with the
+    state root that `init` noted with the state, and the first block
+    replayed above it checks it as well.
+
+    Last, the head. With each block it stores, the node notes the level
+    and the hash of that block (Storage.load_head_mark): the last stored
+    block is the block that was noted, so a stored chain that lost its
+    last blocks does not start the node at a lower height.
+
+    The snapshot is what the node trusts. Of the blocks at its level and
+    under it, only the chain of headers is checked; and these checks hold
+    a database that was damaged or restored in part, not a data directory
+    that was rewritten whole, notes included.
+
+    A database that fails one of these checks stops the node here,
+    instead of starting it on a state that no other node has, or on
+    stored blocks that are not one chain. It stops it by a refusal
+    (kern.storage.Refusal), and so does what SQLite refuses to read of the
+    database on the way."""
+    try:
+        return _checked_chain(storage)
+    except sqlite3.Error as error:
+        raise Refusal(refused_by_sqlite(error)) from None
+
+
+def _checked_chain(storage: Storage) -> Chain:
+    """The checks of load_chain, in its order."""
+    number = storage.format_number()
+    if number != STORAGE_FORMAT and storage.head_level() >= 0:
+        raise Refusal(other_format(number))
+    blocks = _stored_blocks(storage)
+    head = len(blocks) - 1
+    state = _read_snapshot(storage)
+    if state is None:
+        raise Refusal(
+            f"the data directory holds blocks up to level {head} and no state. The node "
+            "does not start on an empty state; if `init` was stopped before its end, "
+            "remove the data directory and run `init` again, and otherwise synchronise "
+            "the node again from its peers, or restore a copy of its data directory.")
+    snap_level = _read_note("the level of the stored snapshot", storage.load_state_level, _DAMAGED_NOTE)
+    first_root = _read_note("the state root that `init` noted", storage.load_first_state_root, _DAMAGED_NOTE)
+    noted = _read_note("the head of the stored chain", storage.load_head_mark, _NOT_A_CHAIN)
+    if snap_level < 0 or first_root is None or noted is None:
+        lacking = [name for name, absent in (
+            ("the level of its snapshot", snap_level < 0),
+            ("the state root that `init` notes", first_root is None),
+            ("the head of its stored chain", noted is None),
+        ) if absent]
+        raise Refusal(
+            f"the data directory does not hold the note of {', nor of '.join(lacking)}. {_LOST_NOTE}")
+    if snap_level > head:
+        raise Refusal(
+            f"the stored snapshot is taken for the state of level {snap_level}, "
+            f"above the head of the stored chain, level {head}: {_NO_START}")
+    root = _snapshot_root(state)
+    if snap_level == 0 and root != first_root:
+        raise Refusal(
+            "the stored snapshot of level 0 does not have the state root that `init` noted "
+            "for the state it wrote: it is not the state this node was initialised with. "
+            "The node does not start on that state; synchronise it again from its peers, "
+            "or restore a copy of its data directory.")
+    if snap_level > 0 and root != blocks[snap_level].header.state_root:
+        raise Refusal(
+            f"the stored snapshot is taken for the state of level {snap_level}, "
+            f"and it does not have the state root of the header of block {snap_level}: "
+            f"{_NO_START}")
+    chain = Chain(blocks[0], state.get("validators", []), initial_state=state)
+    chain.blocks = blocks[:snap_level + 1]
+    for b in blocks[snap_level + 1:]:
+        try:
+            chain.append(b, require_quorum=True)
+        except ValueError as exc:
+            raise Refusal(
+                f"replay of block {b.header.level} from the snapshot of level {snap_level} "
+                f"is refused ({exc}): {_NO_START}") from None
+    if noted != (head, blocks[head].hash_hex()):
+        raise Refusal(
+            f"the node noted block {noted[0]} as the head of its stored chain, under the hash "
+            f"{noted[1]}, and the last stored block is block {head}, under the hash "
+            f"{blocks[head].hash_hex()}: {_NOT_A_CHAIN}")
     return chain
 
 
@@ -1136,13 +1357,34 @@ class Node:
 # CLI
 # ---------------------------------------------------------------------------
 
-def cmd_init(args: argparse.Namespace) -> int:
-    genesis = load_genesis(args.genesis)
+def _refused(refusal: object) -> int:
+    """What `init` and `start` do with a refusal: one line on the error
+    output, after `error:`, and the code 1."""
+    print(f"error: {refusal}", file=sys.stderr)
+    return 1
 
+
+def _key_pair(path: str) -> KernKeypair:
+    """The key pair of a validator, from its key file. Raises OSError when
+    the file cannot be read, and ValueError when it does not hold a seed."""
+    with open(path, "rb") as f:
+        keyfile = nesting.decode(f.read())
+    if not isinstance(keyfile, dict) or not isinstance(keyfile.get("seed_hex"), str):
+        raise ValueError("it holds no `seed_hex` in text")
+    return KernKeypair.from_seed(bytes.fromhex(keyfile["seed_hex"]))
+
+
+def cmd_init(args: argparse.Namespace) -> int:
     from .chain import initial_state_from_genesis
 
     # The genesis is read in full before anything is written, so that a
     # genesis that is refused leaves no half-initialised data directory.
+    try:
+        genesis = load_genesis(args.genesis)
+    except OSError as exc:
+        return _refused(f"the genesis file cannot be read: {exc}")
+    except ValueError as exc:
+        return _refused(f"invalid genesis: {exc}")
     try:
         genesis_block = build_genesis_block(genesis)
         initial_state = initial_state_from_genesis(genesis)
@@ -1150,11 +1392,21 @@ def cmd_init(args: argparse.Namespace) -> int:
         print(f"error: invalid genesis: {exc}", file=sys.stderr)
         return 1
 
-    os.makedirs(args.data_dir, exist_ok=True)
-    storage = Storage(args.data_dir)
+    try:
+        storage = Storage(args.data_dir)
+    except Refusal as exc:
+        # A data directory that a node of another version initialised, or
+        # one that cannot be opened: nothing is written in it.
+        return _refused(exc)
+    try:
+        level = storage.head_level()
+    except sqlite3.Error as error:
+        storage.close()
+        return _refused(refused_by_sqlite(error))
 
-    if storage.head_level() >= 0:
-        print(f"data-dir already initialized at level {storage.head_level()}", file=sys.stderr)
+    if level >= 0:
+        storage.close()
+        print(f"data-dir already initialized at level {level}", file=sys.stderr)
         return 1
 
     # Reset nonces/contracts so they start clean (initial_state_from_genesis
@@ -1166,8 +1418,24 @@ def cmd_init(args: argparse.Namespace) -> int:
         genesis.get("validators", []),
         initial_state=initial_state,
     )
-    storage.save_block(genesis_block)
-    storage.save_state(chain.state, 0)
+    # The format number of the database first, then the state, then the
+    # block. A stored block is what says that a data directory is
+    # initialised: a process that stops between two of these writes leaves
+    # a directory that `init` takes again, and never one that holds a
+    # genesis block and no state, or a genesis block and no format number.
+    # With the state, its state root: the header of the genesis block does
+    # not commit to this state, so a restart has nothing else to compare a
+    # snapshot of level 0 with.
+    try:
+        storage.note_format()
+        storage.save_state(chain.state, 0, first_root=state_root_hex(chain.state))
+        storage.save_block(genesis_block)
+    except sqlite3.Error as error:
+        # A database that opened and that the node may not write, or a
+        # disk that is full. What is written so far holds no block: `init`
+        # takes the directory again.
+        storage.close()
+        return _refused(refused_by_sqlite(error))
     storage.close()
     print(f"Initialized node at {args.data_dir}")
     print(f"  Genesis hash: {genesis_block.hash_hex()}")
@@ -1188,20 +1456,33 @@ def cmd_start(args: argparse.Namespace) -> int:
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
 
-    storage = Storage(args.data_dir)
-    if storage.head_level() < 0:
-        print("data-dir not initialized; run `init` first", file=sys.stderr)
-        return 1
-
-    # Latest snapshot + deterministic replay of the blocks above it.
-    chain = load_chain(storage)
+    # A node that does not start says why on one line: a refusal of what
+    # its data directory holds, or of the key file it was given.
+    try:
+        storage = Storage(args.data_dir)
+    except Refusal as exc:
+        return _refused(exc)
+    try:
+        if storage.head_level() < 0:
+            storage.close()
+            print("data-dir not initialized; run `init` first", file=sys.stderr)
+            return 1
+        # Latest snapshot + deterministic replay of the blocks above it.
+        chain = load_chain(storage)
+    except Refusal as exc:
+        storage.close()
+        return _refused(exc)
+    except sqlite3.Error as error:
+        storage.close()
+        return _refused(refused_by_sqlite(error))
 
     baker: Optional[BakerConfig] = None
     if args.baker_key:
-        with open(args.baker_key, encoding="utf-8") as f:
-            keyfile = json.load(f)
-        seed = bytes.fromhex(keyfile["seed_hex"])
-        kp = KernKeypair.from_seed(seed)
+        try:
+            kp = _key_pair(args.baker_key)
+        except (OSError, ValueError) as exc:
+            storage.close()
+            return _refused(f"the key file {args.baker_key} cannot be read: {exc}")
         baker = BakerConfig(
             keypair=kp,
             pubkey_b58=kp.public_key_b58,

@@ -18,7 +18,8 @@ The checker walks the AST produced by `kern.skald.parse` and verifies:
 5. Every storage assignment matches the declared field type.
 6. Every `let` binding's declared type matches the initializer expression.
 7. Every `view` function has a return type and its body's final
-   expression matches it.
+   expression matches it. The final expression of an `internal` function
+   that declares a return type matches it too.
 8. Every `require` condition is `bool`.
 9. Every `if` condition is `bool`.
 10. Every invariant body evaluates to `bool`.
@@ -115,7 +116,11 @@ class TypeChecker:
         closes that determinism hole.
 
         Implementation: build the static call graph among declared functions
-        and report every cycle found via depth-first search.
+        and report every cycle found via depth-first search. The search keeps
+        its own stack: a chain of functions as long as a transaction can
+        carry is searched like a short one, where a search that recursed
+        once for each function raised RecursionError, at a length that
+        depended on the Python stack of the caller.
         """
         graph: Dict[str, set] = {}
         for fn in self.contract.functions.values():
@@ -130,34 +135,41 @@ class TypeChecker:
         reported: set = set()
         path: List[str] = []
 
-        def dfs(node: str) -> None:
-            color[node] = 1
-            path.append(node)
-            for nxt in sorted(graph.get(node, ())):
-                state = color.get(nxt, 0)
-                if state == 1:  # back-edge -> cycle
-                    i = path.index(nxt)
-                    cyc = path[i:] + [nxt]
-                    key = frozenset(cyc)
-                    if key not in reported:
-                        reported.add(key)
-                        self.errors.append(TypeError(
-                            where="contract",
-                            detail=(
-                                "recursion is not allowed in Skald (call "
-                                f"cycle: {' -> '.join(cyc)}); rewrite without "
-                                "recursion so execution depth is statically "
-                                "bounded and deterministic across all nodes"
-                            ),
-                        ))
-                elif state == 0:
-                    dfs(nxt)
-            path.pop()
-            color[node] = 2
-
-        for n in sorted(graph):
-            if color.get(n, 0) == 0:
-                dfs(n)
+        for root in sorted(graph):
+            if color.get(root, 0) != 0:
+                continue
+            color[root] = 1
+            path.append(root)
+            # One iterator for each function of `path`: the callees it has
+            # not looked at yet.
+            pending = [iter(sorted(graph[root]))]
+            while pending:
+                for nxt in pending[-1]:
+                    state = color.get(nxt, 0)
+                    if state == 1:  # back-edge -> cycle
+                        i = path.index(nxt)
+                        cyc = path[i:] + [nxt]
+                        key = frozenset(cyc)
+                        if key not in reported:
+                            reported.add(key)
+                            self.errors.append(TypeError(
+                                where="contract",
+                                detail=(
+                                    "recursion is not allowed in Skald (call "
+                                    f"cycle: {' -> '.join(cyc)}); rewrite without "
+                                    "recursion so execution depth is statically "
+                                    "bounded and deterministic across all nodes"
+                                ),
+                            ))
+                    elif state == 0:
+                        color[nxt] = 1
+                        path.append(nxt)
+                        pending.append(iter(sorted(graph[nxt])))
+                        break
+                else:
+                    # Every callee of the last function of `path` is done.
+                    color[path.pop()] = 2
+                    pending.pop()
 
     def _collect_calls_stmt(self, stmt, out: set) -> None:
         tag = stmt[0]
@@ -266,20 +278,23 @@ class TypeChecker:
             last_expr_type = self._check_stmt(stmt, fn, locals_)
 
         # For views without an explicit return, the last expression statement
-        # must match the declared return type.
-        if fn.kind == "view" and fn.return_type:
+        # must match the declared return type. An internal function that ends
+        # with an expression is held to the type it declares in the same way;
+        # one that ends otherwise is left as it was read before.
+        if fn.kind in ("view", "internal") and fn.return_type:
             # Detect explicit `return` somewhere (validator: every return must match).
             # If no explicit return, the final expression statement is the value.
             has_return = any(s[0] == "return" for s in fn.body)
             if not has_return:
                 if last_expr_type is None:
-                    self.errors.append(TypeError(
-                        where=f"view {fn.name}",
-                        detail="view body must end with an expression",
-                    ))
+                    if fn.kind == "view":
+                        self.errors.append(TypeError(
+                            where=f"view {fn.name}",
+                            detail="view body must end with an expression",
+                        ))
                 elif last_expr_type != fn.return_type:
                     self.errors.append(TypeError(
-                        where=f"view {fn.name}",
+                        where=f"{fn.kind} {fn.name}",
                         detail=f"return type {fn.return_type} but body yields {last_expr_type}",
                     ))
 
