@@ -5,7 +5,10 @@
 tests/vectors holds two kinds of files. The official ones (RFC 10073, NIST,
 Project Wycheproof) are unchanged copies: tests/vectors/SOURCES.json gives
 the repository, the commit, the size and the SHA-256 of each, and a file
-that is not listed, or that differs by one byte, fails here. The others
+that is not listed, or that differs by one byte, fails here. Three files
+of NIST are extracts instead: each is a part of an official file, drawn
+by scripts/extract_vectors.py, and that list gives the commit, the size
+and the SHA-256 of the official file with those of the extract. The others
 are the reference vectors of the signature profile, built in this
 repository. That profile was frozen on 12 November 2026
 (docs/hybrid-signatures.md, section 18): vectors can be added, and no
@@ -37,11 +40,15 @@ FROZEN = ("profile.json", "ed25519_edge_cases.json", "composite_signatures.json"
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import check_vectors_upstream as upstream  # noqa: E402
+import extract_vectors  # noqa: E402
 
 SOURCES = json.loads((VECTORS / "SOURCES.json").read_text(encoding="utf-8"))
 FREEZE = json.loads((VECTORS / "kern" / "freeze.json").read_text(encoding="utf-8"))
 ENTRIES = {entry["path"]: entry for entry in SOURCES["files"]}
 COPIES = [entry for entry in SOURCES["files"] if "repository" in entry]
+EXTRACTS = [entry for entry in SOURCES["files"] if "extract_of" in entry]
+# What the comparison with upstream asks for an extract: the official file it is drawn from.
+ORIGINS = [{"path": entry["path"], **entry["extract_of"]} for entry in EXTRACTS]
 
 
 # ---------------------------------------------------------------------------
@@ -54,16 +61,17 @@ def test_every_file_of_the_vectors_is_listed_with_its_origin():
     assert on_disk - {"SOURCES.json"} == set(ENTRIES)
     assert len(ENTRIES) == len(SOURCES["files"])                    # no path listed twice
     for entry in SOURCES["files"]:
-        origins = {"repository", "generator", "written_here"} & set(entry)
+        origins = {"repository", "extract_of", "generator", "written_here"} & set(entry)
         assert len(origins) == 1 and entry["licence"], entry["path"]
-    # The three directories of official files hold copies and their notices, nothing built here.
+    # The three directories of official files hold copies, extracts and their notices, nothing built here.
     for path, entry in ENTRIES.items():
         directory = path.split("/")[0]
         if directory in OFFICIAL:
-            assert "repository" in entry or path.endswith("/NOTICE.md"), path
+            assert "repository" in entry or "extract_of" in entry or path.endswith("/NOTICE.md"), path
         else:
-            assert "repository" not in entry, path
+            assert "repository" not in entry and "extract_of" not in entry, path
     assert {entry["path"].split("/")[0] for entry in COPIES} == set(OFFICIAL)
+    assert {entry["path"].split("/")[0] for entry in EXTRACTS} == {"nist-acvp"}
 
 
 def test_the_official_files_are_unchanged_copies():
@@ -80,6 +88,122 @@ def test_the_official_files_are_unchanged_copies():
     # One commit per repository: the files of a directory were taken together.
     commits = {(entry["repository"], entry["commit"]) for entry in COPIES}
     assert len(commits) == len({entry["repository"] for entry in COPIES}) == 3
+
+
+def test_the_extracts_say_which_official_file_they_are_a_part_of():
+    """An extract is not an unchanged copy, and the list does not say it
+    is: it records the official file the extract is drawn from, by its
+    repository, its commit, its path, its size and its SHA-256, and the
+    size and the SHA-256 of the extract kept here."""
+    assert [entry["path"] for entry in EXTRACTS] == [
+        f"nist-acvp/SLH-DSA-{mode}-FIPS205.json" for mode in ("keyGen", "sigGen", "sigVer")]
+    for entry in EXTRACTS:
+        assert set(entry) == {"path", "extract_of", "program", "drawn", "licence", "bytes", "sha256"}, entry["path"]
+        raw = (VECTORS / entry["path"]).read_bytes()
+        assert len(raw) == entry["bytes"], entry["path"]
+        assert hashlib.sha256(raw).hexdigest() == entry["sha256"], entry["path"]
+        assert b"\r" not in raw, entry["path"]
+        origin = entry["extract_of"]
+        assert set(origin) == {"upstream_path", "repository", "commit", "bytes", "sha256"}, entry["path"]
+        assert origin["repository"] == "https://github.com/usnistgov/ACVP-Server", entry["path"]
+        assert origin["upstream_path"] == f"gen-val/json-files/{Path(entry['path']).stem}/internalProjection.json"
+        assert re.fullmatch(r"[0-9a-f]{40}", origin["commit"]) and re.fullmatch(r"[0-9a-f]{64}", origin["sha256"])
+        # A part, not the whole: the official file is larger, and it is another file.
+        assert origin["bytes"] > entry["bytes"] and origin["sha256"] != entry["sha256"], entry["path"]
+        assert entry["program"] == "scripts/extract_vectors.py" and (ROOT / entry["program"]).is_file()
+        assert re.fullmatch(r"20\d\d-\d\d-\d\d", entry["drawn"]), entry["path"]
+    # One commit: the official files of the extracts were taken together.
+    assert {(entry["extract_of"]["repository"], entry["extract_of"]["commit"]) for entry in EXTRACTS} == {
+        ("https://github.com/usnistgov/ACVP-Server", "c719d09ba78c58c8a2083f0967c23fafb2e088bc")}
+    # The official files are not here to be hashed again. What was recorded of them on the day they were
+    # drawn is written here as well: changing it in the list takes changing this test, in plain sight.
+    assert {Path(entry["path"]).stem: (entry["extract_of"]["bytes"], entry["extract_of"]["sha256"])
+            for entry in EXTRACTS} == {
+        "SLH-DSA-keyGen-FIPS205": (75294, "37e3005b8c9592ea602157e46eb7d9cd17d95455b9c5fc0c1a1a4726609c8592"),
+        "SLH-DSA-sigGen-FIPS205": (38236348, "88ebee9d9aa95a38cd4ecf6c0bb63668782c3af9a931acbcd6364f86e6693347"),
+        "SLH-DSA-sigVer-FIPS205": (30797642, "fc63f0985992bad1e68d24a74b3eec2b82199b4a94b06ba7195b61c44ec092d0"),
+    }
+    assert sum(entry["extract_of"]["bytes"] for entry in EXTRACTS) == 69_109_284       # the 69 megabytes of the pages
+    assert sum(entry["bytes"] for entry in EXTRACTS) == 6_871_684
+    assert not {entry["path"] for entry in COPIES} & {entry["path"] for entry in EXTRACTS}
+    # The list says what such an entry is, next to what it says of the three other kinds.
+    assert "A file with `extract_of` is a part of an official file: `extract_of` gives" in SOURCES["description"]
+
+
+def test_an_extract_is_what_the_program_gives_from_itself():
+    """The official files of the extracts are not in the repository: they
+    weigh 69 megabytes. What is held without them: the program gives each
+    extract again from itself, every test group of an extract is one the
+    program keeps, and the groups are those of two parameter sets."""
+    counted = {}
+    modes = set()
+    for entry in EXTRACTS:
+        text = (VECTORS / entry["path"]).read_bytes().decode("utf-8")
+        assert extract_vectors.extract(text) == text, entry["path"]
+        document = json.loads(text)
+        groups = document["testGroups"]
+        assert all(extract_vectors.keeps(group) for group in groups), entry["path"]
+        assert (document["algorithm"], document["revision"]) == ("SLH-DSA", "FIPS205"), entry["path"]
+        assert entry["path"] == f"nist-acvp/SLH-DSA-{document['mode']}-FIPS205.json"
+        counted[document["mode"]] = (len(groups), sum(len(group["tests"]) for group in groups),
+                                     sorted({group["parameterSet"] for group in groups}))
+        modes |= {group.get("preHash") for group in groups}
+    both = ["SLH-DSA-SHAKE-192f", "SLH-DSA-SHAKE-192s"]
+    assert counted == {"keyGen": (2, 20, both), "sigGen": (8, 56, both), "sigVer": (4, 56, both)}
+    assert sorted(extract_vectors.KEPT_SETS) == both
+    assert modes == {None, "pure", "none"}                      # no group of the pre-hash mode
+
+
+def test_the_program_keeps_whole_groups_as_they_are_written_and_nothing_else(tmp_path, capsys):
+    """On a small file written here, in the layout of an official one."""
+    kept_one = '{"tgId": 1, "parameterSet": "SLH-DSA-SHAKE-192s",   "tests": [{"tcId": 1, "sk":  "00"}]}'
+    left_set = '{"tgId": 2, "parameterSet": "SLH-DSA-SHA2-192s", "tests": [{"tcId": 2}]}'
+    left_mode = '{"tgId": 3, "parameterSet": "SLH-DSA-SHAKE-192f", "preHash": "preHash", "tests": [{"tcId": 3}]}'
+    kept_two = '{"tgId": 4, "parameterSet": "SLH-DSA-SHAKE-192f", "preHash": "pure", "tests": [{"tcId": 4}]}'
+    kept_three = '{\n      "tgId": 5,\n      "parameterSet": "SLH-DSA-SHAKE-192f",\n      "preHash": "none"\n    }'
+    head = '{\n  "vsId": 53,\n  "algorithm": "SLH-DSA",\n  "testGroups": [\n    '
+    tail = "\n  ]\n}\n"
+    comma = ",\n    "
+    groups = (left_set, kept_one, left_mode, kept_two, kept_three)
+    assert [extract_vectors.keeps(json.loads(group)) for group in groups] == [False, True, False, True, True]
+    official = head + comma.join(groups) + tail
+    extract = extract_vectors.extract(official)
+    # Each group kept is the text of the official file, spaces included, and the text around the list is kept.
+    assert extract == head + comma.join([kept_one, kept_two, kept_three]) + tail
+    assert extract_vectors.extract(extract) == extract
+    assert extract_vectors.extract(head + comma.join([kept_one, left_set]) + tail) == head + kept_one + tail
+    assert extract_vectors.extract(head + comma.join([left_mode, kept_two]) + tail) == head + kept_two + tail
+    # What is not such a file is refused.
+    for bad in ('{"groups": []}',                                              # no list of test groups
+                head + left_set + tail,                                         # no group to keep
+                head + "7" + tail,                                              # a group that is not an object
+                head + kept_one + comma + "7" + tail,                           # and one after a group that is kept
+                head + kept_one + " " + kept_two + tail,                        # two groups and no comma
+                head + kept_one,                                                # a list that is not closed
+                head + kept_one + ",\n" + kept_two + comma + kept_three + tail,   # groups separated in two ways
+                head + kept_one + tail + head + kept_one + tail,                # two lists
+                head + kept_one + tail[:-2]):                                   # what is left is not a JSON text
+        try:
+            extract_vectors.extract(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"extracted: {bad!r}")
+    # The program reads one file and writes one, and downloads nothing.
+    assert extract_vectors.main([]) == 2 and extract_vectors.main(["one"]) == 2
+    assert capsys.readouterr().out.count("This program downloads nothing") == 2
+    source, target = tmp_path / "official.json", tmp_path / "extract.json"
+    source.write_bytes(official.encode("utf-8"))
+    assert extract_vectors.main([str(source), str(target)]) == 0
+    assert target.read_bytes() == extract.encode("utf-8") and source.read_bytes() == official.encode("utf-8")
+    assert f"{len(extract.encode('utf-8'))} bytes" in capsys.readouterr().out
+    # A file that is refused leaves no extract behind.
+    source.write_bytes((head + left_set + tail).encode("utf-8"))
+    try:
+        extract_vectors.main([str(source), str(tmp_path / "nothing.json")])
+    except ValueError:
+        assert not (tmp_path / "nothing.json").exists()
+    else:
+        raise AssertionError("an extract was written")
 
 
 def test_git_never_converts_the_line_endings_of_the_official_files():
@@ -101,8 +225,14 @@ def test_every_official_directory_comes_with_its_licence():
     assert "provided that you keep intact this entire notice" in nist
     assert "National Institute of Standards and Technology" in nist
     assert "IETF Trust" in (VECTORS / "rfc10073" / "NOTICE.md").read_text(encoding="utf-8")
+    # An extract is a changed work: that notice asks that the change be stated, with its date and its nature.
+    assert "Modified works should carry a notice stating that you changed the software" in nist
+    assert "The two files `ML-DSA-*.json` are copied unchanged." in nist
+    assert "The three files `SLH-DSA-*.json` are changed, and this is the notice of\nthat change." in nist
+    assert "8 December 2026 by `scripts/extract_vectors.py`" in nist and "leaves the other test groups out" in nist
+    assert {entry["drawn"] for entry in EXTRACTS} == {"2026-12-08"}
     # A licence stated in the list points at a file that is there.
-    for entry in COPIES:
+    for entry in COPIES + EXTRACTS:
         for named in re.findall(r"\(([\w-]+/[\w.]+)\)", entry["licence"]):
             assert (VECTORS / named).is_file(), named
 
@@ -237,7 +367,7 @@ def _heads() -> dict[str, bytes]:
 
 
 def test_the_comparison_asks_for_each_official_file_at_the_head_of_its_repository():
-    assert upstream.upstream_files(SOURCES) == COPIES
+    assert upstream.upstream_files(SOURCES) == COPIES + ORIGINS and len(ORIGINS) == 3
     assert upstream.head_url(ENTRIES["rfc10073/testvectors.json"]) == (
         "https://raw.githubusercontent.com/lamps-wg/draft-composite-sigs/HEAD/src/testvectors.json")
     assert upstream.head_url(ENTRIES["nist-acvp/ML-DSA-sigVer-FIPS204.json"]) == (
@@ -246,6 +376,10 @@ def test_the_comparison_asks_for_each_official_file_at_the_head_of_its_repositor
     assert upstream.head_url(ENTRIES["wycheproof/LICENSE"]) == (
         "https://raw.githubusercontent.com/C2SP/wycheproof/HEAD/LICENSE")
     assert len(_heads()) == 7
+    # For an extract, the official file it is drawn from.
+    assert upstream.head_url(ORIGINS[1]) == (
+        "https://raw.githubusercontent.com/usnistgov/ACVP-Server/HEAD/"
+        "gen-val/json-files/SLH-DSA-sigGen-FIPS205/internalProjection.json")
     # The list is a file of the repository: it cannot send the program elsewhere.
     good = ENTRIES["wycheproof/LICENSE"]
     for field, value in (("repository", "https://example.org/C2SP/wycheproof"),
@@ -270,10 +404,16 @@ def test_the_comparison_asks_for_each_official_file_at_the_head_of_its_repositor
         raise AssertionError(f"fetched: {address}")
 
 
-def test_the_comparison_reports_a_file_that_moved_upstream_and_changes_nothing(monkeypatch, capsys):
+def test_the_comparison_reports_a_file_that_moved_upstream_and_changes_nothing(monkeypatch, capsys, tmp_path):
     heads = _heads()
     before = {path: path.read_bytes() for path in VECTORS.rglob("*") if path.is_file()}
-    assert [status for _, status, _ in upstream.compare(SOURCES, heads.__getitem__)] == ["same"] * 7
+    # The official files of the three extracts are not in the repository: this test plays the comparison
+    # on the list without them, and the next one plays it on an extract.
+    copies = {**SOURCES, "files": [entry for entry in SOURCES["files"] if "extract_of" not in entry]}
+    listed = tmp_path / "SOURCES.json"
+    listed.write_text(json.dumps(copies), encoding="utf-8")
+    monkeypatch.setattr(upstream, "SOURCES", listed)
+    assert [status for _, status, _ in upstream.compare(copies, heads.__getitem__)] == ["same"] * 7
     monkeypatch.setattr(upstream, "fetch", heads.__getitem__)
     assert upstream.main([]) == 0
     assert "The 7 official files are those at the head of their repositories." in capsys.readouterr().out
@@ -291,7 +431,7 @@ def test_the_comparison_reports_a_file_that_moved_upstream_and_changes_nothing(m
 
     # The same size and other bytes is a difference too.
     flipped = bytes([heads[moved][0] ^ 1]) + heads[moved][1:]
-    statuses = upstream.compare(SOURCES, lambda url: flipped if url == moved else heads[url])
+    statuses = upstream.compare(copies, lambda url: flipped if url == moved else heads[url])
     assert [status for _, status, _ in statuses].count("DIFFERENT") == 1
 
     # A file that cannot be fetched is not a file that is the same.
@@ -311,6 +451,61 @@ def test_the_comparison_reports_a_file_that_moved_upstream_and_changes_nothing(m
     assert upstream.main(["--help"]) == 2 and "changes nothing" in capsys.readouterr().out
     # Nothing was written: the program only reads.
     assert before == {path: path.read_bytes() for path in VECTORS.rglob("*") if path.is_file()}
+
+
+def test_the_comparison_asks_for_the_official_file_of_an_extract(monkeypatch, capsys):
+    """An extract is nowhere upstream. What the head of its repository must
+    still answer is the official file it is drawn from: the list records
+    the size and the SHA-256 of that file, which is not kept. Played on a
+    small file written here, then on the list of the repository with the
+    three official files out of reach."""
+    head = '{\n  "algorithm": "SLH-DSA",\n  "testGroups": [\n    '
+    kept = '{"tgId": 1, "parameterSet": "SLH-DSA-SHAKE-192f", "tests": [{"tcId": 1}]}'
+    left = '{"tgId": 2, "parameterSet": "SLH-DSA-SHA2-128s", "tests": [{"tcId": 2}]}'
+    official = (head + kept + ",\n    " + left + "\n  ]\n}\n").encode("utf-8")
+    extract = extract_vectors.extract(official.decode("utf-8")).encode("utf-8")
+    entry = {"path": "nist-acvp/SLH-DSA-example.json",
+             "extract_of": {"upstream_path": "gen-val/json-files/SLH-DSA-example/internalProjection.json",
+                            "repository": "https://github.com/usnistgov/ACVP-Server", "commit": "0" * 40,
+                            "bytes": len(official), "sha256": hashlib.sha256(official).hexdigest()},
+             "program": "scripts/extract_vectors.py", "drawn": "2026-12-08",
+             "licence": "NIST notice (nist-acvp/NOTICE.md)",
+             "bytes": len(extract), "sha256": hashlib.sha256(extract).hexdigest()}
+    sources = {"files": [entry]}
+    (origin,) = upstream.upstream_files(sources)
+    assert origin == {"path": entry["path"], **entry["extract_of"]}
+    url = upstream.head_url(origin)
+    assert url == ("https://raw.githubusercontent.com/usnistgov/ACVP-Server/HEAD/"
+                   "gen-val/json-files/SLH-DSA-example/internalProjection.json")
+    assert upstream.compare(sources, {url: official}.__getitem__) == [
+        (entry["path"], "same", f"{len(official)} bytes")]
+    # The extract at the head would be a difference: what is compared is the official file.
+    assert [status for _, status, _ in upstream.compare(sources, {url: extract}.__getitem__)] == ["DIFFERENT"]
+    # One more group upstream, of a set that is not kept: the extract would be the same, and the file moved.
+    more = b',\n    {"tgId": 3, "parameterSet": "SLH-DSA-SHA2-128f", "tests": []}\n  ]\n}\n'
+    moved = official.replace(b"\n  ]\n}\n", more)
+    assert moved != official and extract_vectors.extract(moved.decode("utf-8")).encode("utf-8") == extract
+    ((path, status, detail),) = upstream.compare(sources, {url: moved}.__getitem__)
+    assert (path, status) == (entry["path"], "DIFFERENT")
+    assert f"recorded: {len(official)} bytes, sha256 {entry['extract_of']['sha256']}, commit {'0' * 40}" in detail
+    assert f"at the head: {len(moved)} bytes, sha256 {hashlib.sha256(moved).hexdigest()}" in detail
+    # The list of the repository: its seven copies, then the official files of its three extracts.
+    heads = _heads()
+    asked = []
+
+    def copies_alone(address: str) -> bytes:
+        asked.append(address)
+        if address not in heads:
+            raise OSError("not kept in the repository")
+        return heads[address]
+
+    monkeypatch.setattr(upstream, "fetch", copies_alone)
+    assert upstream.main([]) == 2
+    printed = capsys.readouterr().out
+    assert printed.count("same ") == 7 and "the comparison is not complete" in printed
+    assert asked == list(heads) + [upstream.head_url(origin) for origin in ORIGINS] and len(asked) == 10
+    for extracted in EXTRACTS:
+        assert f"unreachable {extracted['path']}: OSError: not kept in the repository" in printed
 
 
 def test_a_workflow_runs_the_comparison_every_month_and_can_write_nothing():

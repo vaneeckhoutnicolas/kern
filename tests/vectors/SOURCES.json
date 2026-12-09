@@ -1,5 +1,5 @@
 {
- "description": "Where every file of tests/vectors comes from, this one excepted. A file with a `repository` is an unchanged copy of `upstream_path` at `commit`: `bytes` and `sha256` are those of the original, and the file kept here must have them. A file with a `generator` is built in this repository by the program named; it has no hash here, because git may convert the line endings of a text file: its content is recomputed by the tests. A file with `written_here` was written for this repository. tests/test_vectors.py holds this list and the directory together.",
+ "description": "Where every file of tests/vectors comes from, this one excepted. A file with a `repository` is an unchanged copy of `upstream_path` at `commit`: `bytes` and `sha256` are those of the original, and the file kept here must have them. A file with `extract_of` is a part of an official file: `extract_of` gives the repository, the commit, the path, the size and the SHA-256 of that official file, `program` the program of this repository that draws the part from it, `drawn` the day it was drawn, and `bytes` and `sha256` are those of the part kept here. A file with a `generator` is built in this repository by the program named; it has no hash here, because git may convert the line endings of a text file: its content is recomputed by the tests. A file with `written_here` was written for this repository. tests/test_vectors.py holds this list and the directory together.",
  "files": [
   {
    "path": "rfc10073/testvectors.json",
@@ -30,6 +30,51 @@
    "licence": "NIST notice (nist-acvp/NOTICE.md)",
    "bytes": 4533178,
    "sha256": "47cdd6314c7f746d02421ffcba89d4dbc7bb875ac49e07a029fdfc26fba55437"
+  },
+  {
+   "path": "nist-acvp/SLH-DSA-keyGen-FIPS205.json",
+   "extract_of": {
+    "upstream_path": "gen-val/json-files/SLH-DSA-keyGen-FIPS205/internalProjection.json",
+    "repository": "https://github.com/usnistgov/ACVP-Server",
+    "commit": "c719d09ba78c58c8a2083f0967c23fafb2e088bc",
+    "bytes": 75294,
+    "sha256": "37e3005b8c9592ea602157e46eb7d9cd17d95455b9c5fc0c1a1a4726609c8592"
+   },
+   "program": "scripts/extract_vectors.py",
+   "drawn": "2026-12-08",
+   "licence": "NIST notice (nist-acvp/NOTICE.md)",
+   "bytes": 12655,
+   "sha256": "4e9083526fec43620a197b3ff921c7ad155ce5babde1f3196ab278dcf3e37728"
+  },
+  {
+   "path": "nist-acvp/SLH-DSA-sigGen-FIPS205.json",
+   "extract_of": {
+    "upstream_path": "gen-val/json-files/SLH-DSA-sigGen-FIPS205/internalProjection.json",
+    "repository": "https://github.com/usnistgov/ACVP-Server",
+    "commit": "c719d09ba78c58c8a2083f0967c23fafb2e088bc",
+    "bytes": 38236348,
+    "sha256": "88ebee9d9aa95a38cd4ecf6c0bb63668782c3af9a931acbcd6364f86e6693347"
+   },
+   "program": "scripts/extract_vectors.py",
+   "drawn": "2026-12-08",
+   "licence": "NIST notice (nist-acvp/NOTICE.md)",
+   "bytes": 3429067,
+   "sha256": "baf8f30aa23649ada51e9c6c21b2ccd9d6eeb47632b4824f234da32dabbb33c9"
+  },
+  {
+   "path": "nist-acvp/SLH-DSA-sigVer-FIPS205.json",
+   "extract_of": {
+    "upstream_path": "gen-val/json-files/SLH-DSA-sigVer-FIPS205/internalProjection.json",
+    "repository": "https://github.com/usnistgov/ACVP-Server",
+    "commit": "c719d09ba78c58c8a2083f0967c23fafb2e088bc",
+    "bytes": 30797642,
+    "sha256": "fc63f0985992bad1e68d24a74b3eec2b82199b4a94b06ba7195b61c44ec092d0"
+   },
+   "program": "scripts/extract_vectors.py",
+   "drawn": "2026-12-08",
+   "licence": "NIST notice (nist-acvp/NOTICE.md)",
+   "bytes": 3429962,
+   "sha256": "74f0fff898c7fa791ced5454b7bb99d84075ac73cfae028cab8d8259a1cd0b46"
   },
   {
    "path": "wycheproof/ed25519_test.json",

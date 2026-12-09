@@ -18,7 +18,8 @@ The checker walks the AST produced by `kern.skald.parse` and verifies:
 5. Every storage assignment matches the declared field type.
 6. Every `let` binding's declared type matches the initializer expression.
 7. Every `view` function has a return type and its body's final
-   expression matches it.
+   expression matches it. The final expression of an `internal` function
+   that declares a return type matches it too.
 8. Every `require` condition is `bool`.
 9. Every `if` condition is `bool`.
 10. Every invariant body evaluates to `bool`.
@@ -277,20 +278,23 @@ class TypeChecker:
             last_expr_type = self._check_stmt(stmt, fn, locals_)
 
         # For views without an explicit return, the last expression statement
-        # must match the declared return type.
-        if fn.kind == "view" and fn.return_type:
+        # must match the declared return type. An internal function that ends
+        # with an expression is held to the type it declares in the same way;
+        # one that ends otherwise is left as it was read before.
+        if fn.kind in ("view", "internal") and fn.return_type:
             # Detect explicit `return` somewhere (validator: every return must match).
             # If no explicit return, the final expression statement is the value.
             has_return = any(s[0] == "return" for s in fn.body)
             if not has_return:
                 if last_expr_type is None:
-                    self.errors.append(TypeError(
-                        where=f"view {fn.name}",
-                        detail="view body must end with an expression",
-                    ))
+                    if fn.kind == "view":
+                        self.errors.append(TypeError(
+                            where=f"view {fn.name}",
+                            detail="view body must end with an expression",
+                        ))
                 elif last_expr_type != fn.return_type:
                     self.errors.append(TypeError(
-                        where=f"view {fn.name}",
+                        where=f"{fn.kind} {fn.name}",
                         detail=f"return type {fn.return_type} but body yields {last_expr_type}",
                     ))
 

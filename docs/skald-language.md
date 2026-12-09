@@ -72,16 +72,48 @@ In keeping with the project's refusal to oversell:
 
 The honest summary: Skald trades raw power and ecosystem maturity for legibility and a class of guarantees enforced by the protocol itself. For Kern's institutional thesis, that is the right trade. For a high-frequency DeFi protocol that needs maximum expressiveness, it may not be — and that is what the EVM rollup layer is for.
 
+## Words
+
+A code is a sequence of Unicode characters that writes one contract. It is read word by word:
+
+```
+code     := (word | space | comment)*
+space    := ' ' | tab | carriage-return | line-feed
+comment  := '//' (any character but line-feed)*
+word     := keyword | name | number | text | operator
+
+keyword  := 'contract' | 'storage' | 'entry' | 'view' | 'internal' | 'invariant' | 'if' | 'else' | 'require' | 'with' | 'let' | 'true' | 'false' | 'return'
+name     := (letter | '_') (letter | digit | '_')*
+letter   := 'A'..'Z' | 'a'..'z'
+number   := digit+
+digit    := '0'..'9'
+text     := '"' (escape | any character but '"' and '\')* '"'
+escape   := '\"' | '\\' | '\n' | '\t'
+operator := '==' | '!=' | '<=' | '>=' | '&&' | '||' | '->' | '+' | '-' | '*' | '/' | '%' | '<' | '>' | '=' | '!' | ',' | ';' | ':' | '{' | '}' | '(' | ')' | '.'
+```
+
+Every character of a code belongs to a word, to a space or to a comment. A character that belongs to none of them is refused, wherever it stands: an `@`, a letter with an accent in a name, the quotation mark of a text that nothing closes. Nothing follows the contract but spaces and comments.
+
+Outside a text and a comment, the alphabet is a part of ASCII. The digits are `0` to `9`, the letters are those of the rule above and the spaces are its four: a digit of another script, a no-break space or a form feed is refused like any other character. The reader asks nothing of a Unicode table, so what it reads does not depend on the version of Python that runs a node.
+
+A word is as long as it can be: `==` is one operator, `12abc` is the number `12` then the name `abc`, and `if_` is a name where `if` is a keyword. A keyword is not a name. The names of the four types are names like any other, not keywords. A number is written in decimal digits, and the zeros it starts with change nothing: `007` is `7`. No rule of the grammar uses the full stop.
+
+A comment runs from `//` to the end of its line: to the next line feed, or to the end of the code. A carriage return alone does not end it.
+
+A text holds the characters written between its quotation marks, as they are written: `"é"` is one character, two bytes in UTF-8, and a text may run over several lines. Four escapes write what cannot stand there as it is, or is hard to see: `\"` is a quotation mark, `\\` a reverse solidus, `\n` a line feed and `\t` a tabulation. Any other escape is refused. In a text, `//` does not start a comment.
+
+A surrogate that stands alone is not a character: it is refused wherever it stands, in a text and in a comment too.
+
 ## Grammar
 
 ```
 contract       := 'contract' Ident '{' contract_item* '}'
 contract_item  := storage_decl | invariant_decl | func_decl
 
-storage_decl   := 'storage' '{' (param ',')* '}'
+storage_decl   := 'storage' '{' (param (',' param)* ','?)? '}'
 invariant_decl := 'invariant' Ident '{' expr '}'
 
-func_decl      := func_kind Ident '(' params? ')' return_type? '{' stmt* '}'
+func_decl      := func_kind Ident '(' params? ')' return_type? '{' stmt* expr? '}'
 func_kind      := 'entry' | 'view' | 'internal'
 params         := param (',' param)*
 param          := Ident ':' type
@@ -96,8 +128,20 @@ require_stmt   := 'require' expr ('with' expr)? ';'
 if_stmt        := 'if' '(' expr ')' '{' stmt* '}' ('else' '{' stmt* '}')?
 return_stmt    := 'return' expr ';'
 
-expr           := <Pratt expression with the operators listed below>
+expr           := unary (binary unary)*
+binary         := '||' | '&&' | '==' | '!=' | '<' | '>' | '<=' | '>=' | '+' | '-' | '*' | '/' | '%'
+unary          := '-' Number | '-' unary | '!' unary | atom
+atom           := Number | String | 'true' | 'false' | Ident | call | '(' expr ')'
+call           := Ident '(' (expr (',' expr)*)? ')'
 ```
+
+`Ident` is a name, `Number` a number and `String` a text of the words above. The operators of an `expr` bind as the table below says.
+
+A contract declares its storage once at most, and no two of its functions bear one name.
+
+A comma stands between two fields of the storage, and one more may follow the last. An expression that is a statement ends with a semicolon. Only the last statement of a function may do without it, and not in a block of an `if`.
+
+A minus sign that stands right before a number, where a value is expected, is the sign of that number: `-5` and `- 5` are the number minus five, and the lowest integer is written `-9223372036854775808`. A number with its sign is one expression: one level of nesting and one step of an execution. After a value, a minus sign subtracts: `n-1` is `n - 1`.
 
 ## Operators (lowest to highest precedence)
 
@@ -111,7 +155,7 @@ expr           := <Pratt expression with the operators listed below>
 |         6  | `*` `/` `%`             | left          |
 |       (u)  | unary `-` unary `!`     | right         |
 
-Integer division (`/`) is truncating. Boolean operators short-circuit.
+Integer division (`/`) rounds down, toward minus infinity: `-7 / 2` is `-4`, and so is `7 / -2`. The remainder (`%`) takes the sign of its divisor: `-7 % 2` is `1`, and `7 % -2` is `-1`. Boolean operators short-circuit.
 
 ## Built-in identifiers
 
@@ -131,8 +175,12 @@ A view is not part of a transaction: nobody signs it and nothing is paid to it. 
 ## Function classes
 
 - **`entry`** — externally callable, may mutate storage. After execution, all invariants must hold.
-- **`view`** — externally callable, must not mutate storage. Last expression (without semicolon) is the return value.
+- **`view`** — externally callable, must not mutate storage, and declares the type of what it returns.
 - **`internal`** — callable only from other functions of the same contract. Used to factor logic out of entries and views.
+
+The value of a function is the value of the `return` it reaches, or of its last statement when that statement is an expression, with or without its semicolon. A function that reaches no `return` and ends with another statement has no value.
+
+What a view or an internal function returns is of the type it declares. The type checker refuses a `return` of another type, and a last expression of another type ([typecheck.md](typecheck.md)). An execution checks the value again: a function that returns a value of another type, or no value where it declares a type, fails like one whose `require` refuses. What an entry point returns goes nowhere, and is not checked when it runs.
 
 ## Storage rules
 
@@ -145,7 +193,7 @@ Storage is declared once per contract. Each storage field has a name and a type.
 | `string`  | `""`             |
 | `address` | `kn1` + 33 zeros |
 
-Storage assignments are type-checked at runtime. (A future static type checker will enforce this at compile time.) A value given from outside, an initial value or a parameter, is checked the same way, and a type takes nothing else: `true` and `false` are not integers, and `1` is not a boolean.
+Storage assignments are type-checked twice: by the static type checker before a contract is originated ([typecheck.md](typecheck.md)), and at runtime, value by value. A value given from outside, an initial value or a parameter, is checked the same way, and a type takes nothing else: `true` and `false` are not integers, and `1` is not a boolean.
 
 ## Invariants
 
@@ -242,7 +290,6 @@ These features are part of the Skald design but are deliberately left out of the
 
 - **Compound types** — `map<K, V>`, `list<T>`, `option<T>`, `(a, b)` tuples. Currently storage fields must be primitive.
 - **Cross-contract calls** — Skald can only mutate `self`'s storage in v0.1. Inter-contract messages will arrive via an explicit `emit` statement that produces internal transactions.
-- **Static type checking** — types are checked at runtime; a separate compile step will catch errors before origination.
 - **Gas metering** — a fixed gas cost is charged per entry call, whatever the call computes within the bounds above. The bounds limit what a call can ask of a node; they are not a price. Per-operation metering is not implemented.
 - **Cryptographic primitives** — `blake2b`, `ed25519_verify`, etc., as Skald built-ins.
 
@@ -259,5 +306,7 @@ interpret_view(code, storage, view, params, *, self_addr=..., balance=0) -> Any
 ```
 
 The chain gives an origination its `sender`, the address of the contract and what that address holds, and gives a call what the contract holds. A caller outside a chain that leaves them out gets the zero address and a balance of 0. A view takes its `balance` from its caller in the same way.
+
+What an execution is given is of its type: `sender` and `self_addr` are texts that start with `kn1`, which is what the type `address` asks of a value, and `amount` and `balance` are integers, which `true` and `false` are not. A caller that gives anything else is refused before the code is read, whether the code reads the value or not. The bounds are checked as before, where an expression reads the value.
 
 Each call parses the source from scratch (no caching yet); a production node will store compiled KVM bytecode in the contract's state and skip re-parsing.

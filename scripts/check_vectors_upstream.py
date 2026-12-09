@@ -8,11 +8,14 @@ of the repositories they come from.
 
 The files of RFC 10073, NIST and Project Wycheproof are kept in this
 repository as unchanged copies, each at a commit that
-tests/vectors/SOURCES.json records. Upstream, cases are added and, rarely,
-one is corrected. This program downloads each file from the head of the
-default branch of its repository and compares its size and its SHA-256
-with those recorded. It changes nothing, here or there: a file that
-differs is to be read before it is taken, since these files fix the
+tests/vectors/SOURCES.json records. Three more files are extracts: each
+is a part of an official file of NIST, and that list records the commit,
+the size and the SHA-256 of the official file it is drawn from. Upstream,
+cases are added and, rarely, one is corrected. This program downloads
+each official file, that of a copy and that of an extract, from the head
+of the default branch of its repository and compares its size and its
+SHA-256 with those recorded. It changes nothing, here or there: a file
+that differs is to be read before it is taken, since these files fix the
 verdicts of consensus code (tests/vectors/README.md).
 
 What is downloaded is only measured and hashed, never parsed or run.
@@ -36,7 +39,7 @@ from typing import Callable
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ROOT / "tests" / "vectors" / "SOURCES.json"
 
-MAX_BYTES = 64 * 1024 * 1024            # the largest file kept today is under 5 megabytes
+MAX_BYTES = 64 * 1024 * 1024            # the largest official file compared today is under 40 megabytes
 TIMEOUT_SECONDS = 60
 
 _REPOSITORY = re.compile(r"https://github\.com/([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9][A-Za-z0-9._-]*)")
@@ -44,9 +47,14 @@ _SEGMENT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 
 
 def upstream_files(sources: dict) -> list[dict]:
-    """The entries of SOURCES.json that are copies of a file of another
-    repository."""
-    return [entry for entry in sources["files"] if "repository" in entry]
+    """The official files that SOURCES.json records. For a copy, its entry.
+    For an extract, the path of the extract, with the repository, the
+    commit, the path, the size and the SHA-256 of the official file it is
+    drawn from: what is compared with the head is that official file."""
+    copies = [entry for entry in sources["files"] if "repository" in entry]
+    origins = [{"path": entry["path"], **entry["extract_of"]}
+               for entry in sources["files"] if "extract_of" in entry]
+    return copies + origins
 
 
 def head_url(entry: dict) -> str:
@@ -96,7 +104,7 @@ def compare(sources: dict, download: Callable[[str], bytes]) -> list[tuple[str, 
             lines.append((entry["path"], "same", f"{len(data)} bytes"))
         else:
             lines.append((entry["path"], "DIFFERENT",
-                          f"kept: {entry['bytes']} bytes, sha256 {entry['sha256']}, commit {entry['commit']}; "
+                          f"recorded: {entry['bytes']} bytes, sha256 {entry['sha256']}, commit {entry['commit']}; "
                           f"at the head: {len(data)} bytes, sha256 {digest}"))
     return lines
 

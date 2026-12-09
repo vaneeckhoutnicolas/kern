@@ -250,6 +250,23 @@ def test_what_is_decoded_is_json_in_utf8():
             nesting.decode(text)
 
 
+def test_a_text_that_has_a_limit_of_its_own_is_measured_against_it():
+    """The stored snapshot of a state may nest deeper than a frame
+    (kern.storage.MAX_SNAPSHOT_DEPTH): `decode` is given that limit, and
+    the text is still measured before it is decoded."""
+    from kern import nesting
+
+    assert nesting.decode(nested(200).encode("utf-8"), 200) == json.loads(nested(200))
+    with pytest.raises(ValueError, match="nested more than 200 deep"):
+        nesting.decode(nested(201).encode("utf-8"), 200)
+    assert nesting.decode(b"[[[1]]]", 3) == [[[1]]]
+    with pytest.raises(ValueError, match="nested more than 3 deep"):
+        nesting.decode(b"[[[[1]]]]", 3)
+    with pytest.raises(ValueError, match="nested more than 64 deep"):
+        nesting.decode(nested(65).encode("utf-8"))
+    assert nesting.decode(nested(64).encode("utf-8")) == json.loads(nested(64))
+
+
 def test_nests_beyond_reads_a_value_level_by_level():
     from kern.nesting import nests_beyond
 
