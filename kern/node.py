@@ -34,7 +34,7 @@ import os
 import signal
 import sys
 import time
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple, TypeVar
 
 from aiohttp import web
 
@@ -52,7 +52,7 @@ from .crypto import KernKeypair
 from .network import Network
 from .rpc import build_app
 from .signing_journal import JOURNAL_FILE, JournalError, SigningJournal
-from .storage import MEMPOOL_FULL, Storage
+from .storage import MEMPOOL_FULL, STORAGE_FORMAT, Storage
 from .transaction import Transaction
 
 LOG = logging.getLogger("kern.node")
@@ -168,6 +168,24 @@ _NO_START = ("the stored snapshot and the stored blocks do not agree. The node d
              "restore a copy of its data directory.")
 
 
+# How load_chain ends on a data directory that a node of another version wrote.
+_OTHER_VERSION = ("The node does not start on it: run the version of the node that wrote it, or "
+                  "initialise a new data directory with `init` and synchronise it from its peers. "
+                  "The signing journal of a validator is in this data directory: keep it.")
+
+
+# How load_chain ends on a database that holds a note it cannot read.
+_DAMAGED_NOTE = ("the data directory is damaged. The node does not start on it; synchronise it "
+                 "again from its peers, or restore a copy of its data directory.")
+
+
+# How load_chain ends on a database that lacks a note the node writes with
+# what it stores.
+_LOST_NOTE = ("A database of this format holds its three notes from `init` on: this one has "
+              "lost one or more. The node does not start on it; synchronise it again from its "
+              "peers, or restore a copy of its data directory.")
+
+
 # How load_chain ends when the stored blocks are not a chain.
 _NOT_A_CHAIN = ("the stored blocks are not one chain from level 0 to the head. The node "
                 "does not start on them; synchronise it again from its peers, or restore "
@@ -222,25 +240,45 @@ def _stored_blocks(storage: Storage) -> List[Block]:
     return blocks
 
 
+_Note = TypeVar("_Note")
+
+
+def _read_note(what: str, load: Callable[[], _Note], advice: str) -> _Note:
+    """A note of the database, as the storage reads it. A note that cannot
+    be read stops the node by a refusal, as the other checks do, and not by
+    an error of the interpreter."""
+    try:
+        return load()
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"the note of {what} cannot be read ({type(exc).__name__}): {advice}") from None
+
+
 def load_chain(storage: Storage) -> Chain:
     """Load the chain from storage: the stored blocks, the latest state
     snapshot, then the replay of the stored blocks above the snapshot level.
 
     Snapshots are periodic (Storage.maybe_save_state), so after a crash
-    at most `snapshot_interval` blocks are replayed. Legacy databases
-    (snapshot level -1, written by pre-snapshot nodes at head) note no
-    level: their snapshot is taken for the state of their head, and
-    nothing is replayed.
+    at most `snapshot_interval` blocks are replayed.
 
     What is stored is checked before the node starts on it.
 
-    The stored blocks first, as a chain of headers (_stored_blocks): every
+    The format number first (Storage.format_number), for a directory that
+    holds a block: `init` writes that number before anything else, so a
+    database with another number, or none, was written by a node of
+    another version. Nothing more of it is read.
+
+    Then the stored blocks, as a chain of headers (_stored_blocks): every
     level from 0 to the head is there, and each block is the block the one
     after it was built on. No block is applied there: of a block that is
     not replayed, this is all that is checked.
 
     Then the snapshot. A database that holds blocks and no state is
-    refused. The level the snapshot is taken for is not above the head of
+    refused. So is a database that lacks one of the three notes the node
+    writes with what it stores: the level of its snapshot, the state root
+    that `init` noted, and the head of its stored chain. A database of
+    this format holds them from `init` on, so one that lacks a note has
+    lost it: it is not taken for a database that an older node wrote.
+    The level the snapshot is taken for is not above the head of
     the stored chain, and the snapshot has the state root of the header of
     the block of that level. A node that was stopped cleanly wrote its
     snapshot at its head and replays nothing: this is the check its
@@ -254,15 +292,12 @@ def load_chain(storage: Storage) -> Chain:
     signature and does not commit to the whole state `init` writes, so a
     snapshot of level 0 is not compared with it: it is compared with the
     state root that `init` noted with the state, and the first block
-    replayed above it checks it as well. A database initialised before
-    `init` noted that root has the second check alone.
+    replayed above it checks it as well.
 
     Last, the head. With each block it stores, the node notes the level
     and the hash of that block (Storage.load_head_mark): the last stored
     block is the block that was noted, so a stored chain that lost its
-    last blocks does not start the node at a lower height. A database
-    written before the head was noted has no note, and this check is not
-    made.
+    last blocks does not start the node at a lower height.
 
     The snapshot is what the node trusts. Of the blocks at its level and
     under it, only the chain of headers is checked; and these checks hold
@@ -272,6 +307,12 @@ def load_chain(storage: Storage) -> Chain:
     A database that fails one of these checks stops the node here,
     instead of starting it on a state that no other node has, or on
     stored blocks that are not one chain."""
+    number = storage.format_number()
+    if number != STORAGE_FORMAT and storage.head_level() >= 0:
+        raise RuntimeError(
+            f"the data directory has the format number {number}, and this node reads the "
+            f"format {STORAGE_FORMAT}: {'an earlier' if number < STORAGE_FORMAT else 'a later'} "
+            f"version of the node wrote it. {_OTHER_VERSION}")
     blocks = _stored_blocks(storage)
     head = len(blocks) - 1
     state = storage.load_state()
@@ -281,15 +322,22 @@ def load_chain(storage: Storage) -> Chain:
             "does not start on an empty state; if `init` was stopped before its end, "
             "remove the data directory and run `init` again, and otherwise synchronise "
             "the node again from its peers, or restore a copy of its data directory.")
-    snap_level = storage.load_state_level()
-    if snap_level < 0:
-        snap_level = head
+    snap_level = _read_note("the level of the stored snapshot", storage.load_state_level, _DAMAGED_NOTE)
+    first_root = _read_note("the state root that `init` noted", storage.load_first_state_root, _DAMAGED_NOTE)
+    noted = _read_note("the head of the stored chain", storage.load_head_mark, _NOT_A_CHAIN)
+    if snap_level < 0 or first_root is None or noted is None:
+        lacking = [name for name, absent in (
+            ("the level of its snapshot", snap_level < 0),
+            ("the state root that `init` notes", first_root is None),
+            ("the head of its stored chain", noted is None),
+        ) if absent]
+        raise RuntimeError(
+            f"the data directory does not hold the note of {', nor of '.join(lacking)}. {_LOST_NOTE}")
     if snap_level > head:
         raise RuntimeError(
             f"the stored snapshot is taken for the state of level {snap_level}, "
             f"above the head of the stored chain, level {head}: {_NO_START}")
-    first_root = storage.load_first_state_root()
-    if snap_level == 0 and first_root is not None and state_root_hex(state) != first_root:
+    if snap_level == 0 and state_root_hex(state) != first_root:
         raise RuntimeError(
             "the stored snapshot of level 0 does not have the state root that `init` noted "
             "for the state it wrote: it is not the state this node was initialised with. "
@@ -309,13 +357,7 @@ def load_chain(storage: Storage) -> Chain:
             raise RuntimeError(
                 f"replay of block {b.header.level} from the snapshot of level {snap_level} "
                 f"is refused ({exc}): {_NO_START}") from None
-    try:
-        noted = storage.load_head_mark()
-    except (KeyError, TypeError, ValueError) as exc:
-        raise RuntimeError(
-            "the note of the head of the stored chain cannot be read "
-            f"({type(exc).__name__}): {_NOT_A_CHAIN}") from None
-    if noted is not None and noted != (head, blocks[head].hash_hex()):
+    if noted != (head, blocks[head].hash_hex()):
         raise RuntimeError(
             f"the node noted block {noted[0]} as the head of its stored chain, under the hash "
             f"{noted[1]}, and the last stored block is block {head}, under the hash "
@@ -1303,13 +1345,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         genesis.get("validators", []),
         initial_state=initial_state,
     )
-    # The state first, then the block. A stored block is what says that a
-    # data directory is initialised: a process that stops between the two
-    # writes leaves a directory that `init` takes again, and never one
-    # that holds a genesis block and no state.
+    # The format number of the database first, then the state, then the
+    # block. A stored block is what says that a data directory is
+    # initialised: a process that stops between two of these writes leaves
+    # a directory that `init` takes again, and never one that holds a
+    # genesis block and no state, or a genesis block and no format number.
     # With the state, its state root: the header of the genesis block does
     # not commit to this state, so a restart has nothing else to compare a
     # snapshot of level 0 with.
+    storage.note_format()
     storage.save_state(chain.state, 0, first_root=state_root_hex(chain.state))
     storage.save_block(genesis_block)
     storage.close()

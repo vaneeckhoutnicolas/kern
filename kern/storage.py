@@ -105,6 +105,14 @@ CREATE INDEX IF NOT EXISTS mempool_sender ON mempool(sender);
 """
 _SQLITE_INTEGER_MAX = 2**63 - 1
 
+# The format number of a database: an integer that SQLite keeps in the header
+# of the file, outside every table (PRAGMA user_version). A database no node
+# wrote a number in has the number 0. `init` writes this one before anything
+# else. Format 1 is a database that holds three notes in its table `state`,
+# from `init` on: the level of its snapshot, the state root of its first
+# state, and the head of its stored chain.
+STORAGE_FORMAT = 1
+
 
 class Storage:
     def __init__(
@@ -157,6 +165,19 @@ class Storage:
     def close(self) -> None:
         self.conn.close()
 
+    # --- Format --------------------------------------------------------------
+
+    def format_number(self) -> int:
+        """The format number in the header of the database file: 0 when no
+        node wrote one. Removing rows, or a table, does not change it."""
+        return int(self.conn.execute("PRAGMA user_version").fetchone()[0])
+
+    def note_format(self) -> None:
+        """Write the format number of this node. `init` does it before it
+        writes anything else, so a database that holds a block has its
+        number."""
+        self.conn.execute(f"PRAGMA user_version = {STORAGE_FORMAT}")
+
     # --- Blocks --------------------------------------------------------------
 
     def save_block(self, block: Block) -> None:
@@ -199,9 +220,9 @@ class Storage:
 
     # --- State ---------------------------------------------------------------
 
-    def save_state(self, state: dict, level: int = -1, first_root: Optional[str] = None) -> None:
+    def save_state(self, state: dict, level: int, first_root: Optional[str] = None) -> None:
         """Persist a full state snapshot, tagged with the level it was
-        taken at (-1 = unknown/legacy).
+        taken at.
 
         The state and its level are written by one request, which SQLite
         commits whole: a node that stops while it writes keeps the snapshot
@@ -236,30 +257,36 @@ class Storage:
         return json.loads(row[0])
 
     def load_state_level(self) -> int:
-        """Level at which the persisted snapshot was taken, or -1 if the
-        snapshot predates leveled snapshots (legacy databases: treat the
-        snapshot as the head state, which is what those nodes wrote)."""
+        """Level at which the persisted snapshot was taken, or -1 when the
+        database does not hold that note: it holds no snapshot yet, or it
+        lost the note (load_chain refuses that database)."""
         row = self.conn.execute(
             "SELECT json FROM state WHERE key = 'head_level'"
         ).fetchone()
         if not row:
             return -1
-        return int(json.loads(row[0]))
+        level = json.loads(row[0])
+        if type(level) is not int:
+            raise TypeError("the level of a snapshot is an integer")
+        return level
 
     def load_first_state_root(self) -> Optional[str]:
         """The state root that `init` noted for the state it wrote, or None
-        for a database initialised before `init` noted it."""
+        when the database does not hold that note."""
         row = self.conn.execute(
             "SELECT json FROM state WHERE key = 'first_state_root'"
         ).fetchone()
         if not row:
             return None
-        return str(json.loads(row[0]))
+        root = json.loads(row[0])
+        if not isinstance(root, str):
+            raise TypeError("a state root is a text")
+        return root
 
     def load_head_mark(self) -> Optional[Tuple[int, str]]:
         """The level and the hash of the block the node noted as the head
-        of its stored chain, or None for a database written before the head
-        was noted.
+        of its stored chain, or None when the database does not hold that
+        note.
 
         The note is not written here: a trigger of the schema writes it in
         the request that stores a block, when that block is the highest

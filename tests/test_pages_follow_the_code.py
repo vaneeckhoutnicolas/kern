@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
-"""Five pages say what the code does, and no more.
+"""Seven pages say what the code does, and no more.
 
 - docs/merkle-trie.md said that a verifier needs a root taken from a block
   header and a proof, and nothing else of the state. A proof of an account
@@ -15,11 +15,18 @@
 - README.md gave `init` the genesis file of the repository, from which no
   node starts. Its quick start builds a genesis first, and its commands
   run as the page writes them.
+- docs/api-stability.md and docs/setup-validator.md said that a migration
+  of the database runs by itself when a node starts, and nothing of a
+  data directory of another format: a node refuses it, and nothing
+  migrates it.
+- No page says how many minutes the tests take. Six of them gave a figure
+  that was older than the suite it described.
 
 Each page is tested next to the code it describes.
 """
 from __future__ import annotations
 
+import argparse
 import copy
 import json
 import os
@@ -33,8 +40,8 @@ import pytest
 
 import kern.skald
 from kern.chain import empty_state, state_root_hex
-from kern.crypto import blake2b256
-from kern.node import load_chain
+from kern.crypto import KernKeypair, blake2b256
+from kern.node import cmd_init, load_chain
 from kern.skald import SkaldError, interpret_origination, parse
 from kern.skald.typecheck import type_check
 from kern.storage import Storage
@@ -247,3 +254,87 @@ def test_the_readme_does_not_call_the_genesis_of_the_repository_a_file_a_node_st
     assert "executable [`genesis.json`]" not in readme
     assert ("This table now matches [`genesis.json`](genesis.json), the source of truth for the planned "
             "distribution. A node does not start from that file: the quick start builds one.") in readme
+
+
+# ---------------------------------------------------------------------------
+# 6. What an upgrade does not do to a data directory
+# ---------------------------------------------------------------------------
+
+def test_the_page_of_stability_says_that_a_database_of_another_format_is_not_migrated():
+    """Section 3.4 says that added tables and columns are migrated when a
+    node starts, which is what the storage does for its mempool. It said
+    nothing of a database of another format: a node does not start on it."""
+    section = _page("api-stability.md").split("### 3.4 Storage schema")[1].split("## 4. Beta surfaces")[0]
+    assert ("Migrations for added tables/columns are allowed in v1.x and will be transparent (auto-applied at "
+            "node startup).") in section
+    assert ("The database also carries a format number, in the header of its file, which `init` writes: "
+            f"{kern.storage.STORAGE_FORMAT} today. A node does not start on a data directory that has another "
+            "number, or none. A node of another version wrote it, and no migration is defined for it: that "
+            "version runs it, or it is initialised again and synchronised from its peers. No network beyond the "
+            "devnet exists (section 9).") in section
+
+
+def test_the_guide_of_the_validator_says_what_an_upgrade_does_not_convert():
+    page = _page("setup-validator.md")
+    before, step = page.split("## Step 14 \u2014 Upgrade procedure")
+    step = step.split("## Common issues")[0]
+    assert ("If the upgrade includes a database schema migration, the node will run it automatically at startup "
+            "(see [api-stability.md](api-stability.md) \u00a73.4).") in step
+    assert ("A node does not start on a data directory whose format number is not its own: that is not a "
+            "migration, and nothing is converted (same section). The version that wrote the directory runs it, "
+            "or the directory is initialised again and synchronised from its peers. The signing journal of a "
+            "validator is in that directory: read what is said of it above before removing anything.") in step
+    assert "**Keep the signing journal with the data directory.**" in before          # what "above" is
+
+
+def test_control_a_node_does_not_start_on_a_data_directory_of_another_format(tmp_path):
+    """What the two pages say of the node: the directory `init` leaves has
+    the format number of the node, and with another number the node does
+    not start. tests/test_snapshot_restart.py has the other cases."""
+    validator = KernKeypair.generate()
+    genesis = {
+        "timestamp": 1_794_000_000,
+        "genesis_proposer": {"address": validator.address, "pubkey": validator.public_key_b58},
+        "validators": [{"address": validator.address, "pubkey": validator.public_key_b58, "stake": 1_000_000_000}],
+        "balances": {validator.address: 11_000_000_000},
+    }
+    (tmp_path / "genesis.json").write_text(json.dumps(genesis), encoding="utf-8")
+    data = tmp_path / "node"
+    assert cmd_init(argparse.Namespace(genesis=str(tmp_path / "genesis.json"), data_dir=str(data))) == 0
+
+    storage = Storage(str(data))
+    try:
+        assert storage.format_number() == kern.storage.STORAGE_FORMAT
+        assert load_chain(storage).height == 0
+        for number, version in ((0, "an earlier"), (kern.storage.STORAGE_FORMAT + 1, "a later")):
+            storage.conn.execute(f"PRAGMA user_version = {number}")
+            with pytest.raises(RuntimeError, match=f"{version} version of the node wrote it"):
+                load_chain(storage)
+    finally:
+        storage.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. No page says how many minutes the tests take
+# ---------------------------------------------------------------------------
+
+SAY_THE_SUITE = ("README.md", "docs/index.md", "docs/setup-developer.md", "docs/whitepaper.md",
+                 "kern_site/github.html", "kern_site/whitepaper.html")
+
+
+def test_no_page_says_how_many_minutes_the_tests_take():
+    """Six pages said that the suite passes "in about 3 minutes", or "in ~3
+    min". The figure was written for a shorter suite, and every test added
+    since made it less true; how long the tests take also depends on the
+    machine. The pages say "several minutes", and no page gives a figure."""
+    pages = [ROOT / "README.md", *sorted((ROOT / "docs").rglob("*.md")), *sorted((ROOT / "kern_site").glob("*.html"))]
+    said = {}
+    for path in pages:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if re.search(r"\b(passed|pass) in\b", line):
+                said.setdefault(path.relative_to(ROOT).as_posix(), []).append(line)
+    assert sorted(said) == sorted(SAY_THE_SUITE)
+    for name, lines in said.items():
+        assert len(lines) == 1, name
+        assert re.search(r"\b\d+ (tests should pass|passed) in several minutes\b", lines[0]), name
+        assert not re.search(r"in (about |around |~ ?)?\d", lines[0]), name

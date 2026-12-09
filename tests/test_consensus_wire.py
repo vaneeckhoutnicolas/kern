@@ -296,8 +296,9 @@ def test_load_chain_replays_from_periodic_snapshot(tmp_path):
     chain = Chain(genesis, state["validators"], initial_state=state)
 
     storage = Storage(str(tmp_path), snapshot_interval=4)
-    storage.save_block(genesis)
-    storage.save_state(chain.state, 0)
+    storage.conn.execute("PRAGMA user_version = 1")          # what `init` writes: the format number, and
+    storage.save_block(genesis)                              # the state root of the first state
+    storage.save_state(chain.state, 0, first_root=state_root_hex(chain.state))
 
     # Build 10 blocks with a transfer each; snapshot only every 4 levels,
     # so levels 9 and 10 exist only as blocks, not in the snapshot.
@@ -319,9 +320,12 @@ def test_load_chain_replays_from_periodic_snapshot(tmp_path):
     assert reloaded.state["balances"][alice.address] == 10_000
 
 
-def test_load_chain_legacy_snapshot_no_replay(tmp_path):
-    """A database written by a pre-snapshot node has no head_level row:
-    the snapshot is the head state and must load as-is."""
+def test_load_chain_refuses_the_database_of_a_pre_snapshot_node(tmp_path):
+    """A database written by a pre-snapshot node has no head_level row,
+    and its snapshot was taken for the state of its head. It has no format
+    number either: a node of an earlier version wrote it, and the node does
+    not read it. With the format number written by hand, it is a database
+    that lost two notes."""
     kp = KernKeypair.generate()
     genesis, state = _genesis_with_validators([kp])
     chain = Chain(genesis, state["validators"], initial_state=state)
@@ -338,6 +342,12 @@ def test_load_chain_legacy_snapshot_no_replay(tmp_path):
     storage.conn.execute("DELETE FROM state WHERE key = 'head_level'")
     storage.close()
 
-    reloaded = load_chain(Storage(str(tmp_path)))
-    assert reloaded.height == 1
-    assert state_root_hex(reloaded.state) == state_root_hex(chain.state)
+    storage = Storage(str(tmp_path))
+    with pytest.raises(RuntimeError, match="has the format number 0, and this node reads the format 1: "
+                                           "an earlier version of the node wrote it"):
+        load_chain(storage)
+    storage.conn.execute("PRAGMA user_version = 1")
+    with pytest.raises(RuntimeError, match="does not hold the note of the level of its snapshot, nor of the "
+                                           "state root that `init` notes. "):
+        load_chain(storage)
+    storage.close()
