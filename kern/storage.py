@@ -115,6 +115,49 @@ _SQLITE_INTEGER_MAX = 2**63 - 1
 # state, and the head of its stored chain.
 STORAGE_FORMAT = 1
 
+# How deep the stored snapshot of a state may nest: four times what a frame
+# may. A state holds what its genesis gave it, a file that nests as deep as
+# a frame at most (kern.node.load_genesis), what transactions carried, which
+# nest 32 deep at most (kern.transaction), and what contracts computed: the
+# integers, texts and truth values of Skald. The rows of the database are
+# measured before they are decoded, as frames are (kern.nesting): decoding a
+# text nested without end takes the process down under an interpreter whose
+# recursion limit a library has raised, and a node loads one that raises it.
+MAX_SNAPSHOT_DEPTH = 4 * nesting.MAX_JSON_DEPTH
+
+
+class Refusal(RuntimeError):
+    """What a node says when it does not start: what is wrong with what it
+    was given, and what the operator does about it. `init` and `start`
+    print a refusal on one line, after `error:`, and end with the code 1.
+    Anything else that stops them is a defect of the node, and keeps its
+    trace."""
+
+
+def row_value(text: object, limit: int = nesting.MAX_JSON_DEPTH) -> Any:
+    """The value a row of the database holds. Its text is measured before
+    it is decoded: raises ValueError when it nests more than `limit` deep,
+    when it is not UTF-8 and when it is not JSON."""
+    return nesting.decode(text if isinstance(text, bytes) else str(text).encode("utf-8"), limit)
+
+
+def refused_by_sqlite(error: sqlite3.Error) -> str:
+    """What a node says of a database that SQLite refuses to open, to read
+    or to write: the words of SQLite, what they can mean, and what the
+    operator does about it."""
+    return (f"SQLite refuses the database of the data directory ({error}): the file is not a database, "
+            "it is damaged, the node may not write it, or another process holds it. The node does not "
+            "start on it, and repairs nothing in it: free the file, or give the node the right to write "
+            "it; and otherwise synchronise the node again from its peers, or restore a copy of its data "
+            "directory.")
+
+
+def no_directory(data_dir: str, error: OSError) -> str:
+    """What a node says of a data directory it can neither find nor
+    make."""
+    return (f"the data directory {data_dir} cannot be used ({error}). The node does not start: give "
+            "`--data-dir` the path of a directory the node may write in.")
+
 
 def other_format(number: int) -> str:
     """What a node says of a database that holds a block under another
@@ -178,7 +221,7 @@ def _refuse_another_format(path: str) -> None:
             return
     finally:
         conn.close()
-    raise RuntimeError(other_format(number))
+    raise Refusal(other_format(number))
 
 
 class Storage:
@@ -189,17 +232,30 @@ class Storage:
         max_mempool_per_sender: int = MAX_MEMPOOL_PER_SENDER,
         snapshot_interval: int = 16,
     ):
-        os.makedirs(data_dir, exist_ok=True)
+        try:
+            os.makedirs(data_dir, exist_ok=True)
+        except OSError as error:
+            raise Refusal(no_directory(data_dir, error)) from None
         self.path = os.path.join(data_dir, "kern.sqlite")
         self.max_mempool_size = max_mempool_size
         self.max_mempool_per_sender = max_mempool_per_sender
         self.snapshot_interval = max(1, snapshot_interval)
-        _refuse_another_format(self.path)
-        self.conn = sqlite3.connect(self.path, isolation_level=None)
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.executescript(_SCHEMA)
-        self._migrate_mempool()
+        # What SQLite refuses of the file is a refusal of the node, as
+        # another format is: a file that is not a database, a damaged one,
+        # one the node may not write, one another process holds.
+        try:
+            _refuse_another_format(self.path)
+            self.conn = sqlite3.connect(self.path, isolation_level=None)
+            try:
+                self.conn.execute("PRAGMA journal_mode=WAL")
+                self.conn.execute("PRAGMA synchronous=NORMAL")
+                self.conn.executescript(_SCHEMA)
+                self._migrate_mempool()
+            except sqlite3.Error:
+                self.conn.close()
+                raise
+        except sqlite3.Error as error:
+            raise Refusal(refused_by_sqlite(error)) from None
 
     def _migrate_mempool(self) -> None:
         """Bring the mempool of an older database to the present columns,
@@ -319,10 +375,17 @@ class Storage:
         return False
 
     def load_state(self) -> Optional[dict]:
+        """The stored snapshot, or None when the database holds none. A
+        row that is not JSON, or that nests more than MAX_SNAPSHOT_DEPTH
+        deep, raises ValueError, and a value that is not an object raises
+        TypeError: load_chain refuses that database."""
         row = self.conn.execute("SELECT json FROM state WHERE key = 'head'").fetchone()
         if not row:
             return None
-        return json.loads(row[0])
+        state = row_value(row[0], MAX_SNAPSHOT_DEPTH)
+        if not isinstance(state, dict):
+            raise TypeError("a state is an object")
+        return state
 
     def load_state_level(self) -> int:
         """Level at which the persisted snapshot was taken, or -1 when the
@@ -333,7 +396,7 @@ class Storage:
         ).fetchone()
         if not row:
             return -1
-        level = json.loads(row[0])
+        level = row_value(row[0])
         if type(level) is not int:
             raise TypeError("the level of a snapshot is an integer")
         return level
@@ -346,7 +409,7 @@ class Storage:
         ).fetchone()
         if not row:
             return None
-        root = json.loads(row[0])
+        root = row_value(row[0])
         if not isinstance(root, str):
             raise TypeError("a state root is a text")
         return root
@@ -367,7 +430,7 @@ class Storage:
         ).fetchone()
         if not row:
             return None
-        noted = json.loads(row[0])
+        noted = row_value(row[0])
         level, block_hash = noted["level"], noted["hash"]      # TypeError for what is not an object
         if type(level) is not int:
             raise TypeError("the level of the head is an integer")
