@@ -205,6 +205,51 @@ def test_init_stopped_between_its_two_writes_leaves_a_directory_that_init_takes_
     assert chain.blocks[0].hash_hex() == build_genesis_block(a_genesis()).hash_hex()
 
 
+@pytest.mark.parametrize("done", [0, 1, 2])
+def test_init_writes_the_format_number_first_and_a_stop_leaves_a_directory_it_takes_again(tmp_path, monkeypatch, done):
+    """`init` writes three things, in this order: the format number of the
+    database, the state, the genesis block. Stopped after any of them but
+    the last, it leaves a directory without a block, which `init` takes
+    again. Written last, the format number would leave, after a stop, an
+    initialised directory that a node takes for one of another version."""
+    path, data = tmp_path / "genesis.json", tmp_path / "data"
+    path.write_text(json.dumps(a_genesis()), encoding="utf-8")
+    arguments = argparse.Namespace(genesis=str(path), data_dir=str(data))
+    order, written = ["note_format", "save_state", "save_block"], []
+
+    def stops_after(name):
+        real = getattr(Storage, name)
+
+        def write(self, *args, **kwargs):
+            if len(written) == done:
+                self.close()                 # the process dies, and its connection with it
+                raise _Stopped()
+            written.append(name)
+            return real(self, *args, **kwargs)
+        return write
+
+    with monkeypatch.context() as patched:
+        for name in order:
+            patched.setattr(Storage, name, stops_after(name))
+        with pytest.raises(_Stopped):
+            cmd_init(arguments)
+
+    storage = Storage(str(data))
+    left = (storage.format_number(), storage.load_state() is not None, storage.head_level())
+    storage.close()
+    assert written == order[:done]
+    assert left == (1 if done >= 1 else 0, done >= 2, -1)        # no block: not initialised
+
+    assert cmd_init(arguments) == 0
+    storage = Storage(str(data))
+    try:
+        assert storage.format_number() == 1
+        chain = load_chain(storage)
+    finally:
+        storage.close()
+    assert chain.height == 0 and len(chain.validators) == len(KEYS)
+
+
 @pytest.mark.parametrize("proposer", [
     None, KEYS[0].address, {}, {"address": KEYS[0].address}, {"pubkey": KEYS[0].public_key_b58},
     {"address": 1, "pubkey": 2}, {"address": 1, "pubkey": KEYS[0].public_key_b58},

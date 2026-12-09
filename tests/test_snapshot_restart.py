@@ -35,17 +35,31 @@ hole, of which it served its peers the first part only, and a stored block
 whose header had been changed started it as well. A block that is not
 replayed is not applied again: the signatures of its transactions, the
 turn of its proposer and its quorum are not checked a second time.
+
+The node writes three notes with what it stores: the level of its
+snapshot, the state root of the state `init` wrote, and the head of its
+stored chain. A database that lacked one of them was taken for a database
+that an older node wrote, and the check of that note was not made: with
+one row removed from the table `state`, a chain that had lost its last
+blocks started the node again. `init` writes a format number in the
+header of the database file, outside its tables. A database with another
+number, or none, was written by a node of another version: the node does
+not read it. A database of this format that lacks a note has lost it: the
+node does not start on it.
 """
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import re
 import time
 import types
 from pathlib import Path
 
 import pytest
 
+import kern.storage
 from kern.block import Block, BlockHeader, txs_merkle_root_hex
 from kern.chain import Chain, apply_block, state_root_hex
 from kern.consensus import propose_block
@@ -58,6 +72,12 @@ ROOT = Path(__file__).resolve().parent.parent
 INTERVAL = 4                    # a snapshot every four levels
 BALANCE = 10_000_000_000
 STAKE = 1_000_000_000
+FORMAT = 1                      # the format number `init` writes in the header of the database file
+NOTES = {                       # the three notes of a database, and what a refusal calls each of them
+    "head_level": "the level of its snapshot",
+    "first_state_root": "the state root that `init` notes",
+    "chain_head": "the head of its stored chain",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -95,13 +115,16 @@ def _build(directory, levels, *, supply=True, last_snapshot=True):
     """`levels` blocks of one transfer each, stored as the node stores them:
     the block, then a snapshot every INTERVAL levels. Without
     `last_snapshot` the snapshot the last level is due is left to the test.
+    The database has what `init` leaves: the format number, and the state
+    root of the first state.
     Returns the storage, still open, the chain and the two keys."""
     validator, alice = KernKeypair.generate(), KernKeypair.generate()
     genesis, state = _genesis(validator, supply=supply)
     chain = Chain(genesis, state["validators"], initial_state=state)
     storage = Storage(str(directory), snapshot_interval=INTERVAL)
+    _note_format(storage)
     storage.save_block(genesis)
-    storage.save_state(chain.state, 0)
+    storage.save_state(chain.state, 0, first_root=state_root_hex(chain.state))
     for level in range(1, levels + 1):
         transfer = make_transfer(validator, recipient=alice.address,
                                  amount=1000, nonce=level - 1, fee=0)
@@ -129,6 +152,16 @@ def _restart(directory):
         storage.close()
 
 
+def _format(storage):
+    """The format number in the header of the database file."""
+    return storage.conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _note_format(storage, number=FORMAT):
+    """Write the format number as `init` writes it, or another one."""
+    storage.conn.execute(f"PRAGMA user_version = {int(number)}")
+
+
 def _note_level(directory, level):
     """Write `level` beside the stored snapshot, whatever its state is the
     state of: what two separate requests could leave."""
@@ -140,12 +173,24 @@ def _note_level(directory, level):
     storage.close()
 
 
-def _forget_the_level(directory):
-    """Leave the stored snapshot as an old database holds it: with no level
-    beside it."""
+def _forget(directory, *keys):
+    """Remove notes from the table `state` and leave everything else: what
+    a database that lost them holds."""
     storage = Storage(str(directory), snapshot_interval=INTERVAL)
-    storage.conn.execute("DELETE FROM state WHERE key = 'head_level'")
-    assert storage.load_state() is not None and storage.load_state_level() == -1
+    for key in keys:
+        assert key in NOTES
+        storage.conn.execute("DELETE FROM state WHERE key = ?", (key,))
+    assert storage.load_state() is not None and _format(storage) == FORMAT
+    storage.close()
+
+
+def _note_the_root_of_the_stored_state(directory):
+    """Rewrite the state root that `init` noted with the root of the
+    snapshot the database holds now: a hand that changes the state of
+    level 0 can change its note as well."""
+    storage = Storage(str(directory), snapshot_interval=INTERVAL)
+    snapshot = storage.load_state()
+    storage.save_state(snapshot, storage.load_state_level(), first_root=state_root_hex(snapshot))
     storage.close()
 
 
@@ -313,33 +358,6 @@ def test_restart_refuses_a_snapshot_noted_above_the_head(tmp_path, noted):
     assert "The node does not start on that state" in message
 
 
-def test_restart_refuses_an_old_database_whose_snapshot_is_not_the_state_of_its_head(tmp_path):
-    """An old database notes no level: its snapshot is taken for the state
-    of its head, and compared with the header of the head. It used to be
-    loaded as it was."""
-    storage, chain, _, alice = _build(tmp_path, 8)
-    storage.close()
-    _change_a_balance(tmp_path, alice.address)
-    _forget_the_level(tmp_path)
-
-    with pytest.raises(RuntimeError, match="taken for the state of level 8, and it does not have "
-                                           "the state root of the header of block 8"):
-        _restart(tmp_path)
-
-
-def test_restart_refuses_an_old_database_whose_snapshot_is_the_state_of_an_earlier_level(tmp_path):
-    """The state of level 8 in a database whose head is block 10, with no
-    level beside it: the node started at height 10 on the state of level 8."""
-    storage, chain, _, _ = _build(tmp_path, 10)
-    assert storage.load_state_level() == 8
-    storage.close()
-    _forget_the_level(tmp_path)
-
-    with pytest.raises(RuntimeError, match="taken for the state of level 10, and it does not have "
-                                           "the state root of the header of block 10"):
-        _restart(tmp_path)
-
-
 def test_restart_refuses_a_database_that_holds_blocks_and_no_snapshot(tmp_path):
     """The node started at height 8 on a state that held nothing."""
     storage, chain, _, _ = _build(tmp_path, 8)
@@ -465,12 +483,14 @@ def test_restart_refuses_a_replayed_block_without_the_commits_that_endorsed_it(t
 
 def test_control_a_snapshot_of_level_0_is_checked_by_the_first_block_replayed(tmp_path):
     """Level 0 stands apart: its snapshot is not compared with the header
-    of the genesis block. With one balance changed in it, block 1 does not
-    leave the state of its header."""
+    of the genesis block, but with the state root that `init` noted. With
+    one balance changed in it, and that note rewritten with it, block 1
+    still does not leave the state of its header."""
     storage, chain, _, alice = _build(tmp_path, 3)
     assert storage.load_state_level() == 0 and storage.head_level() == 3
     storage.close()
     _change_a_balance(tmp_path, alice.address)
+    _note_the_root_of_the_stored_state(tmp_path)
 
     with pytest.raises(RuntimeError) as refusal:
         _restart(tmp_path)
@@ -481,12 +501,13 @@ def test_control_a_snapshot_of_level_0_is_checked_by_the_first_block_replayed(tm
 
 
 def test_control_a_state_noted_0_is_refused_even_when_the_replay_changes_nothing(tmp_path):
-    """The state of level 3, noted 0, without a supply: replayed on it, the
-    blocks 1 to 3 leave it as it is, and it is the state of the chain.
-    Block 1 still does not leave the state of its header: a restart that
-    looked at the last replayed block alone would start."""
+    """The state of level 3, noted 0 with its root, without a supply:
+    replayed on it, the blocks 1 to 3 leave it as it is, and it is the
+    state of the chain. Block 1 still does not leave the state of its
+    header: a restart that looked at the last replayed block alone would
+    start."""
     storage, chain, _, _ = _build(tmp_path, 3, supply=False)
-    storage.save_state(chain.state, 0)
+    storage.save_state(chain.state, 0, first_root=state_root_hex(chain.state))
     storage.close()
 
     state = chain.state
@@ -570,17 +591,6 @@ def test_control_a_snapshot_taken_at_the_head_starts_the_node(tmp_path):
     restarted = _restart(tmp_path)
     assert restarted.height == 8
     assert state_root_hex(restarted.state) == state_root_hex(chain.state)
-
-
-def test_control_an_old_database_starts_on_the_state_of_its_head(tmp_path):
-    storage, chain, _, _ = _build(tmp_path, 8)
-    storage.close()
-    _forget_the_level(tmp_path)
-
-    restarted = _restart(tmp_path)
-    assert restarted.height == 8
-    assert state_root_hex(restarted.state) == state_root_hex(chain.state)
-    assert restarted.state["total_supply"] == chain.state["total_supply"]
 
 
 def test_control_a_new_node_starts_on_a_state_the_header_of_its_genesis_block_does_not_commit_to(tmp_path):
@@ -863,13 +873,13 @@ def test_control_a_database_without_its_block_of_level_0_is_not_initialised(tmp_
         _restart(tmp_path)
 
 
-def test_restart_refuses_an_old_database_with_a_block_missing(tmp_path):
-    """A database that notes no level has its snapshot taken for the state
-    of its head, and its blocks are read as any others."""
+def test_a_missing_block_is_said_before_a_note_that_lacks(tmp_path):
+    """The stored blocks are read before the notes: of a database that lost
+    a block and a note, the node says the block."""
     storage, chain, _, _ = _build(tmp_path, 8)
     storage.conn.execute("DELETE FROM blocks WHERE level = 3")
     storage.close()
-    _forget_the_level(tmp_path)
+    _forget(tmp_path, "head_level")
 
     with pytest.raises(RuntimeError, match="missing block at level 3"):
         _restart(tmp_path)
@@ -883,7 +893,7 @@ def test_the_page_says_how_a_snapshot_is_written_and_what_a_restart_checks():
     page = (ROOT / "docs" / "consensus-wire.md").read_text(encoding="utf-8")
     persistence = " ".join(page.split("## Persistence")[1].split("\n## ")[0].split())
     assert "A snapshot and its level are written by one request" in persistence
-    assert ("The stored blocks first, as a chain of headers: every level from 0 to the head is there, "
+    assert ("Then the stored blocks, as a chain of headers: every level from 0 to the head is there, "
             "stored under its own level and its own hash, and from level 1 on the header carries a "
             "signature that holds, names the stored block of the level before as its parent, and has "
             "the transactions root of the transactions stored with it.") in persistence
@@ -906,16 +916,17 @@ def test_the_page_says_how_a_snapshot_is_written_and_what_a_restart_checks():
             "with it, and the first block replayed above it checks it as well.") in persistence
     assert "When the stored blocks, the snapshot or a replayed block fail their check" in persistence
     assert "the node does not start" in persistence
-    assert ("Legacy databases note no snapshot level: their snapshot is taken for the state of "
-            "their head.") in persistence
+    assert "Legacy databases" not in persistence
     assert "load as-is" not in persistence
     coverage = " ".join(page.split("## Test coverage")[1].split("\n## ")[0].split())
-    assert ("`tests/test_snapshot_restart.py` pins the six rules of persistence: a node stopped while "
+    assert ("`tests/test_snapshot_restart.py` pins the eight rules of persistence: a node stopped while "
             "it writes a snapshot restarts on the state of its chain, a restart refuses stored blocks "
             "that are not one chain of headers, it refuses a snapshot above level 0 that is not the "
             "state of its level, it refuses a replayed block that no node would take from a peer, it "
-            "refuses a stored chain whose last block is not the head the node noted, and it refuses a "
-            "state of level 0 that is not the one `init` wrote.") in coverage
+            "refuses a stored chain whose last block is not the head the node noted, it refuses a "
+            "state of level 0 that is not the one `init` wrote, it refuses a data directory that a "
+            "node of another version wrote, and it refuses a database that lost one of its three "
+            "notes.") in coverage
 
 
 # ---------------------------------------------------------------------------
@@ -1006,20 +1017,20 @@ def test_the_head_is_noted_by_the_request_that_stores_the_block(tmp_path):
     storage.close()
 
 
-def test_a_database_without_a_head_note_starts_and_gets_one_with_its_next_block(tmp_path):
-    """A database written before the head was noted has no note: it starts
-    as before, a start writes none, and the next block it stores does."""
-    storage, chain, validator, alice = _build(tmp_path, 10)
+@pytest.mark.parametrize("removed, left", [([10], 9), ([9, 10], 8), ([], 10)])
+def test_restart_refuses_a_chain_whose_head_note_was_removed(tmp_path, removed, left):
+    """A database without its head note was taken for one written before
+    the head was noted: with that row removed, then block 10, the node
+    started at height 9 and said nothing; with blocks 9 and 10, at height
+    8. The format number says that this database had its note."""
+    storage, _, _, _ = _build(tmp_path, 10)
     storage.conn.execute("DELETE FROM state WHERE key = 'chain_head'")
-    storage.conn.execute("DELETE FROM blocks WHERE level = 10")          # and nothing says it lost a block
+    for level in removed:
+        storage.conn.execute("DELETE FROM blocks WHERE level = ?", (level,))
+    assert storage.head_level() == left and storage.load_head_mark() is None
     storage.close()
-    assert _restart(tmp_path).height == 9
-    storage = Storage(str(tmp_path), snapshot_interval=INTERVAL)
-    assert storage.load_head_mark() is None
-    storage.save_block(chain.blocks[10])
-    assert storage.load_head_mark() == (10, chain.head.hash_hex())
-    storage.close()
-    assert _restart(tmp_path).height == 10
+    with pytest.raises(RuntimeError, match="does not hold the note of the head of its stored chain"):
+        _restart(tmp_path)
 
 
 @pytest.mark.parametrize("change", ["emptied", "one balance"])
@@ -1052,18 +1063,25 @@ def test_init_notes_the_head_and_the_state_root_of_the_state_it_writes(tmp_path)
     assert chain.height == 0 and len(chain.validators) == 1
 
 
-def test_control_a_database_initialised_before_the_state_root_was_noted_starts_as_before(tmp_path):
-    """Without the state root that `init` notes, a state of level 0 is
-    compared with nothing, as before: the first block replayed above it
-    checks it."""
+@pytest.mark.parametrize("change", ["one balance", "emptied", "nothing"])
+def test_restart_refuses_a_state_of_level_0_whose_noted_root_was_removed(tmp_path, change):
+    """The same for the state root that `init` notes. With that row
+    removed, the state of level 0 was compared with nothing: one balance
+    changed in it, and the node started at height 0 on that state; emptied,
+    it started without a validator."""
     node, validator = _initialised(tmp_path)
     storage = Storage(str(node), snapshot_interval=INTERVAL)
     storage.conn.execute("DELETE FROM state WHERE key = 'first_state_root'")
     state = storage.load_state()
-    state["balances"][validator.address] += 1
+    if change == "emptied":
+        state = {}
+    elif change == "one balance":
+        state["balances"][validator.address] += 1
     storage.save_state(state, 0)
+    assert storage.load_first_state_root() is None and storage.head_level() == 0
     storage.close()
-    assert _restart(node).height == 0
+    with pytest.raises(RuntimeError, match="does not hold the note of the state root that `init` notes"):
+        _restart(node)
 
 
 def test_the_state_root_that_init_noted_is_compared_at_level_0_alone(tmp_path):
@@ -1102,6 +1120,182 @@ def test_the_page_says_what_a_node_notes_and_what_it_trusts():
             "level and under it, a restart checks the chain of headers, and nothing of what made them "
             "valid. These checks hold a database that was damaged, or restored in part. They do not hold "
             "a data directory that was rewritten whole.") in persistence
-    assert ("A database written before the node noted its head, or before `init` noted a state root, has "
-            "no such note: it starts as before, and gets its head note with the next block it "
-            "stores.") in persistence
+    assert "starts as before" not in persistence and "has no such note" not in persistence
+    assert ("Before either, `init` writes a format number in the header of the database file, outside "
+            "its tables. The number is 1: a database of that format holds three notes, the level of its "
+            "snapshot, the state root of its first state and the head of its stored chain.") in persistence
+    assert ("The format number comes before anything else: a data directory that has another number, or "
+            "none, was written by a node of another version, and the node reads nothing more of "
+            "it.") in persistence
+    assert ("A database that holds blocks and no state is refused. So is a database that lacks one of its "
+            "three notes: it has lost that note, and the node does not take it for a database that an "
+            "older node wrote.") in persistence
+    assert ("A data directory that an earlier version of the node wrote is not migrated: that version "
+            "runs it, or it is initialised again with `init` and synchronised from its "
+            "peers.") in persistence
+
+
+# ---------------------------------------------------------------------------
+# The format number `init` writes, and the three notes of a database
+# ---------------------------------------------------------------------------
+
+LOST = [["head_level"], ["first_state_root"], ["chain_head"], ["head_level", "chain_head"],
+        ["first_state_root", "chain_head"], ["head_level", "first_state_root", "chain_head"]]
+
+
+@pytest.mark.parametrize("lost", LOST, ids=["+".join(keys) for keys in LOST])
+@pytest.mark.parametrize("levels", [0, 3, 10])
+def test_restart_refuses_a_database_that_lost_a_note(tmp_path, levels, lost):
+    """One row removed from the table `state` sent the restart down the
+    path of a database that an older node wrote, without the check of that
+    note. A database of this format holds its three notes at every level:
+    the node does not start, and names each note that lacks."""
+    storage, _, _, _ = _build(tmp_path, levels)
+    storage.close()
+    _forget(tmp_path, *lost)
+
+    with pytest.raises(RuntimeError) as refusal:
+        _restart(tmp_path)
+    message = str(refusal.value)
+    assert message.startswith("the data directory does not hold the note of "
+                              + ", nor of ".join(NOTES[key] for key in lost) + ". ")
+    for key, name in NOTES.items():
+        assert (name in message) == (key in lost)
+    assert "A database of this format holds its three notes from `init` on: this one has lost one or more." in message
+    assert message.endswith("The node does not start on it; synchronise it again from its peers, or restore a "
+                            "copy of its data directory.")
+
+
+@pytest.mark.parametrize("number, version", [(0, "an earlier"), (-3, "an earlier"), (2, "a later"),
+                                             (2**31 - 1, "a later")])
+def test_restart_refuses_a_database_of_another_format(tmp_path, number, version):
+    """A database that holds every note under another format number, or
+    under none: a node of another version wrote it. Number 0 is what a
+    database has when no node wrote a number in it, which is the case of
+    every database written before `init` wrote one."""
+    storage, _, _, _ = _build(tmp_path, 10)
+    _note_format(storage, number)
+    assert all(storage.conn.execute("SELECT 1 FROM state WHERE key = ?", (key,)).fetchone() for key in NOTES)
+    storage.close()
+
+    with pytest.raises(RuntimeError) as refusal:
+        _restart(tmp_path)
+    message = str(refusal.value)
+    assert message.startswith(f"the data directory has the format number {number}, and this node reads the "
+                              f"format {FORMAT}: {version} version of the node wrote it. ")
+    assert ("The node does not start on it: run the version of the node that wrote it, or initialise a new "
+            "data directory with `init` and synchronise it from its peers.") in message
+    assert message.endswith("The signing journal of a validator is in this data directory: keep it.")
+
+
+UNREAD = [("head_level", text, "the level of the stored snapshot")
+          for text in ("not json", '"8"', "8.5", "true", "null", "[8]", "{}")]
+UNREAD += [("first_state_root", text, "the state root that `init` noted")
+           for text in ("not json", "null", "12", '["00"]')]
+
+
+@pytest.mark.parametrize("key, text, what", UNREAD, ids=[f"{key}={text}" for key, text, _ in UNREAD])
+def test_restart_refuses_a_note_it_cannot_read(tmp_path, key, text, what):
+    """A note that is not what the node writes stopped the node on an error
+    of the interpreter, or was taken for something else: a level written
+    "8", 8.5 or true was read as a level, and a state root written null as
+    a state root."""
+    storage, _, _, _ = _build(tmp_path, 8)
+    storage.conn.execute("UPDATE state SET json = ? WHERE key = ?", (text, key))
+    storage.close()
+
+    with pytest.raises(RuntimeError, match=re.escape(f"the note of {what} cannot be read (")) as refusal:
+        _restart(tmp_path)
+    assert str(refusal.value).endswith("): the data directory is damaged. The node does not start on it; "
+                                       "synchronise it again from its peers, or restore a copy of its data "
+                                       "directory.")
+
+
+@pytest.mark.parametrize("level", [-1, -8])
+def test_a_level_under_zero_is_no_level(tmp_path, level):
+    """An old node wrote -1 for a snapshot whose level it did not know."""
+    storage, _, _, _ = _build(tmp_path, 8)
+    storage.close()
+    _note_level(tmp_path, level)
+    with pytest.raises(RuntimeError, match="does not hold the note of the level of its snapshot"):
+        _restart(tmp_path)
+
+
+def test_the_format_is_read_before_anything_else_of_an_initialised_directory(tmp_path):
+    """A node does not read what a node of another version stored: with a
+    block that cannot be read, a missing block and no state at all, a
+    database of another format is refused for its format."""
+    storage, _, _, _ = _build(tmp_path, 10)
+    storage.conn.execute("UPDATE blocks SET json = '{not json' WHERE level = 5")
+    storage.conn.execute("DELETE FROM blocks WHERE level = 7")
+    storage.conn.execute("DELETE FROM state")
+    _note_format(storage, 2)
+    storage.close()
+
+    with pytest.raises(RuntimeError, match="the data directory has the format number 2"):
+        _restart(tmp_path)
+
+
+@pytest.mark.parametrize("number", [0, FORMAT, 2])
+def test_control_a_directory_without_a_block_is_not_initialised_whatever_its_format(tmp_path, number):
+    """A directory that holds no block is said not to be initialised, and
+    not to be of another version: `init` takes it."""
+    storage = Storage(str(tmp_path), snapshot_interval=INTERVAL)
+    _note_format(storage, number)
+    storage.close()
+
+    with pytest.raises(RuntimeError, match="storage has no genesis block; run `init` first"):
+        _restart(tmp_path)
+
+
+def test_the_format_number_is_not_a_row_of_a_table(tmp_path):
+    """The number is in the header of the database file. With every row of
+    the table `state` removed it is still there: a database that lost its
+    notes is not taken for one that an older node wrote, and is refused for
+    what it lacks."""
+    storage, _, _, _ = _build(tmp_path, 8)
+    storage.conn.execute("DELETE FROM state")
+    storage.conn.execute("DELETE FROM mempool")
+    assert _format(storage) == FORMAT
+    storage.close()
+    with pytest.raises(RuntimeError, match="holds blocks up to level 8 and no state"):
+        _restart(tmp_path)
+
+    storage = Storage(str(tmp_path), snapshot_interval=INTERVAL)
+    assert _format(storage) == FORMAT == storage.format_number()         # read back from the file
+    storage.conn.execute("INSERT INTO state(key, json) VALUES ('head', '{}')")
+    storage.close()
+    with pytest.raises(RuntimeError, match="does not hold the note of the level of its snapshot, nor of the "
+                                           "state root that `init` notes, nor of the head of its stored chain"):
+        _restart(tmp_path)
+
+
+def test_the_storage_reads_and_writes_the_format_number(tmp_path):
+    storage = Storage(str(tmp_path), snapshot_interval=INTERVAL)
+    assert storage.format_number() == 0 == _format(storage)             # a database no node wrote a number in
+    storage.note_format()
+    assert storage.format_number() == kern.storage.STORAGE_FORMAT == FORMAT == _format(storage)
+    storage.note_format()
+    assert storage.format_number() == FORMAT
+    storage.close()
+    storage = Storage(str(tmp_path), snapshot_interval=INTERVAL)
+    assert storage.format_number() == FORMAT
+    assert [row[0] for row in storage.conn.execute("SELECT key FROM state")] == []     # no row holds it
+    storage.close()
+
+
+def test_init_writes_the_format_number_and_a_node_starts_on_what_it_leaves(tmp_path):
+    node, _ = _initialised(tmp_path)
+    storage = Storage(str(node), snapshot_interval=INTERVAL)
+    assert _format(storage) == FORMAT
+    assert sorted(row[0] for row in storage.conn.execute("SELECT key FROM state")) == sorted(["head", *NOTES])
+    storage.close()
+    assert _restart(node).height == 0
+
+
+def test_a_snapshot_is_always_written_with_its_level():
+    """A snapshot written without a level was the snapshot of an old
+    database, taken for the state of the head. The node gives the level of
+    every snapshot it writes, and `save_state` takes none by default."""
+    level = inspect.signature(Storage.save_state).parameters["level"]
+    assert level.default is inspect.Parameter.empty

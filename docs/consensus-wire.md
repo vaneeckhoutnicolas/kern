@@ -248,9 +248,7 @@ State snapshots are periodic, not per-block: `Storage.maybe_save_state`
 writes every `snapshot_interval` blocks (default 16) and the node writes
 a final exact snapshot on clean shutdown. On startup, `load_chain` loads
 the latest snapshot and deterministically replays the stored blocks
-above it. Legacy databases note no snapshot
-level: their snapshot is taken for the state of their head. This
-bounds the per-block persistence cost; state-root
+above it. This bounds the per-block persistence cost; state-root
 computation itself remains O(state) per block.
 
 A snapshot and its level are written by one request, which SQLite
@@ -261,15 +259,24 @@ initialised, and a process that stops between the two writes leaves a
 directory that `init` takes again. With the state, `init` notes its
 state root. With each block it stores, the node notes the level and
 the hash of that block as the head of its stored chain: one request
-writes the block and the note.
+writes the block and the note. Before either, `init` writes a format
+number in the header of the database file, outside its tables. The
+number is 1: a database of that format holds three notes, the level of
+its snapshot, the state root of its first state and the head of its
+stored chain.
 
 On startup `load_chain` checks what is stored before the node runs on
-it. The stored blocks first, as a chain of headers: every level from 0
-to the head is there, stored under its own level and its own hash, and
+it. The format number comes before anything else: a data directory
+that has another number, or none, was written by a node of another
+version, and the node reads nothing more of it. Then the stored
+blocks, as a chain of headers: every level from 0 to the head is
+there, stored under its own level and its own hash, and
 from level 1 on the header carries a signature that holds, names the
 stored block of the level before as its parent, and has the
 transactions root of the transactions stored with it. A database that
-holds blocks and no state is refused. Then the snapshot: the level it
+holds blocks and no state is refused. So is a database that lacks one
+of its three notes: it has lost that note, and the node does not take
+it for a database that an older node wrote. Then the snapshot: the level it
 is taken for is not above the head of the stored chain, and, above
 level 0, the snapshot has the state root of the header of the block of
 that level. A node that was stopped cleanly wrote its snapshot at its
@@ -289,9 +296,9 @@ and the node trusts it: of the blocks at its level and under it, a
 restart checks the chain of headers, and nothing of what made them
 valid. These checks hold a database that was damaged, or restored in
 part. They do not hold a data directory that was rewritten whole. A
-database written before the node noted its head, or before `init`
-noted a state root, has no such note: it starts as before, and gets
-its head note with the next block it stores. When the stored blocks,
+data directory that an earlier version of the node wrote is not
+migrated: that version runs it, or it is initialised again with `init`
+and synchronised from its peers. When the stored blocks,
 the snapshot or a replayed block fail their check, the node does not
 start: it is synchronised again from its peers, or its data directory
 is restored from a copy.
@@ -307,14 +314,15 @@ forged-commit hard rejection, non-validator rejection, 3-validator
 engine round trip to an accepted QC, 2-of-3 equal-stake insufficiency,
 duplicate-entry dedup, network consensus relay + catch-up sync over
 localhost sockets, and snapshot + replay state equality.
-`tests/test_snapshot_restart.py` pins the six rules of persistence: a
+`tests/test_snapshot_restart.py` pins the eight rules of persistence: a
 node stopped while it writes a snapshot restarts on the state of its
 chain, a restart refuses stored blocks that are not one chain of
 headers, it refuses a snapshot above level 0 that is not the state of
 its level, it refuses a replayed block that no node would take from a
 peer, it refuses a stored chain whose last block is not the head the
-node noted, and it refuses a state of level 0 that is not the one
-`init` wrote.
+node noted, it refuses a state of level 0 that is not the one `init`
+wrote, it refuses a data directory that a node of another version
+wrote, and it refuses a database that lost one of its three notes.
 
 
 ## Phase C: certificate binding, equivocation slashing, one validator set
