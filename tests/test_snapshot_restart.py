@@ -50,12 +50,15 @@ node does not start on it.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import inspect
 import json
 import re
+import shutil
+import sqlite3
 import time
 import types
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -919,14 +922,15 @@ def test_the_page_says_how_a_snapshot_is_written_and_what_a_restart_checks():
     assert "Legacy databases" not in persistence
     assert "load as-is" not in persistence
     coverage = " ".join(page.split("## Test coverage")[1].split("\n## ")[0].split())
-    assert ("`tests/test_snapshot_restart.py` pins the eight rules of persistence: a node stopped while "
+    assert ("`tests/test_snapshot_restart.py` pins the nine rules of persistence: a node stopped while "
             "it writes a snapshot restarts on the state of its chain, a restart refuses stored blocks "
             "that are not one chain of headers, it refuses a snapshot above level 0 that is not the "
             "state of its level, it refuses a replayed block that no node would take from a peer, it "
             "refuses a stored chain whose last block is not the head the node noted, it refuses a "
             "state of level 0 that is not the one `init` wrote, it refuses a data directory that a "
-            "node of another version wrote, and it refuses a database that lost one of its three "
-            "notes.") in coverage
+            "node of another version wrote, before anything is written in it, it refuses a database "
+            "that lost one of its three notes, and it refuses a note that is not what the node "
+            "writes.") in coverage
 
 
 # ---------------------------------------------------------------------------
@@ -1124,8 +1128,14 @@ def test_the_page_says_what_a_node_notes_and_what_it_trusts():
     assert ("Before either, `init` writes a format number in the header of the database file, outside "
             "its tables. The number is 1: a database of that format holds three notes, the level of its "
             "snapshot, the state root of its first state and the head of its stored chain.") in persistence
-    assert ("The format number comes before anything else: a data directory that has another number, or "
-            "none, was written by a node of another version, and the node reads nothing more of "
+    assert ("The format number comes before anything else, and before the node writes anything: a data "
+            "directory that has another number, or none, was written by a node of another version, or was "
+            "restored from an export that does not keep the number. The node reads nothing more of it, and "
+            "leaves its database as it is.") in persistence
+    assert "and the node reads nothing more of it. Then" not in persistence
+    assert ("They do not hold a data directory that was rewritten whole. The notes are in that directory: a "
+            "state of level 0 that was rewritten together with the state root `init` noted starts a node "
+            "that holds no block above level 0, and is refused by the first block replayed above "
             "it.") in persistence
     assert ("A database that holds blocks and no state is refused. So is a database that lacks one of its "
             "three notes: it has lost that note, and the node does not take it for a database that an "
@@ -1182,10 +1192,17 @@ def test_restart_refuses_a_database_of_another_format(tmp_path, number, version)
         _restart(tmp_path)
     message = str(refusal.value)
     assert message.startswith(f"the data directory has the format number {number}, and this node reads the "
-                              f"format {FORMAT}: {version} version of the node wrote it. ")
-    assert ("The node does not start on it: run the version of the node that wrote it, or initialise a new "
-            "data directory with `init` and synchronise it from its peers.") in message
+                              f"format {FORMAT}: {version} version of the node wrote it")
+    # A number under the one of the node is also what a database restored from an export has: an
+    # export in SQL does not keep the number, and no version of the node "wrote" that database.
+    restored = ", or it was restored from an export that does not keep that number. "
+    assert (restored in message) == (number < FORMAT)
+    assert (". The node does not start on it, and writes nothing in its database: run the version of the "
+            "node that wrote it, ") in message
+    assert ("restore a copy of the database file itself, or " in message) == (number < FORMAT)
+    assert "initialise a new data directory with `init` and synchronise it from its peers. " in message
     assert message.endswith("The signing journal of a validator is in this data directory: keep it.")
+    assert message == kern.storage.other_format(number)
 
 
 UNREAD = [("head_level", text, "the level of the stored snapshot")
@@ -1299,3 +1316,256 @@ def test_a_snapshot_is_always_written_with_its_level():
     every snapshot it writes, and `save_state` takes none by default."""
     level = inspect.signature(Storage.save_state).parameters["level"]
     assert level.default is inspect.Parameter.empty
+
+
+# ---------------------------------------------------------------------------
+# A database of another format is left as it is, and the head note is read
+# as the two others are
+# ---------------------------------------------------------------------------
+
+def _picture(directory):
+    """The bytes of the database file, by their SHA-256, and the objects of
+    its schema. The file is read without being written."""
+    path = Path(directory) / "kern.sqlite"
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        objects = sorted(f"{kind} {name}" for kind, name in conn.execute("SELECT type, name FROM sqlite_master"))
+    finally:
+        conn.close()
+    return hashlib.sha256(path.read_bytes()).hexdigest(), objects
+
+
+def _as_another_version_left_it(directory, number):
+    """Give the database another format number, and take out of its schema
+    two objects a node of another version would not have put there: the
+    trigger that notes the head, and an index of the mempool. Everything is
+    brought into the database file, so that its bytes are all there is."""
+    conn = sqlite3.connect(str(Path(directory) / "kern.sqlite"), isolation_level=None)
+    conn.execute("DROP TRIGGER note_chain_head")
+    conn.execute("DROP INDEX mempool_sender")
+    conn.execute(f"PRAGMA user_version = {number}")
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+
+
+@pytest.mark.parametrize("number", [0, 2])
+def test_a_database_of_another_format_is_refused_before_anything_is_written_in_it(tmp_path, number):
+    """Opening a database applies the schema of this node, and brings its
+    mempool to the columns of today. That was done before the format number
+    was looked at: a database of another version was refused, and it had
+    been given the trigger and the index of this one. The version that wrote
+    it then found a database that was no longer what it had left."""
+    storage, _, _, _ = _build(tmp_path, 3)
+    storage.close()
+    _as_another_version_left_it(tmp_path, number)
+    before = _picture(tmp_path)
+    assert "trigger note_chain_head" not in before[1] and "index mempool_sender" not in before[1]
+
+    with pytest.raises(RuntimeError, match=f"the data directory has the format number {number}, and this node "):
+        _restart(tmp_path)
+    assert _picture(tmp_path) == before
+    with pytest.raises(RuntimeError) as refusal:
+        Storage(str(tmp_path))                          # the storage itself refuses to open it
+    assert str(refusal.value) == kern.storage.other_format(number)
+    assert _picture(tmp_path) == before
+
+
+def _files(directory):
+    """The files of a data directory, by their size and their SHA-256."""
+    return {p.name: (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest()) for p in Path(directory).iterdir()}
+
+
+def test_a_database_of_another_format_keeps_the_log_a_stopped_node_left(tmp_path):
+    """A node that is stopped dead leaves its last writes in the write-ahead
+    log of its database, beside the file. The look reads the database
+    through that log, by a connection that cannot write: the file and the
+    log are the same after the refusal. A connection that can write brings
+    the log into the file when it closes."""
+    storage, _, _, _ = _build(tmp_path / "live", 3)
+    _note_format(storage, 0)
+    stopped = tmp_path / "stopped"
+    stopped.mkdir()
+    for name in ("kern.sqlite", "kern.sqlite-wal"):            # what a node stopped dead leaves on its disk
+        shutil.copyfile(tmp_path / "live" / name, stopped / name)
+    storage.close()
+    before = _files(stopped)
+    assert before["kern.sqlite-wal"][0] > 0
+
+    with pytest.raises(RuntimeError) as refusal:
+        Storage(str(stopped))
+    assert str(refusal.value) == kern.storage.other_format(0)
+    after = _files(stopped)
+    assert {name: after[name] for name in before} == before
+    assert set(after) - set(before) <= {"kern.sqlite-shm"}
+
+
+def test_the_look_finds_the_database_whatever_the_name_and_the_path_of_its_directory(tmp_path, monkeypatch):
+    """The look opens the database by an address. In an address `#` ends
+    the path, `%41` is read as an A, and a file is named from the root: a
+    data directory named with those signs, and given by a relative path as
+    `--data-dir ./data/node1` gives it, is looked at all the same."""
+    storage, _, _, _ = _build(tmp_path / "node 1 #2 %41", 3)
+    storage.close()
+    _as_another_version_left_it(tmp_path / "node 1 #2 %41", 0)
+    before = _picture(tmp_path / "node 1 #2 %41")
+
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(RuntimeError) as refusal:
+        Storage("node 1 #2 %41")
+    assert str(refusal.value) == kern.storage.other_format(0)
+    assert _picture(tmp_path / "node 1 #2 %41") == before
+
+
+@pytest.mark.parametrize("file, address", [
+    (PurePosixPath("/var/lib/kern/node 1/kern.sqlite"), "file:///var/lib/kern/node%201/kern.sqlite?mode=ro"),
+    (PurePosixPath("/data/a#b/c?d/50%/kern.sqlite"), "file:///data/a%23b/c%3Fd/50%25/kern.sqlite?mode=ro"),
+    (PureWindowsPath("C:/kern data/node1/kern.sqlite"), "file:///C:/kern%20data/node1/kern.sqlite?mode=ro"),
+    (PureWindowsPath("//server/share/node1/kern.sqlite"), "file:////server/share/node1/kern.sqlite?mode=ro"),
+])
+def test_the_address_of_the_look_names_the_file_and_cannot_write_in_it(file, address):
+    """The address of a database file, for a path of Linux, for a drive of
+    Windows and for a network share. The address Python gives for a share
+    names its server as an authority, and SQLite refuses an authority: the
+    share keeps its two slashes behind an empty one."""
+    assert kern.storage._read_only_uri(file) == address
+    assert PureWindowsPath("//server/share/node1/kern.sqlite").as_uri().startswith("file://server/share/")
+    with pytest.raises(sqlite3.OperationalError, match="invalid uri authority: server"):
+        sqlite3.connect("file://server/share/node1/kern.sqlite?mode=ro", uri=True)
+
+
+def test_init_refuses_a_data_directory_of_another_format_and_writes_nothing_in_it(tmp_path, capsys):
+    """`init` said that such a directory was already initialised, after it
+    had applied its schema to it. It says what the node says, and leaves the
+    database as it is."""
+    node, _ = _initialised(tmp_path)
+    _as_another_version_left_it(node, 0)
+    before = _picture(node)
+    capsys.readouterr()
+
+    assert cmd_init(argparse.Namespace(genesis=str(tmp_path / "genesis.json"), data_dir=str(node))) == 1
+    said = capsys.readouterr()
+    assert _picture(node) == before
+    assert "already initialized" not in said.err and said.out == ""
+    assert said.err == f"error: {kern.storage.other_format(0)}\n"
+
+
+def test_control_a_database_of_this_format_is_given_its_schema_when_it_is_opened(tmp_path):
+    """The look at the format changes nothing for a database of this node:
+    its schema is applied as before, and what is missing from it comes back."""
+    storage, _, _, _ = _build(tmp_path, 3)
+    storage.close()
+    _as_another_version_left_it(tmp_path, FORMAT)
+    assert "trigger note_chain_head" not in _picture(tmp_path)[1]
+    assert _restart(tmp_path).height == 3
+    assert {"trigger note_chain_head", "index mempool_sender"} <= set(_picture(tmp_path)[1])
+
+
+def test_control_a_directory_without_a_block_is_opened_whatever_its_format(tmp_path):
+    """A database that holds no block is not an initialised directory: it
+    is opened, and `init` takes it, whatever number it has."""
+    storage = Storage(str(tmp_path), snapshot_interval=INTERVAL)
+    _note_format(storage, 2)
+    storage.close()
+    storage = Storage(str(tmp_path), snapshot_interval=INTERVAL)
+    assert _format(storage) == 2 and storage.head_level() == -1
+    storage.close()
+
+
+@pytest.mark.parametrize("number", [0, 7])
+def test_control_a_file_that_holds_no_table_is_opened(tmp_path, number):
+    """A database file that exists and holds no table yet, as a first
+    opening that was stopped can leave it: the look at the format finds no
+    block in it, and the file is opened and given the schema."""
+    conn = sqlite3.connect(str(tmp_path / "kern.sqlite"))
+    conn.execute(f"PRAGMA user_version = {number}")
+    conn.close()
+    storage = Storage(str(tmp_path), snapshot_interval=INTERVAL)
+    assert _format(storage) == number and storage.head_level() == -1
+    storage.close()
+    assert "table blocks" in _picture(tmp_path)[1]
+
+
+def test_control_a_file_without_the_table_of_the_blocks_is_opened(tmp_path):
+    """The look at the format asks whether the database holds a block: it
+    reads the table of the blocks, and no other one. A database of another
+    number that holds the table of the state alone holds no block: it is
+    opened, and given the schema."""
+    conn = sqlite3.connect(str(tmp_path / "kern.sqlite"))
+    conn.execute("CREATE TABLE state (key TEXT PRIMARY KEY, json TEXT NOT NULL)")
+    conn.execute("PRAGMA user_version = 0")
+    conn.close()
+    assert _picture(tmp_path)[1] == ["index sqlite_autoindex_state_1", "table state"]
+    storage = Storage(str(tmp_path), snapshot_interval=INTERVAL)
+    assert _format(storage) == 0 and storage.head_level() == -1
+    storage.close()
+    assert "table blocks" in _picture(tmp_path)[1]
+
+
+def test_the_refusal_of_another_format_is_one_text_for_the_storage_and_for_the_node(tmp_path):
+    """The storage refuses a database of another format when it opens it,
+    and `load_chain` refuses one whose number changed under an open storage:
+    by the same words."""
+    storage, _, _, _ = _build(tmp_path, 3)
+    _note_format(storage, 0)
+    with pytest.raises(RuntimeError) as refusal:
+        load_chain(storage)
+    storage.close()
+    assert str(refusal.value) == kern.storage.other_format(0)
+    assert kern.storage.other_format(0) != kern.storage.other_format(2)
+    assert "a later version of the node wrote it. " in kern.storage.other_format(2)
+
+
+HEAD_LEVELS = [(8, 8.5), (8, 8.0), (8, "8"), (1, True)]
+
+
+@pytest.mark.parametrize("levels, level", HEAD_LEVELS, ids=[repr(level) for _, level in HEAD_LEVELS])
+def test_restart_refuses_a_head_note_whose_level_is_not_an_integer(tmp_path, levels, level):
+    """The head note was read as the two others were before they were read
+    strictly: a level written 8.5, 8.0 or "8" was taken for 8, and `true`
+    for 1. With the hash of the real head, the node started."""
+    storage, chain, _, _ = _build(tmp_path, levels)
+    note = json.dumps({"level": level, "hash": chain.head.hash_hex()})
+    storage.conn.execute("UPDATE state SET json = ? WHERE key = 'chain_head'", (note,))
+    storage.close()
+    with pytest.raises(RuntimeError) as refusal:
+        _restart(tmp_path)
+    assert str(refusal.value).startswith("the note of the head of the stored chain cannot be read (TypeError): "
+                                         "the stored blocks are not one chain from level 0 to the head.")
+
+
+@pytest.mark.parametrize("found", [12, None, ["00"], True])
+def test_restart_refuses_a_head_note_whose_hash_is_not_a_text(tmp_path, found):
+    """A hash that is not a text was turned into one, and the node said
+    that its head had moved: the note itself is what cannot be read."""
+    storage, _, _, _ = _build(tmp_path, 3)
+    note = json.dumps({"level": 3, "hash": found})
+    storage.conn.execute("UPDATE state SET json = ? WHERE key = 'chain_head'", (note,))
+    storage.close()
+    with pytest.raises(RuntimeError, match=re.escape("the note of the head of the stored chain cannot be read "
+                                                     "(TypeError)")):
+        _restart(tmp_path)
+
+
+def test_the_storage_reads_the_head_note_the_node_writes(tmp_path):
+    storage, chain, _, _ = _build(tmp_path, 3)
+    level, block_hash = storage.load_head_mark()
+    assert (level, block_hash) == (3, chain.head.hash_hex()) and type(level) is int and type(block_hash) is str
+    for note in ('{"level": 3.0, "hash": "00"}', '{"level": 3, "hash": 0}', '[3, "00"]', '"00"', "3"):
+        storage.conn.execute("UPDATE state SET json = ? WHERE key = 'chain_head'", (note,))
+        with pytest.raises(TypeError):
+            storage.load_head_mark()
+    storage.close()
+
+
+def test_control_a_state_of_level_0_rewritten_with_its_note_starts_a_node_without_a_block_above(tmp_path):
+    """What the notes do not hold, and the page says: the state root that
+    `init` noted is in the database it checks. Changed together, the state
+    of level 0 and its note start a node that holds no block above level 0.
+    The first block replayed above level 0 refuses that state
+    (test_control_a_snapshot_of_level_0_is_checked_by_the_first_block_replayed)."""
+    node, validator = _initialised(tmp_path)
+    _change_a_balance(node, validator.address)
+    with pytest.raises(RuntimeError, match="does not have the state root that `init` noted"):
+        _restart(node)
+    _note_the_root_of_the_stored_state(node)
+    assert _restart(node).height == 0

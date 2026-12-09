@@ -320,7 +320,7 @@ The SQLite schema in [`kern/storage.py`](https://github.com/vaneeckhoutnicolas/k
 
 **Stable**: existing columns and types are frozen. Migrations for added tables/columns are allowed in v1.x and will be transparent (auto-applied at node startup).
 
-The database also carries a format number, in the header of its file, which `init` writes: 1 today. A node does not start on a data directory that has another number, or none. A node of another version wrote it, and no migration is defined for it: that version runs it, or it is initialised again and synchronised from its peers. No network beyond the devnet exists (section 9).
+The database also carries a format number, in the header of its file, which `init` writes: 1 today. A node does not start on a data directory that has another number, or none, and writes nothing in its database. A node of another version wrote it, or it was restored from an export that does not keep the number, and no migration is defined for it: the version that wrote it runs it, or it is initialised again and synchronised from its peers. No network beyond the devnet exists (section 9).
 
 ---
 

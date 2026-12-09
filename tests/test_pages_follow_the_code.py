@@ -269,9 +269,10 @@ def test_the_page_of_stability_says_that_a_database_of_another_format_is_not_mig
             "node startup).") in section
     assert ("The database also carries a format number, in the header of its file, which `init` writes: "
             f"{kern.storage.STORAGE_FORMAT} today. A node does not start on a data directory that has another "
-            "number, or none. A node of another version wrote it, and no migration is defined for it: that "
-            "version runs it, or it is initialised again and synchronised from its peers. No network beyond the "
-            "devnet exists (section 9).") in section
+            "number, or none, and writes nothing in its database. A node of another version wrote it, or it was "
+            "restored from an export that does not keep the number, and no migration is defined for it: the "
+            "version that wrote it runs it, or it is initialised again and synchronised from its peers. No "
+            "network beyond the devnet exists (section 9).") in section
 
 
 def test_the_guide_of_the_validator_says_what_an_upgrade_does_not_convert():
