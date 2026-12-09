@@ -278,7 +278,12 @@ stored block of the level before as its parent, and has the
 transactions root of the transactions stored with it. A database that
 holds blocks and no state is refused. So is a database that lacks one
 of its three notes: it has lost that note, and the node does not take
-it for a database that an older node wrote. Then the snapshot: the level it
+it for a database that an older node wrote. A note or a snapshot that
+cannot be read is refused as well: a text that is not JSON, a value of
+another type, a state whose root cannot be computed. Each row is
+measured before it is decoded, as a frame is, so a row nested without
+end is refused too: a note and a stored block nest 64 deep at most, a
+snapshot 256. Then the snapshot: the level it
 is taken for is not above the head of the stored chain, and, above
 level 0, the snapshot has the state root of the header of the block of
 that level. A node that was stopped cleanly wrote its snapshot at its
@@ -287,7 +292,9 @@ Then every block it replays, checked as a received block is, with the
 quorum that endorsed it: the state it leaves has the state root of its
 header. A snapshot of level 0 is the state `init` wrote: it has the
 state root that `init` noted with it, and the first block replayed
-above it checks it as well. Last, the head: the last stored block is
+above it checks it as well. Above level 0 that note is not compared
+with anything: the snapshot is compared with the header of its block.
+Last, the head: the last stored block is
 the block the node noted as its head, by its level and its hash. A
 stored chain that lost its last blocks is refused. What a restart does
 not check: a block it does not replay is not applied again. The
@@ -307,7 +314,9 @@ migrated: that version runs it, or it is initialised again with `init`
 and synchronised from its peers. When the stored blocks,
 the snapshot or a replayed block fail their check, the node does not
 start: it is synchronised again from its peers, or its data directory
-is restored from a copy.
+is restored from a copy. `start` and `init` say such a refusal on one
+line, after `error:`, and end with the code 1; so they do of a database
+file that SQLite refuses to open, to read or to write.
 
 ## Test coverage
 
@@ -329,8 +338,13 @@ peer, it refuses a stored chain whose last block is not the head the
 node noted, it refuses a state of level 0 that is not the one `init`
 wrote, it refuses a data directory that a node of another version
 wrote, before anything is written in it, it refuses a database that
-lost one of its three notes, and it refuses a note that is not what
-the node writes.
+lost one of its three notes, and it refuses a note or a snapshot that
+is not what the node writes.
+`tests/test_start_refusals.py` pins what `init` and `start` say when
+they do not start a node: a refusal of the data directory, of a
+database file that SQLite refuses, of a key file or of a genesis file
+is one line after `error:` and the code 1, from inside the process and
+from outside it, and an error that is not a refusal keeps its trace.
 
 
 ## Phase C: certificate binding, equivocation slashing, one validator set

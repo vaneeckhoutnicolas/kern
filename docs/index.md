@@ -69,7 +69,7 @@ This documentation reflects **v1.0-rc** (release candidate). The reference imple
 - ✅ Two-track on-chain governance with quadratic + delegated voting + slashing
 - ✅ Bonded PoS delegation (no LST; delegated KRN locked and slashable, unbonding period on exit)
 - ✅ Adaptive issuance + treasury
-- ✅ 3373 tests passing, none skipped
+- ✅ 3470 tests passing, none skipped
 
 What remains before mainnet (Midgard):
 
@@ -97,7 +97,7 @@ git clone https://github.com/vaneeckhoutnicolas/kern.git
 cd kern
 pip install -r requirements.txt
 pytest tests/
-# 3373 passed in several minutes
+# 3470 passed in several minutes
 ```
 
 For a multi-node devnet:

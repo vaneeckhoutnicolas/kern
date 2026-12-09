@@ -177,6 +177,8 @@ See [`docker/README.md`](https://github.com/vaneeckhoutnicolas/kern/blob/main/do
 
 **Restarting a node** — `start` is safe to re-run against an existing data directory. The node replays its persisted state and resumes from the head.
 
+**When a node does not start** — `init` and `start` say why on one line of the error output, and end with the code 1. After `error:`, the line says what is wrong and what to do about it: a data directory the node does not start on, a database file that SQLite refuses, a key file or a genesis file that cannot be read. Two lines come without `error:`: `start` on a data directory that is not initialised, and `init` on one that already is. A trace of the interpreter is not such a message: it is a defect of the node, and worth reporting.
+
 **Resetting** — to wipe and start from scratch:
 
 ```bash

@@ -3,8 +3,8 @@
 """A node that restarts is on the state of its chain, or it does not start.
 
 The node keeps a snapshot of its state with the level it was taken at, and
-on start-up it replays the stored blocks above that level. Four rules
-hold that together.
+on start-up it replays the stored blocks above that level. The rules
+below hold that together.
 
 The snapshot and its level are written at once. They were written by two
 requests, each committed on its own: a node that stopped between the two
@@ -46,6 +46,15 @@ header of the database file, outside its tables. A database with another
 number, or none, was written by a node of another version: the node does
 not read it. A database of this format that lacks a note has lost it: the
 node does not start on it.
+
+A row that cannot be read stops the node by a refusal, whatever makes it
+so. The snapshot was not read as the notes are: a text that was not JSON,
+or a value that was not a state, stopped the node by an error of the
+interpreter, and so did a snapshot whose state root could not be
+computed. A row nested without end did worse: decoding it can take the
+process down. Every row is measured before it is decoded, as a frame is.
+What stops a restart is a refusal, and a refusal has its class
+(kern.storage.Refusal).
 """
 from __future__ import annotations
 
@@ -62,6 +71,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
+import kern.nesting
+import kern.node
 import kern.storage
 from kern.block import Block, BlockHeader, txs_merkle_root_hex
 from kern.chain import Chain, apply_block, state_root_hex
@@ -889,7 +900,7 @@ def test_a_missing_block_is_said_before_a_note_that_lacks(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 6. The page says the four rules
+# 6. The page says the rules
 # ---------------------------------------------------------------------------
 
 def test_the_page_says_how_a_snapshot_is_written_and_what_a_restart_checks():
@@ -929,8 +940,8 @@ def test_the_page_says_how_a_snapshot_is_written_and_what_a_restart_checks():
             "refuses a stored chain whose last block is not the head the node noted, it refuses a "
             "state of level 0 that is not the one `init` wrote, it refuses a data directory that a "
             "node of another version wrote, before anything is written in it, it refuses a database "
-            "that lost one of its three notes, and it refuses a note that is not what the node "
-            "writes.") in coverage
+            "that lost one of its three notes, and it refuses a note or a snapshot that is not what "
+            "the node writes.") in coverage
 
 
 # ---------------------------------------------------------------------------
@@ -1569,3 +1580,306 @@ def test_control_a_state_of_level_0_rewritten_with_its_note_starts_a_node_withou
         _restart(node)
     _note_the_root_of_the_stored_state(node)
     assert _restart(node).height == 0
+
+
+# ---------------------------------------------------------------------------
+# A row that cannot be read is refused, whatever makes it so
+# ---------------------------------------------------------------------------
+
+DEEP = "[" * 100_000 + "]" * 100_000        # nested without end: decoding it can take a process down
+NOT_A_TEXT = b"\xff\x00\xff"                # what a row holds when it is not a text
+DAMAGED = "the data directory is damaged. The node does not start on it; synchronise it again from its peers, " \
+          "or restore a copy of its data directory."
+UNREADABLE = [
+    ('{"balances": ', "JSONDecodeError"), ("[]", "TypeError"), ('"a text"', "TypeError"), ("12", "TypeError"),
+    ("true", "TypeError"), ("null", "TypeError"), (DEEP, "ValueError"), (NOT_A_TEXT, "UnicodeDecodeError"),
+]
+UNREADABLE_IDS = ["cut", "an array", "a text", "a number", "true", "null", "nested without end", "bytes"]
+NO_ROOT = [
+    ('{"state_root_function": "trie", "accounts_root": "00"}', "ValueError"),
+    ('{"state_root_function": "trie", "balances": 5}', "AttributeError"),
+]
+
+
+def _rewrite(directory, key, text):
+    """Put `text` at a row of the table `state`, as it is: a text that is
+    not JSON, a value of another type, bytes that are not a text."""
+    storage = Storage(str(directory), snapshot_interval=INTERVAL)
+    assert storage.conn.execute("UPDATE state SET json = ? WHERE key = ?", (text, key)).rowcount == 1
+    storage.close()
+
+
+def _first_state(validator):
+    """The state `_genesis` gives a chain that has a supply."""
+    return {
+        "balances": {validator.address: BALANCE},
+        "nonces": {},
+        "contracts": {},
+        "validators": [{"address": validator.address, "pubkey": validator.public_key_b58, "stake": STAKE}],
+        "total_supply": BALANCE + STAKE,
+    }
+
+
+@pytest.mark.parametrize("text, error", UNREADABLE, ids=UNREADABLE_IDS)
+@pytest.mark.parametrize("levels", [0, 10])
+def test_restart_refuses_a_snapshot_it_cannot_read(tmp_path, levels, text, error):
+    """The snapshot was read without a check. A text that was not JSON
+    stopped the node by a JSONDecodeError, a value that was not an object
+    by an AttributeError, bytes by a UnicodeDecodeError, and `null` was
+    taken for a database that holds no snapshot. A text nested without
+    end stopped it by a RecursionError, or took the process down."""
+    storage, _, _, _ = _build(tmp_path, levels)
+    storage.close()
+    _rewrite(tmp_path, "head", text)
+    with pytest.raises(RuntimeError) as refusal:
+        _restart(tmp_path)
+    assert type(refusal.value) is kern.storage.Refusal
+    assert str(refusal.value) == f"the stored snapshot cannot be read ({error}): {DAMAGED}"
+
+
+@pytest.mark.parametrize("text, error", NO_ROOT, ids=["names accounts_root", "accounts of another type"])
+@pytest.mark.parametrize("levels", [0, 10])
+def test_restart_refuses_a_snapshot_whose_state_root_cannot_be_computed(tmp_path, levels, text, error):
+    """An object is not a state for all that. With the function `trie`
+    the state root is computed from the accounts, and what stood in their
+    place stopped the node by an error of the interpreter."""
+    storage, _, _, _ = _build(tmp_path, levels)
+    storage.close()
+    _rewrite(tmp_path, "head", text)
+    with pytest.raises(RuntimeError) as refusal:
+        _restart(tmp_path)
+    assert type(refusal.value) is kern.storage.Refusal
+    assert str(refusal.value) == f"the state root of the stored snapshot cannot be computed ({error}): {DAMAGED}"
+
+
+@pytest.mark.parametrize("text", ["{}", '{"balances": 5}'], ids=["empty", "a member of another type"])
+@pytest.mark.parametrize("levels", [0, 10])
+def test_control_an_object_that_is_not_the_state_is_refused_for_its_state_root(tmp_path, levels, text):
+    """What was refused already, and by the same words: an object whose
+    state root is computed, and is not the one the node expects."""
+    storage, _, _, _ = _build(tmp_path, levels)
+    storage.close()
+    _rewrite(tmp_path, "head", text)
+    words = ("does not have the state root that `init` noted" if levels == 0
+             else "does not have the state root of the header of block 8")
+    with pytest.raises(RuntimeError, match=words):
+        _restart(tmp_path)
+
+
+@pytest.mark.parametrize("defect", [KeyError, TypeError, ZeroDivisionError])
+def test_control_a_defect_of_the_state_root_is_not_said_as_a_refusal(tmp_path, monkeypatch, defect):
+    """A refusal says that the data directory is damaged. An object that
+    is not a state makes the state root raise an AttributeError or a
+    ValueError, and nothing else; another error is a defect of the node,
+    which the node does not say as a refusal: it keeps its trace."""
+    storage, _, _, _ = _build(tmp_path, 10)
+    storage.close()
+
+    def raises(state):
+        raise defect("a defect of the node")
+
+    monkeypatch.setattr(kern.node, "state_root_hex", raises)
+    with pytest.raises(defect) as error:
+        _restart(tmp_path)
+    assert type(error.value) is defect
+
+
+@pytest.mark.parametrize("levels", [0, 10])
+def test_control_a_database_without_the_row_of_its_snapshot_holds_no_state(tmp_path, levels):
+    """A row that is gone is not a row that cannot be read: the refusal
+    of a database that holds blocks and no state does not change."""
+    storage, _, _, _ = _build(tmp_path, levels)
+    assert storage.conn.execute("DELETE FROM state WHERE key = 'head'").rowcount == 1
+    storage.close()
+    with pytest.raises(RuntimeError, match=f"holds blocks up to level {levels} and no state"):
+        _restart(tmp_path)
+
+
+def test_the_storage_reads_a_snapshot_that_is_an_object_and_nothing_else(tmp_path):
+    storage, chain, _, _ = _build(tmp_path, INTERVAL)
+    assert storage.load_state() == chain.state and type(storage.load_state()) is dict
+    for text in ("[]", '"a text"', "12", "true", "null"):
+        storage.conn.execute("UPDATE state SET json = ? WHERE key = 'head'", (text,))
+        with pytest.raises(TypeError, match="a state is an object"):
+            storage.load_state()
+    storage.conn.execute("DELETE FROM state WHERE key = 'head'")
+    assert storage.load_state() is None
+    storage.close()
+
+
+@pytest.mark.parametrize("key, what, advice", [
+    ("head_level", "the level of the stored snapshot", DAMAGED),
+    ("first_state_root", "the state root that `init` noted", DAMAGED),
+    ("chain_head", "the head of the stored chain", "the stored blocks are not one chain from level 0 to the head."),
+])
+def test_restart_refuses_a_note_nested_without_end(tmp_path, key, what, advice):
+    """A note is measured before it is decoded, as a frame is: decoding
+    this one stopped the node by a RecursionError, or took the process
+    down."""
+    storage, _, _, _ = _build(tmp_path, 10)
+    storage.close()
+    _rewrite(tmp_path, key, DEEP)
+    with pytest.raises(RuntimeError) as refusal:
+        _restart(tmp_path)
+    assert type(refusal.value) is kern.storage.Refusal
+    assert str(refusal.value).startswith(f"the note of {what} cannot be read (ValueError): {advice}")
+
+
+@pytest.mark.parametrize("level", [5, 9])                # under the snapshot of level 8, and above it
+def test_restart_refuses_a_stored_block_nested_without_end(tmp_path, level):
+    storage, _, _, _ = _build(tmp_path, 10)
+    storage.conn.execute("UPDATE blocks SET json = ? WHERE level = ?", (DEEP, level))
+    storage.close()
+    with pytest.raises(RuntimeError) as refusal:
+        _restart(tmp_path)
+    assert type(refusal.value) is kern.storage.Refusal
+    assert str(refusal.value) == (
+        f"the stored block of level {level} cannot be read (arrays and objects nested more than 64 deep): "
+        "the stored blocks are not one chain from level 0 to the head. The node does not start on them; "
+        "synchronise it again from its peers, or restore a copy of its data directory.")
+
+
+@pytest.mark.parametrize("level", [5, 9])                # under the snapshot of level 8, and above it
+def test_restart_refuses_a_stored_block_that_has_no_header(tmp_path, level):
+    """A row that holds the transactions of a block and no header stopped
+    the node by a KeyError: the one object that is not a block and that
+    the reading of a block does not refuse by an error of its own."""
+    storage, _, _, _ = _build(tmp_path, 10)
+    stored = json.loads(storage.conn.execute("SELECT json FROM blocks WHERE level = ?", (level,)).fetchone()[0])
+    del stored["header"]
+    storage.conn.execute("UPDATE blocks SET json = ? WHERE level = ?", (json.dumps(stored), level))
+    storage.close()
+    with pytest.raises(RuntimeError) as refusal:
+        _restart(tmp_path)
+    assert type(refusal.value) is kern.storage.Refusal
+    assert str(refusal.value) == (
+        f"the stored block of level {level} cannot be read (it has no 'header'): "
+        "the stored blocks are not one chain from level 0 to the head. The node does not start on them; "
+        "synchronise it again from its peers, or restore a copy of its data directory.")
+
+
+def test_a_row_nested_without_end_is_refused_before_it_is_decoded(tmp_path, monkeypatch):
+    """What takes a process down is the decoding itself, where a library
+    has raised the recursion limit of the interpreter: py_ecc, which a
+    node loads, raises it. The rows are measured on their text first."""
+    rows = {"head": "the stored snapshot", "head_level": "the note of", "first_state_root": "the note of",
+            "chain_head": "the note of"}
+    decoded, loads = [], json.loads
+    for key, words in rows.items():
+        directory = tmp_path / key
+        storage, _, _, _ = _build(directory, 3)
+        storage.close()
+        _rewrite(directory, key, DEEP)
+        monkeypatch.setattr(json, "loads", lambda text, **more: (decoded.append(len(text)), loads(text, **more))[1])
+        with pytest.raises(RuntimeError, match=f"{words}.* cannot be read"):
+            _restart(directory)
+        monkeypatch.setattr(json, "loads", loads)
+    assert decoded and max(decoded) < len(DEEP) // 10
+
+
+def test_a_snapshot_nests_as_deep_as_four_frames_and_no_deeper(tmp_path):
+    """The limit of a frame is not the limit of a state. A snapshot that
+    nests to the limit is read, and refused for its state root; one level
+    deeper, it is not read."""
+    limit = kern.storage.MAX_SNAPSHOT_DEPTH
+    assert limit == 4 * kern.nesting.MAX_JSON_DEPTH == 256
+    storage, _, _, _ = _build(tmp_path, 10)
+    storage.close()
+    _rewrite(tmp_path, "head", '{"deep": ' + "[" * (limit - 1) + "]" * (limit - 1) + "}")
+    with pytest.raises(RuntimeError, match="does not have the state root of the header of block 8"):
+        _restart(tmp_path)
+    _rewrite(tmp_path, "head", '{"deep": ' + "[" * limit + "]" * limit + "}")
+    with pytest.raises(RuntimeError) as refusal:
+        _restart(tmp_path)
+    assert str(refusal.value) == f"the stored snapshot cannot be read (ValueError): {DAMAGED}"
+
+
+def test_a_note_and_a_stored_block_nest_as_deep_as_a_frame_and_no_deeper(tmp_path):
+    limit = kern.nesting.MAX_JSON_DEPTH
+    assert kern.storage.row_value("[" * limit + "]" * limit) is not None
+    assert kern.storage.row_value(b'{"level": 3}') == {"level": 3}
+    with pytest.raises(ValueError, match=f"nested more than {limit} deep"):
+        kern.storage.row_value("[" * (limit + 1) + "]" * (limit + 1))
+    with pytest.raises(ValueError):
+        kern.storage.row_value(NOT_A_TEXT)
+    with pytest.raises(ValueError):
+        kern.storage.row_value("{not json")
+
+
+def test_what_stops_a_restart_is_a_refusal_and_a_runtime_error(tmp_path):
+    """One class for what a node says when it does not start on what is
+    stored, so that `init` and `start` print it on one line and print
+    nothing else that way. It is a RuntimeError, as every refusal was."""
+    assert issubclass(kern.storage.Refusal, RuntimeError) and kern.storage.Refusal is not RuntimeError
+    storage, _, _, _ = _build(tmp_path, 3)
+    storage.close()
+    _forget(tmp_path, "chain_head")
+    with pytest.raises(kern.storage.Refusal, match="does not hold the note of the head of its stored chain"):
+        _restart(tmp_path)
+
+
+def test_no_refusal_of_a_restart_is_raised_as_a_bare_runtime_error():
+    """Each of the checks of `load_chain` and of the storage raises a
+    refusal of that class: one that raised a RuntimeError would leave
+    `start` with a trace of the interpreter for that check alone."""
+    for module in (kern.node, kern.storage):
+        source = inspect.getsource(module)
+        assert "raise Refusal(" in source and "raise RuntimeError(" not in source
+
+
+def test_control_the_turn_of_a_proposer_is_not_checked_under_the_snapshot(tmp_path):
+    """What a restart does not check, a third time. The head of a node
+    stopped cleanly, replaced by a block that another key signed, with the
+    head note rewritten for it: every header holds, the snapshot has the
+    state root of that head, and nothing is replayed. The node starts,
+    where a peer refuses that block, whose proposer is no validator. A
+    data directory that was rewritten, notes included, is not held."""
+    storage, chain, validator, _ = _build(tmp_path, 8)
+    stored, stranger = _stored(storage, 8), KernKeypair.generate()
+    header = BlockHeader.from_dict(stored["header"])
+    header.proposer, header.proposer_pubkey = stranger.address, stranger.public_key_b58
+    header.sign(stranger)
+    stored["header"] = header.to_dict()
+    _store(storage, 8, stored, under_its_hash=True)
+    assert storage.conn.execute("UPDATE state SET json = ? WHERE key = 'chain_head'",
+                                (json.dumps({"level": 8, "hash": header.hash_hex()}),)).rowcount == 1
+    storage.close()
+
+    restarted = _restart(tmp_path)
+    assert restarted.height == 8 and restarted.head.header.proposer == stranger.address
+
+    first = _first_state(validator)
+    peer = Chain(Block.from_dict(chain.blocks[0].to_dict()), first["validators"], initial_state=first)
+    for block in chain.blocks[1:8]:
+        peer.append(Block.from_dict(block.to_dict()), require_quorum=True)
+    with pytest.raises(ValueError, match="proposer is not in validator set"):
+        peer.append(Block.from_dict(stored), require_quorum=True)
+
+
+def test_control_the_state_root_that_init_noted_is_not_compared_above_level_0(tmp_path):
+    """Above level 0 the snapshot is compared with the header of its
+    block, and the note of `init` with nothing: another root in its place
+    starts the node. A note that is not a text, or that is gone, is
+    refused at every level."""
+    storage, _, _, _ = _build(tmp_path, 10)
+    storage.close()
+    _rewrite(tmp_path, "first_state_root", json.dumps("00" * 32))
+    assert _restart(tmp_path).height == 10
+
+    _rewrite(tmp_path, "first_state_root", "12")
+    with pytest.raises(RuntimeError, match="the note of the state root that `init` noted cannot be read"):
+        _restart(tmp_path)
+    _forget(tmp_path, "first_state_root")
+    with pytest.raises(RuntimeError, match="does not hold the note of the state root that `init` notes"):
+        _restart(tmp_path)
+
+
+def test_the_page_says_that_a_row_that_cannot_be_read_is_refused():
+    page = (ROOT / "docs" / "consensus-wire.md").read_text(encoding="utf-8")
+    persistence = " ".join(page.split("## Persistence")[1].split("\n## ")[0].split())
+    assert ("A note or a snapshot that cannot be read is refused as well: a text that is not JSON, a value of "
+            "another type, a state whose root cannot be computed. Each row is measured before it is decoded, "
+            "as a frame is, so a row nested without end is refused too: a note and a stored block nest 64 "
+            "deep at most, a snapshot 256.") in persistence
+    assert ("Above level 0 that note is not compared with anything: the snapshot is compared with the header "
+            "of its block.") in persistence
