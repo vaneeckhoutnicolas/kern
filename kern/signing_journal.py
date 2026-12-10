@@ -50,6 +50,9 @@ Rules:
 - A final line without its newline is a record whose write was cut by a
   crash; its signature was never produced, so the line is ignored. Any
   other unreadable line makes the whole journal unreadable.
+- Every line of the two files is measured before it is decoded, as a frame
+  from a peer is (kern.nesting): a line that nests deeper than a frame may
+  is unreadable, whatever the interpreter would have made of it.
 - Records below the finalized height can be compacted away.
 
 Block bodies (review of f24564b, P1). A lock names a block hash; after a
@@ -65,7 +68,9 @@ removed at start, and every append starts on a fresh line, so a cut
 record can never swallow the next block.
 
 The journal only protects against a crash. It is not a substitute for
-running one signing process per validator key.
+running one signing process per validator key. A node holds its data
+directory while it runs (kern.storage), so two nodes do not write one
+journal; nothing holds a key that is started from two directories.
 """
 
 from __future__ import annotations
@@ -75,6 +80,8 @@ import logging
 import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
+
+from . import nesting
 
 LOG = logging.getLogger("kern.signing_journal")
 
@@ -144,9 +151,10 @@ class SigningJournal:
             if not line.strip():
                 continue
             try:
-                rec = json.loads(line.decode("utf-8"))
+                rec = nesting.decode(line)
                 self._check_record(rec)
-            except (ValueError, UnicodeDecodeError) as e:
+            except ValueError as e:
+                # Not UTF-8, not JSON, nested too deep, or not a record.
                 raise JournalError(f"{self.path}, line {n}: {e}") from e
             self._index(rec)
         if tail:
@@ -264,8 +272,8 @@ class SigningJournal:
             if not line.strip():
                 continue
             try:
-                rec = json.loads(line.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
+                rec = nesting.decode(line)
+            except ValueError:
                 LOG.warning("signing journal: skipping a damaged kept block")
                 continue
             if (isinstance(rec, dict) and isinstance(rec.get("level"), int)

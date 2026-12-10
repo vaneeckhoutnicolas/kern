@@ -53,7 +53,8 @@ from .crypto import KernKeypair
 from .network import Network
 from .rpc import build_app
 from .signing_journal import JOURNAL_FILE, JournalError, SigningJournal
-from .storage import MEMPOOL_FULL, STORAGE_FORMAT, Refusal, Storage, other_format, refused_by_sqlite, row_value
+from .storage import (MEMPOOL_FULL, STORAGE_FORMAT, Refusal, Storage, other_format, refused_by_sqlite, row_value,
+                      stopped_by_sqlite)
 from .transaction import Transaction
 
 LOG = logging.getLogger("kern.node")
@@ -446,6 +447,9 @@ class Node:
         self._app_runner: Optional[web.AppRunner] = None
         self._tasks: List[asyncio.Task] = []
         self._stop_event = asyncio.Event()
+        # Why the node stopped by itself, when it did (_stop_for): `start`
+        # then returns once the node is stopped.
+        self.failure: Optional[str] = None
 
         # Consensus engine — present iff this node holds a validator key.
         self.bft: Optional[BftEngine] = None
@@ -540,6 +544,9 @@ class Node:
 
         LOG.info("Kern node started — head level %d", self.chain.height)
         await self._stop_event.wait()
+        if self.failure is not None:
+            # The node stops by itself: nothing else closes what it opened.
+            await self.stop()
 
     async def _maintain_peers(self) -> None:
         targets = []
@@ -567,9 +574,21 @@ class Node:
             await self.network.stop()
         if self._app_runner:
             await self._app_runner.cleanup()
-        # Final exact snapshot so restart never has to replay.
-        self.storage.save_state(self.chain.state, self.chain.height)
+        # Final exact snapshot so restart never has to replay. Not when the
+        # node stops because it could not store a block: the chain it holds
+        # is then ahead of the stored one, and its state would be noted for
+        # a level the database does not hold.
+        if self.failure is None:
+            self.storage.save_state(self.chain.state, self.chain.height)
         self.storage.close()
+
+    def _stop_for(self, failure: str) -> None:
+        """Stop the node for a failure it cannot go on from: `start`
+        returns once the node is stopped, and `failure` says why."""
+        if self.failure is None:
+            self.failure = failure
+            LOG.critical("%s", failure)
+        self._stop_event.set()
 
     # ------------------------------------------------------------ helpers
 
@@ -729,15 +748,22 @@ class Node:
         """Common bookkeeping once a block has been appended to the chain
         (self-finalized, gossiped, or synced)."""
         level = block.header.level
-        self.storage.save_block(block)
-        self.storage.maybe_save_state(self.chain.state, level)
-        self.storage.remove_from_mempool([tx.hash_hex() for tx in block.transactions])
-        # A block consumes a nonce of each of its senders, and with it any
-        # other transaction this node held for that nonce: a peer can have
-        # sent another one than the proposer took. Every node removes them,
-        # not only the one that proposes, when its turn comes.
-        nonces = self.chain.state["nonces"]
-        self.storage.remove_consumed({tx.sender: nonces.get(tx.sender, 0) for tx in block.transactions})
+        try:
+            self.storage.save_block(block)
+            self.storage.maybe_save_state(self.chain.state, level)
+            self.storage.remove_from_mempool([tx.hash_hex() for tx in block.transactions])
+            # A block consumes a nonce of each of its senders, and with it any
+            # other transaction this node held for that nonce: a peer can have
+            # sent another one than the proposer took. Every node removes them,
+            # not only the one that proposes, when its turn comes.
+            nonces = self.chain.state["nonces"]
+            self.storage.remove_consumed({tx.sender: nonces.get(tx.sender, 0) for tx in block.transactions})
+        except sqlite3.Error as error:
+            # A node that cannot store what it finalises does not go on: the
+            # chain it holds would move, the stored one would not, and it
+            # would sign from a chain a restart does not find.
+            self._stop_for(stopped_by_sqlite(level, error))
+            return
         self._seen_blocks.add(block.hash_hex())
         self._trim(self._seen_blocks)
         # Reset consensus context for the next level.
@@ -745,7 +771,14 @@ class Node:
         if self.bft is not None:
             self.bft.prune_below(level + 1)
         if self.journal is not None and level % JOURNAL_COMPACT_EVERY == 0:
-            self.journal.compact(level + 1)
+            try:
+                self.journal.compact(level + 1)
+            except OSError as error:
+                # Compacting removes what is no longer needed: a journal that
+                # could not be rewritten is whole, and what follows a block
+                # is not left half done for it.
+                LOG.error("signing journal: compaction failed at level %d (%s); the journal keeps "
+                          "its records, next attempt in %d levels", level, error, JOURNAL_COMPACT_EVERY)
         self._seen_proposals = {k for k in self._seen_proposals if k[0] > level}
         self._round_proposal = {k: v for k, v in self._round_proposal.items() if k[0] > level}
         self._invalid_proposals = {k for k in self._invalid_proposals if k[0] > level}
@@ -1029,7 +1062,7 @@ class Node:
         has been reached. commits stay exactly as proposed (they feed the
         state_root); the wire QC goes into block.endorsements, sorted for
         a deterministic encoding."""
-        if self.bft is None:
+        if self.bft is None or self.failure is not None:
             return
         level = self.chain.height + 1
         for (lvl, h), block in list(self._pending.items()):
@@ -1215,6 +1248,8 @@ class Node:
         await self._ingest_consensus(msg, from_wire=True)
 
     async def _on_block_msg(self, block_dict: dict) -> None:
+        if self.failure is not None:
+            return                      # the node is stopping: it takes no block it could not store
         try:
             block = Block.from_dict(block_dict)
         except (ValueError, KeyError) as e:
@@ -1393,10 +1428,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        storage = Storage(args.data_dir)
+        storage = Storage(args.data_dir, hold=True)
     except Refusal as exc:
-        # A data directory that a node of another version initialised, or
-        # one that cannot be opened: nothing is written in it.
+        # A data directory that a node of another version initialised, one
+        # that cannot be opened, or one another process holds: nothing is
+        # written in it.
         return _refused(exc)
     try:
         level = storage.head_level()
@@ -1457,9 +1493,12 @@ def cmd_start(args: argparse.Namespace) -> int:
     )
 
     # A node that does not start says why on one line: a refusal of what
-    # its data directory holds, or of the key file it was given.
+    # its data directory holds, or of the key file it was given. The node
+    # holds its data directory from here until it ends: a second node on
+    # the same directory is refused before it writes anything in it, and
+    # before it opens the signing journal.
     try:
-        storage = Storage(args.data_dir)
+        storage = Storage(args.data_dir, hold=True)
     except Refusal as exc:
         return _refused(exc)
     try:
@@ -1469,6 +1508,10 @@ def cmd_start(args: argparse.Namespace) -> int:
             return 1
         # Latest snapshot + deterministic replay of the blocks above it.
         chain = load_chain(storage)
+        # A database the node may read and may not write opens and loads.
+        # The node writes in it once here, before it runs and signs: it
+        # used to find out at the first block it could not store.
+        storage.try_a_write()
     except Refusal as exc:
         storage.close()
         return _refused(exc)
@@ -1516,6 +1559,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         asyncio.run(runner())
     except KeyboardInterrupt:
         pass
+    if node.failure is not None:
+        # A node that stops by itself says why as one that does not start.
+        return _refused(node.failure)
     return 0
 
 

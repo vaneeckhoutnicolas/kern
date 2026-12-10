@@ -318,6 +318,26 @@ is restored from a copy. `start` and `init` say such a refusal on one
 line, after `error:`, and end with the code 1; so they do of a database
 file that SQLite refuses to open, to read or to write.
 
+A data directory holds one running node. `start` and `init` hold the
+directory through a file in it, `kern.lock`, for as long as they run: a
+second `start` or `init` on that directory is refused at once, on one
+line, and leaves the directory as it is. The file holds nothing, and
+stays: SQLite locks it for the process, and the system frees the lock
+when the process ends, however it ends. The lock holds a directory, not
+a key: nothing stops the key of a validator that is started from two
+directories. Before it runs, `start` also writes once in the database,
+a note that it writes again as it is: a database file the node may read
+and may not write opens and loads, and is refused there. A node that
+can no longer store a block it finalised stops: it says why on one
+line, after `error:`, ends with the code 1, and writes no last
+snapshot. The chain it holds is then ahead of the stored one, and a
+restart takes the chain from what is stored. Like the rows of the
+database, the two files of the signing journal are measured line by
+line before they are decoded: a line of the journal nested deeper than
+a frame may be makes the journal unreadable, which a validator moves
+aside as it does of any unreadable journal, and such a line of the
+block file is skipped.
+
 ## Test coverage
 
 `tests/test_phase_e_locking.py` pins the Phase E rules below, and
@@ -345,6 +365,12 @@ they do not start a node: a refusal of the data directory, of a
 database file that SQLite refuses, of a key file or of a genesis file
 is one line after `error:` and the code 1, from inside the process and
 from outside it, and an error that is not a refusal keeps its trace.
+`tests/test_data_directory.py` pins that a data directory holds one
+running node, in one process and between two node processes, that
+`start` refuses a database it cannot write, that a node which can no
+longer store a block stops on one line with the code 1 and without a
+last snapshot, and that the signing journal and the stored rows are
+measured before they are decoded.
 
 
 ## Phase C: certificate binding, equivocation slashing, one validator set

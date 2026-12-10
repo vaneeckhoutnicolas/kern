@@ -179,6 +179,8 @@ See [`docker/README.md`](https://github.com/vaneeckhoutnicolas/kern/blob/main/do
 
 **When a node does not start** — `init` and `start` say why on one line of the error output, and end with the code 1. After `error:`, the line says what is wrong and what to do about it: a data directory the node does not start on, a database file that SQLite refuses, a key file or a genesis file that cannot be read. Two lines come without `error:`: `start` on a data directory that is not initialised, and `init` on one that already is. A trace of the interpreter is not such a message: it is a defect of the node, and worth reporting.
 
+**One node per data directory** — `start` holds its data directory for as long as it runs, and so does `init`: a second one on the same directory is refused at once, on one line after `error:`, and changes nothing in it. Give each node a data directory of its own. The lock is a file of the directory, `kern.lock`, which holds nothing and stays there; it is free again when the process ends, however it ends. A node that can no longer write its database while it runs, a full disk for instance, stops by itself and says why the same way: one line after `error:`, and the code 1.
+
 **Resetting** — to wipe and start from scratch:
 
 ```bash

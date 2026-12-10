@@ -125,6 +125,11 @@ STORAGE_FORMAT = 1
 # recursion limit a library has raised, and a node loads one that raises it.
 MAX_SNAPSHOT_DEPTH = 4 * nesting.MAX_JSON_DEPTH
 
+# The file through which a process holds a data directory (Storage, `hold`).
+# It holds nothing: SQLite locks it for the process, and the system frees
+# that lock when the process ends, however it ends.
+LOCK_FILE = "kern.lock"
+
 
 class Refusal(RuntimeError):
     """What a node says when it does not start: what is wrong with what it
@@ -157,6 +162,32 @@ def no_directory(data_dir: str, error: OSError) -> str:
     make."""
     return (f"the data directory {data_dir} cannot be used ({error}). The node does not start: give "
             "`--data-dir` the path of a directory the node may write in.")
+
+
+def stopped_by_sqlite(level: int, error: sqlite3.Error) -> str:
+    """What a node says when it stops because SQLite refuses what it
+    writes once a block is appended to its chain: the block itself, a
+    snapshot, what the block takes out of the mempool."""
+    return (f"SQLite refuses what the node writes for the block of level {level} ({error}): the node can no "
+            "longer store its chain, and stops. It repairs nothing: the data directory holds the chain as far as "
+            "it was stored, and the node starts again from there. Free the disk, or give the node the right to "
+            "write its database, then start it again.")
+
+
+def held_by_another(data_dir: str) -> str:
+    """What a node says of a data directory that another process holds."""
+    return (f"another process holds the data directory {data_dir}: a node already runs on it, or `init` is at "
+            "work in it. The node does not start, and leaves the directory as it is. Stop the other process "
+            "first, or give this node a data directory of its own, and never the key of a validator that "
+            "already runs.")
+
+
+def cannot_hold(data_dir: str, error: sqlite3.Error) -> str:
+    """What a node says of a data directory it cannot hold for another
+    reason than a process that holds it."""
+    return (f"the data directory {data_dir} cannot be held ({error}): a node holds its data directory through "
+            f"the file `{LOCK_FILE}` in it, and SQLite refuses that file. The node does not start: give the node "
+            "the right to write in the directory, or remove that file while no node runs on the directory.")
 
 
 def other_format(number: int) -> str:
@@ -224,6 +255,43 @@ def _refuse_another_format(path: str) -> None:
     raise Refusal(other_format(number))
 
 
+def _hold(data_dir: str) -> sqlite3.Connection:
+    """Hold the data directory for this process, until the connection
+    returned is closed or the process ends. Raises a refusal at once when
+    another connection holds it, in this process or in another one.
+
+    Two nodes on one data directory write one database, and two validators
+    one signing journal: each signs without the record of what the other
+    just signed. The hold is a lock of SQLite on a file of the directory
+    that holds nothing, so that it is the same under every system the node
+    runs on, and so that the system frees it when the process ends, however
+    it ends. It holds a directory, and not a key: nothing here stops the
+    key of a validator that is started from two directories."""
+    try:
+        conn = sqlite3.connect(os.path.join(data_dir, LOCK_FILE), timeout=0, isolation_level=None)
+        try:
+            # The journal of this connection stays in memory: nothing is
+            # written beside the file, and nothing in it.
+            conn.execute("PRAGMA journal_mode = MEMORY")
+            conn.execute("BEGIN EXCLUSIVE")
+            # SQLite opens a file it may not write for reading, and an
+            # exclusive transaction on it is then a reading one, which
+            # several connections hold together. A write in the transaction,
+            # never committed, is refused there: the lock is held, or the
+            # node does not start.
+            conn.execute("CREATE TABLE held (by_this_process INTEGER)")
+        except sqlite3.Error:
+            conn.close()
+            raise
+    except sqlite3.Error as error:
+        # The low byte of the code SQLite gives is the kind of the error:
+        # busy is what a lock another connection holds answers.
+        if getattr(error, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:
+            raise Refusal(held_by_another(data_dir)) from None
+        raise Refusal(cannot_hold(data_dir, error)) from None
+    return conn
+
+
 class Storage:
     def __init__(
         self,
@@ -231,7 +299,12 @@ class Storage:
         max_mempool_size: int = MAX_MEMPOOL_SIZE,
         max_mempool_per_sender: int = MAX_MEMPOOL_PER_SENDER,
         snapshot_interval: int = 16,
+        hold: bool = False,
     ):
+        """With `hold`, the storage holds the data directory for this
+        process until it is closed: `start` and `init` ask for it, and a
+        second one is refused (_hold). Without it, the storage opens
+        beside whatever holds the directory, as what only reads does."""
         try:
             os.makedirs(data_dir, exist_ok=True)
         except OSError as error:
@@ -240,11 +313,16 @@ class Storage:
         self.max_mempool_size = max_mempool_size
         self.max_mempool_per_sender = max_mempool_per_sender
         self.snapshot_interval = max(1, snapshot_interval)
+        self._held: Optional[sqlite3.Connection] = None
         # What SQLite refuses of the file is a refusal of the node, as
         # another format is: a file that is not a database, a damaged one,
-        # one the node may not write, one another process holds.
+        # one the node may not write, one another process holds. The look
+        # at the format comes first: nothing is written in the directory of
+        # another version, not even the file a directory is held through.
         try:
             _refuse_another_format(self.path)
+            if hold:
+                self._held = _hold(data_dir)
             self.conn = sqlite3.connect(self.path, isolation_level=None)
             try:
                 self.conn.execute("PRAGMA journal_mode=WAL")
@@ -255,6 +333,7 @@ class Storage:
                 self.conn.close()
                 raise
         except sqlite3.Error as error:
+            self._release()
             raise Refusal(refused_by_sqlite(error)) from None
 
     def _migrate_mempool(self) -> None:
@@ -288,6 +367,24 @@ class Storage:
 
     def close(self) -> None:
         self.conn.close()
+        self._release()
+
+    def _release(self) -> None:
+        """Free the data directory, when this storage holds it."""
+        if self._held is not None:
+            self._held.close()
+            self._held = None
+
+    def try_a_write(self) -> None:
+        """Write once in the database, and change nothing in it: the note
+        of the level of the stored snapshot, written again as it is.
+        Raises sqlite3.Error when SQLite refuses the write.
+
+        `start` calls it once the stored chain is loaded, so the note is
+        there. A database file the node may read and may not write opens,
+        and is read: only a write shows that SQLite refuses to write it,
+        and a transaction that is opened and rolled back does not."""
+        self.conn.execute("UPDATE state SET json = json WHERE key = 'head_level'")
 
     # --- Format --------------------------------------------------------------
 
@@ -311,12 +408,15 @@ class Storage:
         )
 
     def get_block_by_level(self, level: int) -> Optional[Block]:
+        """The stored block of a level, or None. As every reading of a
+        stored block, it measures the row before it decodes it
+        (row_value), and raises ValueError for a row that is not a block."""
         row = self.conn.execute(
             "SELECT json FROM blocks WHERE level = ?", (level,)
         ).fetchone()
         if not row:
             return None
-        return Block.from_dict(json.loads(row[0]))
+        return Block.from_dict(row_value(row[0]))
 
     def get_block_by_hash(self, h: str) -> Optional[Block]:
         row = self.conn.execute(
@@ -324,7 +424,7 @@ class Storage:
         ).fetchone()
         if not row:
             return None
-        return Block.from_dict(json.loads(row[0]))
+        return Block.from_dict(row_value(row[0]))
 
     def head_level(self) -> int:
         row = self.conn.execute("SELECT MAX(level) FROM blocks").fetchone()
@@ -340,7 +440,7 @@ class Storage:
 
     def iter_blocks(self) -> Iterator[Block]:
         for row in self.conn.execute("SELECT json FROM blocks ORDER BY level"):
-            yield Block.from_dict(json.loads(row[0]))
+            yield Block.from_dict(row_value(row[0]))
 
     # --- State ---------------------------------------------------------------
 
@@ -515,11 +615,12 @@ class Storage:
 
     def drain_mempool(self, max_n: int = 1000) -> List[Transaction]:
         """The `max_n` oldest transactions, decoded. Arrival is recorded to
-        the second; within a second, the order is that of insertion."""
+        the second; within a second, the order is that of insertion. Raises
+        ValueError for a row that is not a transaction (_read_row)."""
         rows = self.conn.execute(
             "SELECT json FROM mempool ORDER BY received_at, rowid LIMIT ?", (max_n,)
         ).fetchall()
-        txs = [Transaction.from_dict(json.loads(r[0])) for r in rows]
+        txs = [self._read_row(r[0]) for r in rows]
         return txs
 
     def waiting(self, page: int = 2_000) -> Iterator[Waiting]:
