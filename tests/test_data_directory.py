@@ -501,7 +501,7 @@ def test_a_node_that_stops_for_a_failure_takes_no_block_and_finalises_nothing_mo
     directory, _, key = _initialised(tmp_path)
     node = _validator(directory, key)
     try:
-        node.failure = "the node is stopping"
+        node._stop_for("the node is stopping")
         node._pending[(1, "ab" * 32)] = object()
         node.bft.find_endorse_qc = lambda level, block_hash: pytest.fail("the node looks for a block to finalise")
         with caplog.at_level(logging.WARNING):

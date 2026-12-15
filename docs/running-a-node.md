@@ -181,6 +181,8 @@ See [`docker/README.md`](https://github.com/vaneeckhoutnicolas/kern/blob/main/do
 
 **One node per data directory** — `start` holds its data directory for as long as it runs, and so does `init`: a second one on the same directory is refused at once, on one line after `error:`, and changes nothing in it. Give each node a data directory of its own. The lock is a file of the directory, `kern.lock`, which holds nothing and stays there; it is free again when the process ends, however it ends. A node that can no longer write its database while it runs, a full disk for instance, stops by itself and says why the same way: one line after `error:`, and the code 1.
 
+**Stopping a node** — Ctrl+C in its terminal, or the signal a service manager sends (`SIGTERM`), asks a node to stop. From that moment the node takes nothing more from its peers and signs nothing more. It closes its network and its RPC, writes a last snapshot of its state, closes its database, and ends with the code 0. Let it end: a node whose stop is cut short, or that is killed, may end without its last snapshot, and then replays the blocks above the snapshot it has when it starts again. When SQLite refuses the last snapshot, a full disk for instance, the node closes its database all the same and says so on one line after `error:`, with the code 1.
+
 **Resetting** — to wipe and start from scratch:
 
 ```bash

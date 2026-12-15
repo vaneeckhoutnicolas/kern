@@ -53,8 +53,8 @@ from .crypto import KernKeypair
 from .network import Network
 from .rpc import build_app
 from .signing_journal import JOURNAL_FILE, JournalError, SigningJournal
-from .storage import (MEMPOOL_FULL, STORAGE_FORMAT, Refusal, Storage, other_format, refused_by_sqlite, row_value,
-                      stopped_by_sqlite)
+from .storage import (MEMPOOL_FULL, STORAGE_FORMAT, Refusal, Storage, last_snapshot_refused, other_format,
+                      refused_by_sqlite, row_value, stopped_by_sqlite)
 from .transaction import Transaction
 
 LOG = logging.getLogger("kern.node")
@@ -447,8 +447,13 @@ class Node:
         self._app_runner: Optional[web.AppRunner] = None
         self._tasks: List[asyncio.Task] = []
         self._stop_event = asyncio.Event()
-        # Why the node stopped by itself, when it did (_stop_for): `start`
-        # then returns once the node is stopped.
+        # A node stops once (stop): `_closing` says that a stop is at work,
+        # and `_closed` that it has ended, with the database closed.
+        self._closing = False
+        self._closed = asyncio.Event()
+        # Why the node stopped by itself, when it did (_stop_for), or why a
+        # node that was asked to stop wrote no last snapshot (stop): `start`
+        # returns once the node is stopped, and what ran it ends on that.
         self.failure: Optional[str] = None
 
         # Consensus engine — present iff this node holds a validator key.
@@ -543,9 +548,12 @@ class Node:
             self._tasks.append(asyncio.create_task(self._consensus_loop()))
 
         LOG.info("Kern node started — head level %d", self.chain.height)
-        await self._stop_event.wait()
-        if self.failure is not None:
-            # The node stops by itself: nothing else closes what it opened.
+        try:
+            await self._stop_event.wait()
+        finally:
+            # Whoever stops the node, a signal, the node itself, or what runs
+            # `start` and cancels it, `start` returns once the node has
+            # closed what it opened.
             await self.stop()
 
     async def _maintain_peers(self) -> None:
@@ -565,22 +573,56 @@ class Node:
             except asyncio.TimeoutError:
                 pass
 
-    async def stop(self) -> None:
-        LOG.info("Shutting down node...")
+    @property
+    def stopping(self) -> bool:
+        """True from the moment the node stops, because it is asked to or
+        by itself (`failure` then says why). From there the node takes
+        nothing more from its peers, proposes nothing, sends nothing it had
+        signed, and its engine signs nothing."""
+        return self._stop_event.is_set()
+
+    def _halt(self) -> None:
+        """The node stops here. `stop` closes what it opened afterwards."""
         self._stop_event.set()
-        for t in self._tasks:
-            t.cancel()
-        if self.network:
-            await self.network.stop()
-        if self._app_runner:
-            await self._app_runner.cleanup()
-        # Final exact snapshot so restart never has to replay. Not when the
-        # node stops because it could not store a block: the chain it holds
-        # is then ahead of the stored one, and its state would be noted for
-        # a level the database does not hold.
-        if self.failure is None:
-            self.storage.save_state(self.chain.state, self.chain.height)
-        self.storage.close()
+        if self.bft is not None:
+            self.bft.signing_stopped = True
+
+    async def stop(self) -> None:
+        """Stop the node, and close what it opened: its tasks, its network,
+        its RPC and its database, after a last snapshot. A node stops once:
+        a call that comes while another is at work, a second signal or
+        `start` itself, waits for that one to end, and a call that comes
+        after does nothing."""
+        self._halt()
+        if self._closing:
+            await self._closed.wait()
+            return
+        self._closing = True
+        LOG.info("Shutting down node...")
+        try:
+            for t in self._tasks:
+                t.cancel()
+            if self.network:
+                await self.network.stop()
+            if self._app_runner:
+                await self._app_runner.cleanup()
+            # Final exact snapshot so restart never has to replay. Not when the
+            # node stops because it could not store a block: the chain it holds
+            # is then ahead of the stored one, and its state would be noted for
+            # a level the database does not hold.
+            if self.failure is None:
+                try:
+                    self.storage.save_state(self.chain.state, self.chain.height)
+                except sqlite3.Error as error:
+                    # Every block is stored. The node lacks its last snapshot,
+                    # and says so as a node that stops by itself does.
+                    self.failure = last_snapshot_refused(self.chain.height, error)
+                    LOG.critical("%s", self.failure)
+        finally:
+            # Whatever the steps above did, the database is closed, and the
+            # data directory is free.
+            self.storage.close()
+            self._closed.set()
 
     def _stop_for(self, failure: str) -> None:
         """Stop the node for a failure it cannot go on from: `start`
@@ -588,7 +630,7 @@ class Node:
         if self.failure is None:
             self.failure = failure
             LOG.critical("%s", failure)
-        self._stop_event.set()
+        self._halt()
 
     # ------------------------------------------------------------ helpers
 
@@ -827,9 +869,11 @@ class Node:
         tick = min(0.2, self.block_time / 5) if self.block_time > 0 else 0.2
         self._round_deadline = time.monotonic() + self._round_timeout()
         await self._recover()
-        while not self._stop_event.is_set():
+        while not self.stopping:
             try:
                 await asyncio.sleep(tick)
+                if self.stopping:
+                    break               # the node stopped while the loop slept: it goes through no round more
                 now = time.monotonic()
                 self._refresh_engine()
 
@@ -877,6 +921,8 @@ class Node:
         block of the engine's valid round when there is one, with its
         pre-endorsement certificate as proof; otherwise a new payload."""
         assert self.baker is not None and self.bft is not None
+        if self.stopping:
+            return                      # building a block signs it: a node that stops proposes nothing
         level, r = parent.header.level + 1, self._round
         self._proposed_this_round = True
         lv = self.bft.level_state(level)
@@ -963,6 +1009,8 @@ class Node:
 
     async def _emit_consensus(self, msgs: List[ConsensusMessage]) -> None:
         for m in msgs:
+            if self.stopping:
+                return                  # a vote signed before the node stopped is in its journal, and stays there
             if m.kind == MsgKind.ENDORSE and m.validator == self._own_address():
                 failpoints.hit("before_endorse_broadcast", m.level)
             if self.network:
@@ -970,8 +1018,8 @@ class Node:
             await self._ingest_consensus(m, from_wire=False)
 
     async def _ingest_consensus(self, msg: ConsensusMessage, *, from_wire: bool) -> None:
-        if self.bft is None:
-            return
+        if self.bft is None or self.stopping:
+            return                      # a node that stops counts no vote, relays none, and reports no evidence
         # PROPOSE never rides the consensus channel in this protocol:
         # proposals travel as full blocks so that a validator only ever
         # pre-endorses a hash whose block it has fully validated. Drop
@@ -1062,7 +1110,7 @@ class Node:
         has been reached. commits stay exactly as proposed (they feed the
         state_root); the wire QC goes into block.endorsements, sorted for
         a deterministic encoding."""
-        if self.bft is None or self.failure is not None:
+        if self.bft is None or self.stopping:
             return
         level = self.chain.height + 1
         for (lvl, h), block in list(self._pending.items()):
@@ -1099,6 +1147,8 @@ class Node:
         payload_round <= valid_round < round); full validation of the block,
         including the header proposer of the payload round. Only then the
         engine sees it."""
+        if self.stopping:
+            return                      # the node is stopping: it takes no proposal
         try:
             if not isinstance(envelope, dict):
                 raise ValueError("proposal: expected an object")
@@ -1248,8 +1298,8 @@ class Node:
         await self._ingest_consensus(msg, from_wire=True)
 
     async def _on_block_msg(self, block_dict: dict) -> None:
-        if self.failure is not None:
-            return                      # the node is stopping: it takes no block it could not store
+        if self.stopping:
+            return                      # the node is stopping: it takes no block
         try:
             block = Block.from_dict(block_dict)
         except (ValueError, KeyError) as e:
@@ -1269,6 +1319,8 @@ class Node:
                 LOG.warning("rejected gossiped block at level %d: %s", level, e)
                 return
             self._after_block_applied(block, broadcast=False)
+            if self.stopping:
+                return                  # it could not store the block: it does not relay it
             if self.network:
                 asyncio.create_task(self.network.broadcast_block(block.to_dict()))
             await self._try_finalize()
@@ -1350,6 +1402,8 @@ class Node:
                 pass
 
     async def _on_tx_msg(self, tx_dict: dict) -> None:
+        if self.stopping:
+            return                      # the node is stopping: it takes no transaction
         try:
             tx = Transaction.from_dict(tx_dict)
         except (ValueError, KeyError) as e:
@@ -1550,7 +1604,11 @@ def cmd_start(args: argparse.Namespace) -> int:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                loop.add_signal_handler(sig, lambda: asyncio.create_task(node.stop()))
+                # A signal stops the node there, and `start` closes it: one
+                # stop, in the task that runs the node, whatever the number
+                # of signals. Where the system gives no signal to handle, an
+                # interruption cancels `start`, which closes the node too.
+                loop.add_signal_handler(sig, node._halt)
             except NotImplementedError:
                 pass
         await node.start()
@@ -1560,7 +1618,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         pass
     if node.failure is not None:
-        # A node that stops by itself says why as one that does not start.
+        # A node that stops by itself says why as one that does not start,
+        # and so does a node that could not write its last snapshot.
         return _refused(node.failure)
     return 0
 

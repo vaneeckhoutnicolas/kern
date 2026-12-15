@@ -174,6 +174,16 @@ def stopped_by_sqlite(level: int, error: sqlite3.Error) -> str:
             "write its database, then start it again.")
 
 
+def last_snapshot_refused(level: int, error: sqlite3.Error) -> str:
+    """What a node says when it is asked to stop and SQLite refuses the
+    snapshot it writes last, the state at its head. The node closes its
+    database all the same."""
+    return (f"SQLite refuses the last snapshot of the node, the state of level {level} ({error}): the node stops "
+            "without it, and closes its database. The stored chain is whole: every block the node finalised is "
+            "stored, and a restart replays those above the snapshot it has. Free the disk, or give the node the "
+            "right to write its database, before it is started again.")
+
+
 def held_by_another(data_dir: str) -> str:
     """What a node says of a data directory that another process holds."""
     return (f"another process holds the data directory {data_dir}: a node already runs on it, or `init` is at "

@@ -330,9 +330,24 @@ a note that it writes again as it is: a database file the node may read
 and may not write opens and loads, and is refused there. A node that
 can no longer store a block it finalised stops: it says why on one
 line, after `error:`, ends with the code 1, and writes no last
-snapshot. The chain it holds is then ahead of the stored one, and a
-restart takes the chain from what is stored. Like the rows of the
-database, the two files of the signing journal are measured line by
+snapshot. What SQLite refused is the block itself, a snapshot, or what
+the block takes out of the mempool, so the chain the node holds may be
+ahead of the stored one, and a restart takes the chain from what is
+stored. From the moment a node stops, because it is asked to or by
+itself, it takes nothing more from its peers, neither a block, a
+proposal, a vote nor a transaction, it proposes nothing, it sends no
+vote it had signed, and its engine signs nothing: what it signed before
+is in its signing journal, where a restart finds it. A node stops once,
+to the end: `start` returns once the node has closed its network, its
+RPC and its database, whoever stops it, and a second request to stop
+waits for the first. A node that is asked to stop writes a last
+snapshot, the state at its head. When SQLite refuses that snapshot, the
+node closes its database all the same, says so on one line, after
+`error:`, and ends with the code 1: every block it finalised is stored,
+and a restart replays those above the snapshot it has. A stop that is
+itself cut short, by a second cancellation of `start` for instance, may
+leave the node without its last snapshot. Like the rows of
+the database, the two files of the signing journal are measured line by
 line before they are decoded: a line of the journal nested deeper than
 a frame may be makes the journal unreadable, which a validator moves
 aside as it does of any unreadable journal, and such a line of the
@@ -371,6 +386,13 @@ running node, in one process and between two node processes, that
 longer store a block stops on one line with the code 1 and without a
 last snapshot, and that the signing journal and the stored rows are
 measured before they are decoded.
+`tests/test_node_stop.py` pins that a node which stops, asked to or by
+itself, takes nothing more from its peers, proposes nothing and signs
+nothing, the validator that could not store a block included; that
+`start` returns once the node is closed, when a signal stops it with a
+peer connected and when `start` is cancelled; that a second stop does
+nothing more; and that a last snapshot which SQLite refuses closes the
+database, on one line with the code 1.
 
 
 ## Phase C: certificate binding, equivocation slashing, one validator set
