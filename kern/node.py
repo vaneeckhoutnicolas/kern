@@ -642,6 +642,11 @@ class Node:
         started, and so is a missing journal on a chain already past
         genesis: in both cases this validator does not sign at the level in
         progress, and resumes once that level has been finalized by others.
+
+        A database that is below the lowest level of its journal went back
+        further than the journal remembers (review of 41f5d0a): this
+        validator does not sign up to the level before that one, and
+        resumes once those levels have been finalized by others.
         """
         assert self.bft is not None
         level = self.chain.height + 1
@@ -664,15 +669,66 @@ class Node:
             suspend = True
         if suspend:
             self.bft.no_signing_through_level = level
-        rec = journal.restore(level)
+        lowest = journal.lowest_level()
+        if lowest is not None and level < lowest:
+            LOG.warning("the database is at height %d and the signing journal starts at level %d: "
+                        "the database is behind its journal. Not signing until level %d is "
+                        "finalized by others", self.chain.height, lowest, lowest - 1)
+            self.bft.no_signing_through_level = lowest - 1
+        self.bft.journal = journal
+        self.journal = journal
+        self._restore_level(level)
+
+    def _restore_level(self, level: int) -> None:
+        """Bring back from the signing journal what this validator signed
+        at `level`: its lock, its valid round with the certificate behind
+        it, the round it had reached, and the blocks it kept.
+
+        At start, for the level in progress, and after each block, for the
+        level above it (review of 41f5d0a). A node whose database did not
+        go back finds nothing there, and nothing is touched: it signs at a
+        level, and keeps a block of it, only once it has the block below.
+        One whose database went back, after a power cut or because an older
+        copy was put back, finds what it signed, and can only finalize
+        those blocks again."""
+        assert self.bft is not None and self.journal is not None
+        rec = self.journal.restore(level)
+        if rec.max_round < 0 and not self.journal.blocks(level):
+            return
         if self.bft.restore_lock(level, rec.locked_round, rec.locked_hash,
                                  rec.valid_round, rec.valid_hash, rec.valid_qc):
             LOG.info("restored the pre-endorsement certificate of round %d at level %d "
                      "from the signing journal", rec.valid_round, level)
         self._round = max(0, rec.max_round)
-        self.bft.journal = journal
-        self.journal = journal
         self._restore_kept_blocks(level, rec.locked_hash)
+
+    def _compact_journal(self, level: int) -> None:
+        """Let the signing journal forget what lies below `level`, the last
+        finalized one, once the database is wholly on disk (review of
+        41f5d0a): a block the journal has forgotten must not be one a power
+        cut can still take from the database. When the database cannot be
+        moved to disk now, the journal keeps its records until the next
+        attempt, and what follows a block is not left half done for it."""
+        assert self.journal is not None
+        try:
+            durable = self.storage.make_durable()
+        except sqlite3.Error as error:
+            LOG.error("signing journal: not compacted at level %d, SQLite could not move the database "
+                      "to disk (%s); the journal keeps its records, next attempt in %d levels",
+                      level, error, JOURNAL_COMPACT_EVERY)
+            return
+        if not durable:
+            LOG.warning("signing journal: not compacted at level %d, the database is not wholly on disk "
+                        "(a reader may hold it); the journal keeps its records, next attempt in %d levels",
+                        level, JOURNAL_COMPACT_EVERY)
+            return
+        try:
+            self.journal.compact(level + 1)
+        except OSError as error:
+            # Compacting removes what is no longer needed: a journal that
+            # could not be rewritten is whole.
+            LOG.error("signing journal: compaction failed at level %d (%s); the journal keeps "
+                      "its records, next attempt in %d levels", level, error, JOURNAL_COMPACT_EVERY)
 
     def _restore_kept_blocks(self, level: int, locked_hash: Optional[str]) -> None:
         """Review of f24564b, P1: bring back the blocks this validator kept
@@ -813,20 +869,17 @@ class Node:
         if self.bft is not None:
             self.bft.prune_below(level + 1)
         if self.journal is not None and level % JOURNAL_COMPACT_EVERY == 0:
-            try:
-                self.journal.compact(level + 1)
-            except OSError as error:
-                # Compacting removes what is no longer needed: a journal that
-                # could not be rewritten is whole, and what follows a block
-                # is not left half done for it.
-                LOG.error("signing journal: compaction failed at level %d (%s); the journal keeps "
-                          "its records, next attempt in %d levels", level, error, JOURNAL_COMPACT_EVERY)
+            self._compact_journal(level)
         self._seen_proposals = {k for k in self._seen_proposals if k[0] > level}
         self._round_proposal = {k: v for k, v in self._round_proposal.items() if k[0] > level}
         self._invalid_proposals = {k for k in self._invalid_proposals if k[0] > level}
         self._relayed_conflicts = {k for k in self._relayed_conflicts if k[0] > level}
         self._round = 0
         self._proposed_this_round = False
+        if self.journal is not None:
+            # What this validator signed at the level it enters, if its
+            # database went back: its lock, its round and its kept blocks.
+            self._restore_level(level + 1)
         self._round_deadline = time.monotonic() + self._round_timeout()
         self._last_block_at = time.monotonic()
         self._record_finalized(block)
@@ -924,6 +977,8 @@ class Node:
         if self.stopping:
             return                      # building a block signs it: a node that stops proposes nothing
         level, r = parent.header.level + 1, self._round
+        if level <= self.bft.no_signing_through_level:
+            return                      # it does not sign at this level: it builds no block to sign there
         self._proposed_this_round = True
         lv = self.bft.level_state(level)
         block: Optional[Block] = None

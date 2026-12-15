@@ -409,6 +409,20 @@ class Storage:
         number."""
         self.conn.execute(f"PRAGMA user_version = {STORAGE_FORMAT}")
 
+    def make_durable(self) -> bool:
+        """Move what was written into the database file and sync it to
+        disk. True when everything that was written is there.
+
+        The database runs in WAL mode with `synchronous=NORMAL`: a write
+        that was committed is in the file SQLite writes ahead in, which is
+        not synced at each commit, and a power cut can lose it. This is a
+        checkpoint that waits for nobody: a reader that holds the database
+        keeps it from moving everything, and the answer is then False. The
+        node asks before it lets its signing journal forget what it signed
+        (Node._compact_journal)."""
+        busy, written, moved = self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        return busy == 0 and written == moved
+
     # --- Blocks --------------------------------------------------------------
 
     def save_block(self, block: Block) -> None:

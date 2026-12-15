@@ -490,8 +490,23 @@ genesis is treated the same way: the validator does not sign at the
 level in progress and resumes once that level is finalized by others. A
 final line cut by a crash is ignored, because the signature it announced
 was never produced; in the block file, a cut final line is removed and
-every append starts on a fresh line. Records below the finalized height are compacted
-every 64 levels.
+every append starts on a fresh line.
+
+When a validator enters a level, at start and after each block, it
+restores from the journal the lock, the round and the kept blocks of
+that level. A validator whose database went back, after a power cut that
+took its last writes or because an older copy was put back, so finalizes
+again the blocks its journal holds, and signs no other block at their
+levels.
+
+Every 64 levels the node moves what it wrote into its database file,
+syncs it, and then compacts the journal: the records below the highest
+finalized level the validator signed at are removed, and those of that
+level stay, so a journal that has signed once is never empty. While the
+database is not wholly on disk, the journal is not compacted. A
+validator whose database is below the lowest level of its journal does
+not sign up to the level before it, builds no block there, and resumes
+once those levels are finalized by others.
 
 ![The signing journal: write, sync, then sign](figures/signing-journal.svg)
 

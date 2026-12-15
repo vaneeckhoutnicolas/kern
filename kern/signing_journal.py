@@ -46,14 +46,21 @@ Rules:
 - At start the node replays the journal before signing anything: it
   restores the lock and valid state of the level it is working on, and
   the journal refuses any (kind, level, round) already recorded for a
-  different block.
+  different block. The node restores them again for each level it
+  enters afterwards (review of 41f5d0a): a database that went back
+  several levels left a validator free to sign another block, one round
+  later, at every level above the first.
 - A final line without its newline is a record whose write was cut by a
   crash; its signature was never produced, so the line is ignored. Any
   other unreadable line makes the whole journal unreadable.
 - Every line of the two files is measured before it is decoded, as a frame
   from a peer is (kern.nesting): a line that nests deeper than a frame may
   is unreadable, whatever the interpreter would have made of it.
-- Records below the finalized height can be compacted away.
+- Records below the highest finalized level the node signed at can be
+  compacted away. Those of that level stay (review of 41f5d0a): a journal
+  that has signed once is never empty, and its lowest level says how far
+  it remembers. A validator whose database is below that level does not
+  sign up to the level before it.
 
 Block bodies (review of f24564b, P1). A lock names a block hash; after a
 crash the node must still have that block, or a validator holding more
@@ -214,6 +221,13 @@ class SigningJournal:
         prev = self._signed.get((kind, level, round_))
         return prev is not None and prev != (block_hash, signed_valid_round)
 
+    def lowest_level(self) -> Optional[int]:
+        """The lowest level this journal holds a record of, or None when it
+        holds none. Compaction never removes the records of the highest
+        level it removes from: below this level, the journal no longer
+        says what the node signed."""
+        return min((rec["level"] for rec in self.records), default=None)
+
     def restore(self, level: int) -> LockRecord:
         """Lock and valid state of `level` after the last recorded step."""
         out = LockRecord()
@@ -322,9 +336,16 @@ class SigningJournal:
     # ------------------------------------------------------------- compaction
 
     def compact(self, below_level: int) -> None:
-        """Drop the records and kept blocks of levels strictly below
-        `below_level` (already finalized). Each new file replaces the old
-        one atomically."""
+        """Drop the records and kept blocks of the levels below the highest
+        level this journal signed at under `below_level` (all of them
+        already finalized). The records of that level stay, with its kept
+        blocks: the journal never forgets the last level it signed at
+        (lowest_level). Where nothing was signed under `below_level`, the
+        kept blocks under it go, and no record does. Each new file replaces
+        the old one atomically."""
+        signed = [r["level"] for r in self.records if r["level"] < below_level]
+        if signed:
+            below_level = max(signed)
         keep_blocks = [r for r in self.block_records if r["level"] >= below_level]
         if len(keep_blocks) != len(self.block_records):
             self._rewrite(keep_blocks, self.blocks_path)

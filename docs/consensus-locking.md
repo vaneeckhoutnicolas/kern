@@ -168,6 +168,8 @@ E1 therefore adds an append-only signing journal in the node's data directory:
 - Records below the finalized height can be compacted away.
 - A validator whose journal is missing or unreadable does not sign until it has seen the level it was working on finalized by others (the operator documentation says so).
 
+Since the review of 41f5d0a, two of these rules say more. The lock and valid state of a level are restored whenever the node enters it, at start and after each block: a database that went back several levels left a validator free to sign another block, one round later, at every level above the first. And compaction keeps the records of the highest level it removes from, once the node has moved its database to disk: the lowest level of a journal says how far it remembers, and a validator whose database is below that level does not sign up to the level before it.
+
 ### 9.3 Proposal equivocation
 
 Two PROPOSAL messages signed by the same proposer for the same (level, round) and different blocks are detected by the engine and kept, both messages, as verifiable evidence, in the same way as vote equivocation evidence. Slashing them is a later step. Safety never depends on this: the two-thirds threshold and the lock rules are enough.
