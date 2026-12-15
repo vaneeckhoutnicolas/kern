@@ -436,6 +436,10 @@ class BftEngine:
     # unreadable after a restart).
     journal: Optional[object] = None
     no_signing_through_level: int = -1
+    # The node stops (Node._halt): from there this engine signs nothing, at
+    # any level, and records nothing in the journal. What it signed before
+    # is in the journal, where a restart finds it.
+    signing_stopped: bool = False
 
     # ---------------------------------------------------------------- helpers
 
@@ -553,9 +557,11 @@ class BftEngine:
         journal together with the level's lock and valid state `after` the
         step. Returns False (and leaves `msg` unsigned) when the journal
         refuses: same (kind, level, round) already signed for another
-        block, journal not writable, or signing suspended after a restart
-        without a readable journal."""
+        block, journal not writable, signing suspended after a restart
+        without a readable journal, or a node that stops."""
         assert self.own_keypair is not None
+        if self.signing_stopped:
+            return False
         if msg.level <= self.no_signing_through_level:
             LOG.warning("not signing %s at L%d R%d: waiting for the level to be "
                         "finalized by others (signing journal missing or unreadable)",
@@ -841,7 +847,7 @@ class BftEngine:
             LOG.error("refusing a self-commit: this validator does not hold more "
                       "than two thirds of the stake")
             return False
-        if msg.level <= self.no_signing_through_level:
+        if self.signing_stopped or msg.level <= self.no_signing_through_level:
             return False
         lv = self.level_state(msg.level)
         if lv.locked_round >= 0 and lv.locked_hash != msg.block_hash:
