@@ -352,7 +352,9 @@ def test_journal_compaction(tmp_path):
     for lvl in (1, 2, 3):
         j.append("endorse", lvl, 0, A, locked_round=0, locked_hash=A, valid_round=0, valid_hash=A)
     j.compact(3)
-    assert [r["level"] for r in SigningJournal(str(tmp_path / JOURNAL_FILE)).records] == [3]
+    # The records of level 2, the highest level below the bound, stay: a
+    # journal never forgets the last level it signed at.
+    assert [r["level"] for r in SigningJournal(str(tmp_path / JOURNAL_FILE)).records] == [2, 3]
 
 
 def test_signing_suspended_until_the_level_is_final():
