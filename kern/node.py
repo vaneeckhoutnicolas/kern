@@ -639,9 +639,7 @@ class Node:
         restore the lock, valid round and round of the level in progress.
 
         A journal that cannot be read is moved aside and a new one is
-        started, and so is a missing journal on a chain already past
-        genesis: in both cases this validator does not sign at the level in
-        progress, and resumes once that level has been finalized by others.
+        started.
 
         A database that is below the lowest level of its journal went back
         further than the journal remembers (review of 41f5d0a): this
@@ -653,39 +651,84 @@ class Node:
         not say what this validator signed, whatever emptied it. Until the
         review of 41f5d0a the compaction of the node itself did, every 64
         levels, until the next signature.
+
+        A journal that does not say what this validator signed, on a chain
+        past genesis, lets it sign nothing (review of 690f7b5): a missing
+        one, one that holds nothing, one that was moved aside. Such a
+        validator did not sign at the level in progress, and signed again
+        once that level was finalized by others. That was right when its
+        database was where it had been, and wrong when the database had
+        gone back as well, which is what the journal would have said: the
+        levels it had signed at were then above the level in progress, and
+        it signed other blocks there. It now waits for its operator, who
+        says from which level it signs (`--sign-from-level`). That word
+        counts when it is above the head of this node, and is written in
+        the journal, which says something from then on; it only raises
+        what the journal says. A validator that joins a chain past genesis
+        is told in the same way. At genesis nothing changes: a validator
+        without a journal there is a new one, and one whose journal cannot
+        be read does not sign at level 1.
         """
-        assert self.bft is not None
-        level = self.chain.height + 1
+        assert self.bft is not None and self.baker is not None
+        height = self.chain.height
+        level = height + 1
         chain_id = self.chain.state.get("chain_id")
         path = os.path.join(self.data_dir, JOURNAL_FILE)
-        suspend = False
+        why: Optional[str] = None       # why this journal does not say what its validator signed, when it does not
+        moved = False
         try:
             journal = SigningJournal(path, chain_id)
-            if not journal.existed and self.chain.height > 0:
-                LOG.warning("no signing journal in %s at height %d: not signing until "
-                            "level %d is finalized by others", self.data_dir,
-                            self.chain.height, level)
-                suspend = True
-            elif journal.lowest_level() is None and self.chain.height > 0:
-                LOG.warning("the signing journal in %s holds no record at height %d: it does not "
-                            "say what this validator signed. Not signing until level %d is "
-                            "finalized by others", self.data_dir, self.chain.height, level)
-                suspend = True
+            if height > 0 and journal.lowest_level() is None:
+                if journal.existed:
+                    why = (f"the signing journal in {self.data_dir} holds no record at height {height}: it does "
+                           "not say what this validator signed")
+                else:
+                    why = (f"no signing journal in {self.data_dir} at height {height}: nothing says what this "
+                           "validator signed")
         except JournalError as e:
             aside = f"{path}.unreadable-{int(time.time())}"
-            LOG.error("signing journal unreadable (%s); moved to %s. Not signing until "
-                      "level %d is finalized by others", e, aside, level)
+            if height > 0:
+                why, moved = f"signing journal unreadable ({e}); moved to {aside}", True
+            else:
+                LOG.error("signing journal unreadable (%s); moved to %s. Not signing until "
+                          "level %d is finalized by others", e, aside, level)
+                self.bft.no_signing_through_level = level
             os.replace(path, aside)
             journal = SigningJournal(path, chain_id)
-            suspend = True
-        if suspend:
-            self.bft.no_signing_through_level = level
+        word = self.baker.sign_from_level
+        if word is not None and word <= height:
+            # A level at or below the head says nothing of the levels above
+            # it: so does a word left in a command since an earlier start.
+            LOG.warning("--sign-from-level %d is not above the head of this node, at height %d: it says "
+                        "nothing", word, height)
+            word = None
+        if word is not None and word > (journal.signs_from() or 0):
+            try:
+                journal.record_signs_from(word)
+            except OSError as error:
+                LOG.error("the signing journal in %s cannot be written (%s): not signing", self.data_dir, error)
+                self.bft.signing_withheld = True
+            else:
+                LOG.warning("this validator signs from level %d on: its operator says so, and its signing "
+                            "journal now holds it", word)
+        signs_from = journal.signs_from()
+        if why is not None:
+            said = LOG.error if moved else LOG.warning
+            if signs_from is None and not self.bft.signing_withheld:
+                said("%s. Not signing until its operator says from which level it signs (--sign-from-level)", why)
+                self.bft.signing_withheld = True
+            elif moved:
+                said("%s", why)         # a journal that was moved aside is said, whatever follows
         lowest = journal.lowest_level()
         if lowest is not None and level < lowest:
             LOG.warning("the database is at height %d and the signing journal starts at level %d: "
                         "the database is behind its journal. Not signing until level %d is "
                         "finalized by others", self.chain.height, lowest, lowest - 1)
             self.bft.no_signing_through_level = lowest - 1
+        if signs_from is not None and level < signs_from:
+            LOG.warning("this validator signs from level %d on and its database is at height %d: not signing "
+                        "until level %d is finalized by others", signs_from, height, signs_from - 1)
+            self.bft.no_signing_through_level = max(self.bft.no_signing_through_level, signs_from - 1)
         self.bft.journal = journal
         self.journal = journal
         self._restore_level(level)
@@ -996,7 +1039,7 @@ class Node:
         if self.stopping:
             return                      # building a block signs it: a node that stops proposes nothing
         level, r = parent.header.level + 1, self._round
-        if level <= self.bft.no_signing_through_level:
+        if self.bft.signing_withheld or level <= self.bft.no_signing_through_level:
             return                      # it does not sign at this level: it builds no block to sign there
         self._proposed_this_round = True
         lv = self.bft.level_state(level)
@@ -1619,6 +1662,10 @@ def cmd_start(args: argparse.Namespace) -> int:
         level=logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
+    if args.sign_from_level is not None and not args.baker_key:
+        # A node without a key signs nothing: the level is a mistake in its
+        # command, said before anything is opened.
+        return _refused("--sign-from-level says from which level a validator signs: it needs --baker-key")
 
     # A node that does not start says why on one line: a refusal of what
     # its data directory holds, or of the key file it was given. The node
@@ -1658,6 +1705,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             keypair=kp,
             pubkey_b58=kp.public_key_b58,
             block_time=args.block_time,
+            sign_from_level=args.sign_from_level,
         )
         LOG.info("baker key loaded: %s", kp.address)
 
@@ -1706,6 +1754,17 @@ def _bind_address(value: str) -> str:
         raise argparse.ArgumentTypeError(f"not an IP address: {value!r}") from None
 
 
+def _level_to_sign_from(value: str) -> int:
+    """A level a validator can be told to sign from: 1 or above."""
+    try:
+        level = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a level: {value!r}") from None
+    if level < 1:
+        raise argparse.ArgumentTypeError(f"not a level a validator signs at: {value!r}")
+    return level
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kern.node")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1726,6 +1785,11 @@ def build_parser() -> argparse.ArgumentParser:
                          help="address the peer-to-peer layer listens on (default "
                               "%(default)s, every interface)")
     p_start.add_argument("--baker-key", default=None)
+    p_start.add_argument("--sign-from-level", type=_level_to_sign_from, default=None, metavar="LEVEL",
+                         help="the level this validator signs from: your word that it signed nothing at that "
+                              "level or above it. What a validator whose signing journal does not say what it "
+                              "signed waits for, on a chain past genesis (docs/setup-validator.md). It counts "
+                              "when it is above the head of the node, and is kept in the journal")
     p_start.add_argument("--peer", action="append", default=[])
     p_start.add_argument("--block-time", type=float, default=DEFAULT_BLOCK_TIME_S)
     p_start.set_defaults(func=cmd_start)

@@ -57,10 +57,10 @@ def _init(genesis, node):
     return cmd_init(argparse.Namespace(genesis=str(genesis), data_dir=str(node)))
 
 
-def _start(node, key=None):
+def _start(node, key=None, word=None):
     return cmd_start(argparse.Namespace(
         data_dir=str(node), baker_key=None if key is None else str(key), rpc_port=0, p2p_port=0, peer=[],
-        block_time=1.0, rpc_bind="127.0.0.1", p2p_bind="127.0.0.1"))
+        block_time=1.0, rpc_bind="127.0.0.1", p2p_bind="127.0.0.1", sign_from_level=word))
 
 
 def _initialised(directory):

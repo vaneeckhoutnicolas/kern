@@ -485,14 +485,31 @@ counted again and the block is finalized. It refuses to sign any (kind,
 level, round) already recorded for another block or, for PROPOSE, with
 another valid_round. A journal that
 cannot be read, is in an older format, is for another chain, or holds a
-malformed record is moved aside, and a missing journal on a chain past
-genesis is treated the same way: the validator does not sign at the
-level in progress and resumes once that level is finalized by others. A
+malformed record is moved aside. A
 journal that holds no record, on a chain past genesis, does not say what
 its validator signed: it is treated as a missing one. A
 final line cut by a crash is ignored, because the signature it announced
 was never produced; in the block file, a cut final line is removed and
 every append starts on a fresh line.
+
+A journal that does not say what its validator signed, on a chain past
+genesis, does not let it sign: a missing journal, one that holds
+nothing, and one that was moved aside because it could not be read. The
+validator then signs nothing at any level, builds no block, and follows
+the chain, until its operator says from which level it signs:
+`--sign-from-level`, at a start. That level is written in the journal,
+in a line of its own, `{"v", "chain_id", "kind": "signs_from",
+"level"}`, synced like a record: the validator does not sign below it.
+It counts when it is above the head of the node, and it only raises what
+the journal says. Compaction keeps the line. A node of before this line
+reads a journal that holds one as unreadable. Such a validator used to
+sit out the level in progress and to sign again once others had
+finalized it. A node cannot tell, without its journal, a database that
+is where it was from one that went back, and above a database that went
+back lie levels its validator had signed at. A validator that joins a
+chain past genesis has no journal either, and is told in the same way.
+At genesis a validator without a journal is a new one, and signs; one
+whose journal cannot be read does not sign at level 1.
 
 When a validator enters a level, at start and after each block, it
 restores from the journal the lock, the round and the kept blocks of

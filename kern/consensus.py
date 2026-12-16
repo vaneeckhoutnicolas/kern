@@ -275,3 +275,7 @@ class BakerConfig:
     pubkey_b58: str
     block_time: float = DEFAULT_BLOCK_TIME_S
     max_txs_per_block: int = DEFAULT_MAX_TXS_PER_BLOCK
+    # The level its operator says this validator signs from, at this start
+    # (`--sign-from-level`), or None: what a validator is told when its
+    # signing journal does not say what it signed (Node._open_signing_journal).
+    sign_from_level: Optional[int] = None

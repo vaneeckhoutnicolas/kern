@@ -432,14 +432,21 @@ class BftEngine:
     min_level: int = 0
     current_round: Optional[int] = None
     # Phase E: persistent signing journal (kern.signing_journal), and a
-    # level up to which this validator must not sign (journal missing or
-    # unreadable after a restart).
+    # level up to which this validator must not sign after a restart
+    # (Node._open_signing_journal): its database is below its journal, its
+    # operator said from which level it signs, or its journal could not be
+    # read at genesis.
     journal: Optional[object] = None
     no_signing_through_level: int = -1
     # The node stops (Node._halt): from there this engine signs nothing, at
     # any level, and records nothing in the journal. What it signed before
     # is in the journal, where a restart finds it.
     signing_stopped: bool = False
+    # The journal does not say what this validator signed, and its operator
+    # has not said from which level it signs (Node._open_signing_journal,
+    # review of 690f7b5): this engine signs nothing, at any level, and
+    # records nothing. The node says it once, at start.
+    signing_withheld: bool = False
 
     # ---------------------------------------------------------------- helpers
 
@@ -557,14 +564,15 @@ class BftEngine:
         journal together with the level's lock and valid state `after` the
         step. Returns False (and leaves `msg` unsigned) when the journal
         refuses: same (kind, level, round) already signed for another
-        block, journal not writable, signing suspended after a restart
-        without a readable journal, or a node that stops."""
+        block, journal not writable, a level this validator does not sign
+        at after a restart, a validator that waits for its operator, or a
+        node that stops."""
         assert self.own_keypair is not None
-        if self.signing_stopped:
+        if self.signing_stopped or self.signing_withheld:
             return False
         if msg.level <= self.no_signing_through_level:
             LOG.warning("not signing %s at L%d R%d: waiting for the level to be "
-                        "finalized by others (signing journal missing or unreadable)",
+                        "finalized by others (its signing journal does not let it sign there)",
                         msg.kind.value, msg.level, msg.round)
             return False
         j = self.journal
@@ -847,7 +855,7 @@ class BftEngine:
             LOG.error("refusing a self-commit: this validator does not hold more "
                       "than two thirds of the stake")
             return False
-        if self.signing_stopped or msg.level <= self.no_signing_through_level:
+        if self.signing_stopped or self.signing_withheld or msg.level <= self.no_signing_through_level:
             return False
         lv = self.level_state(msg.level)
         if lv.locked_round >= 0 and lv.locked_hash != msg.block_hash:

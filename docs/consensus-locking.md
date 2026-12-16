@@ -166,11 +166,13 @@ E1 therefore adds an append-only signing journal in the node's data directory:
 - The record is written and flushed to disk (`fsync`) **before** the signature is released to the network.
 - At start, the node replays the journal before signing anything: it restores the lock and valid state of the current level, and refuses to sign any (kind, level, round) already in the journal for a different block.
 - Records below the finalized height can be compacted away.
-- A validator whose journal is missing or unreadable does not sign until it has seen the level it was working on finalized by others (the operator documentation says so).
+- A validator whose journal is missing, holds nothing or is unreadable, on a chain past genesis, does not sign until its operator says from which level it signs (the operator documentation says how).
 
 Since the review of 41f5d0a, two of these rules say more. The lock and valid state of a level are restored whenever the node enters it, at start and after each block: a database that went back several levels left a validator free to sign another block, one round later, at every level above the first. And compaction keeps the records of the highest level it removes from, once the node has moved its database to disk: the lowest level of a journal says how far it remembers, and a validator whose database is below that level does not sign up to the level before it.
 
 Since the review of 88eedb4, three more things hold. A journal without a record, on a chain past genesis, is treated like a missing one: it does not say what its validator signed, and until the review of 41f5d0a the compaction of the node left such a journal every 64 levels, until the next signature. The certificate of a level is verified against the validators of that level, as section 10.6 says: the engine is given the validators of the chain before a level is restored, which it was not right after a block that changed them, at an epoch boundary. And the directory of the journal is synced before the first signature that follows a start or the creation of one of its two files, and each time a file replaces another: the name of a file is an entry of its directory, which syncing the file does not sync.
+
+Since the review of 690f7b5, a validator without its journal no longer signs again by itself. It used to sit out the level in progress and to sign again once others had finalized it. That holds a validator whose database is where it was. One whose database had gone back as well signed another block at a level above, where it had signed before: what would have told it so is the journal it had lost. On a chain past genesis, a validator whose journal is missing, holds nothing or was moved aside now signs nothing at any level and builds no block, until its operator says from which level it signs, with `--sign-from-level` at a start. That level is written in the journal, in a line of its own that compaction keeps, and the validator does not sign below it. It counts when it is above the head of the node, and it only raises what the journal says. At genesis nothing changes.
 
 ### 9.3 Proposal equivocation
 
@@ -218,7 +220,7 @@ The node also moves to a later round when validators holding more than one third
 - Rounds are bounded by `2**32 - 1` at decoding (proposer selection encodes the round on 4 bytes).
 - The engine accepts a proof for a re-proposal either from the envelope or from a pre-endorsement certificate it saw itself.
 - Proposals are re-gossiped by every node, which is what makes proposal equivocation visible to everyone.
-- A missing journal on a chain past genesis is treated like an unreadable one (no signature at the level in progress). A fresh validator joining a running chain therefore waits one level.
+- A missing journal on a chain past genesis is treated like an unreadable one: no signature until the operator says from which level the validator signs (section 9.2). A fresh validator joining a running chain has no journal: its operator gives it the level it signs from, with `--sign-from-level`.
 - The proposer re-proposes the valid block only if it holds the block body; otherwise it proposes a new payload, which costs liveness for that round, not safety.
 
 ### 10.4 Results

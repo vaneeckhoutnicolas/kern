@@ -10,8 +10,9 @@ signed. Until the node kept the last level it signed at (review of
 41f5d0a), compaction left such a journal every 64 levels, until the next
 signature: a validator whose database then went back signed another
 block. On a chain past genesis, a journal without a record is now
-treated as a missing one: the validator does not sign at the level in
-progress, and resumes once that level is finalized by others.
+treated as a missing one. Since the review of 690f7b5 neither lets its
+validator sign again by itself: it waits for its operator
+(tests/test_validator_without_journal.py).
 
 The certificate of a level is checked with the validators of that level.
 After a block that changed them, at an epoch boundary, the node restored
@@ -59,7 +60,7 @@ from test_start_refusals import _initialised
 
 A = "aa" * 32
 NO_RECORD = ("holds no record at height {}: it does not say what this validator signed. "
-             "Not signing until level {} is finalized by others")
+             "Not signing until its operator says from which level it signs (--sign-from-level)")
 # Where a directory can be opened to be synced. Windows has no such thing.
 DIRECTORIES_SYNC = hasattr(os, "O_DIRECTORY")
 
@@ -99,7 +100,7 @@ def test_a_validator_whose_journal_holds_no_record_signs_nothing_at_the_level_in
     node = _validator(directory, key, block_time=BLOCK_TIME)
     assert SigningJournal(str(directory / JOURNAL_FILE)).lowest_level() is None
     assert node.chain.height == top - 1
-    suspended = node.bft.no_signing_through_level
+    withheld = node.bft.signing_withheld
 
     async def during(node, started):
         await asyncio.sleep(0.6)
@@ -110,9 +111,9 @@ def test_a_validator_whose_journal_holds_no_record_signs_nothing_at_the_level_in
     assert node.chain.height == top - 1
     records, kept_blocks = _files(directory)
     assert records.strip() == b"" and kept_blocks == b""
-    assert suspended == top
+    assert withheld is True
     told = [record.getMessage() for record in _warnings(caplog, "holds no record")]
-    assert len(told) == 1 and told[0].endswith(NO_RECORD.format(top - 1, top)) and str(directory) in told[0]
+    assert len(told) == 1 and told[0].endswith(NO_RECORD.format(top - 1)) and str(directory) in told[0]
     assert not _warnings(caplog, REFUSED)
 
 
@@ -124,7 +125,7 @@ def test_the_first_level_above_genesis_is_past_genesis(tmp_path):
     (directory / BLOCKS_FILE).write_bytes(b"")
     _goes_back(directory, key, copies, 1)
     node = _validator(directory, key, block_time=BLOCK_TIME)
-    assert node.chain.height == 1 and node.bft.no_signing_through_level == 2
+    assert node.chain.height == 1 and node.bft.signing_withheld is True
 
     async def during(node, started):
         await asyncio.sleep(0.4)
@@ -143,9 +144,9 @@ def test_a_journal_without_a_record_is_not_believed_where_the_database_did_not_g
     (directory / BLOCKS_FILE).write_bytes(b"")
     caplog.set_level(logging.WARNING, logger="kern.node")
     node = _validator(directory, key, block_time=BLOCK_TIME)
-    assert node.chain.height == top and node.bft.no_signing_through_level == top + 1
-    assert [record.getMessage()[-len(NO_RECORD.format(top, top + 1)):]
-            for record in _warnings(caplog, "holds no record")] == [NO_RECORD.format(top, top + 1)]
+    assert node.chain.height == top and node.bft.signing_withheld is True
+    assert [record.getMessage()[-len(NO_RECORD.format(top)):]
+            for record in _warnings(caplog, "holds no record")] == [NO_RECORD.format(top)]
 
     async def during(node, started):
         await asyncio.sleep(0.6)
@@ -154,9 +155,13 @@ def test_a_journal_without_a_record_is_not_believed_where_the_database_did_not_g
     assert node.chain.height == top and _files(directory) == [b"", b""]
 
 
-def test_a_validator_whose_journal_holds_no_record_resumes_once_the_level_is_finalized_by_others(tmp_path):
+def test_a_validator_whose_journal_holds_no_record_does_not_resume_by_itself_once_the_level_is_finalized(tmp_path):
     """The block it had finalized comes back from elsewhere, as a peer
-    would send it: the validator takes it, and signs from the level above."""
+    would send it: the validator takes it. It signed from the level above
+    until the review of 690f7b5. It no longer does: its database may have
+    gone back further than one level, and its journal is what would have
+    said so. Its operator says from which level it signs
+    (tests/test_validator_without_journal.py)."""
     directory, key, copies, before = _lives(tmp_path, 4)
     top = max(before)
     block = _stored(copies / f"{top}.sqlite", top)
@@ -164,20 +169,20 @@ def test_a_validator_whose_journal_holds_no_record_resumes_once_the_level_is_fin
     (directory / BLOCKS_FILE).write_bytes(b"")
     _goes_back(directory, key, copies, top - 1)
     node = _validator(directory, key, block_time=BLOCK_TIME)
-    assert node.bft.no_signing_through_level == top
+    assert node.bft.signing_withheld is True
 
     async def during(node, started):
         await asyncio.sleep(0.3)
         assert node.chain.height == top - 1
         await node._on_block_msg(block)
         assert node.chain.height == top
-        await _until(lambda: node.chain.height >= top + 2)
+        await asyncio.sleep(0.8)
 
     _run(node, during)
-    # The block of before at each level, and no other.
+    # The block of before at each level, no other, and none above.
+    assert node.chain.height == top
     assert _hashes(node, 1, top) == {level: before[level] for level in range(1, top + 1)}
-    journal = SigningJournal(str(directory / JOURNAL_FILE))
-    assert journal.lowest_level() == top + 1               # it signed at no level it could have signed at before
+    assert SigningJournal(str(directory / JOURNAL_FILE)).lowest_level() is None      # it signed nothing
 
 
 def test_control_at_genesis_a_journal_without_a_record_lets_a_new_network_start(tmp_path, caplog):
@@ -217,7 +222,7 @@ def test_control_a_missing_journal_is_still_said_missing(tmp_path, caplog):
     caplog.set_level(logging.WARNING, logger="kern.node")
     node = _validator(directory, key, block_time=BLOCK_TIME)
     try:
-        assert node.bft.no_signing_through_level == top + 1
+        assert node.bft.signing_withheld is True
         assert len(_warnings(caplog, "no signing journal in")) == 1 and not _warnings(caplog, "holds no record")
     finally:
         node.storage.close()
