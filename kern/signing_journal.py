@@ -35,9 +35,27 @@ fails closed. Every record must carry the format version `v`, the chain's
 `chain_id` and every field above with its type, and `signed_valid_round`
 must be -1 for votes and lower than `round` for proposals. A journal
 written in an older format, for another chain, or with any malformed
-record is unreadable: the node moves it aside and does not sign at the
-level in progress. There is no automatic migration, because the old
+record is unreadable: the node moves it aside, and on a chain past
+genesis its validator signs nothing until its operator says from which
+level it signs (below). There is no automatic migration, because the old
 format did not record what a proposal signed.
+
+The level a validator signs from (review of 690f7b5). A journal that is
+missing, holds nothing or cannot be read does not say what its validator
+signed, and a node cannot then know whether its database went back: on a
+chain past genesis that validator signs nothing, at any level, until its
+operator says from which level it signs (`--sign-from-level`). The node
+writes that level in the journal, in a line of its own:
+
+    {"v": 2, "chain_id", "kind": "signs_from", "level"}
+
+It has these four members and no other, it is synced like a record, and
+the directory with it. It is not a record of something signed: `records`
+and what reads them do not hold it. A journal says the highest level
+written so, and that level only goes up; the line stays through a
+compaction. A node of before this line reads a journal that holds one as
+unreadable, and does with it what it did with any journal it could not
+read.
 
 Rules:
 
@@ -109,6 +127,9 @@ JOURNAL_VERSION = 2
 _FIELDS = ("v", "chain_id", "kind", "level", "round", "block_hash", "signed_valid_round",
            "locked_round", "locked_hash", "valid_round", "valid_hash", "valid_qc")
 _KINDS = ("propose", "preendorse", "endorse")
+# The line that says from which level a validator signs, and its members.
+SIGNS_FROM = "signs_from"
+_SIGNS_FROM_FIELDS = ("v", "chain_id", "kind", "level")
 
 
 @dataclass
@@ -163,6 +184,8 @@ class SigningJournal:
         self.records: List[dict] = []
         # (kind, level, round) -> (block_hash, signed_valid_round) already signed
         self._signed: Dict[Tuple[str, int, int], Tuple[str, int]] = {}
+        # The level this validator signs from, when the journal says one.
+        self._signs_from: Optional[int] = None
         self._load()
         self.block_records: List[dict] = []
         self._load_blocks()
@@ -196,11 +219,17 @@ class SigningJournal:
                 continue
             try:
                 rec = nesting.decode(line)
-                self._check_record(rec)
+                if isinstance(rec, dict) and rec.get("kind") == SIGNS_FROM:
+                    self._check_signs_from(rec)
+                else:
+                    self._check_record(rec)
             except ValueError as e:
                 # Not UTF-8, not JSON, nested too deep, or not a record.
                 raise JournalError(f"{self.path}, line {n}: {e}") from e
-            self._index(rec)
+            if rec["kind"] == SIGNS_FROM:
+                self._signs_from = max(self._signs_from or 0, rec["level"])
+            else:
+                self._index(rec)
         if tail:
             # Drop the cut record from the file, so later appends start on
             # a fresh line.
@@ -243,6 +272,21 @@ class SigningJournal:
         if rec["valid_qc"] is not None and not isinstance(rec["valid_qc"], dict):
             raise ValueError("record field valid_qc is not an object")
 
+    def _check_signs_from(self, rec: dict) -> None:
+        """The line that says from which level a validator signs: its four
+        members, and no other."""
+        if rec.get("v") != JOURNAL_VERSION:
+            raise ValueError(f"journal format {rec.get('v', 1)!r}, expected {JOURNAL_VERSION}: "
+                             "written by an older node, not trusted")
+        if set(rec) != set(_SIGNS_FROM_FIELDS):
+            raise ValueError("a line that says from which level its validator signs has the members "
+                             "v, chain_id, kind and level, and no other")
+        if rec["chain_id"] != self.chain_id:
+            raise ValueError(f"record for chain {rec['chain_id']!r}, not {self.chain_id!r}")
+        level = rec["level"]
+        if not isinstance(level, int) or isinstance(level, bool) or level < 1:
+            raise ValueError("the level a validator signs from is not an integer >= 1")
+
     def _index(self, rec: dict) -> None:
         self.records.append(rec)
         self._signed[(rec["kind"], rec["level"], rec["round"])] = (
@@ -264,6 +308,12 @@ class SigningJournal:
         level it removes from: below this level, the journal no longer
         says what the node signed."""
         return min((rec["level"] for rec in self.records), default=None)
+
+    def signs_from(self) -> Optional[int]:
+        """The level this validator signs from, as its operator said it, or
+        None when the journal says none: the highest level written by
+        `record_signs_from`. The validator signs nothing below it."""
+        return self._signs_from
 
     def restore(self, level: int) -> LockRecord:
         """Lock and valid state of `level` after the last recorded step."""
@@ -309,6 +359,27 @@ class SigningJournal:
         if self._directory_to_sync:
             self._sync_names()
         self._index(rec)
+
+    def record_signs_from(self, level: int) -> None:
+        """Write that this validator signs from `level` on, and sync it to
+        disk. Nothing is written when the journal already says that level
+        or a higher one: what it says only goes up. Raises OSError on
+        failure, and ValueError for what is not a level; the journal then
+        says what it said before."""
+        rec = {"v": JOURNAL_VERSION, "chain_id": self.chain_id, "kind": SIGNS_FROM, "level": level}
+        self._check_signs_from(rec)
+        if self._signs_from is not None and level <= self._signs_from:
+            return
+        line = json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n"
+        if not os.path.exists(self.path):
+            self._directory_to_sync = True     # the file is born with this line
+        with open(self.path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+        if self._directory_to_sync:
+            self._sync_names()
+        self._signs_from = level
 
     # ------------------------------------------------------------- blocks
 
@@ -406,6 +477,11 @@ class SigningJournal:
 
     def _rewrite(self, records: List[dict], path: Optional[str] = None) -> None:
         path = path or self.path
+        if path == self.path and self._signs_from is not None:
+            # The level this validator signs from is not a record of a level:
+            # it stays whatever is removed, in one line, the first.
+            said = {"v": JOURNAL_VERSION, "chain_id": self.chain_id, "kind": SIGNS_FROM, "level": self._signs_from}
+            records = [said] + records
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             for r in records:

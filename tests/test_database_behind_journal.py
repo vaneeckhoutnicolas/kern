@@ -374,7 +374,7 @@ def test_a_validator_without_its_journal_builds_no_block_while_it_does_not_sign(
         (directory / name).unlink()
     caplog.set_level(logging.WARNING, logger="kern.node")
     node = _validator(directory, key, block_time=BLOCK_TIME)
-    assert node.bft.no_signing_through_level == top + 1
+    assert node.bft.signing_withheld is True                # since the review of 690f7b5, until its operator speaks
 
     async def during(node, started):
         await asyncio.sleep(0.6)
