@@ -488,6 +488,8 @@ cannot be read, is in an older format, is for another chain, or holds a
 malformed record is moved aside, and a missing journal on a chain past
 genesis is treated the same way: the validator does not sign at the
 level in progress and resumes once that level is finalized by others. A
+journal that holds no record, on a chain past genesis, does not say what
+its validator signed: it is treated as a missing one. A
 final line cut by a crash is ignored, because the signature it announced
 was never produced; in the block file, a cut final line is removed and
 every append starts on a fresh line.
@@ -497,7 +499,10 @@ restores from the journal the lock, the round and the kept blocks of
 that level. A validator whose database went back, after a power cut that
 took its last writes or because an older copy was put back, so finalizes
 again the blocks its journal holds, and signs no other block at their
-levels.
+levels. The certificate of a level is checked against the validators of
+that level, those of the state after the block below it: a block that
+ends an epoch changes them, and the level it opens is weighed with the
+new ones.
 
 Every 64 levels the node moves what it wrote into its database file,
 syncs it, and then compacts the journal: the records below the highest
@@ -507,6 +512,14 @@ database is not wholly on disk, the journal is not compacted. A
 validator whose database is below the lowest level of its journal does
 not sign up to the level before it, builds no block there, and resumes
 once those levels are finalized by others.
+
+The name of a file is an entry of its directory, which syncing the file
+does not sync. Where a directory can be opened to be synced, the node
+syncs the directory of the journal before the first signature that
+follows a start or the creation of one of its two files, and each time a
+file replaces another, at a compaction: no signature is made while the
+file of its record could be missing after a power cut, or be the file of
+before a compaction. On Windows the two files alone are synced.
 
 ![The signing journal: write, sync, then sign](figures/signing-journal.svg)
 

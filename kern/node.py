@@ -647,6 +647,12 @@ class Node:
         further than the journal remembers (review of 41f5d0a): this
         validator does not sign up to the level before that one, and
         resumes once those levels have been finalized by others.
+
+        A journal that holds no record, on a chain past genesis, is a
+        missing one that left its file behind (review of 88eedb4): it does
+        not say what this validator signed, whatever emptied it. Until the
+        review of 41f5d0a the compaction of the node itself did, every 64
+        levels, until the next signature.
         """
         assert self.bft is not None
         level = self.chain.height + 1
@@ -659,6 +665,11 @@ class Node:
                 LOG.warning("no signing journal in %s at height %d: not signing until "
                             "level %d is finalized by others", self.data_dir,
                             self.chain.height, level)
+                suspend = True
+            elif journal.lowest_level() is None and self.chain.height > 0:
+                LOG.warning("the signing journal in %s holds no record at height %d: it does not "
+                            "say what this validator signed. Not signing until level %d is "
+                            "finalized by others", self.data_dir, self.chain.height, level)
                 suspend = True
         except JournalError as e:
             aside = f"{path}.unreadable-{int(time.time())}"
@@ -690,11 +701,19 @@ class Node:
         level, and keeps a block of it, only once it has the block below.
         One whose database went back, after a power cut or because an older
         copy was put back, finds what it signed, and can only finalize
-        those blocks again."""
+        those blocks again.
+
+        The certificate of a level is checked with the validators of that
+        level, those of the state after the block below it (review of
+        88eedb4): the engine is given the validators of the chain first.
+        Right after a block that changed them, at an epoch boundary, it
+        still held those of the level before, and ignored a certificate
+        that only the new weights back."""
         assert self.bft is not None and self.journal is not None
         rec = self.journal.restore(level)
         if rec.max_round < 0 and not self.journal.blocks(level):
             return
+        self._refresh_engine()
         if self.bft.restore_lock(level, rec.locked_round, rec.locked_hash,
                                  rec.valid_round, rec.valid_hash, rec.valid_qc):
             LOG.info("restored the pre-endorsement certificate of round %d at level %d "

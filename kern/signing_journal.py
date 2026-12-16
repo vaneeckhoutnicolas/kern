@@ -61,6 +61,14 @@ Rules:
   that has signed once is never empty, and its lowest level says how far
   it remembers. A validator whose database is below that level does not
   sign up to the level before it.
+- The name of a file is an entry of its directory, and syncing a file
+  does not sync that entry (fsync(2)). The directory of the journal is
+  therefore synced too (review of 88eedb4): before the first signature
+  that follows a start or the creation of one of the two files, and each
+  time a file replaces another. A record whose file could be missing
+  after a power cut, or could be the file of before a compaction, would
+  be a signature without its record. Where a directory cannot be opened
+  to be synced (Windows), the two files alone are synced, as before.
 
 Block bodies (review of f24564b, P1). A lock names a block hash; after a
 crash the node must still have that block, or a validator holding more
@@ -82,6 +90,7 @@ journal; nothing holds a key that is started from two directories.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -118,15 +127,43 @@ class JournalError(Exception):
     """The journal exists but cannot be read."""
 
 
+def _sync_directory(path: str) -> bool:
+    """Sync to disk the directory that holds `path`, and say whether it
+    was done.
+
+    Not done, and nothing tried, where a directory is not a file one can
+    open: Windows. Not done either where the file system answers that it
+    has no such operation for a directory (EINVAL). Any other error is an
+    error of the disk, and is raised."""
+    flag = getattr(os, "O_DIRECTORY", None)
+    if flag is None:
+        return False
+    descriptor = os.open(os.path.dirname(path) or ".", os.O_RDONLY | flag)
+    try:
+        os.fsync(descriptor)
+    except OSError as error:
+        if error.errno != errno.EINVAL:
+            raise
+        return False
+    finally:
+        os.close(descriptor)
+    return True
+
+
 class SigningJournal:
     def __init__(self, path: str, chain_id: Optional[str] = None):
         self.path = path
         self.chain_id = chain_id
+        self.blocks_path = os.path.join(os.path.dirname(path) or ".", BLOCKS_FILE)
+        # Whether the directory must be synced before the next signature: the
+        # names of the two files are its entries. Those found at a start were
+        # given by another process, which may not have synced them.
+        self._directory_to_sync = True
+        self._directory_said = False
         self.records: List[dict] = []
         # (kind, level, round) -> (block_hash, signed_valid_round) already signed
         self._signed: Dict[Tuple[str, int, int], Tuple[str, int]] = {}
         self._load()
-        self.blocks_path = os.path.join(os.path.dirname(path) or ".", BLOCKS_FILE)
         self.block_records: List[dict] = []
         self._load_blocks()
 
@@ -263,10 +300,14 @@ class SigningJournal:
         }
         self._check_record(rec)
         line = json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n"
+        if not os.path.exists(self.path):
+            self._directory_to_sync = True     # the file is born with this record
         with open(self.path, "a", encoding="utf-8", newline="\n") as f:
             f.write(line)
             f.flush()
             os.fsync(f.fileno())
+        if self._directory_to_sync:
+            self._sync_names()
         self._index(rec)
 
     # ------------------------------------------------------------- blocks
@@ -323,10 +364,14 @@ class SigningJournal:
         line = json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n"
         if not self._ends_cleanly(self.blocks_path):
             line = "\n" + line             # never glue a record to a cut fragment
+        if not os.path.exists(self.blocks_path):
+            self._directory_to_sync = True     # the file is born with this block
         with open(self.blocks_path, "a", encoding="utf-8", newline="\n") as f:
             f.write(line)
             f.flush()
             os.fsync(f.fileno())
+        if self._directory_to_sync:
+            self._sync_names()
         self.block_records.append(rec)
 
     def blocks(self, level: int) -> List[dict]:
@@ -368,3 +413,19 @@ class SigningJournal:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        # The name now designates the new file in memory. On disk it does once
+        # the directory is synced: until then a power cut could bring back the
+        # file of before, without the records written since.
+        self._directory_to_sync = True
+        self._sync_names()
+
+    def _sync_names(self) -> None:
+        """Sync the directory that holds the names of the two files. Raises
+        OSError when the disk refuses: the caller then signs nothing, and
+        the next record or block tries again."""
+        if not _sync_directory(self.path) and hasattr(os, "O_DIRECTORY") and not self._directory_said:
+            self._directory_said = True
+            LOG.warning("signing journal: the directory %s cannot be synced on this system: the names "
+                        "of the two files of the journal are synced by the file system when it sees "
+                        "fit", os.path.dirname(self.path) or ".")
+        self._directory_to_sync = False
