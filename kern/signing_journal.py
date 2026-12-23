@@ -35,17 +35,20 @@ fails closed. Every record must carry the format version `v`, the chain's
 `chain_id` and every field above with its type, and `signed_valid_round`
 must be -1 for votes and lower than `round` for proposals. A journal
 written in an older format, for another chain, or with any malformed
-record is unreadable: the node moves it aside, and on a chain past
-genesis its validator signs nothing until its operator says from which
-level it signs (below). There is no automatic migration, because the old
-format did not record what a proposal signed.
+record is unreadable: the node moves it aside, and its validator signs
+nothing until its operator says from which level it signs (below). There
+is no automatic migration, because the old format did not record what a
+proposal signed.
 
 The level a validator signs from (review of 690f7b5). A journal that is
 missing, holds nothing or cannot be read does not say what its validator
-signed, and a node cannot then know whether its database went back: on a
-chain past genesis that validator signs nothing, at any level, until its
-operator says from which level it signs (`--sign-from-level`). The node
-writes that level in the journal, in a line of its own:
+signed, and a node cannot then know whether its database went back: that
+validator signs nothing, at any level, until its operator says from which
+level it signs (`--sign-from-level`). At genesis as well (review of
+6f4fc9d): a new database does not say that a key is new, and the
+validators of a new chain are told when their data directory is made,
+by `init`. The node writes that level in the journal, in a line of its
+own:
 
     {"v": 2, "chain_id", "kind": "signs_from", "level"}
 

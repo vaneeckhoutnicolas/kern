@@ -92,7 +92,7 @@ def test_conflicting_proposals_are_not_validated_or_kept(tmp_path, monkeypatch):
         chain.head.hash_hex(), chain.validators, 0)["address"])
     me = next(k for k in keys if k.address != proposer.address)
     storage = Storage(str(tmp_path))
-    node = Node(str(tmp_path), chain, storage, BakerConfig(me, me.public_key_b58),
+    node = Node(str(tmp_path), chain, storage, BakerConfig(me, me.public_key_b58, sign_from_level=1),
                 rpc_port=0, p2p_port=0, peers=[], block_time=1.0)
 
     import kern.consensus as consensus_mod

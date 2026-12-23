@@ -17,8 +17,10 @@ has been gathered. See docs/consensus-wire.md for the protocol.
 CLI:
 
     python -m kern.node init  --genesis genesis.json --data-dir DIR
+                              [--sign-from-level 1]
     python -m kern.node start --data-dir DIR --rpc-port 8732 --p2p-port 9732
                               [--baker-key keys/baker1.json]
+                              [--sign-from-level LEVEL]
                               [--peer host:port ...]
                               [--block-time 1.0]
 """
@@ -646,17 +648,17 @@ class Node:
         validator does not sign up to the level before that one, and
         resumes once those levels have been finalized by others.
 
-        A journal that holds no record, on a chain past genesis, is a
-        missing one that left its file behind (review of 88eedb4): it does
-        not say what this validator signed, whatever emptied it. Until the
-        review of 41f5d0a the compaction of the node itself did, every 64
-        levels, until the next signature.
+        A journal that holds no record is a missing one that left its file
+        behind (review of 88eedb4): it does not say what this validator
+        signed, whatever emptied it. Until the review of 41f5d0a the
+        compaction of the node itself did, every 64 levels, until the next
+        signature.
 
-        A journal that does not say what this validator signed, on a chain
-        past genesis, lets it sign nothing (review of 690f7b5): a missing
-        one, one that holds nothing, one that was moved aside. Such a
-        validator did not sign at the level in progress, and signed again
-        once that level was finalized by others. That was right when its
+        A journal that does not say what this validator signed lets it
+        sign nothing (review of 690f7b5): a missing one, one that holds
+        nothing, one that was moved aside. Such a validator did not sign
+        at the level in progress, and signed again once that level was
+        finalized by others. That was right when its
         database was where it had been, and wrong when the database had
         gone back as well, which is what the journal would have said: the
         levels it had signed at were then above the level in progress, and
@@ -665,9 +667,15 @@ class Node:
         counts when it is above the head of this node, and is written in
         the journal, which says something from then on; it only raises
         what the journal says. A validator that joins a chain past genesis
-        is told in the same way. At genesis nothing changes: a validator
-        without a journal there is a new one, and one whose journal cannot
-        be read does not sign at level 1.
+        is told in the same way.
+
+        That holds at genesis as well (review of 6f4fc9d). A validator
+        without a journal was taken there for a new one, and signed: a
+        data directory made again from genesis, for a key that had signed,
+        built another block at level 1. A new database does not say that a
+        key is new. The validators of a new chain are told when their data
+        directory is made: `init --sign-from-level 1` writes that word in
+        the journal.
         """
         assert self.bft is not None and self.baker is not None
         height = self.chain.height
@@ -678,7 +686,7 @@ class Node:
         moved = False
         try:
             journal = SigningJournal(path, chain_id)
-            if height > 0 and journal.lowest_level() is None:
+            if journal.lowest_level() is None:
                 if journal.existed:
                     why = (f"the signing journal in {self.data_dir} holds no record at height {height}: it does "
                            "not say what this validator signed")
@@ -687,12 +695,7 @@ class Node:
                            "validator signed")
         except JournalError as e:
             aside = f"{path}.unreadable-{int(time.time())}"
-            if height > 0:
-                why, moved = f"signing journal unreadable ({e}); moved to {aside}", True
-            else:
-                LOG.error("signing journal unreadable (%s); moved to %s. Not signing until "
-                          "level %d is finalized by others", e, aside, level)
-                self.bft.no_signing_through_level = level
+            why, moved = f"signing journal unreadable ({e}); moved to {aside}", True
             os.replace(path, aside)
             journal = SigningJournal(path, chain_id)
         word = self.baker.sign_from_level
@@ -1616,6 +1619,27 @@ def cmd_init(args: argparse.Namespace) -> int:
         print(f"data-dir already initialized at level {level}", file=sys.stderr)
         return 1
 
+    # The level of a new chain is for a data directory that holds no signing
+    # journal (review of 6f4fc9d). One that holds a journal, whole, empty or
+    # moved aside, may have held a validator that signed: `init` cannot tell
+    # what its key signed, and refuses the option before the database is
+    # written.
+    word = getattr(args, "sign_from_level", None)
+    if word is not None:
+        stem = JOURNAL_FILE.partition(".")[0]       # the two files of a journal, and one that was moved aside
+        try:
+            left = sorted(name for name in os.listdir(args.data_dir) if name.startswith(stem))
+        except OSError as unlisted:
+            storage.close()
+            return _refused(f"the data directory cannot be listed ({unlisted}): --sign-from-level is for one that "
+                            "holds no signing journal, and `init` cannot tell. It is not initialised")
+        if left:
+            storage.close()
+            return _refused("--sign-from-level is for a data directory that holds no signing journal, and this "
+                            f"one holds {', '.join(left)}: a validator may have signed from it. It is not "
+                            "initialised. Run `init` without the option, and give the level when the "
+                            "validator starts (docs/setup-validator.md, Step 13)")
+
     # Reset nonces/contracts so they start clean (initial_state_from_genesis
     # only fills balances + validators).
     initial_state.setdefault("nonces", {})
@@ -1643,11 +1667,27 @@ def cmd_init(args: argparse.Namespace) -> int:
         # takes the directory again.
         storage.close()
         return _refused(refused_by_sqlite(error))
+    # The word of the operator of a new chain (review of 6f4fc9d): the level
+    # the validator of this data directory signs from, written in its signing
+    # journal as `start --sign-from-level` writes it. After the database, and
+    # while the directory is held: a directory that is initialised without
+    # that word holds a validator that waits for it, never one that signs.
+    if word is not None:
+        try:
+            SigningJournal(os.path.join(args.data_dir, JOURNAL_FILE),
+                           chain.state.get("chain_id")).record_signs_from(word)
+        except OSError as error:
+            storage.close()
+            return _refused(f"the data directory is initialised, and its signing journal cannot be written "
+                            f"({error}): a validator started on it waits for --sign-from-level")
     storage.close()
     print(f"Initialized node at {args.data_dir}")
     print(f"  Genesis hash: {genesis_block.hash_hex()}")
     print(f"  Validators: {len(chain.validators)}")
     print(f"  Pre-funded accounts: {len(initial_state['balances'])}")
+    if word is not None:
+        print(f"  A validator on this data directory signs from level {word} on: its operator says so, and "
+              "its signing journal holds it")
     return 0
 
 
@@ -1772,6 +1812,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init")
     p_init.add_argument("--genesis", required=True)
     p_init.add_argument("--data-dir", required=True)
+    p_init.add_argument("--sign-from-level", type=_level_to_sign_from, default=None, metavar="LEVEL",
+                        help="for the validator of a new chain: the level it signs from, 1, written in its "
+                             "signing journal when the data directory is made. Your word that its key signed "
+                             "nothing at that level or above it. Refused on a data directory that holds a "
+                             "signing journal (docs/setup-validator.md)")
     p_init.set_defaults(func=cmd_init)
 
     p_start = sub.add_parser("start")
@@ -1788,7 +1833,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--sign-from-level", type=_level_to_sign_from, default=None, metavar="LEVEL",
                          help="the level this validator signs from: your word that it signed nothing at that "
                               "level or above it. What a validator whose signing journal does not say what it "
-                              "signed waits for, on a chain past genesis (docs/setup-validator.md). It counts "
+                              "signed waits for, at genesis as above it (docs/setup-validator.md). It counts "
                               "when it is above the head of the node, and is kept in the journal")
     p_start.add_argument("--peer", action="append", default=[])
     p_start.add_argument("--block-time", type=float, default=DEFAULT_BLOCK_TIME_S)

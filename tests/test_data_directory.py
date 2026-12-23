@@ -321,6 +321,8 @@ def test_a_second_node_process_on_the_directory_of_a_running_one_ends_with_one_l
     signed = {}
     for line in (node / JOURNAL_FILE).read_text(encoding="utf-8").splitlines():
         record = json.loads(line)
+        if record["kind"] == "signs_from":          # the word `init` was given: not a signature
+            continue
         signed.setdefault((record["kind"], record["level"], record["round"]), set()).add(record["block_hash"])
     assert signed and all(len(blocks) == 1 for blocks in signed.values())
 
@@ -652,7 +654,7 @@ def test_a_validator_moves_aside_a_journal_nested_without_end_and_starts(tmp_pat
     try:
         aside = [path for path in directory.iterdir() if path.name.startswith(JOURNAL_FILE + ".unreadable-")]
         assert len(aside) == 1 and aside[0].read_bytes() == DEEP.encode("utf-8") + b"\n"
-        assert node.bft.no_signing_through_level == 1    # it does not sign at the level in progress
+        assert node.bft.signing_withheld is True         # it signs nothing until its operator has spoken
         assert node.journal.records == []
     finally:
         node.storage.close()

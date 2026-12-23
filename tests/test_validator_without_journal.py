@@ -24,7 +24,8 @@ journal says.
 
 A validator that joins a chain past genesis has no journal either: it is
 told from which level it signs in the same way. At genesis nothing
-changes: a validator without a journal is a new one there, and signs.
+changed with that review. Since the review of 6f4fc9d the same holds
+there: tests/test_validator_at_genesis.py.
 """
 
 from __future__ import annotations
@@ -430,20 +431,21 @@ def test_the_highest_of_what_bounds_a_validator_is_what_holds_it(tmp_path, caplo
 # What does not change
 # ---------------------------------------------------------------------------
 
-def test_control_at_genesis_a_validator_without_a_journal_is_a_new_one_and_signs(tmp_path, caplog):
-    directory, _, key = _initialised(tmp_path)
+def test_at_genesis_too_a_validator_without_a_journal_waits_for_its_operator(tmp_path, caplog):
+    """It was taken there for a new one, and signed (review of 6f4fc9d):
+    this test said so. A new database does not say that a key is new."""
+    directory, _, key = _initialised(tmp_path, word=None)
     caplog.set_level(logging.WARNING, logger="kern.node")
     node = _started(directory, key)
     assert node.chain.height == 0 and node.bft.no_signing_through_level == -1
-    assert _files(directory) == [None, None]                # a start writes nothing there
 
     async def during(node, started):
-        await _until(lambda: node.chain.height >= 2)
+        await asyncio.sleep(0.5)
 
     _run(node, during)
-    journal = SigningJournal(str(directory / JOURNAL_FILE), node.chain.state.get("chain_id"))
-    assert journal.lowest_level() == 1 and b"signs_from" not in (directory / JOURNAL_FILE).read_bytes()
-    assert not _said(caplog, WAITS) and not _said(caplog, "signs from level")
+    assert node.chain.height == 0 and node.bft.signing_withheld is True
+    assert _files(directory) == [None, None]                # a start that waits writes nothing there
+    assert _said(caplog, WAITS) == [MISSING.format(directory, 0)]
 
 
 def test_at_genesis_too_the_word_of_its_operator_is_what_the_journal_says(tmp_path, caplog):
@@ -462,14 +464,17 @@ def test_at_genesis_too_the_word_of_its_operator_is_what_the_journal_says(tmp_pa
     assert _said(caplog, "not signing until level") == [FROM.format(3, 0, 2)]
 
 
-@pytest.mark.parametrize("word, bound", [(None, 1), (1, 1), (4, 3)])
-def test_at_genesis_a_journal_that_cannot_be_read_is_held_as_before_and_no_word_is_waited_for(tmp_path, word, bound):
-    """It does not sign at level 1, as before. A word does not lower that."""
+@pytest.mark.parametrize("word, withheld, bound", [(None, True, -1), (1, False, -1), (4, False, 3)])
+def test_at_genesis_a_journal_that_cannot_be_read_waits_for_its_operator_as_above_genesis(tmp_path, word, withheld,
+                                                                                         bound):
+    """It was held below level 2 for one start, in memory, and no word was
+    waited for: the next start took its validator for a new one (review of
+    6f4fc9d)."""
     directory, _, key = _initialised(tmp_path)
     (directory / JOURNAL_FILE).write_bytes(b"{not a record\n")
     node = _started(directory, key, word=word)
     try:
-        assert node.bft.signing_withheld is False and node.bft.no_signing_through_level == bound
+        assert (node.bft.signing_withheld, node.bft.no_signing_through_level) == (withheld, bound)
     finally:
         node.storage.close()
 
@@ -485,7 +490,7 @@ def test_control_a_validator_whose_journal_holds_what_it_signed_needs_no_word(tm
 
     _run(node, during)
     assert [node.chain.blocks[level].hash_hex() for level in (1, 2, 3)] == [_hash(blocks[level]) for level in (1, 2, 3)]
-    assert b"signs_from" not in (directory / JOURNAL_FILE).read_bytes()
+    assert (directory / JOURNAL_FILE).read_bytes().count(b"signs_from") == 1       # the word `init` wrote, no other
     assert not _said(caplog, WAITS) and not _said(caplog, "signs from level")
 
 
@@ -729,7 +734,7 @@ def _text(page):
 
 @pytest.mark.parametrize("page, sentence", [
     ("docs/consensus-wire.md",
-     "A journal that does not say what its validator signed, on a chain past genesis, does not let it sign: a "
+     "A journal that does not say what its validator signed does not let it sign, at genesis as above it: a "
      "missing journal, one that holds nothing, and one that was moved aside because it could not be read."),
     ("docs/consensus-wire.md",
      "The validator then signs nothing at any level, builds no block, and follows the chain, until its operator "
@@ -740,7 +745,7 @@ def _text(page):
     ("docs/consensus-wire.md",
      "It counts when it is above the head of the node, and it only raises what the journal says."),
     ("docs/consensus-locking.md",
-     "A validator whose journal is missing, holds nothing or is unreadable, on a chain past genesis, does not sign "
+     "A validator whose journal is missing, holds nothing or is unreadable does not sign, at genesis as above it, "
      "until its operator says from which level it signs (the operator documentation says how)."),
     ("docs/consensus-locking.md",
      "Since the review of 690f7b5, a validator without its journal no longer signs again by itself."),
@@ -748,7 +753,7 @@ def _text(page):
      "A fresh validator joining a running chain has no journal: its operator gives it the level it signs from, "
      "with `--sign-from-level`."),
     ("docs/setup-validator.md",
-     "Without a journal that says what it signed, on a chain past genesis, a validator signs nothing: it follows "
+     "Without a journal that says what it signed, a validator signs nothing, at genesis as above it: it follows "
      "the chain and waits for you."),
     ("docs/setup-validator.md",
      "`--sign-from-level` is your word that this validator signed nothing at that level or above it."),
@@ -768,10 +773,12 @@ def _text(page):
     ("docs/setup-validator.md",
      "For a key that has signed nothing, the level above the head of the network is enough."),
     ("docs/go-port-breakpoints.md",
-     "unreadable, missing or without a record (height > 0) withholds every signature until the operator gives "
-     "the level to sign from (`--sign-from-level`), which the journal then holds in a `signs_from` line"),
+     "unreadable, missing or without a record, at any height, withholds every signature until the operator gives "
+     "the level to sign from (`--sign-from-level` at `start`, or at `init` for the validators of a new chain, "
+     "where a data directory that holds a journal file is refused the option), which the journal then holds in a "
+     "`signs_from` line"),
     ("docs/figures/signing-journal.svg",
-     "On a chain past genesis, a validator without a journal that says what it signed signs nothing, until its "
+     "A validator without a journal that says what it signed signs nothing, at genesis as above it, until its "
      "operator says from which level it signs: it fails closed."),
     ("docs/figures/signing-journal.svg", ">its operator says from which level it signs</text>"),
 ])

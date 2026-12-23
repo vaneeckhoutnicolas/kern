@@ -449,7 +449,7 @@ def _node(tmp_path, balances, max_txs_per_block=50):
     parent, state = chain_of(balances)
     chain = Chain(parent, state["validators"], initial_state=state)
     storage = Storage(str(tmp_path))
-    baker = BakerConfig(BAKER, BAKER.public_key_b58, max_txs_per_block=max_txs_per_block)
+    baker = BakerConfig(BAKER, BAKER.public_key_b58, max_txs_per_block=max_txs_per_block, sign_from_level=1)
     node = Node(str(tmp_path), chain, storage, baker, rpc_port=0, p2p_port=0, peers=[], block_time=0.0)
     node.network = _Net()
     node._refresh_engine()

@@ -53,8 +53,8 @@ def _files(directory):
     return directory / "genesis.json", directory / "baker.json"
 
 
-def _init(genesis, node):
-    return cmd_init(argparse.Namespace(genesis=str(genesis), data_dir=str(node)))
+def _init(genesis, node, word=None):
+    return cmd_init(argparse.Namespace(genesis=str(genesis), data_dir=str(node), sign_from_level=word))
 
 
 def _start(node, key=None, word=None):
@@ -63,11 +63,13 @@ def _start(node, key=None, word=None):
         block_time=1.0, rpc_bind="127.0.0.1", p2p_bind="127.0.0.1", sign_from_level=word))
 
 
-def _initialised(directory):
-    """A data directory as `init` leaves it. Returns that directory, the
-    genesis file and the key file."""
+def _initialised(directory, word=1):
+    """A data directory as `init` leaves it for the validator of a new
+    chain: with the word of its operator, `--sign-from-level 1`, without
+    which a validator signs nothing. `word=None` is `init` alone. Returns
+    that directory, the genesis file and the key file."""
     genesis, key = _files(directory)
-    assert _init(genesis, directory / "node") == 0
+    assert _init(genesis, directory / "node", word) == 0
     return directory / "node", genesis, key
 
 

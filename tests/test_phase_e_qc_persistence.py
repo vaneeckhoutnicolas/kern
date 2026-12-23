@@ -245,7 +245,7 @@ def _node(tmp_path):
 def test_node_does_not_sign_with_an_untrusted_journal(tmp_path, record):
     _write(tmp_path / JOURNAL_FILE, record)
     node, storage = _node(tmp_path)
-    assert node.bft.no_signing_through_level == 1
+    assert node.bft.signing_withheld is True
     assert any(p.name.startswith(JOURNAL_FILE + ".unreadable-") for p in tmp_path.iterdir())
     assert node.bft.on_proposal(1, 0, B) == []
     storage.close()

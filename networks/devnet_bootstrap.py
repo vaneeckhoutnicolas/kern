@@ -140,7 +140,10 @@ def build(out_dir: Path, n_validators: int, initial_stake: int,
     # Heimdall; it is built once, under IMAGE. Each node runs a shell instead
     # of the image's entrypoint, to initialize its data volume on first start
     # and then start the node (`init` refuses, harmlessly, a volume that is
-    # already initialized). Inside the container the RPC listens on every
+    # already initialized). `init` is given `--sign-from-level 1`: a devnet
+    # is made, and wiped, as a whole, and a validator signs nothing without
+    # a journal that says what it signed.
+    # Inside the container the RPC listens on every
     # interface so that the published port reaches it; the host publishes it
     # on its own loopback only. The peer-to-peer port stays on the compose
     # network.
@@ -163,7 +166,7 @@ def build(out_dir: Path, n_validators: int, initial_stake: int,
             if other != name:
                 start += ["--peer", f"{other}:{p2p_port}"]
         init = ["python", "-m", "kern.node", "init",
-                "--genesis", "/genesis.json", "--data-dir", "/data"]
+                "--genesis", "/genesis.json", "--data-dir", "/data", "--sign-from-level", "1"]
         services[name] = {
             "image": IMAGE,
             "entrypoint": ["sh", "-c"],

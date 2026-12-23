@@ -28,6 +28,8 @@ python scripts/devnet.py down --reset        # stop and delete the chain and key
 
 `up` generates `networks/devnet/` on first use (validator keys, faucet, genesis, `docker-compose.yml`, and `prometheus.yml` with `--monitoring`), builds one image from `docker/Dockerfile`, starts every service and waits until all validators have finalized a few blocks. `--validators N` chooses the size of a new devnet; to change the size or add monitoring later, use `up --regenerate` (this deletes the chain). The generated directory is ignored by git: its keys are public test keys, never to be used anywhere else.
 
+Each container gives its validator `--sign-from-level 1` when it makes its data volume: the word that its key has signed nothing, which a validator waits for before it signs. That word is right for a chain that starts. A devnet is therefore reset as a whole, with `down --reset`: one volume deleted alone, under a chain that goes on, would be given that word again for a key that has signed.
+
 | Service | Address (this machine only) |
 |---|---|
 | Validator RPC | `http://127.0.0.1:18732` for baker0, `18733` for baker1, and so on |

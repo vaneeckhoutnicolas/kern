@@ -9,10 +9,11 @@ A journal that holds no record says nothing of what its validator
 signed. Until the node kept the last level it signed at (review of
 41f5d0a), compaction left such a journal every 64 levels, until the next
 signature: a validator whose database then went back signed another
-block. On a chain past genesis, a journal without a record is now
-treated as a missing one. Since the review of 690f7b5 neither lets its
-validator sign again by itself: it waits for its operator
-(tests/test_validator_without_journal.py).
+block. A journal without a record is now treated as a missing one.
+Since the review of 690f7b5 neither lets its validator sign again by
+itself: it waits for its operator
+(tests/test_validator_without_journal.py), and since the review of
+6f4fc9d at genesis as well (tests/test_validator_at_genesis.py).
 
 The certificate of a level is checked with the validators of that level.
 After a block that changed them, at an epoch boundary, the node restored
@@ -75,7 +76,7 @@ def _left_without_a_record(directory, how):
     the review of 41f5d0a. A blank line. Or the start of one record: a
     write cut by a crash, which the node removes when it reads the file."""
     journal = directory / JOURNAL_FILE
-    first = journal.read_bytes().split(b"\n")[0]
+    first = next(line for line in journal.read_bytes().split(b"\n") if b'"kind":"signs_from"' not in line)
     assert len(first) > 80
     journal.write_bytes({"empty": b"", "a blank line": b"\n", "a record cut by a crash": first[:60]}[how])
 
@@ -185,7 +186,11 @@ def test_a_validator_whose_journal_holds_no_record_does_not_resume_by_itself_onc
     assert SigningJournal(str(directory / JOURNAL_FILE)).lowest_level() is None      # it signed nothing
 
 
-def test_control_at_genesis_a_journal_without_a_record_lets_a_new_network_start(tmp_path, caplog):
+def test_at_genesis_a_journal_without_a_record_does_not_let_its_validator_sign_either(tmp_path, caplog):
+    """It let a new network start, and this test said so: it let as well a
+    data directory made again for a key that had signed (review of
+    6f4fc9d). A new chain is told by `init`, and a journal that holds that
+    word is not an empty one."""
     directory, _, key = _initialised(tmp_path)
     (directory / JOURNAL_FILE).write_bytes(b"")
     caplog.set_level(logging.WARNING, logger="kern.node")
@@ -193,10 +198,11 @@ def test_control_at_genesis_a_journal_without_a_record_lets_a_new_network_start(
     assert node.chain.height == 0 and node.bft.no_signing_through_level == -1
 
     async def during(node, started):
-        await _until(lambda: node.chain.height >= 2)
+        await asyncio.sleep(0.5)
 
     _run(node, during)
-    assert not _warnings(caplog, "holds no record")
+    assert node.chain.height == 0 and node.bft.signing_withheld is True
+    assert len(_warnings(caplog, "holds no record at height 0")) == 1
 
 
 def test_control_a_journal_that_holds_what_was_signed_suspends_nothing(tmp_path, caplog):
@@ -252,7 +258,7 @@ def _two_validators(tmp_path, me):
     chain = Chain(Block(header=header, transactions=[], commits=[]), state["validators"], initial_state=state)
     storage = Storage(str(tmp_path))
     own = (v0, v1)[me]
-    node = Node(str(tmp_path), chain, storage, BakerConfig(own, own.public_key_b58),
+    node = Node(str(tmp_path), chain, storage, BakerConfig(own, own.public_key_b58, sign_from_level=1),
                 rpc_port=0, p2p_port=0, peers=[], block_time=1.0)
     return node, storage, v0, v1, delegator
 
@@ -762,8 +768,7 @@ PAGES = Path(__file__).resolve().parent.parent / "docs"
 
 @pytest.mark.parametrize("page, sentence", [
     ("consensus-wire.md",
-     "A journal that holds no record, on a chain past genesis, does not say what its validator signed: it is "
-     "treated as a missing one"),
+     "A journal that holds no record does not say what its validator signed: it is treated as a missing one"),
     ("consensus-wire.md",
      "The certificate of a level is checked against the validators of that level, those of the state after "
      "the block below it"),
@@ -774,11 +779,11 @@ PAGES = Path(__file__).resolve().parent.parent / "docs"
      "creation of one of its two files, and each time a file replaces another"),
     ("consensus-locking.md", "Since the review of 88eedb4, three more things hold."),
     ("consensus-locking.md",
-     "A journal without a record, on a chain past genesis, is treated like a missing one"),
+     "A journal without a record is treated like a missing one"),
     ("consensus-locking.md",
      "the engine is given the validators of the chain before a level is restored"),
     ("setup-validator.md",
-     "A journal that holds no record, on a chain past genesis, is treated as a missing one"),
+     "A journal that holds no record is treated as a missing one"),
     ("setup-validator.md",
      "an older version of the node left such a journal after each compaction, until its next signature"),
 ])

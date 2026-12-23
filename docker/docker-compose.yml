@@ -10,7 +10,7 @@ version: "3.9"
 #   2. Build ../genesis.json      (scripts/build_genesis.py)
 #   3. Init each node's data dir locally:
 #        for i in 1 2 3; do
-#          python -m kern.node init --genesis ./genesis.json --data-dir ./data/node$i
+#          python -m kern.node init --genesis ./genesis.json --data-dir ./data/node$i --sign-from-level 1
 #        done
 
 services:
