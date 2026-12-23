@@ -84,7 +84,7 @@ The genesis distribution is specified: **100 000 000 KRN** genesis supply, broad
 
 ## What's in this repository
 
-This is a **working reference implementation** in Python: **~33 000 lines of code, ~70 markdown specifications, 3696 tests passing.**
+This is a **working reference implementation** in Python: **~33 000 lines of code, ~70 markdown specifications, 3768 tests passing.**
 
 ```
 kern/
@@ -142,7 +142,7 @@ kern/
 │   ├── build_genesis.py
 │   ├── build_v1_genesis.py     # v1.0 distribution: 70/10/14/3/2/1
 │   └── kern_wallet.py
-├── tests/                      # 3696 tests, none skipped
+├── tests/                      # 3768 tests, none skipped
 ├── docker/
 ├── genesis.json                # 100M KRN, Ethereum-style distribution
 └── genesis_vesting.json        # Off-chain vesting schedules
@@ -182,8 +182,9 @@ python scripts/generate_keys.py --out keys/baker1.json
 # repository describes the planned distribution: a node does not start from it.
 python scripts/build_genesis.py --validator keys/baker1.json:1000000000 --out data/genesis.json
 
-# Initialize a node from that genesis
-python -m kern.node init --genesis data/genesis.json --data-dir ./data/node1
+# Initialize a node from that genesis. --sign-from-level 1 is your word that
+# this key has signed nothing: without it a validator signs nothing.
+python -m kern.node init --genesis data/genesis.json --data-dir ./data/node1 --sign-from-level 1
 
 # Start the node (with the baker)
 python -m kern.node start \
@@ -207,7 +208,7 @@ Run the test suite:
 
 ```bash
 pytest tests/
-# 3696 passed in several minutes (the multi-process consensus tests start real nodes)
+# 3768 passed in several minutes (the multi-process consensus tests start real nodes)
 ```
 
 ### A multi-node devnet in one command (Docker)

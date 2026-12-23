@@ -486,14 +486,14 @@ level, round) already recorded for another block or, for PROPOSE, with
 another valid_round. A journal that
 cannot be read, is in an older format, is for another chain, or holds a
 malformed record is moved aside. A
-journal that holds no record, on a chain past genesis, does not say what
+journal that holds no record does not say what
 its validator signed: it is treated as a missing one. A
 final line cut by a crash is ignored, because the signature it announced
 was never produced; in the block file, a cut final line is removed and
 every append starts on a fresh line.
 
-A journal that does not say what its validator signed, on a chain past
-genesis, does not let it sign: a missing journal, one that holds
+A journal that does not say what its validator signed does not let it
+sign, at genesis as above it: a missing journal, one that holds
 nothing, and one that was moved aside because it could not be read. The
 validator then signs nothing at any level, builds no block, and follows
 the chain, until its operator says from which level it signs:
@@ -508,8 +508,20 @@ finalized it. A node cannot tell, without its journal, a database that
 is where it was from one that went back, and above a database that went
 back lie levels its validator had signed at. A validator that joins a
 chain past genesis has no journal either, and is told in the same way.
-At genesis a validator without a journal is a new one, and signs; one
-whose journal cannot be read does not sign at level 1.
+
+That holds at genesis as well. A validator without a journal was taken
+there for a new one, and signed: a data directory made again from
+genesis, for a key that had signed, built another block at level 1. A
+new database does not say that a key is new. The validators of a new
+chain are told when their data directory is made:
+`init --sign-from-level 1` writes that level in the journal, in the
+same line, and `start` is then given nothing. A data directory made by
+`init` alone holds a validator that waits for its operator. `init`
+gives a level only to a data directory that holds no signing journal:
+one that holds a journal, whole, empty or moved aside, may have held a
+validator that signed, and `init` refuses the option and leaves the
+directory not initialised. At genesis too, a journal that cannot be
+read is moved aside, and its validator waits.
 
 When a validator enters a level, at start and after each block, it
 restores from the journal the lock, the round and the kept blocks of

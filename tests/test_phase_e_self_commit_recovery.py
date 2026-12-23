@@ -64,7 +64,7 @@ def _node(path, kp, keys):
     from kern.storage import Storage
     path.mkdir(parents=True, exist_ok=True)
     storage = Storage(str(path))
-    node = Node(str(path), _chain(keys), storage, BakerConfig(kp, kp.public_key_b58),
+    node = Node(str(path), _chain(keys), storage, BakerConfig(kp, kp.public_key_b58, sign_from_level=1),
                 rpc_port=0, p2p_port=0, peers=[], block_time=1.0)
     return node, storage
 

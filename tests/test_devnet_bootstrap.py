@@ -59,6 +59,9 @@ def test_every_service_command_is_accepted_by_the_node(tmp_path):
         init, start = _node_commands(svc)
         a = node_mod.build_parser().parse_args(init)
         assert (a.cmd, a.data_dir, a.genesis) == ("init", "/data", "/genesis.json")
+        # A validator signs nothing without a journal that says what it
+        # signed: a devnet is made as a whole, and `init` gives the word.
+        assert a.sign_from_level == 1
         s = node_mod.build_parser().parse_args(start)
         assert s.cmd == "start" and s.data_dir == "/data"
         assert s.rpc_port != s.p2p_port

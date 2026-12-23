@@ -126,7 +126,7 @@ def test_node_no_longer_drops_the_conflicting_vote(tmp_path):
     chain = Chain(Block(header=header, transactions=[], commits=[]), st["validators"],
                   initial_state=st)
     storage = Storage(str(tmp_path))
-    node = Node(str(tmp_path), chain, storage, BakerConfig(me, me.public_key_b58),
+    node = Node(str(tmp_path), chain, storage, BakerConfig(me, me.public_key_b58, sign_from_level=1),
                 rpc_port=0, p2p_port=0, peers=[], block_time=1.0)
 
     async def feed():

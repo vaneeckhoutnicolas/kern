@@ -123,7 +123,7 @@ def _make_devnet(tmp_path, stakes):
         keyfile = tmp_path / f"baker{i}.json"
         keyfile.write_text(json.dumps({"seed_hex": (bytes([0xD0 + i]) * 32).hex()}))
         subprocess.run([sys.executable, "-m", "kern.node", "init", "--genesis", str(gpath),
-                        "--data-dir", str(d)], check=True, env=env, cwd=ROOT,
+                        "--data-dir", str(d), "--sign-from-level", "1"], check=True, env=env, cwd=ROOT,
                        capture_output=True)
         nodes.append({"dir": d, "key": keyfile, "rpc": rpc[i], "p2p": p2p[i], "proc": None,
                       "log": open(tmp_path / f"node{i}.log", "w")})

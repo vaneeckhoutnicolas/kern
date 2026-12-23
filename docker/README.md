@@ -23,9 +23,10 @@ python scripts/build_genesis.py \
     --validator keys/baker1.json:1000000000 \
     --out genesis.json
 
-# Initialize each node's data dir.
+# Initialize each node's data dir. --sign-from-level 1 is the word that the
+# key of a new chain has signed nothing: a validator signs nothing without it.
 for i in 1 2 3; do
-  python -m kern.node init --genesis genesis.json --data-dir ./data/node$i
+  python -m kern.node init --genesis genesis.json --data-dir ./data/node$i --sign-from-level 1
 done
 ```
 

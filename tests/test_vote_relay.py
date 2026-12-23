@@ -285,7 +285,7 @@ def _network(tmp_path):
         path = tmp_path / f"node{index}"
         path.mkdir()
         stores.append(Storage(str(path)))
-        node = Node(str(path), _chain(keys), stores[-1], BakerConfig(key, key.public_key_b58),
+        node = Node(str(path), _chain(keys), stores[-1], BakerConfig(key, key.public_key_b58, sign_from_level=1),
                     rpc_port=0, p2p_port=0, peers=[], block_time=1.0)
         node.network = _Wire(log)
         node._refresh_engine()

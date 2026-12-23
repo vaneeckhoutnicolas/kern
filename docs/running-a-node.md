@@ -51,10 +51,10 @@ The `genesis.json` at the root of the repository describes the planned distribut
 ### 3. Initialize the node data directory
 
 ```bash
-python -m kern.node init --genesis genesis.json --data-dir ./data/node1
+python -m kern.node init --genesis genesis.json --data-dir ./data/node1 --sign-from-level 1
 ```
 
-This creates `./data/node1/kern.sqlite` containing the genesis block and the initial state.
+This creates `./data/node1/kern.sqlite` containing the genesis block and the initial state. `--sign-from-level 1` is for the validator of a new chain: it is your word that its key has signed nothing, and `init` writes it in the signing journal of the data directory. A validator signs nothing without a journal that says what it signed, at genesis as above it; a node that runs no validator needs no such word ([`setup-validator.md`](setup-validator.md), Step 13).
 
 ### 4. Start the node
 
@@ -117,7 +117,7 @@ python scripts/build_genesis.py \
 
 ```bash
 for i in 1 2 3; do
-  python -m kern.node init --genesis genesis.json --data-dir ./data/node$i
+  python -m kern.node init --genesis genesis.json --data-dir ./data/node$i --sign-from-level 1
 done
 ```
 
@@ -183,12 +183,14 @@ See [`docker/README.md`](https://github.com/vaneeckhoutnicolas/kern/blob/main/do
 
 **Stopping a node** — Ctrl+C in its terminal, or the signal a service manager sends (`SIGTERM`), asks a node to stop. From that moment the node takes nothing more from its peers and signs nothing more. It closes its network and its RPC, writes a last snapshot of its state, closes its database, and ends with the code 0. Let it end: a node whose stop is cut short, or that is killed, may end without its last snapshot, and then replays the blocks above the snapshot it has when it starts again. When SQLite refuses the last snapshot, a full disk for instance, the node closes its database all the same and says so on one line after `error:`, with the code 1.
 
-**Resetting** — to wipe and start from scratch:
+**Resetting** — to wipe a local chain and start it from scratch:
 
 ```bash
 rm -rf ./data/node1
-python -m kern.node init --genesis genesis.json --data-dir ./data/node1
+python -m kern.node init --genesis genesis.json --data-dir ./data/node1 --sign-from-level 1
 ```
+
+That is for a chain you wipe as a whole. The data directory of one validator of a chain that goes on is made again by `init` alone: its key has signed, and [`setup-validator.md`](setup-validator.md), Step 13, says from which level it is started.
 
 **Changing block-time** — pass `--block-time SECONDS` to `start`. Smaller values (e.g. `0.25`) are useful for testing high-throughput scenarios locally; in a real network this would be a protocol-level parameter under on-chain governance.
 

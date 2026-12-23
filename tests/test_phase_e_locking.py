@@ -495,12 +495,14 @@ def test_new_node_verifies_finality_of_every_block_on_its_own():
 
 # ---------------------------------------------------------- node integration
 
-def _node(tmp_path, keys, me=0, chain=None):
+def _node(tmp_path, keys, me=0, chain=None, word=1):
+    """`word` is what its operator gives to `--sign-from-level`: a
+    validator signs nothing without a journal that says what it signed."""
     from kern.node import Node
     from kern.storage import Storage
     chain = chain or _genesis(keys, [100] * len(keys))
     storage = Storage(str(tmp_path))
-    return Node(str(tmp_path), chain, storage, BakerConfig(keys[me], keys[me].public_key_b58),
+    return Node(str(tmp_path), chain, storage, BakerConfig(keys[me], keys[me].public_key_b58, sign_from_level=word),
                 rpc_port=0, p2p_port=0, peers=[], block_time=1.0), storage
 
 
@@ -518,8 +520,8 @@ def test_node_restores_lock_and_round_from_its_journal(tmp_path):
 def test_node_with_an_unreadable_journal_does_not_sign_the_level(tmp_path):
     keys = _keys(4)
     (tmp_path / JOURNAL_FILE).write_text("garbage\n", encoding="utf-8")
-    node, storage = _node(tmp_path, keys)
-    assert node.bft.no_signing_through_level == 1
+    node, storage = _node(tmp_path, keys, word=None)
+    assert node.bft.signing_withheld is True
     assert any(p.name.startswith(JOURNAL_FILE + ".unreadable-") for p in tmp_path.iterdir())
     storage.close()
 

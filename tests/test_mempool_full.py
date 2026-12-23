@@ -57,7 +57,7 @@ def node_of(folder, balances=None, size=8, per_sender=4, nonces=None, keypair=BA
     parent, state = chain_of(balances or FUNDED, nonces=nonces)
     chain = Chain(parent, state["validators"], initial_state=state)
     storage = Storage(str(folder), max_mempool_size=size, max_mempool_per_sender=per_sender)
-    baker = BakerConfig(keypair, keypair.public_key_b58, max_txs_per_block=50)
+    baker = BakerConfig(keypair, keypair.public_key_b58, max_txs_per_block=50, sign_from_level=1)
     node = Node(str(folder), chain, storage, baker, rpc_port=0, p2p_port=0, peers=[], block_time=0.0)
     node.network = _Net()
     node._refresh_engine()
