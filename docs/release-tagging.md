@@ -42,7 +42,7 @@ grep '^version' pyproject.toml
 
 # 3. Run the full test suite
 pytest tests/
-# Expected: 4587 passed, none skipped (v1.1-rc)
+# Expected: 4613 passed, none skipped (v1.1-rc)
 
 # 3b. Recompute the reference vectors of the signature profile with the Go
 #     standard library (Go 1.27 or later; the CI does it on every pull request)
@@ -75,6 +75,11 @@ python tests/test_vectors.py
 #     program (docs/api-stability.md, section 9)
 (cd tests/vectors/kern && go run profile_check.go -schemas schemas.json)
 # Expected: five lines, each ending with "as the Python reference"
+
+# 3h. Check the vectors of structure version 1 whose signatures are real with
+#     the Go program (docs/api-stability.md, section 9.11)
+(cd tests/vectors/kern && go run profile_check.go -signed signed.json)
+# Expected: two lines, ending with "as the Python reference" and "byte for byte"
 
 # 4. Run the originality audit
 grep -rni "copied from\|adapted from\|fork of" --include="*.py" . | \

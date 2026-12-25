@@ -7,9 +7,11 @@ consensus checks on the state before a block: the draw that names the
 proposer of a round (docs/hybrid-signatures.md, section 4.1), the header
 of a block (docs/api-stability.md, section 9.7), a propose message, a
 vote and a certificate (section 9.6), and the certificate a node keeps.
-No vector holds the choice of the validator or the quorum, and the
-reference of the profile has the number of the draw and nothing after
-it. What holds these functions here:
+The vectors whose signatures are real hold a verdict of each of them
+(tests/vectors/kern/signed.json, which tests/test_signed_vectors.py and
+the Go program read), and the reference of the profile has the number of
+the draw and nothing after it. What holds these functions here, beside
+those vectors:
 
 - the number of the draw: the four vectors of
   tests/vectors/kern/profile.json, and the reference of the profile on
@@ -1461,11 +1463,13 @@ def test_the_module_holds_what_the_consensus_asks_of_a_state_under_these_names()
 
 
 def test_the_names_of_the_rules_of_the_consensus_are_names_of_no_other_rule():
-    """The document states what these rules hold and gives them no name,
-    and no vector names them. They are one family: a name of it is the
-    name of no rule of a schema, of a block or of an operation, and
-    `wrong_level`, which `apply` says of a whole block, stays the name of
-    that rule alone."""
+    """Section 9.6 gives these names, with what each rule holds, and the
+    vectors whose signatures are real name them. They are one family: a
+    name of it is the name of no rule of a schema, of a block or of an
+    operation, and `wrong_level`, which `apply` says of a whole block,
+    stays the name of that rule alone. The document gives them in section
+    9.6 and nowhere else, and neither the note nor a vector of the schemas
+    or of the profile names them."""
     vectors = json.loads((ROOT / "tests" / "vectors" / "kern" / "schemas.json").read_text(encoding="utf-8"))
     families = {name: vectors[name] for name in vectors if name == "rules" or name.endswith("_rules")}
     assert len(families) >= 12 and sum(len(rules) for rules in families.values()) >= 76   # they were all read
@@ -1475,16 +1479,44 @@ def test_the_names_of_the_rules_of_the_consensus_are_names_of_no_other_rule():
     assert "wrong_level" in elsewhere and "not_a_validator" in elsewhere and "wrong_signature" in elsewhere
     assert len(set(transition.CONSENSUS_RULES)) == 8 and not set(transition.CONSENSUS_RULES) & elsewhere
     document = (ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8")
+    section = document[document.index("### 9.6 "):document.index("### 9.7 ")]
     note = (ROOT / "docs" / "hybrid-signatures.md").read_text(encoding="utf-8")
     go = (ROOT / "tests" / "vectors" / "kern" / "profile_check.go").read_text(encoding="utf-8")
+    signed = (ROOT / "tests" / "vectors" / "kern" / "signed.json").read_text(encoding="utf-8")
     for rule in transition.CONSENSUS_RULES:
-        assert rule not in document and rule not in note and rule not in go, rule
+        assert f"`{rule}`" in section and document.count(rule) == section.count(rule), rule
+        assert rule not in note, rule
+        assert f'"{rule}"' in go and f'"{rule}"' in signed, rule
         assert rule not in json.dumps(vectors) and rule not in json.dumps(NOTE), rule
     # One word of these names stands in the document for another thing as well: the quorum of a vote of
     # governance is a quarter of the weights (section 9.17), and the vectors of those votes have a member of
     # that name. The function that says whether a certificate holds its two thirds is not called by that word.
     assert "quorum" in vectors["tallies"][0]["then"] and not hasattr(transition, "quorum")
     assert "A vote reaches its quorum when `4 * (yes + no)` is `total` or more." in document
+
+
+def test_section_9_6_gives_each_function_its_rules_in_the_order_it_looks_at_them():
+    """Section 9.6 names, for each object, the rules of the function that
+    judges it, in its order. A vote is judged by `vote_rule`, then by
+    `vote_signer_rule`, and a final block by its first rule, then by what
+    `header_rule`, `cadence` and `certificate_rule` name."""
+    document = (ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8")
+    section = document[document.index("### 9.6 "):document.index("### 9.7 ")]
+    orders = {line[2:].partition(":")[0]: [word.strip("`,;.") for word in line.partition(":")[2].split()
+                                           if word.startswith("`")]
+              for line in section.splitlines() if line.startswith("- a ")}
+    assert orders == {
+        "a header (section 9.7)": list(NAMED["header_rule"]),
+        "a propose message": list(NAMED["propose_rule"]),
+        "a vote": list(NAMED["vote_rule"] + NAMED["vote_signer_rule"]),
+        "a certificate": list(NAMED["certificate_rule"]),
+        "a final block (section 9.7)": list(NAMED["final_block_rule"] + transition.CADENCE_RULES)}
+    for rule in transition.CONSENSUS_RULES:
+        assert sum(line.startswith(f"- `{rule}`: ") for line in section.splitlines()) == 1, rule
+    said = " ".join(section.split())
+    assert ("A header, a propose message, a vote and a certificate are judged on the state before their block: the "
+            "state its parent left, or the first state for the block of level 1.") in said
+    assert "the level it opens with the new ones" in said
 
 
 def test_what_the_consensus_asks_is_computed_in_whole_numbers_and_changes_nothing():

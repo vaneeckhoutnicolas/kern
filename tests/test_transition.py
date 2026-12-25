@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
 import hashlib
 import inspect
 import json
@@ -114,12 +115,13 @@ def test_the_module_has_the_functions_of_the_reference_under_their_names():
         assert named[:len(given)] == given, name
         assert tuple(inspect.signature(theirs).parameters) == given, name
         assert (mine.__doc__ or "").strip(), name
-    # Two functions take one thing more than the reference does: whether the signatures are verified. They are
-    # by default, and only a caller that says so by name leaves them out.
+    # The two functions that apply a whole block take what the reference takes, and nothing that turns a
+    # verification off: every signature is verified. Two functions apart read a block with a verifier their
+    # caller gives, as the vectors are read here: their signatures are fillers.
     for name in ("transition", "apply"):
-        extra = inspect.signature(getattr(transition, name)).parameters["signatures"]
-        assert extra.kind is inspect.Parameter.KEYWORD_ONLY and extra.default is True, name
-        assert tuple(inspect.signature(getattr(transition, name)).parameters) == ENGINES[name] + ("signatures",)
+        assert tuple(inspect.signature(getattr(transition, name)).parameters) == ENGINES[name]
+        assert tuple(inspect.signature(getattr(transition, name + "_verified_by")).parameters) == \
+            ("verifier",) + ENGINES[name]
     # The rules, under the names the vectors give them, in the order of the document.
     for name, theirs in RULES.items():
         assert getattr(transition, name) == tuple(theirs), name
@@ -518,11 +520,11 @@ def test_whatever_the_interpreter_raises_the_operation_fails_and_its_block_stays
                 # valid, and it leads the module and the reference to the same state.
                 for record, failed in zip(blocks, failing):
                     before, block = objects[record["from"]], vectors.expand(record["block"])
-                    steps = transition.transition(NETWORK, before, block, signatures=False)
+                    steps = transition.transition_verified_by(sv.FILLERS, NETWORK, before, block)
                     assert steps["valid"] and steps["failed"] == failed, (name, error, record["name"])
                     after = steps["state"]
                     block["header"]["state_root"] = state.state_root(NETWORK, after).hex()
-                    answer = transition.apply(NETWORK, before, block, signatures=False)
+                    answer = transition.apply_verified_by(sv.FILLERS, NETWORK, before, block)
                     assert answer == {"valid": True, "state": after, "failed": failed}
                     assert answer == sch.apply(NETWORK, before, block, transition.Interpreter())
                     state.check("state", after, NETWORK)
@@ -554,7 +556,7 @@ def test_a_whole_block_leads_to_the_state_and_to_the_root_the_vectors_give(read)
         before, block = objects[record["from"]], vectors.expand(record["block"])
         given = _same((before, block))
         language = record.get("language", {})
-        answer = transition.apply(NETWORK, before, block, sch.Said(language), signatures=False)
+        answer = transition.apply_verified_by(sv.FILLERS, NETWORK, before, block, sch.Said(language))
         assert answer == sch.apply(NETWORK, before, block, sch.Said(language)), record["why"]
         assert (before, block) == given, record["why"]
         if "rule" in record:
@@ -572,12 +574,12 @@ def test_a_whole_block_leads_to_the_state_and_to_the_root_the_vectors_give(read)
         assert len(keys.canonical_json(answer["state"])) == then["bytes"]
         # Without the root of the header the eight steps give the same state, whatever the header commits to.
         blind = {"header": {**block["header"], "state_root": "00" * 48}, "transactions": block["transactions"]}
-        assert transition.transition(NETWORK, before, blind, sch.Said(language), signatures=False) == answer
-        assert transition.apply(NETWORK, before, blind, sch.Said(language), signatures=False) == \
+        assert transition.transition_verified_by(sv.FILLERS, NETWORK, before, blind, sch.Said(language)) == answer
+        assert transition.apply_verified_by(sv.FILLERS, NETWORK, before, blind, sch.Said(language)) == \
             {"valid": False, "rule": "wrong_state_root"}
         # The interpreter of the node, asked by the module, says of the contracts of the block what its vector says.
         spoken = transition.Interpreter()
-        assert transition.apply(NETWORK, before, block, spoken, signatures=False) == answer, record["why"]
+        assert transition.apply_verified_by(sv.FILLERS, NETWORK, before, block, spoken) == answer, record["why"]
         assert spoken.language == language, record["why"]
         spoken_of += bool(language)
         kinds |= {tx["kind"] for tx in block["transactions"]}
@@ -586,11 +588,12 @@ def test_a_whole_block_leads_to_the_state_and_to_the_root_the_vectors_give(read)
                        "key_missing": 1, "key_carried_again": 1, "key_of_another": 1, "not_a_key": 1, "key_known": 2}
 
 
-def test_the_signatures_of_a_block_are_verified_unless_a_caller_says_otherwise(read):
+def test_the_signatures_of_a_block_are_verified_unless_a_caller_gives_another_verifier(read):
     """The vectors verify no signature: theirs are fillers. With the
-    signatures looked at, as they are by default, no block of the vectors
-    that holds a transaction is valid, and the rule that says so is the
-    eighth of what a block charges, once the seven before it are kept."""
+    signatures looked at, as `apply` always looks at them, no block of the
+    vectors that holds a transaction is valid, and the rule that says so
+    is the eighth of what a block charges, once the seven before it are
+    kept."""
     vectors, objects = read["vectors"], read["objects"]
     answers: Counter = Counter()
     for record in FILE["transitions"]:
@@ -598,8 +601,8 @@ def test_the_signatures_of_a_block_are_verified_unless_a_caller_says_otherwise(r
         language = sch.Said(record.get("language", {}))
         answer = transition.apply(NETWORK, before, block, language)
         if not block["transactions"] or record.get("rule") in ("wrong_level", "block_too_large"):
-            assert answer == transition.apply(NETWORK, before, block, sch.Said(record.get("language", {})),
-                                              signatures=False), record["why"]
+            assert answer == transition.apply_verified_by(sv.FILLERS, NETWORK, before, block,
+                                                          sch.Said(record.get("language", {}))), record["why"]
             answers["no signature to look at"] += 1
         elif record.get("at") == 0:
             # A first transaction that breaks a rule of a block or of a key: that rule comes before its signature.
@@ -684,8 +687,8 @@ def test_a_transaction_that_breaks_several_rules_is_named_for_the_first(read):
             value["total_supply"] += holds - value["balances"].get(sender, 0)
             value["balances"][sender] = holds
             state.check("state", value, NETWORK)
-            block = _block(value, proposer, [tx], signatures=False)
-            answer = transition.apply(NETWORK, value, block, signatures=False)
+            block = _block(value, proposer, [tx], sv.FILLERS)
+            answer = transition.apply_verified_by(sv.FILLERS, NETWORK, value, block)
             assert answer == sch.apply(NETWORK, value, block), (why, sorted(broken))
             built += 1
             if not broken:
@@ -793,11 +796,11 @@ def test_the_two_rules_of_the_moment_bound_a_clock_from_the_date_a_block_carries
     vectors, objects = read["vectors"], read["objects"]
     record = next(record for record in FILE["transitions"] if record.get("name") == "after_quick_1")
     before, block = objects[record["from"]], vectors.expand(record["block"])
-    answer = transition.apply(NETWORK, before, block, signatures=False)
+    answer = transition.apply_verified_by(sv.FILLERS, NETWORK, before, block)
     assert answer["valid"] and "timestamp" not in keys.canonical_json(answer["state"]).decode()
     for moment in (0, block["header"]["timestamp"] - 1, block["header"]["timestamp"] + 86_400, INT_MAX):
         moved = {"header": {**block["header"], "timestamp": moment}, "transactions": block["transactions"]}
-        assert transition.apply(NETWORK, before, moved, signatures=False) == answer
+        assert transition.apply_verified_by(sv.FILLERS, NETWORK, before, moved) == answer
         assert sch.apply(NETWORK, before, moved, transition.Interpreter()) == answer
     parent = {"timestamp": block["header"]["timestamp"]}
     assert transition.cadence(before["constants"], parent, {**block["header"], "timestamp": 0}) == "too_soon"
@@ -1351,9 +1354,9 @@ def test_blocks_drawn_at_random_lead_the_module_and_the_reference_to_the_same_st
                 block["header"]["state_root"] = root if drawing.rng.random() < 0.975 else drawing.digest()
             before = _same((value, block)) if drawn % 40 == 0 else None
             theirs = _answer(sch.apply, NETWORK, value, block, transition.Interpreter())
-            mine = _answer(transition.apply, NETWORK, value, block, signatures=False)
+            mine = _answer(transition.apply_verified_by, sv.FILLERS, NETWORK, value, block)
             assert mine == theirs, (drawn, theirs if isinstance(theirs, str) else theirs.get("rule"))
-            assert _answer(transition.transition, NETWORK, value, block, signatures=False) == first, drawn
+            assert _answer(transition.transition_verified_by, sv.FILLERS, NETWORK, value, block) == first, drawn
             for name, given in _parts(value, block).items():
                 if not given[-1]:
                     continue
@@ -1444,9 +1447,10 @@ def _sent(pair: keys.Keypair, kind: str, nonce: int, signer: keys.Keypair | None
     return {**tx, "signature": schemas.sign_transaction(signer or pair, tx)}
 
 
-def _block(value: dict, proposer: str, transactions: list, signatures: bool = True) -> dict:
+def _block(value: dict, proposer: str, transactions: list, verifier=None) -> dict:
     """A block of the next level on a state. Its header commits to the
-    state the block leads to, when it leads to one."""
+    state the block leads to, when it leads to one: the one `transition`
+    gives, or with `verifier` the one `transition_verified_by` gives."""
     level = value["level"] + 1
     header = {"version": 1, "level": level, "payload_round": 0, "timestamp": 1_794_000_000 + level,
               "parent_hash": "ab" * 48, "state_root": "00" * 48,
@@ -1455,7 +1459,8 @@ def _block(value: dict, proposer: str, transactions: list, signatures: bool = Tr
               "proposer": proposer, "signature": FILLER}
     block = {"header": header, "transactions": transactions}
     schemas.check("block", block, NETWORK)
-    result = transition.transition(NETWORK, value, block, signatures=signatures)
+    result = (transition.transition(NETWORK, value, block) if verifier is None
+              else transition.transition_verified_by(verifier, NETWORK, value, block))
     if result["valid"]:
         header["state_root"] = state.state_root(NETWORK, result["state"]).hex()
     return block
@@ -1508,13 +1513,13 @@ def test_every_signature_of_a_block_verifies(real, identities):
     assert schemas.verify_transaction(NETWORK, opening, account.public_key)
     # The reference, which verifies no signature, leads to the same state.
     assert sch.apply(NETWORK, start, block) == transition.apply(NETWORK, start, block) == \
-        transition.apply(NETWORK, start, block, signatures=False)
+        transition.apply_verified_by(sv.FILLERS, NETWORK, start, block)
 
     def refused(transactions: list, at: int) -> None:
         """A block that only its signatures make invalid: without them it is valid, and leads to a state."""
-        bad = _block(start, proposer, transactions, signatures=False)
+        bad = _block(start, proposer, transactions, sv.FILLERS)
         assert transition.apply(NETWORK, start, bad) == {"valid": False, "rule": "wrong_signature", "at": at}
-        assert transition.apply(NETWORK, start, bad, signatures=False)["valid"] is True
+        assert transition.apply_verified_by(sv.FILLERS, NETWORK, start, bad)["valid"] is True
         assert sch.apply(NETWORK, start, bad)["valid"] is True               # the reference does not see it
 
     unsigned = {name: value for name, value in following.items() if name != "signature"}
@@ -1546,7 +1551,7 @@ def test_every_signature_of_a_block_verifies(real, identities):
         {"valid": False, "rule": "key_missing", "at": 0}
     # And the first signature that does not verify is the one that is named.
     both = [{**opening, "amount": 6}, {**following, "amount": 8}]
-    assert transition.apply(NETWORK, start, _block(start, proposer, both, signatures=False))["at"] == 0
+    assert transition.apply(NETWORK, start, _block(start, proposer, both, sv.FILLERS))["at"] == 0
 
 
 def _elsewhere(pair: keys.Keypair, message: bytes, purpose: str) -> str:
@@ -1572,9 +1577,9 @@ def test_a_signature_made_for_another_network_is_no_signature_in_a_block(real, i
         return _elsewhere(pair, schemas.signed_transaction(tx), purpose)
 
     def refused(value: dict, transactions: list, at: int) -> None:
-        bad = _block(value, proposer, transactions, signatures=False)
+        bad = _block(value, proposer, transactions, sv.FILLERS)
         assert transition.apply(NETWORK, value, bad) == {"valid": False, "rule": "wrong_signature", "at": at}
-        assert transition.apply(NETWORK, value, bad, signatures=False)["valid"] is True
+        assert transition.apply_verified_by(sv.FILLERS, NETWORK, value, bad)["valid"] is True
 
     # A transaction of a validator, signed by its key for another network: that signature verifies there with
     # the key the registry holds here, and it is not one here.
@@ -1627,7 +1632,7 @@ def test_a_signature_made_for_another_network_is_no_signature_in_a_block(real, i
     lone = _block(start, proposer, [following])
     assert transition.apply(NETWORK, start, lone)["valid"] is True
     assert transition.apply(OTHER, start, lone) == {"valid": False, "rule": "wrong_signature", "at": 0}
-    assert transition.transition(OTHER, start, lone, signatures=False)["valid"] is True
+    assert transition.transition_verified_by(sv.FILLERS, OTHER, start, lone)["valid"] is True
 
 
 def test_a_rotation_is_signed_by_the_key_it_replaces_and_by_the_key_it_brings(real, identities):
@@ -1669,9 +1674,9 @@ def test_a_rotation_is_signed_by_the_key_it_replaces_and_by_the_key_it_brings(re
         keys.backup_key_from_text(params["new_backup_key"])
 
     def refused(transactions: list, at: int) -> None:
-        bad = _block(one, proposer, transactions, signatures=False)
+        bad = _block(one, proposer, transactions, sv.FILLERS)
         assert transition.apply(NETWORK, one, bad) == {"valid": False, "rule": "wrong_signature", "at": at}
-        assert transition.apply(NETWORK, one, bad, signatures=False)["valid"] is True
+        assert transition.apply_verified_by(sv.FILLERS, NETWORK, one, bad)["valid"] is True
 
     # The second signature is the one of the new key: the key that is replaced cannot make it.
     refused([rotation(second=account), after(account)], 0)
@@ -1693,14 +1698,14 @@ def test_a_rotation_is_signed_by_the_key_it_replaces_and_by_the_key_it_brings(re
     unusable = rotation(new_public_key=off_curve)
     lone = {"header": dict(block["header"]), "transactions": [unusable]}
     assert transition.apply(NETWORK, one, lone) == {"valid": False, "rule": "wrong_signature", "at": 0}
-    for engine, named in ((transition.apply, {"signatures": False}), (sch.apply, {})):
+    for engine in (functools.partial(transition.apply_verified_by, sv.FILLERS), sch.apply):
         with pytest.raises(ValueError, match="passes no check"):
-            engine(NETWORK, one, lone, **named)
+            engine(NETWORK, one, lone)
     # In the next block the new key signs for the address, and the key it replaced signs nothing more.
     def later(signer) -> dict:
         return _sent(account, "transfer", 3, signer=signer, recipient=validator.address, amount=1)
     assert transition.apply(NETWORK, two, _block(two, proposer, [later(newer)]))["valid"] is True
-    stale = _block(two, proposer, [later(account)], signatures=False)
+    stale = _block(two, proposer, [later(account)], sv.FILLERS)
     assert transition.apply(NETWORK, two, stale) == {"valid": False, "rule": "wrong_signature", "at": 0}
 
 
@@ -1742,13 +1747,13 @@ def test_an_address_that_rotates_twice_in_a_block_signs_both_with_the_key_of_the
         account.public_key
     assert state.current_key(two, account.address, 3) == brought.public_key
     # The reference, which verifies no signature, leads to the same state.
-    assert sch.apply(NETWORK, one, block) == answer == transition.apply(NETWORK, one, block, signatures=False)
+    assert sch.apply(NETWORK, one, block) == answer == transition.apply_verified_by(sv.FILLERS, NETWORK, one, block)
 
     def refused(transactions: list, at: int) -> None:
         """A block that only its signatures make invalid: without them it leads to the state above."""
-        bad = _block(one, proposer, transactions, signatures=False)
+        bad = _block(one, proposer, transactions, sv.FILLERS)
         assert transition.apply(NETWORK, one, bad) == {"valid": False, "rule": "wrong_signature", "at": at}
-        assert transition.apply(NETWORK, one, bad, signatures=False) == answer == sch.apply(NETWORK, one, bad)
+        assert transition.apply_verified_by(sv.FILLERS, NETWORK, one, bad) == answer == sch.apply(NETWORK, one, bad)
 
     # The same second rotation, signed by the key the first one has just recorded: that key is current from
     # the next level, and signs nothing in this block.
@@ -1793,9 +1798,10 @@ def test_the_votes_a_report_quotes_are_signed_with_the_key_of_their_level(real, 
     def report(first: dict, second: dict) -> dict:
         return _sent(account, "slash_consensus_equivocation", 1, params={"msg_a": first, "msg_b": second})
 
-    def reported(first: dict, second: dict, signatures: bool = True) -> dict:
-        block = _block(two, proposer, [report(first, second)], signatures=signatures)
-        answer = transition.apply(NETWORK, two, block, signatures=signatures)
+    def reported(first: dict, second: dict, verifier=None) -> dict:
+        block = _block(two, proposer, [report(first, second)], verifier)
+        answer = (transition.apply(NETWORK, two, block) if verifier is None
+                  else transition.apply_verified_by(verifier, NETWORK, two, block))
         assert answer["valid"], answer
         after = answer["state"]
         state.check("state", after, NETWORK)
@@ -1827,11 +1833,70 @@ def test_the_votes_a_report_quotes_are_signed_with_the_key_of_their_level(real, 
     assert reported(vote(2, a, validator), vote(2, b, validator, signed_as="preendorse")) == spared
     # A signature of the account that reports, where the validator should have signed.
     assert reported(vote(2, a, account), vote(2, b, account)) == spared
-    # Without signatures, as the vectors are read, nothing of this is looked at.
-    assert reported(vote(2, a, newer), vote(2, b, newer), signatures=False) == {**slashed, "kept": entry(2)}
+    # Read as the vectors are read, with a verifier that takes every signature as it is, nothing of this is
+    # looked at.
+    assert reported(vote(2, a, newer), vote(2, b, newer), sv.FILLERS) == {**slashed, "kept": entry(2)}
     # A report that breaks a rule of the list fails for that rule whatever its signatures: here two votes for
     # one block, which are no offence.
     assert reported(vote(2, a, validator), vote(2, a, validator)) == spared
+
+
+class _Transactions(transition.Verifier):
+    """A verifier that takes the signatures of transactions as they are, and verifies the votes a report quotes."""
+
+    def transaction(self, network_id, key, tx) -> bool:
+        return True
+
+
+class _Votes(transition.Verifier):
+    """A verifier that verifies the signatures of transactions, and takes the votes a report quotes as they are."""
+
+    def evidence(self, network_id, key, vote) -> bool:
+        return True
+
+
+def test_the_signatures_of_a_block_and_the_votes_a_report_quotes_are_two_rules_apart(real, identities):
+    """Section 9.16, the eighth rule of what a block charges, and section
+    9.17, the votes a report quotes. The first makes a block invalid, the
+    second makes one operation fail, and a verifier answers for each of
+    them apart: a block read with one of the two on and the other one off
+    is judged by the one that is on. `apply` keeps both on, and so does
+    nothing else in the module."""
+    validator, account = identities
+    proposer, one = real["proposer"], real["one"]
+
+    def vote(block_hash: str, signer) -> dict:
+        message = {"kind": "endorse", "level": 1, "round": 0, "block_hash": block_hash, "validator": validator.address}
+        return {**message, "signature": schemas.sign_message(signer, message)}
+
+    def report(signer) -> dict:
+        """A report of two votes of level 1, by the account, the two votes signed by `signer`."""
+        return _sent(account, "slash_consensus_equivocation", 1,
+                     params={"msg_a": vote("11" * 48, signer), "msg_b": vote("22" * 48, signer)})
+
+    def read(tx: dict, verifier=None):
+        """What a block that holds one report is: its rule, or the positions of what failed in it."""
+        block = _block(one, proposer, [tx], verifier)                   # its header commits to what it leads to
+        answer = (transition.apply(NETWORK, one, block) if verifier is None
+                  else transition.apply_verified_by(verifier, NETWORK, one, block))
+        return answer["failed"] if answer["valid"] else answer["rule"]
+
+    evidence, forged = report(validator), report(account)          # votes of the validator; votes of another key
+    filled = {name: {**tx, "signature": FILLER} for name, tx in (("evidence", evidence), ("forged", forged))}
+    # Both on, as `apply` reads a block: a report of real votes slashes, one of forged votes fails, and a
+    # transaction whose signature is a filler makes the block invalid.
+    assert read(evidence) == [] and read(forged) == [0]
+    assert read(filled["evidence"]) == read(filled["forged"]) == "wrong_signature"
+    # The signatures of transactions off, the votes on: the votes alone decide what the report does.
+    assert read(filled["evidence"], _Transactions()) == [] and read(filled["forged"], _Transactions()) == [0]
+    assert read(evidence, _Transactions()) == [] and read(forged, _Transactions()) == [0]
+    # The votes off, the signatures of transactions on: a filler makes the block invalid, and forged votes slash.
+    assert read(filled["evidence"], _Votes()) == read(filled["forged"], _Votes()) == "wrong_signature"
+    assert read(evidence, _Votes()) == read(forged, _Votes()) == []
+    # Both off, as the vectors are read: nothing is looked at.
+    assert read(filled["forged"], sv.FILLERS) == read(forged, sv.FILLERS) == []
+    # The module's own verifier is the one `apply` asks: given by name, it reads the block the same way.
+    assert read(forged, transition.Verifier()) == read(forged) == [0]
 
 
 def test_what_no_block_holds_is_refused_loudly(read):
@@ -1842,9 +1907,9 @@ def test_what_no_block_holds_is_refused_loudly(read):
     full = read["objects"]["state_full"]
     stranger = next(address for address in full["balances"] if address not in full["keys"])
     block = {"header": {"level": full["level"] + 1, "proposer": stranger, "state_root": "00" * 48}, "transactions": []}
-    for engine, named in ((transition.transition, {"signatures": False}), (transition.apply, {}), (sch.apply, {})):
+    for engine in (functools.partial(transition.transition_verified_by, sv.FILLERS), transition.apply, sch.apply):
         with pytest.raises(ValueError, match="is a validator"):
-            engine(NETWORK, full, block, **named)
+            engine(NETWORK, full, block)
     # The level of the block and its size are looked at first: they are rules, and name themselves.
     late = {"header": {**block["header"], "level": full["level"] + 2}, "transactions": []}
     assert transition.apply(NETWORK, full, late) == {"valid": False, "rule": "wrong_level"}

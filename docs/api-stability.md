@@ -836,6 +836,33 @@ A certificate is the votes of one kind for one block at one round, without what 
 
 What a schema does not check, and the consensus does: every address is a validator of the level, every signature verifies with the key of its address at that level, and the validators that signed hold more than two thirds of the stake. Which of the valid signatures a certificate holds is not a rule: two nodes can hold two certificates for one block, and nothing is derived from the difference. A node accepts any valid certificate. What it keeps and serves is a certificate from which no signature can be taken away without losing the quorum.
 
+#### What the consensus checks
+
+A header, a propose message, a vote and a certificate are judged on the state before their block: the state its parent left, or the first state for the block of level 1. That state holds the validators of the level and the weight of each (`consensus_set`, section 9.12), and the key of each of them at the level of the block (section 9.14). The header of the parent gives the hash the draw of the proposer reads (note, section 4.1): for the block of level 1, it is the block of level 0 of the genesis (section 9.15). Three kinds of blocks change the weights: a block that ends an epoch, which takes the snapshot again (section 9.16, step 8), a block that slashes a validator, and a block that ends a delegation, which lowers the weight of its validator in that block (section 9.16). The header and the certificate of such a block are judged with the weights of the state before it, and the level it opens with the new ones.
+
+An object that breaks several of its rules is answered by the first one, in this order:
+
+- a header (section 9.7): `not_this_level`, `wrong_parent`, `not_the_proposer`, `wrong_header_signature`;
+- a propose message: `not_this_level`, `not_the_proposer`, `wrong_message_signature`;
+- a vote: `not_this_level`, `signer_not_a_validator`, `wrong_message_signature`;
+- a certificate: `not_this_level`, `signer_not_a_validator`, `no_quorum`, `wrong_message_signature`;
+- a final block (section 9.7): `not_the_certificate_of_the_block`, then the rules of its header, then the rule of its moment, `too_soon` (section 9.7), then the rules of its certificate.
+
+The order says which name is given, not what is refused: an object that breaks several rules is refused whatever the name, and a client that looks at them in another order refuses the same objects.
+
+What each rule holds:
+
+- `not_this_level`: the object is of the level after the state. Of a whole block, that rule is `wrong_level` (section 9.18).
+- `wrong_parent`: the `parent_hash` of the header is the hash of its parent.
+- `not_the_proposer`: the `proposer` of a header is the validator the draw names for the round `payload_round` on its parent, and the `validator` of a propose message is the one the draw names for its `round`. A block proposed again keeps the `payload_round` and the `proposer` of its first proposal; its propose message is the one of the proposer of the later round.
+- `wrong_header_signature`: the signature of the header verifies with the key of its proposer at its level, in the context `kern.header`.
+- `signer_not_a_validator`: the `validator` of a vote, and every address of a certificate, is in `consensus_set`.
+- `no_quorum`: the validators that signed the certificate, each counted once, hold more than two thirds of the weights of `consensus_set`: three times what they hold is more than twice the total. Nothing is divided, and neither product is cut to 64 bits: with a total near 2^63 - 1, both pass 2^64.
+- `wrong_message_signature`: the signature of a propose message or of a vote verifies with the key of its validator at its level, in the context of its kind. Every signature of a certificate verifies, as the signature of the vote made of its four fields and of its address, and not only those of a quorum.
+- `not_the_certificate_of_the_block`: the certificate of a final block is of the kind `endorse`, for the level and the hash of its block, at a round that is not lower than its `payload_round`. It is the rule of the form of a final block, asked again before any signature is verified.
+
+The quorum costs no verification and is looked at before the signatures, which are verified last. Which block a vote or a certificate is for is not looked at: the form of a final block and of a frame ties a certificate to its block. The vectors whose signatures are real hold each of these rules (section 9.11), and the key of a level for a validator that rotates its key: the header of the block that holds its rotation is signed with the key the rotation replaces, and its header, its propose message, its votes and its signatures in a certificate of the level after it with the new key.
+
 ### 9.7 Headers and blocks
 
 #### Header
@@ -1133,6 +1160,18 @@ go run profile_check.go -schemas schemas.json
 ```
 
 Neither is the node.
+
+`tests/vectors/kern/signed.json` holds the vectors whose signatures are real, which a schema cannot hold. It is built by [`tests/signed_vectors.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/tests/signed_vectors.py), which signs half of its vectors with `kern.keys`; `tests/vectors/kern/profile_check.go` signs the other half, in its deterministic mode. Its keys are those of numbered seeds, its states have the fee floor on, and each of its objects is a valid one or one change away from one, with the verdict that change gives:
+
+- **whole blocks**, with the state they lead to and its root, or `wrong_signature` and the transaction that breaks it (section 9.16): the first transaction of an account and the next one, a rotation and what its account signs in that block and in the next one, and reports of offences whose votes are signed with the key of their level or not, with what each one does (section 9.17);
+- **headers, propose messages, votes, certificates and final blocks**, each with the first rule of section 9.6 it breaks on the state before its block, among them those of a validator that rotates its key, each signed with the key of its level and with the other one, certificates of a block that changes the weights, which hold on the state before it and not on the state after it, or the other way round, and certificates at the edge of 64 bits;
+- **certificates a node keeps**, of which a reader checks the property, not the choice; the validator a **draw** names, **quorums**, and the **backup key** of a level at both ends of its wait (note, section 6.4).
+
+Every signature comes with what it signs, the identity that made it, its purpose and the network of its context. The signatures made in Python are drawn at random, so the file is kept as it was built: from the signatures it holds, its program writes it again, to the byte, and the Go program makes its own half again. `tests/test_signed_vectors.py` reads the file with `kern/transition.py` and `kern/state.py`, and the Go program with tables of its own; both verify every signature. The program that builds the file runs the Go program on it, and keeps it only if the Go program gives the verdicts and the roots it holds; the continuous integration runs it on every pull request:
+
+```
+go run profile_check.go -signed signed.json
+```
 
 ### 9.12 The state
 
@@ -1547,7 +1586,7 @@ A block that breaks one of them is invalid: this is the rule that section 9.1 an
 
 Once these hold for a transaction, its fee moves from its sender to the proposer, the nonce of its sender goes up by one, the keys it carries are recorded from the level of the block, and its operation is applied. The operation succeeds, or it fails and changes nothing else (section 9.1): a transfer whose sender does not hold the amount, a call that the contract refuses, a rotation to a key that was recorded before.
 
-`max_block_bytes` bounds every block, whether the fee floor is on or not. The vectors of this part hold the first six rules, on blocks of transfers: what each block leaves, or the rule that makes it invalid and the transaction that breaks it. The seventh is that of the note for the keys of an account (its section 4.5): the next part cuts it in five rules, each with its vectors. The eighth is that of the note for signatures (its sections 6.3 and 6.4): a schema verifies no signature, and no signature of these vectors verifies. Its tests are those of `kern/transition.py`, on real keys.
+`max_block_bytes` bounds every block, whether the fee floor is on or not. The vectors of this part hold the first six rules, on blocks of transfers: what each block leaves, or the rule that makes it invalid and the transaction that breaks it. The seventh is that of the note for the keys of an account (its section 4.5): the next part cuts it in five rules, each with its vectors. The eighth is that of the note for signatures (its sections 6.3 and 6.4): a schema verifies no signature, and no signature of these vectors verifies. `kern/transition.py` names that rule `wrong_signature`, and the vectors whose signatures are real hold it, in whole blocks (section 9.11).
 
 #### The key a first transaction carries
 
@@ -1760,7 +1799,7 @@ The operation of such a transaction fails, and changes nothing else, unless all 
 - Neither was revoked before the other was issued.
 - The slash takes something: 1 mukrn at least, from a stake, a tranche or a bond.
 
-The first rule is that of a `slash_equivocation`, the five after it are those of a `slash_consensus_equivocation`, the four after them those of a `slash_attestation_equivocation`, and the last one is that of all three. An operation that breaks several rules fails all the same: the vectors name the first one, in the order of the list. The two votes of a `slash_consensus_equivocation` are signed, each with the key the registry held for their validator at their level (note, section 6.1): the key of that level, and not the one a rotation has recorded since. A report whose votes are not signed that way fails, like one that breaks a rule of the list. `kern/transition.py` names that rule `votes_not_signed`, and looks at it after the five rules of a `slash_consensus_equivocation` and before the last rule of the list: a report that breaks one of those five fails for that one, whatever its signatures. A schema verifies no signature, so the vectors hold no such report: the tests of that rule are those of `kern/transition.py`, on real keys.
+The first rule is that of a `slash_equivocation`, the five after it are those of a `slash_consensus_equivocation`, the four after them those of a `slash_attestation_equivocation`, and the last one is that of all three. An operation that breaks several rules fails all the same: the vectors name the first one, in the order of the list. The two votes of a `slash_consensus_equivocation` are signed, each with the key the registry held for their validator at their level (note, section 6.1): the key of that level, and not the one a rotation has recorded since. A report whose votes are not signed that way fails, like one that breaks a rule of the list. `kern/transition.py` names that rule `votes_not_signed`, and looks at it after the five rules of a `slash_consensus_equivocation` and before the last rule of the list: a report that breaks one of those five fails for that one, whatever its signatures. A schema verifies no signature, so the vectors of the schemas hold no such report: the vectors whose signatures are real hold that rule, in whole blocks (section 9.11).
 
 Two votes of level `L` are reported in the block of level `L` plus `delegation_unbonding_blocks` at the latest, which is the block that takes their slashed vote out of the state (section 9.16). Two claims differ when their canonical JSON does: `true` and 1 are two claims, and the same members written in another order are one. An attestation revoked at the very level at which the other was issued stood at that level, and the two are a contradiction. A slash that would take nothing fails: nothing is marked, and the offence can be reported again.
 
@@ -1775,7 +1814,7 @@ The state a block leads to keeps every rule of section 9.12, the one that ties `
 
 Each vector gives a state, a block, and the state the block leads to: the members that leave the state and the values put in place, the root of that state, and the pin of its encoding; or the rule that makes the block invalid. The vectors hold an empty block on a first state; the block of a level at which every step has something to do, and the block after it, whose reward reads the parameters the first one activated; a block that changes the function of the state root, and the same block under the root of the old function, which is invalid; reports of offences in the block of a proposer they slash; transactions of guardians; a supply 100 mukrn under the end of its range, on a first state and in a block that burns before it mints; blocks that are invalid; and a chain of eight blocks from a first state whose periods are a few blocks long. That chain holds ten kinds of transactions: the eight whose operation section 9.16 states in its last four parts, a `release_payment` and a `slash_equivocation`. In it accounts send their first transaction with their key, a delegation is made and ends, a proposal of each track goes from its submission to its end, a vote is sent at the last level of its phase, a vote contradicts another and is reported, an attestation is recorded and revoked and its bond returns, a contract is created and called, and the first transaction of a guardian releases a payment. Five blocks that a key makes invalid follow, one for each of the five rules of the key a first transaction carries (section 9.16), and then the last of them on a state that makes it valid. Five blocks hold a `rotate_key`: seven rotations in one block, three of which fail, and the block after it, in which an address rotates again; the first transaction of an account that is a `rotate_key`; and a rotation and a first transaction that name the same key, in one order, which makes the block invalid, and in the other, in which the rotation fails. Six blocks follow on the first state of that chain with every constant at the lowest value of its range (section 9.12): periods and phases of one block, an epoch of one block, a bond of an attestation that is held no block at all, and no bond for a proposal. In them the bond of an attestation returns in the block of its revocation, a delegation weighs from the block that makes it and is released one level after it ends, each vote is open at one level, two guardians release a payment at the one level at which they can, and a slashed vote is recorded and forgotten by one block: the same report finds it later in that block, and at the next level the offence is too old.
 
-The blocks of these vectors hold every kind of transaction. Where a block creates or calls a contract, its vector carries what the language says of it (section 9.16). Like every vector of this section they verify no signature, and they do not check what the consensus checks of a block: its parent, and that its proposer is the one the draw names. Nor do they read its moment, whose rule has vectors of its own (section 9.7). Their proposer is a validator.
+The blocks of these vectors hold every kind of transaction. Where a block creates or calls a contract, its vector carries what the language says of it (section 9.16). Like every vector of the schemas they verify no signature, and they do not check what the consensus checks of a block: its parent, and that its proposer is the one the draw names. Nor do they read its moment, whose rule has vectors of its own (section 9.7). Their proposer is a validator.
 
 ### 9.19 What is hashed outside blocks
 
