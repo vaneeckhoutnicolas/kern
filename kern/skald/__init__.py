@@ -23,7 +23,8 @@ This module exposes two functions used by `kern.chain`:
 
 What a contract computes is bounded (see "Bounds" below): an integer is 64
 bits, a text is 4,096 bytes, an execution is 10,000 steps, and the code and
-its execution are 64 levels deep at most.
+its execution are 64 levels deep at most. A name is 64 characters at most:
+the reader does not read a code that writes a longer one.
 
 A view writes nothing to storage, and neither does an invariant: the type
 checker refuses a view or an invariant that reaches an assignment to a
@@ -101,6 +102,9 @@ MAX_DEPTH = 64              # a statement or an invariant, when the code is read
                             # an expression and a pair of parentheses are one level each.
                             # And an execution, through the functions it calls: a statement
                             # and an expression in progress are one level each
+MAX_NAME_CHARS = 64         # a name, when the code is read, wherever it stands: the contract,
+                            # a field, a function, a parameter, a local, a type, an invariant,
+                            # where the code declares it and where it uses it
 
 _TOO_DEEP = f"a statement is {MAX_DEPTH} levels deep at most"
 
@@ -192,8 +196,14 @@ def tokenize(src: str) -> List[Token]:
         val = m.group()
         if kind in ("WS", "COMMENT"):
             continue
-        if kind == "ID" and val in KEYWORDS:
-            kind = "KW"
+        if kind == "ID":
+            if val in KEYWORDS:
+                kind = "KW"
+            elif len(val) > MAX_NAME_CHARS:
+                # The error does not write the name again: what the
+                # language says of a code stays short.
+                raise SkaldError(f"a name is {MAX_NAME_CHARS} characters at most: "
+                                 f"the one at pos {m.start()} has {len(val)}")
         tokens.append(Token(kind, val, m.start()))
     tokens.append(Token("EOF", "", len(src)))
     return tokens

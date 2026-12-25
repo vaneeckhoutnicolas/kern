@@ -713,8 +713,8 @@ def test_the_page_of_the_type_checker_says_what_a_view_reaches():
 def test_the_page_of_stability_names_the_third_change(monkeypatch):
     """After the two it names already, in the part of the language: what is
     not accepted any more, what an execution does, and what becomes of a
-    contract created before. Then, once for the three changes, what becomes
-    of a block made before."""
+    contract created before. Then, once for every change the part names,
+    what becomes of a block made before."""
     stability = page("api-stability.md").split("### 3.3 Skald language")[1].split("### 3.4")[0]
     assert ("**Stable**: existing contract source code that compiles in v1.0 will continue to compile in all "
             "v1.x.") in stability
@@ -741,9 +741,13 @@ def test_the_page_of_stability_names_the_third_change(monkeypatch):
     for sentence in (
         "A node applies a block, whenever it was made, with the rules of its own version, and refuses it when it "
         "does not reach the state the block names.",
-        "A block made before is refused when its state keeps what the three changes above refuse, a contract that "
-        "is not created any more or what a call that fails now wrote to storage or paid to the contract: a chain "
-        "that holds such a block is not replayed with this version.",
+        "A block made before is refused when one of its transactions did what the four changes above refuse: when "
+        "it created a contract that is not created any more, or when it is a call that fails now and that changed "
+        "the storage of the contract or paid it.",
+        "A chain that holds such a block is not replayed with this version.",
+        "A block that follows it is not refused for what its state keeps: when its transactions do with this "
+        "version what they did, a node reaches the state it names from the state kept before it, which still keeps "
+        "such a contract.",
     ):
         assert sentence in stability[blocks:], sentence
     # What the paragraph names is what the language does, for a view and for an invariant.

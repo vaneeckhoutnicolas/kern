@@ -33,6 +33,15 @@ The motivation: a contract that contains type errors must never be deployed. Cat
 | Calls have the right arity | `add expects 2 args, got 1` |
 | Call argument types match parameters | `add() arg 0 (n): expected int, got string` |
 | Only `view` and `internal` functions can be called from expressions | `cannot call entry 'mutate' from expression` |
+| No function calls itself, directly or through other functions | `recursion is not allowed in Skald (call cycle: a -> b -> a); rewrite without recursion so execution depth is statically bounded and deterministic across all nodes` |
+
+## What the checker reports
+
+The checker reports its errors in the order it finds them: the storage, the invariants, each function in the order the code declares it, then the call cycles, then what the invariants and the views reach. The order is the same in every process.
+
+It reports 64 errors at most. When a contract has more, the check stops there, and one more entry says so: `[contract] too many errors: the checker reports the first 64 and stops`. A contract is refused for its first error: the errors that are not reported change nothing to that.
+
+An error is short. A name is 64 characters at most ([`skald-language.md`](skald-language.md), "Bounds"), and an error names five names of the code at most, or the functions of one call cycle. A call cycle of eight functions at most is written whole, in the order of the calls; a longer one is written with its first seven functions, its last one and how many functions it has: `call cycle: a -> b -> c -> d -> e -> f -> g -> ... -> z -> a, 26 functions`.
 
 ## Type rules
 
@@ -102,6 +111,8 @@ def interpret_origination(code, initial_storage):
 
 Concretely: an `originate` transaction carrying source code that fails to type-check will have its origination rejected at the protocol level, and the fee is charged (per the standard failure semantics — see [`tokenomics.md`](tokenomics.md)). The bad contract is not deployed.
 
+The text of that error holds the errors the checker reports, one on each line. The result of the transaction keeps the first 1,024 characters of the text of an error at most, and says so when the text was longer (`MAX_ERROR_CHARS` in [`kern/chain.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/chain.py)). A result is not part of the state: a tool that wants every error the checker reports asks the checker, as below.
+
 ## Using the checker independently
 
 The checker is also a library function. Tools that want to validate Skald source before submitting a transaction can import it:
@@ -134,4 +145,4 @@ These are listed in roughly priority order. The first two (compound types + gene
 
 ## Reference
 
-The implementation is around 250 lines of Python. It walks the AST in a single pass, collecting type errors as it goes. There is no formal type inference — types are explicitly declared on storage, parameters, locals, and view returns. This keeps the checker simple, predictable, and easy for developers to reason about (and easy for IDEs to extend).
+The implementation is one module of Python. It walks the tree of the contract, collecting type errors as it goes, then searches the graph of the calls, for the call cycles and for what the views and the invariants reach. There is no formal type inference: types are explicitly declared on storage, parameters, locals, and view returns. This keeps the checker simple, predictable, and easy for developers to reason about (and easy for IDEs to extend).
