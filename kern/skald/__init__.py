@@ -25,6 +25,11 @@ What a contract computes is bounded (see "Bounds" below): an integer is 64
 bits, a text is 4,096 bytes, an execution is 10,000 steps, and the code and
 its execution are 64 levels deep at most.
 
+A view writes nothing to storage, and neither does an invariant: the type
+checker refuses a view or an invariant that reaches an assignment to a
+storage field, and this interpreter refuses the assignment while a view
+runs or an invariant is checked.
+
 The reader takes the grammar that `docs/skald-language.md` writes, its
 words included, and nothing else; see that page for the complete syntax
 and semantics.
@@ -636,6 +641,14 @@ class _Interp:
         self.locals: Dict[str, Any] = {}
         self.steps = 0  # statements executed and expressions evaluated so far
         self.depth = 0  # statements and expressions in progress
+        # What is in progress that reads storage and writes nothing to it:
+        # a view, the one called last when a view calls another, or else
+        # the invariant that is checked. `view peek`, `invariant kept`.
+        # It is put back when the view returns and when the invariant is
+        # checked, not when the execution fails: nothing runs after a
+        # failure, since each origination, call or view has an `_Interp`
+        # of its own.
+        self.read_only: Optional[str] = None
 
     def _enter(self) -> None:
         """One step more, and one level deeper until the caller is done."""
@@ -717,6 +730,14 @@ class _Interp:
             if name in self.locals:
                 self.locals[name] = v
             else:
+                # A view writes nothing to storage, and neither does an
+                # invariant, in whatever function the assignment stands and
+                # wherever the view is called from. The type checker refuses
+                # a view or an invariant that reaches an assignment, and an
+                # execution does not lean on it: a call and a view run a
+                # code whose types they do not check.
+                if self.read_only is not None:
+                    raise SkaldError(f"{self.read_only} cannot mutate storage field {name!r}")
                 # Storage assignment: type-check against schema.
                 schema = next(p for p in self.contract.storage_schema if p.name == name)
                 _typecheck(v, schema.type_, where=f"storage.{name}")
@@ -757,6 +778,11 @@ class _Interp:
         for p, a in zip(fn.params, args):
             _typecheck(a, p.type_, where=f"{fn.name}({p.name})")
             self.locals[p.name] = a
+        # A view is in progress until it returns, through every function
+        # it calls. What called it goes on as it was.
+        saved_read_only = self.read_only
+        if fn.kind == "view":
+            self.read_only = f"view {fn.name}"
         self._return_value = None
         last: Any = None
         for st in fn.body:
@@ -766,6 +792,7 @@ class _Interp:
                 break
             last = r
         self.locals = saved_locals
+        self.read_only = saved_read_only
         # What a view or an internal function returns is of the type it
         # declares. What an entry point returns goes nowhere.
         if fn.return_type is not None and fn.kind != "entry":
@@ -773,8 +800,15 @@ class _Interp:
         return last
 
     def check_invariants(self) -> None:
+        """Each invariant holds on the storage as it is, and checking them
+        leaves it as it is: an invariant reads storage and writes nothing
+        to it, through every function it calls."""
+        saved_read_only = self.read_only
         for inv in self.contract.invariants:
-            if not self.eval_expr(inv.expr):
+            self.read_only = f"invariant {inv.name}"
+            holds = self.eval_expr(inv.expr)
+            self.read_only = saved_read_only
+            if not holds:
                 raise SkaldError(f"invariant '{inv.name}' violated")
 
 
@@ -840,7 +874,11 @@ def interpret_origination(
     holds; `amount` is 0. A caller that gives none of them, outside a
     chain, gets the zero address for both and a balance of 0. What is
     given is of its type, or the origination is refused before the code
-    is read."""
+    is read.
+
+    The invariants read the storage. They write nothing: the storage
+    returned is the one built from `initial_storage`, or the origination
+    fails."""
     sender = sender if sender is not None else "kn1" + "0" * 33
     self_addr = self_addr if self_addr is not None else "kn1" + "0" * 33
     _given(sender, 0, self_addr, balance)
@@ -889,7 +927,11 @@ def interpret_call(
 
     `balance` is what the contract holds while the entry runs, with the
     `amount` of the call. What is given is of its type, or the call is
-    refused before the code is read."""
+    refused before the code is read.
+
+    A view that the entry calls is still a view: while it runs, an
+    assignment to a storage field fails the call. So does an assignment
+    reached while the invariants are checked."""
     import copy
     _given(sender, amount, self_addr, balance)
     contract = parse(code)
@@ -931,6 +973,10 @@ def interpret_view(
     balance: int = 0,
 ) -> Any:
     """Run a `view` function and return its value. Storage is not modified.
+
+    The view writes nothing to storage, and neither does a function it
+    calls: an execution that reaches an assignment to a storage field
+    fails. The view runs on a copy of `storage` all the same.
 
     Nobody signs a view and nothing is paid to it: its `sender` is the zero
     address and its `amount` is 0. `balance` is what the contract holds,

@@ -26,6 +26,10 @@ The checker walks the AST produced by `kern.skald.parse` and verifies:
 11. No function is directly or mutually recursive (the call graph is
     acyclic), so every call provably terminates with a statically bounded
     depth — a determinism requirement, see `_check_no_recursion`.
+12. No `view` function assigns a storage field, and none calls a function
+    that does, at any depth of calls (see `_check_read_only`).
+13. No invariant calls a function that assigns a storage field, at any
+    depth of calls (the same search).
 
 The checker reports the *first* type error encountered. Future versions
 will accumulate and report all errors in one pass.
@@ -38,6 +42,7 @@ Public API:
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -88,6 +93,10 @@ class TypeChecker:
         self.contract = contract
         self.storage_types: Dict[str, Type] = {}
         self.errors: List[TypeError] = []
+        # The functions whose own body assigns a storage field, each with
+        # the first field it assigns: what no view and no invariant may
+        # reach.
+        self.assigns: Dict[str, str] = {}
 
     # ----------------------------------------------------------- entry points
 
@@ -97,7 +106,22 @@ class TypeChecker:
         for fn in self.contract.functions.values():
             self._check_function(fn)
         self._check_no_recursion()
+        self._check_read_only()
         return self.errors
+
+    # ----------------------------------------------------------- call graph
+
+    def _call_graph(self) -> Dict[str, set]:
+        """The declared functions that each function calls, by name."""
+        graph: Dict[str, set] = {}
+        for fn in self.contract.functions.values():
+            callees: set = set()
+            for stmt in fn.body:
+                self._collect_calls_stmt(stmt, callees)
+            # Only edges to *declared* functions matter; calls to unknown
+            # names are reported separately by the expression checker.
+            graph[fn.name] = {c for c in callees if c in self.contract.functions}
+        return graph
 
     # ----------------------------------------------------------- termination
 
@@ -122,14 +146,7 @@ class TypeChecker:
         once for each function raised RecursionError, at a length that
         depended on the Python stack of the caller.
         """
-        graph: Dict[str, set] = {}
-        for fn in self.contract.functions.values():
-            callees: set = set()
-            for stmt in fn.body:
-                self._collect_calls_stmt(stmt, callees)
-            # Only edges to *declared* functions matter; calls to unknown
-            # names are reported separately by the expression checker.
-            graph[fn.name] = {c for c in callees if c in self.contract.functions}
+        graph = self._call_graph()
 
         color: Dict[str, int] = {}  # 0=unvisited, 1=on-stack, 2=done
         reported: set = set()
@@ -204,6 +221,83 @@ class TypeChecker:
         elif tag == "unary":
             self._collect_calls_expr(expr[2], out)
         # num / str / bool / id carry no calls
+
+    # ----------------------------------------------------------- views and invariants
+
+    def _check_read_only(self) -> None:
+        """Reject a view or an invariant that reaches a function that
+        assigns a storage field.
+
+        A view reads storage and writes nothing to it, and neither does
+        an invariant. An assignment written in the body of a view is
+        refused where it stands (`_check_stmt`), and an invariant is an
+        expression: it holds no assignment. This holds the same rule
+        through the calls: no function that a view or an invariant calls
+        assigns a storage field, and no function that such a function
+        calls, at any depth. Whoever reads the word `view`, or an
+        invariant, knows that nothing is written, without reading the
+        functions that are called.
+
+        `self.assigns` holds the functions whose own body assigns a
+        storage field. The search goes from them to their callers, and on
+        to the callers of those, once for each function: it is linear in
+        the size of the code, and it keeps its own queue, as the search
+        for recursion keeps its own stack. Each call of an invariant or
+        of a view to a function that the search reached is an error
+        (`_refuse_calls`): the invariants first, then the views, each in
+        the order they are declared.
+        """
+        graph = self._call_graph()
+        callers: Dict[str, List[str]] = {name: [] for name in graph}
+        for name in graph:
+            for callee in graph[name]:
+                callers[callee].append(name)
+
+        # For each function that reaches an assignment to a storage field:
+        # the function that holds the assignment, and the field.
+        reaches: Dict[str, Tuple[str, str]] = {
+            name: (name, field) for name, field in self.assigns.items()
+        }
+        queue = deque(reaches)
+        while queue:
+            name = queue.popleft()
+            for caller in callers[name]:
+                if caller not in reaches:
+                    reaches[caller] = reaches[name]
+                    queue.append(caller)
+
+        for inv in self.contract.invariants:
+            called: set = set()
+            self._collect_calls_expr(inv.expr, called)
+            self._refuse_calls(f"invariant {inv.name}", "invariant", called, reaches)
+        for fn in self.contract.functions.values():
+            if fn.kind == "view":
+                self._refuse_calls(f"view {fn.name}", "view function", graph[fn.name], reaches)
+
+    def _refuse_calls(self, where: str, what: str, called: set,
+                      reaches: Dict[str, Tuple[str, str]]) -> None:
+        """One error for each function of `called` that reaches an
+        assignment to a storage field.
+
+        In the alphabetical order of the functions called: the order of a
+        set changes from one process to the next. An error names the
+        field, the function that assigns it, and the function called when
+        it is another one: three names at most, and never the functions
+        on the way between them.
+        """
+        for callee in sorted(called):
+            if callee not in reaches:
+                continue
+            writer, field = reaches[callee]
+            how = ("which it calls" if writer == callee
+                   else f"which it reaches by calling {callee!r}")
+            self.errors.append(TypeError(
+                where=where,
+                detail=(
+                    f"{what} cannot mutate storage field {field!r} "
+                    f"(assigned in {writer!r}, {how})"
+                ),
+            ))
 
     # ----------------------------------------------------------- schema
 
@@ -322,12 +416,17 @@ class TypeChecker:
                     where=where,
                     detail=f"cannot assign {t} to {name} of type {target_type}",
                 ))
-            # Disallow mutating storage from a `view`.
-            if fn.kind == "view" and name in self.storage_types:
-                self.errors.append(TypeError(
-                    where=where,
-                    detail=f"view function cannot mutate storage field {name!r}",
-                ))
+            if name in self.storage_types:
+                # The function assigns a storage field: kept for the views
+                # and the invariants that reach it through their calls
+                # (`_check_read_only`).
+                self.assigns.setdefault(fn.name, name)
+                # Disallow mutating storage from a `view`.
+                if fn.kind == "view":
+                    self.errors.append(TypeError(
+                        where=where,
+                        detail=f"view function cannot mutate storage field {name!r}",
+                    ))
             return None
 
         if tag == "let":
