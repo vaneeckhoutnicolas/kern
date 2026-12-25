@@ -388,8 +388,9 @@ TABLES = frozenset({
     "failed", "did", "staying", "decided", "protocol_phases", "treasury_phases",            # what a function gives
     "said", "self",                                                             # what the language said
 })
-# The functions that are handed the table of constants: they read it.
-READERS = frozenset({"kern_state.phase_ends", "kern_state.phase_window", "_govern"})
+# The functions that are handed the table of constants: they read it. `cadence` reads one member of it, which
+# the test of the moment of a block holds below.
+READERS = frozenset({"kern_state.phase_ends", "kern_state.phase_window", "_govern", "cadence"})
 # What changes a table without a write that can be read in the text.
 HIDDEN = frozenset({"setattr", "delattr", "getattr", "exec", "eval", "compile", "vars", "globals", "locals",
                     "__import__"})
@@ -532,6 +533,7 @@ READS = (
     'state["parameters"], state["state_root_function"] = settled["parameters"], settled["state_root_function"]',
     'new["level"] = level', 'table[holder] = now', 'tables["delegations"][sender] = mine',
     'return {"valid": True, "state": new, "failed": failed}', 'minted = reward(new, proposer)',
+    'constants, header = state["constants"], final_block["block"]["header"]', 'cadence(constants, parent, header)',
 )
 
 
@@ -559,11 +561,12 @@ def test_the_module_writes_only_the_tables_it_is_known_to_write():
     assert "constants" not in TABLES | set(WHOLE) and not {"constants", "bonds", "fixed"} & TABLES
     assert all("constants" not in members for members in WHOLE.values())
     assert ("state", ("parameters",)) in {(start, path) for _, start, path in written}  # a vote does replace parameters
-    # The table of constants is taken from a state in four places, each time under its own name.
+    # The table of constants is taken from a state in five places, each time under its own name. The fifth
+    # is the judging of a final block, which hands it to `cadence`.
     tree, parent = _tree(source)
     taken = [node for node in ast.walk(tree) if isinstance(node, ast.Subscript)
              and isinstance(node.slice, ast.Constant) and node.slice.value == "constants"]
-    assert len(taken) == 4 and {_bound_to(node, parent) for node in taken} == {"constants"}
+    assert len(taken) == 5 and {_bound_to(node, parent) for node in taken} == {"constants"}
     # Each way of reaching the table of constants is seen, the two a reviewer tried first; a read is not.
     for reach in REACHES:
         assert _faults(reach), reach

@@ -6,6 +6,10 @@ kern.transition
 
 What a block does to the state of structure version 1 (docs/api-stability.md,
 sections 9.16 to 9.18), and the rule on the moment of a block (section 9.7).
+Beside them, what the consensus checks of a block on the state before it:
+the proposer the draw names (docs/hybrid-signatures.md, section 4.1), the
+header of the block, and the messages and the certificate about it
+(sections 9.6 and 9.7).
 
 A state is a value of canonical JSON, as kern.state describes it, and a
 block is one of kern.schemas. This module takes a state and a block and
@@ -21,18 +25,32 @@ given, keeps nothing between two calls, and reads no clock.
     reward, tally, slash                   the arithmetic of a block
     cadence(constants, parent, header)     the rule that ties the moment of a block to that of its parent
     ahead(header, clock)                   whether a block is dated too far ahead of a clock
+    proposer(network_id, state, parent_hash, round_)
+                                           the validator the draw names for a round
+    header_rule, propose_rule, vote_rule, certificate_rule
+                                           what the consensus checks of each, on the state before the block
+    final_block_rule(network_id, state, parent, final_block)
+                                           a block and its certificate, judged in one go before it is applied
+    weight_held, two_thirds, smallest_certificate
+                                           what validators hold together, and the certificate a node keeps
 
 A rule that is broken is answered by its name, the one the vectors give
 it. `apply` and `transition` answer `{"valid": False, "rule": ...}`, with
 the position of the transaction that breaks the rule where there is one.
 An operation that fails is another matter: its transaction stays in the
-block, has paid its fee, and its position is in `failed`.
+block, has paid its fee, and its position is in `failed`. What the
+consensus checks is answered by the name of the first rule that is
+broken, or by nothing: those names are this module's (CONSENSUS_RULES),
+since no vector holds them.
 
 Signatures. `apply` and `transition` verify every signature of a block,
 each with the key the registry holds for its level (kern.state): the
 signature of each transaction, the second one of a `rotate_key`, and those
 of the two votes a report quotes. `signatures=False` leaves all of them
 out, which is how the vectors are read: their signatures are fillers.
+What the consensus checks takes no such argument: a signature it is
+given to judge is verified. `smallest_certificate` judges nothing, and
+verifies no signature.
 
 Contracts. What the language says of a code is asked of the interpreter of
 the node, kern.skald, through `Interpreter`. Another answerer can be
@@ -40,18 +58,25 @@ given, with the same two methods, as the vectors give theirs.
 
 What it does not do. It checks no form: a block is checked against its
 schema when it is received (kern.schemas), and a state is a genesis or
-what the block before left (kern.state). And it does not check what the
-consensus checks of a block: its parent, the signature of its header, its
-certificate, and that its proposer is the one the draw names. Nor does
+what the block before left (kern.state). And `apply` does not check what
+the consensus checks of a block: its parent, the signature of its header,
+its certificate, and that its proposer is the one the draw names. The
+module gives those beside it, as it gives `cadence`: `header_rule` and
+`certificate_rule`, each on the state before the block. Nor does
 `apply` read the moment of a block: the `timestamp` of a header is no
 part of what a block does to a state. The rule of validity that ties
 that moment to the one of its parent is held by `cadence`: a caller that
-judges a block asks `cadence` as well as `apply`.
+judges a block asks `header_rule`, `cadence` and `certificate_rule` as
+well as `apply`, and `final_block_rule` asks the first three in one go,
+once it has found that the certificate is the one of the block.
 
-Every rule here is held by the vectors of tests/vectors/kern/schemas.json
-and compared, on blocks drawn at random, with the section as executable
-text, a reference that is kept with the tests and that this module does
-not read.
+Every rule of what a block does is held by the vectors of
+tests/vectors/kern/schemas.json and compared, on blocks drawn at random,
+with the section as executable text, a reference that is kept with the
+tests and that this module does not read. Of what the consensus checks,
+the vectors hold the number of the draw (tests/vectors/kern/profile.json)
+and nothing else yet: its tests are those of tests/test_consensus_rules.py,
+on real keys.
 
 Nothing in the node uses this module yet: it still applies the blocks of
 sections 2.1 to 2.7 of that document.
@@ -61,7 +86,7 @@ from __future__ import annotations
 
 import copy
 import math
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from . import keys, schemas, skald
 from . import state as kern_state
@@ -1203,3 +1228,343 @@ def ahead(header: Mapping[str, Any], clock: int) -> bool:
     as a `timestamp` is. This module reads no clock: the caller gives its
     own."""
     return header["timestamp"] - clock > CLOCK_SECONDS
+
+
+# ---------------------------------------------------------------------------
+# What the consensus asks of a state: the proposer of a round (note, section
+# 4.1), and what is checked of a header, of a propose message, of a vote
+# and of a certificate (sections 9.6 and 9.7).
+#
+# In this part `state` is the state before the block: the one the parent
+# of the block left, or the first state for the block of level 1. That is
+# where the consensus reads its validators (docs/consensus-wire.md):
+# "Proposer selection, BFT vote weights, quorum verification and block
+# validation all read it from the parent state", and "The certificate of a
+# level is checked against the validators of that level, those of the
+# state after the block below it". Its `consensus_set` holds the
+# validators, in the order the draw follows, each with the weight the
+# consensus counts for it (section 9.12), and its registry holds the key
+# of each of them at the level of the block (section 9.14).
+# ---------------------------------------------------------------------------
+
+# The rules of this part: one family of names. The document states what
+# they hold and gives them no name, and no vector names them: these are
+# names of this module. The sentence of section 9.18 on the level has two
+# names in the module: `wrong_level` for `apply`, and `not_this_level`
+# here, for a header, a proposal, a vote and a certificate.
+CONSENSUS_RULES = ("not_this_level", "wrong_parent", "not_the_proposer", "wrong_header_signature",
+                   "signer_not_a_validator", "no_quorum", "wrong_message_signature",
+                   "not_the_certificate_of_the_block")
+
+
+def proposer_draw(network_id: bytes, parent_hash: bytes, round_: int) -> int:
+    """The public draw of the proposer of a round (note, section 4.1): the
+    first 8 bytes of H("kern.proposer", parent hash || round), read as a
+    number. The hash of the parent block is its 48 bytes, and the round is
+    written on 4 bytes, most significant byte first.
+
+    Raises ValueError on a hash that is not 48 bytes, and on a round
+    outside 0 to 2^32 - 1."""
+    if not isinstance(parent_hash, bytes) or len(parent_hash) != keys.HASH_BYTES:
+        raise ValueError("the hash of a parent block is 48 bytes")
+    if not 0 <= round_ <= schemas.ROUND_MAX:
+        raise ValueError("a round is a number from 0 to 2^32 - 1")
+    return int.from_bytes(keys.H("kern.proposer", network_id, parent_hash + round_.to_bytes(4, "big"))[:8], "big")
+
+
+def proposer(network_id: bytes, state: Mapping[str, Any], parent_hash: bytes, round_: int) -> str:
+    """The validator the draw names for a round on a parent block (note,
+    section 4.1): the number is taken modulo the total stake, and the
+    proposer is the first validator, in the order of the epoch snapshot, at
+    which the running total of the stakes exceeds it. The snapshot is
+    `consensus_set`, whose order is the order of the genesis and whose
+    stakes are the weights of the epoch (section 9.12). `state` is the
+    state before the block that is proposed, the one its parent left: the
+    selection of a proposer reads the snapshot from the parent state
+    (docs/consensus-wire.md).
+
+    Raises ValueError as `proposer_draw` does, and on weights that add up
+    to nothing. A state has from 1 to 1,024 validators, each with a weight
+    of 1 at least: its total is never zero, and the draw has no fallback
+    for a list that is not its snapshot."""
+    snapshot = state["consensus_set"]
+    total = sum(entry["stake"] for entry in snapshot)
+    if total < 1:
+        raise ValueError("weights that add up to nothing are not the snapshot of a state: the draw names nobody")
+    number = proposer_draw(network_id, parent_hash, round_) % total
+    # The total exceeds the number, so one running total does: the search ends on a validator of the list.
+    place, running = 0, snapshot[0]["stake"]
+    while running <= number:
+        place += 1
+        running += snapshot[place]["stake"]
+    return snapshot[place]["address"]
+
+
+def _weights(state: Mapping[str, Any]) -> dict[str, int]:
+    """The weight the consensus counts for each validator, by address, in the order of `consensus_set`."""
+    return {entry["address"]: entry["stake"] for entry in state["consensus_set"]}
+
+
+def _signed_by_its_validator(network_id: bytes, state: Mapping[str, Any], message: Mapping[str, Any]) -> bool:
+    """Whether a vote or a propose message is signed by its `validator`:
+    its signature verifies, in the context of its kind, with the key the
+    registry holds for that address at the level of the message (section
+    9.14). An address that has no key at that level signed nothing."""
+    key = kern_state.current_key(state, message["validator"], message["level"])
+    return key is not None and schemas.verify_message(network_id, message, key)
+
+
+def header_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[str, Any],
+                header: Mapping[str, Any]) -> Optional[str]:
+    """What the consensus checks of the header of a block (section 9.7):
+    the name of the first rule the header breaks, or nothing. `state` is
+    the state before the block, the parent state from which the
+    validation of a block reads its validators (docs/consensus-wire.md).
+    `parent` is the header of the block that left that state, or for a
+    first state the block of level 0 of its genesis
+    (kern.state.first_header).
+
+    - `not_this_level`: the header is of the level after the state. Of a
+      whole block, `apply` names that rule `wrong_level` (section 9.18).
+    - `wrong_parent`: its `parent_hash` is the hash of the block of the
+      level before, the hash of `parent`.
+    - `not_the_proposer`: its `proposer` is the proposer of the round
+      `payload_round`, the validator the draw names for that round on
+      that parent.
+    - `wrong_header_signature`: its signature is the one of its proposer,
+      in the context `kern.header`: it verifies with the key of that
+      address at the level of the header (section 9.14).
+
+    The document sets no order among these: the order is that of this
+    module, in which the signature is verified last. Nothing here ties
+    `parent` to `state`: the caller holds a state together with the
+    header of the block that left it. The moment of the block is not
+    looked at: `cadence` does."""
+    if header["level"] != state["level"] + 1:
+        return "not_this_level"
+    parent_hash = schemas.block_hash(network_id, parent)
+    if header["parent_hash"] != parent_hash.hex():
+        return "wrong_parent"
+    if header["proposer"] != proposer(network_id, state, parent_hash, header["payload_round"]):
+        return "not_the_proposer"
+    key = kern_state.current_key(state, header["proposer"], header["level"])
+    if key is None or not schemas.verify_header(network_id, header, key):
+        return "wrong_header_signature"
+    return None
+
+
+def propose_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[str, Any],
+                 message: Mapping[str, Any]) -> Optional[str]:
+    """What the consensus checks of a propose message (section 9.6): the
+    name of the first rule the message breaks, or nothing. `state` is the
+    state before the block that is proposed, from which the selection of
+    a proposer reads its validators (docs/consensus-wire.md), and `parent`
+    the header of the block that left it, as for `header_rule`.
+
+    - `not_this_level`: the message is of the level after the state.
+    - `not_the_proposer`: its `validator` is the proposer of its round,
+      the round at which the block is proposed: the validator the draw
+      names for `round` on that parent. A block proposed again keeps the
+      `payload_round` and the `proposer` of its first proposal in its
+      header; the message is the one of the proposer of the later round.
+    - `wrong_message_signature`: its signature is the one of that
+      validator, in the context `kern.propose`: it verifies with the key
+      of that address at the level of the message.
+
+    The order is that of this module, the signature last. What ties the
+    message to its block and to the proof it travels with is the form of
+    the frame that carries them (section 9.8), and is not looked at."""
+    if message["level"] != state["level"] + 1:
+        return "not_this_level"
+    if message["validator"] != proposer(network_id, state, schemas.block_hash(network_id, parent), message["round"]):
+        return "not_the_proposer"
+    if not _signed_by_its_validator(network_id, state, message):
+        return "wrong_message_signature"
+    return None
+
+
+def vote_signer_rule(network_id: bytes, state: Mapping[str, Any], vote: Mapping[str, Any]) -> Optional[str]:
+    """What the consensus checks of who signed a vote (section 9.6): the
+    name of the first rule the vote breaks, or nothing.
+
+    - `signer_not_a_validator`: its `validator` is a validator, an address
+      of `consensus_set`. The validators of a network are those of its
+      first state (section 9.12): every state names the same ones.
+    - `wrong_message_signature`: its signature verifies with the key of
+      its address at the level of the vote, in the context of its kind.
+
+    The level of the vote is not compared with the one of the state: this
+    is what `vote_rule` asks once it has. The key is the one the registry
+    of this state holds for the level of the vote. For the level after
+    the state that key is settled; for a later level, a rotation in a
+    block this state has not seen can still record another. The validator
+    is looked at before the signature, which is an order of this module."""
+    if vote["validator"] not in _weights(state):
+        return "signer_not_a_validator"
+    if not _signed_by_its_validator(network_id, state, vote):
+        return "wrong_message_signature"
+    return None
+
+
+def vote_rule(network_id: bytes, state: Mapping[str, Any], vote: Mapping[str, Any]) -> Optional[str]:
+    """What the consensus checks of a vote (section 9.6): the name of the
+    first rule the vote breaks, or nothing. `state` is the state before
+    the block the vote is for: the validators of a level and the weights
+    of their votes are read from the parent state (docs/consensus-wire.md).
+
+    - `not_this_level`: the vote is of the level after the state. A state
+      judges the votes of the block it comes before; what is done with a
+      vote of another level is not said here.
+    - `signer_not_a_validator` and `wrong_message_signature`, as
+      `vote_signer_rule` says them: the signer is a validator of the
+      level, and its signature verifies with the key of its address at
+      that level.
+
+    The document sets no order among these: the order is that of this
+    module, in which a signature is verified last. Which block the vote is
+    for is not looked at."""
+    if vote["level"] != state["level"] + 1:
+        return "not_this_level"
+    return vote_signer_rule(network_id, state, vote)
+
+
+def _more_than_two_thirds(held: int, total: int) -> bool:
+    """More than two thirds of a total. Nothing is divided, so nothing is
+    rounded, and the two products are whole numbers as wide as they need
+    to be: with a total near 2^63 - 1, which a state can hold, they pass
+    2^64. A client that keeps its amounts in 64 bits computes them in
+    wider integers, as it does the formulas of section 9.17."""
+    return 3 * held > 2 * total
+
+
+def weight_held(state: Mapping[str, Any], validators: Iterable[str]) -> tuple[int, int]:
+    """The weight these validators hold together, each one counted once
+    however often it is given, and the total of the weights: what a
+    threshold of the consensus is counted from. The weights are those of
+    `consensus_set` (section 9.12).
+
+    Raises ValueError on an address that is not in `consensus_set`."""
+    weights = _weights(state)
+    signing = frozenset(validators)
+    if not signing <= weights.keys():
+        raise ValueError("an address that is not a validator holds no weight")
+    return sum(weights[address] for address in signing), sum(weights.values())
+
+
+def two_thirds(state: Mapping[str, Any], validators: Iterable[str]) -> bool:
+    """Whether these validators hold the quorum of a certificate (section
+    9.6): together they hold more than two thirds of the stake. Two
+    thirds exactly are not enough. The count is made in whole numbers as
+    wide as it needs, with no division: three times what is held passes
+    2^64 when the total nears 2^63 - 1, which a state can hold.
+
+    Raises ValueError, as `weight_held` does, on an address that is not in
+    `consensus_set`."""
+    return _more_than_two_thirds(*weight_held(state, validators))
+
+
+def certificate_rule(network_id: bytes, state: Mapping[str, Any], certificate: Mapping[str, Any]) -> Optional[str]:
+    """What the consensus checks of a certificate (section 9.6): the name
+    of the first rule the certificate breaks, or nothing. `state` is the
+    state before the block the certificate is for: the certificate of a
+    level is checked against the validators of that level, those of the
+    state after the block below it (docs/consensus-wire.md).
+
+    - `not_this_level`: the certificate is of the level after the state.
+    - `signer_not_a_validator`: every address is a validator of the level.
+    - `no_quorum`: the validators that signed hold more than two thirds
+      of the stake.
+    - `wrong_message_signature`: every signature verifies with the key of
+      its address at that level. The signature under an address is the
+      one of the vote made of the four fields of the certificate and of
+      that address (`schemas.vote_of`).
+
+    Every signature is verified, and not only those of a quorum: the
+    document says every one. It sets no order among its three rules: the
+    order is that of this module, in which the quorum, which costs no
+    verification, is looked at before any signature. Which block the
+    certificate is for is not looked at: the form of a final block and of
+    a frame ties a certificate to its block (sections 9.7 and 9.8), and
+    `final_block_rule` ties it again."""
+    if certificate["level"] != state["level"] + 1:
+        return "not_this_level"
+    signed, weights = certificate["signatures"], _weights(state)
+    if any(address not in weights for address in signed):
+        return "signer_not_a_validator"
+    if not two_thirds(state, signed):
+        return "no_quorum"
+    for address in signed:
+        if not _signed_by_its_validator(network_id, state, schemas.vote_of(certificate, address)):
+            return "wrong_message_signature"
+    return None
+
+
+def smallest_certificate(state: Mapping[str, Any], certificate: Mapping[str, Any]) -> dict:
+    """The certificate a node keeps and serves (section 9.6): a
+    certificate from which no signature can be taken away without losing
+    the quorum. Which of the valid signatures a certificate holds is not
+    a rule of the document, and two nodes can keep two certificates: the
+    choice made here is a choice of this module. It keeps the signatures
+    of the largest weights, taken by decreasing weight and, among equal
+    weights, in the order of `consensus_set`, until they hold more than
+    two thirds of the stake: no shorter part of the signatures it was
+    given holds the quorum.
+
+    The four fields the votes share are kept as they are, and the
+    signatures that are kept stand in the order the certificate gave
+    them. Nothing is verified here. This is asked once `certificate_rule`
+    has accepted the certificate, on the same state, the one before the
+    block: when the block is accepted, and while that state is at hand.
+
+    Raises ValueError when the signers do not hold the quorum, and as
+    `weight_held` does when one of them is not a validator."""
+    signed = certificate["signatures"]
+    held, total = weight_held(state, signed)
+    if not _more_than_two_thirds(held, total):
+        raise ValueError("signers that do not hold the quorum make no certificate to keep")
+    weights = _weights(state)
+    # A sort keeps what it finds equal in the order it was given: validators of the same weight stay in the
+    # order of `consensus_set`.
+    heaviest = sorted((address for address in weights if address in signed), key=lambda address: -weights[address])
+    count, running = 0, 0
+    while not _more_than_two_thirds(running, total):
+        running += weights[heaviest[count]]
+        count += 1
+    kept = frozenset(heaviest[:count])
+    return {"kind": certificate["kind"], "level": certificate["level"], "round": certificate["round"],
+            "block_hash": certificate["block_hash"],
+            "signatures": {address: signature for address, signature in signed.items() if address in kept}}
+
+
+def final_block_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[str, Any],
+                     final_block: Mapping[str, Any]) -> Optional[str]:
+    """A block and the certificate that makes it final (section 9.7),
+    judged in one go before the block is applied: the name of the first
+    rule that is broken, or nothing.
+
+    - `not_the_certificate_of_the_block`: the certificate is the one of
+      this block: of the kind `endorse`, for the level of its header, at
+      its payload round or after it, and for its hash. The form of a final
+      block holds the same four points (section 9.7); they are asked here
+      again, before any signature is verified, so that a caller that
+      judges a block in one go cannot take for final a block that is only
+      locked, or another block.
+
+    Then `header_rule` is asked of the header, then `cadence` of its
+    moment, with the constants of the state, then `certificate_rule` of
+    the certificate, each on the state before the block, where the
+    consensus reads its validators (docs/consensus-wire.md), and on the
+    header of the block that left it.
+
+    That order is a choice of this module: the document sets none. It
+    applies nothing and reads no clock: `apply` says whether the block
+    leads to the state its header commits to, and `ahead` whether a node
+    takes it yet."""
+    constants, header = state["constants"], final_block["block"]["header"]
+    certificate = final_block["certificate"]
+    if (certificate["kind"] != "endorse" or certificate["level"] != header["level"]
+            or certificate["round"] < header["payload_round"]
+            or certificate["block_hash"] != schemas.block_hash(network_id, header).hex()):
+        return "not_the_certificate_of_the_block"
+    return (header_rule(network_id, state, parent, header) or cadence(constants, parent, header)
+            or certificate_rule(network_id, state, certificate))
