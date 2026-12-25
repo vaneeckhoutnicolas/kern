@@ -178,6 +178,8 @@ A view is not part of a transaction: nobody signs it and nothing is paid to it. 
 - **`view`** — externally callable, must not mutate storage, and declares the type of what it returns.
 - **`internal`** — callable only from other functions of the same contract. Used to factor logic out of entries and views.
 
+A view writes nothing to storage, itself or through the functions it calls. The type checker refuses a view that assigns a storage field, and a view that calls a function that does, at any depth of calls ([typecheck.md](typecheck.md)): an internal function that assigns a storage field is called from entry points and from other internal functions, from no view and from no invariant. An execution holds the rule again, whatever the type checker saw of the code: while a view runs, an execution that reaches an assignment to a storage field fails like one whose `require` refuses, in whatever function the assignment stands and wherever the view was called from, alone, from an entry point or from an invariant. A view assigns its own parameters and locals, and so do the functions it calls.
+
 The value of a function is the value of the `return` it reaches, or of its last statement when that statement is an expression, with or without its semicolon. A function that reaches no `return` and ends with another statement has no value.
 
 What a view or an internal function returns is of the type it declares. The type checker refuses a `return` of another type, and a last expression of another type ([typecheck.md](typecheck.md)). An execution checks the value again: a function that returns a value of another type, or no value where it declares a type, fails like one whose `require` refuses. What an entry point returns goes nowhere, and is not checked when it runs.
@@ -200,6 +202,8 @@ Storage assignments are type-checked twice: by the static type checker before a 
 Each invariant is a Boolean expression over storage fields. After every entry call, the interpreter evaluates all invariants over the post-call storage. If any returns `false`, the entire transaction is reverted (storage unchanged, fee still debited per the spec).
 
 Invariants are also evaluated at origination, against the initial storage. A contract that cannot be originated with valid invariants is rejected before it is deployed.
+
+An invariant writes nothing to storage, whatever function it calls. The type checker refuses an invariant that calls a function that assigns a storage field, at any depth of calls ([typecheck.md](typecheck.md)). An execution holds the rule again, whatever the type checker saw of the code: while an invariant is checked, an execution that reaches an assignment to a storage field fails like one whose `require` refuses. A contract is created with the storage its origination gives it, and a call leaves the storage its entry point wrote: checking the invariants changes neither.
 
 ## Bounds
 

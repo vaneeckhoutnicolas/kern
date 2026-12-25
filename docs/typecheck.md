@@ -28,6 +28,8 @@ The motivation: a contract that contains type errors must never be deployed. Cat
 | Every `return` matches the declared return type | `return string but function returns int` |
 | The last expression of a view or of an internal function matches the declared return type | `return type bool but body yields int` |
 | Views do not mutate storage | `view function cannot mutate storage field 'n'` |
+| Views do not call a function that mutates storage, at any depth of calls | `view function cannot mutate storage field 'n' (assigned in 'bump', which it calls)` |
+| Invariants do not call a function that mutates storage, at any depth of calls | `invariant cannot mutate storage field 'checks' (assigned in 'count', which it calls)` |
 | Calls have the right arity | `add expects 2 args, got 1` |
 | Call argument types match parameters | `add() arg 0 (n): expected int, got string` |
 | Only `view` and `internal` functions can be called from expressions | `cannot call entry 'mutate' from expression` |
@@ -78,7 +80,13 @@ The checker enforces that:
 
 - An `entry` function may mutate storage but cannot be called from inside an expression.
 - A `view` function must declare a return type, must not mutate storage, and its body's last expression must match the return type.
-- An `internal` function may or may not mutate storage; it can be called from any context within the same contract. When it declares a return type and its body ends with an expression, that expression must match the type.
+- An `internal` function may or may not mutate storage. One that does not can be called from any context within the same contract; one that does cannot be called from a `view` or from an invariant. When it declares a return type and its body ends with an expression, that expression must match the type.
+
+A function mutates storage when one of its statements assigns a storage field, or when it calls a function that does. The checker follows the calls of each `view`, at any depth, and refuses every call of a view to such a function: the error names the field, the function that assigns it, and the function the view calls when it is another one. Assigning a parameter or a local is not mutating storage: a view does it, and so do the functions it calls.
+
+The check reads the code, not an execution: a view is refused even when the assignment it reaches stands in a branch that no call would take. The interpreter holds the same rule on what an execution reaches: while a view runs, an assignment to a storage field fails ([`skald-language.md`](skald-language.md), "Function classes").
+
+An invariant is held to the same rule. The checker refuses every call of an invariant to a function that mutates storage, with the same search and an error of the same form, and the interpreter refuses an assignment to a storage field while an invariant is checked ([`skald-language.md`](skald-language.md), "Invariants").
 
 ## Integration with origination
 
@@ -119,7 +127,7 @@ The type system is intentionally minimal. The following features are planned for
 - **Compound types** — `map<K, V>`, `list<T>`, `option<T>`, `(a, b)` tuples. Currently storage and parameters must be primitive.
 - **Generic functions** — `internal fn first<T>(xs: list<T>) -> option<T>`. Requires compound types first.
 - **Refinement types** — `int where x > 0`, allowing the type system to encode some of what currently lives in invariants and requires.
-- **Effect tracking** — distinguishing pure expressions from those that read storage from those that mutate storage, enabling more aggressive parallelization in the future KVM.
+- **Effect tracking** — distinguishing pure expressions from those that read storage from those that mutate storage, enabling more aggressive parallelization in the future KVM. The checker follows one effect today, for one rule: which functions mutate storage, so that no view and no invariant calls one.
 - **Custom error types** — instead of `with "..."`, declared error variants that can be pattern-matched off-chain.
 
 These are listed in roughly priority order. The first two (compound types + generics) unlock most real-world contracts; the latter three are research-grade improvements with smaller immediate impact.
