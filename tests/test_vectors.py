@@ -75,7 +75,7 @@ def test_every_file_of_the_vectors_is_listed_with_its_origin():
 
 
 def test_the_official_files_are_unchanged_copies():
-    assert len(COPIES) == 7
+    assert len(COPIES) == 8
     for entry in COPIES:
         raw = (VECTORS / entry["path"]).read_bytes()
         assert len(raw) == entry["bytes"], entry["path"]
@@ -239,13 +239,15 @@ def test_every_official_directory_comes_with_its_licence():
 
 def test_the_vectors_built_here_name_the_program_that_builds_them():
     built = {path: entry["generator"] for path, entry in ENTRIES.items() if "generator" in entry}
-    assert set(built) == {f"kern/{name}" for name in FROZEN} | {"kern/freeze.json", "kern/schemas.json"}
+    assert set(built) == {f"kern/{name}" for name in FROZEN} | {"kern/freeze.json", "kern/schemas.json",
+                                                                 "kern/p384_edge_cases.json"}
     for path, generator in built.items():
         for program in re.findall(r"tests/[\w/.]+\.(?:py|go)", generator):
             assert (ROOT / program).is_file(), program
         assert "bytes" not in ENTRIES[path] and "sha256" not in ENTRIES[path]      # held by their content
     assert built["kern/profile.json"] == "tests/profile_reference.py"
     assert built["kern/ed25519_edge_cases.json"] == "tests/ed25519_reference.py"
+    assert built["kern/p384_edge_cases.json"] == "tests/p384_reference.py"
     assert built["kern/schemas.json"] == "tests/schema_vectors.py, with tests/schema_reference.py"
 
 
@@ -286,25 +288,79 @@ def changed_since_the_freeze(frozen: dict, document: dict) -> list[str]:
     return found
 
 
+def _at(manifest: dict, where: str) -> str:
+    """The digest a manifest holds at `member`, or at `member[i]`."""
+    member, _, index = where.partition("[")
+    return manifest[member][int(index[:-1])] if index else manifest[member]
+
+
+def changed_outside_the_seventh_version(freeze: dict, name: str, document: dict) -> list[str]:
+    """What a file no longer holds of the freeze, beyond what the seventh
+    version of the profile lists for it: a value that changed and is not
+    listed, and a listed value that is not the one the list records, the
+    value of the freeze included."""
+    listed = freeze["seventh_version"]["changed"].get(name, {})
+    found = [what for what in changed_since_the_freeze(freeze["files"][name], document)
+             if what.removesuffix(": changed") not in listed]
+    manifest = manifest_of(document)
+    for where, digests in listed.items():
+        try:
+            now = _at(manifest, where)
+        except (KeyError, IndexError, TypeError):
+            continue                                       # gone: said above
+        if now != digests["is"]:
+            found.append(f"{where}: not the value of the seventh version")
+    return found
+
+
 def _vectors(name: str) -> dict:
     return json.loads((VECTORS / "kern" / name).read_text(encoding="utf-8"))
 
 
-def test_no_value_frozen_with_the_profile_has_changed():
+# What the seventh version changes: every value that holds the address of an
+# account, the witness leaf of a first transaction, or an entry of the key
+# registry. The address commits to the backup key and to the public key,
+# whose classical part is now a point of P-384, and they follow. And every
+# value a seed gives: the derivation is another one, under a label of its
+# own, so the key a contract account signs with in the Mini-EVM changes too.
+SEVENTH = ("derivation[0]", "derivation[1]", "address", "witness", "evm", "state[3]", "state[4]", "state[5]",
+           "state[6]", "state[7]", "state[8]", "state_registry_rule")
+# And every composite signature, now of ML-DSA-65 with ECDSA on P-384, with the public key that signs them
+# and the description of the file. The seed, the network and the message are those of the freeze.
+SEVENTH_SIGNATURES = (("description", "public_key") + tuple(f"python[{i}]" for i in range(7))
+                      + tuple(f"go[{i}]" for i in range(7)) + tuple(f"invalid[{i}]" for i in range(17)))
+
+
+def test_no_value_frozen_with_the_profile_has_changed_but_those_the_seventh_version_lists():
     assert tuple(FREEZE["files"]) == FROZEN
+    seventh = FREEZE["seventh_version"]
+    assert {name: tuple(values) for name, values in seventh["changed"].items()} == {
+        "profile.json": SEVENTH, "composite_signatures.json": SEVENTH_SIGNATURES}
     for name in FROZEN:
-        assert changed_since_the_freeze(FREEZE["files"][name], _vectors(name)) == [], name
-    # What was added since, for rules that exist: text forms, and public keys under rule 2 alone.
+        document, listed = _vectors(name), seventh["changed"].get(name, {})
+        # Every listed value has changed, nothing else has, and each is the one the list records.
+        assert changed_since_the_freeze(FREEZE["files"][name], document) == [
+            f"{where}: changed" for where in listed], name
+        assert changed_outside_the_seventh_version(FREEZE, name, document) == [], name
+        for where, digests in listed.items():
+            assert set(digests) == {"was", "is"}
+            assert _at(FREEZE["files"][name], where) == digests["was"] != digests["is"], (name, where)
+    # What was added since, for rules that exist: text forms, public keys under rule 2 alone,
+    # and what the seventh version says of this file.
     added = {name: sorted(set(_vectors(name)) - set(FREEZE["files"][name])) for name in FROZEN}
-    assert added == {"profile.json": ["text_forms"],
+    assert added == {"profile.json": ["seventh_version", "text_forms"],
                      "ed25519_edge_cases.json": ["public_keys", "public_keys_rule"],
                      "composite_signatures.json": []}
-    # No list has grown: every addition so far is a new member.
+    # Two lists have grown: the contexts, by the two of a backup key, and the cases a verifier must refuse,
+    # by two that P-384 brings: a high s, and DER that is not the shortest. Every other addition is a new member.
+    grown = {}
     for name in FROZEN:
         document = _vectors(name)
-        for member, expected in FREEZE["files"][name].items():
-            if isinstance(expected, list):
-                assert len(document[member]) == len(expected), (name, member)
+        grown[name] = {member: len(document[member]) for member, expected in FREEZE["files"][name].items()
+                       if isinstance(expected, list) and len(document[member]) != len(expected)}
+    assert grown == {"profile.json": {"contexts": 9}, "ed25519_edge_cases.json": {},
+                     "composite_signatures.json": {"invalid": 19}}
+    assert seventh["grown"] == {"profile.json": {"contexts": 9}, "composite_signatures.json": {"invalid": 19}}
 
 
 def test_the_record_of_the_freeze_is_itself_held():
@@ -321,28 +377,56 @@ def test_the_record_of_the_freeze_is_itself_held():
     assert len(FREEZE["files"]["ed25519_edge_cases.json"]["cases"]) == 31
     signatures = FREEZE["files"]["composite_signatures.json"]
     assert (len(signatures["python"]), len(signatures["go"]), len(signatures["invalid"])) == (7, 7, 17)
+    # The list of what the seventh version changes is held the same way: twelve values of one file, and
+    # thirty-three of another, every composite signature among them.
+    assert digest(FREEZE["seventh_version"]) == "faf75b6f2c6df6da40a7b9aa449fccdc73140e98820a811370f6a975f6cdae5f"
+    assert sorted(FREEZE["seventh_version"]) == ["changed", "description", "grown"]
+    assert len(FREEZE["seventh_version"]["changed"]["profile.json"]) == len(SEVENTH) == 12
+    assert len(FREEZE["seventh_version"]["changed"]["composite_signatures.json"]) == len(SEVENTH_SIGNATURES) == 33
     note = (ROOT / "docs" / "hybrid-signatures.md").read_text(encoding="utf-8")
     assert "frozen in this sixth version, on 12 November 2026" in note
     assert "Vectors can be added for a rule that exists." in note
 
 
+def test_the_note_names_every_kind_of_frozen_value_the_seventh_version_changes():
+    """The list of the freeze holds twelve values of the profile vectors.
+    The paragraph of the note on the frozen values names what makes each
+    of them change: the address of an account, the witness leaf, an entry
+    of the key registry, and a seed, which gives the two derivations and
+    the key and the address of the signer of the Mini-EVM."""
+    note = (ROOT / "docs" / "hybrid-signatures.md").read_text(encoding="utf-8")
+    (paragraph,) = [line for line in note.splitlines() if line.startswith("**The frozen values.**")]
+    named = {"derivation": "the values a seed gives", "evm": "the key and the address of the signer of the Mini-EVM",
+             "address": "the address of an account", "witness": "the witness leaf",
+             "state": "an entry of the key registry"}
+    assert {where.partition("[")[0].removesuffix("_registry_rule") for where in SEVENTH} == set(named)
+    for kind, words in named.items():
+        assert words in paragraph, kind
+
+
 def test_the_guard_sees_a_change_and_lets_an_addition_pass():
-    frozen = FREEZE["files"]["profile.json"]
     original = _vectors("profile.json")
-    assert changed_since_the_freeze(frozen, original) == []
+    assert changed_outside_the_seventh_version(FREEZE, "profile.json", original) == []
 
     def after(change) -> list[str]:
         document = copy.deepcopy(original)
         change(document)
-        return changed_since_the_freeze(frozen, document)
+        return changed_outside_the_seventh_version(FREEZE, "profile.json", document)
 
     def one_hex_digit(document):                           # one character of one digest
         value = document["hash"][0]["digest"]
         document["hash"][0]["digest"] = ("1" if value[0] != "1" else "2") + value[1:]
 
     assert after(one_hex_digit) == ["hash[0]: changed"]
-    assert after(lambda d: d["address"].__setitem__("address", "kn1")) == ["address: changed"]
-    assert after(lambda d: d["derivation"][1].__setitem__("comment", "added")) == ["derivation[1]: changed"]
+    # A value the seventh version lists is held to the digest the list records for it.
+    assert after(lambda d: d["address"].__setitem__("address", "kn1")) == [
+        "address: not the value of the seventh version"]
+    assert after(lambda d: d["derivation"][1].__setitem__("comment", "added")) == [
+        "derivation[1]: not the value of the seventh version"]
+    assert after(lambda d: d["state"][8].__setitem__("root", "00")) == [
+        "state[8]: not the value of the seventh version"]
+    assert after(lambda d: d["state"][2].__setitem__("root", "00")) == ["state[2]: changed"]      # not listed
+    assert after(lambda d: d.pop("witness")) == ["witness: gone"]
     assert after(lambda d: d.pop("contexts")) == ["contexts: gone"]
     assert after(lambda d: d["merkle"].pop()) == ["merkle: items gone"]
     assert after(lambda d: d.__setitem__("network_id", [d["network_id"]])) == ["network_id: changed"]
@@ -350,7 +434,7 @@ def test_the_guard_sees_a_change_and_lets_an_addition_pass():
     moved = after(lambda d: d["not_canonical"].insert(0, {"why": "a new case in front", "bytes": "00"}))
     assert moved == [f"not_canonical[{i}]: changed" for i in range(24)]
     swapped = after(lambda d: d["contexts"].reverse())
-    assert swapped == [f"contexts[{i}]: changed" for i in (0, 1, 2, 4, 5, 6)]      # the middle one stays in place
+    assert swapped == [f"contexts[{i}]: changed" for i in (0, 1, 2, 3, 5, 6)]      # nine now: the fifth stays in place
     # Additions pass: a new member, a new case at the end of a list.
     assert after(lambda d: d.__setitem__("a_new_rule_covered", [1, 2, 3])) == []
     assert after(lambda d: d["not_canonical"].append({"why": "one more refusal", "bytes": "00"})) == []
@@ -375,7 +459,7 @@ def test_the_comparison_asks_for_each_official_file_at_the_head_of_its_repositor
         "gen-val/json-files/ML-DSA-sigVer-FIPS204/internalProjection.json")
     assert upstream.head_url(ENTRIES["wycheproof/LICENSE"]) == (
         "https://raw.githubusercontent.com/C2SP/wycheproof/HEAD/LICENSE")
-    assert len(_heads()) == 7
+    assert len(_heads()) == 8
     # For an extract, the official file it is drawn from.
     assert upstream.head_url(ORIGINS[1]) == (
         "https://raw.githubusercontent.com/usnistgov/ACVP-Server/HEAD/"
@@ -413,10 +497,10 @@ def test_the_comparison_reports_a_file_that_moved_upstream_and_changes_nothing(m
     listed = tmp_path / "SOURCES.json"
     listed.write_text(json.dumps(copies), encoding="utf-8")
     monkeypatch.setattr(upstream, "SOURCES", listed)
-    assert [status for _, status, _ in upstream.compare(copies, heads.__getitem__)] == ["same"] * 7
+    assert [status for _, status, _ in upstream.compare(copies, heads.__getitem__)] == ["same"] * 8
     monkeypatch.setattr(upstream, "fetch", heads.__getitem__)
     assert upstream.main([]) == 0
-    assert "The 7 official files are those at the head of their repositories." in capsys.readouterr().out
+    assert "The 8 official files are those at the head of their repositories." in capsys.readouterr().out
 
     # One file has one more case upstream.
     moved = upstream.head_url(ENTRIES["wycheproof/ed25519_test.json"])
@@ -427,7 +511,7 @@ def test_the_comparison_reports_a_file_that_moved_upstream_and_changes_nothing(m
     kept = ENTRIES["wycheproof/ed25519_test.json"]
     assert "wycheproof/ed25519_test.json" in line and kept["sha256"] in line and kept["commit"] in line
     assert hashlib.sha256(heads[moved] + b"\n").hexdigest() in line
-    assert printed.count("same ") == 6 and "Nothing was changed." in printed
+    assert printed.count("same ") == 7 and "Nothing was changed." in printed
 
     # The same size and other bytes is a difference too.
     flipped = bytes([heads[moved][0] ^ 1]) + heads[moved][1:]
@@ -502,8 +586,8 @@ def test_the_comparison_asks_for_the_official_file_of_an_extract(monkeypatch, ca
     monkeypatch.setattr(upstream, "fetch", copies_alone)
     assert upstream.main([]) == 2
     printed = capsys.readouterr().out
-    assert printed.count("same ") == 7 and "the comparison is not complete" in printed
-    assert asked == list(heads) + [upstream.head_url(origin) for origin in ORIGINS] and len(asked) == 10
+    assert printed.count("same ") == 8 and "the comparison is not complete" in printed
+    assert asked == list(heads) + [upstream.head_url(origin) for origin in ORIGINS] and len(asked) == 11
     for extracted in EXTRACTS:
         assert f"unreachable {extracted['path']}: OSError: not kept in the repository" in printed
 

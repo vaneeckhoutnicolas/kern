@@ -301,7 +301,9 @@ def test_the_node_does_not_use_the_modules_of_the_release_in_preparation():
     hashes with BLAKE2b: nothing imports them, apart from each one using
     those before it. The day this fails is the day the formats change, and
     the inventory with them. kern/slhdsa.py is in the repository the same
-    way: nothing imports it, and it imports nothing of Kern."""
+    way: it imports nothing of Kern, and one module imports it, kern/keys.py,
+    which builds the backup key of an identity with it (seventh version of
+    the profile)."""
     preparation = ("kern/composite.py", "kern/keys.py", "kern/schemas.py", "kern/state.py", "kern/slhdsa.py")
     users: dict[str, set[str]] = {}
     sources = _sources("kern", "kern_explorer", "scripts", "networks", "kern_site")
@@ -316,21 +318,22 @@ def test_the_node_does_not_use_the_modules_of_the_release_in_preparation():
             text = text.replace('b"kern.state"', "")
             for name in ("kern.composite", "kern.keys", "kern.schemas", "kern.state", "kern.slhdsa"):
                 assert name not in text, (_rel(path), name)
-    assert users == {"composite": {"kern/keys.py"}, "keys": {"kern/schemas.py", "kern/state.py"},
-                     "schemas": {"kern/state.py"}}
+    assert users == {"composite": {"kern/keys.py"}, "slhdsa": {"kern/keys.py"},
+                     "keys": {"kern/schemas.py", "kern/state.py"}, "schemas": {"kern/state.py"}}
     assert [_rel(path) for path in sources if 'b"kern.state"' in path.read_text(encoding="utf-8")] == ["kern/chain.py"]
     # The helper sees the imports the node really makes, in each of their spellings.
     assert {"crypto", "transaction"} <= _kern_modules(ROOT / "kern" / "block.py")           # from .crypto import
     assert "failpoints" in _kern_modules(ROOT / "kern" / "node.py")                         # from . import
     assert "evm" in _kern_modules(ROOT / "kern" / "fuzzing.py")                             # from kern.evm import
-    assert _kern_modules(ROOT / "kern" / "keys.py") == {"composite", "nesting"}       # and a helper of the node
+    assert _kern_modules(ROOT / "kern" / "keys.py") == {"composite", "nesting", "slhdsa"}     # and a helper of the node
     assert _kern_modules(ROOT / "kern" / "schemas.py") == {"keys", "nesting"}
     assert _kern_modules(ROOT / "kern" / "state.py") == {"keys", "nesting", "schemas"}
     assert _kern_modules(ROOT / "kern" / "slhdsa.py") == set()
     section = _section(_inventory(), "### 1.7 ")
     assert all(name in section for name in preparation)
     assert "Four modules of the release in preparation are in the repository." in section
-    assert "A fifth module is written as well, and nothing imports it either." in section
+    assert ("A fifth module is written as well, and the node does not use it either: `kern/keys.py` alone imports "
+            "it, to build the backup key of an identity.") in section
     assert "Nothing in the node, the wallet, the explorer or the scripts imports them" in section
     assert "Nothing of the plan is in the node." in _inventory().split("\n## ", 1)[0]
     assert STATUS in _inventory()
@@ -359,6 +362,8 @@ def test_api_stability_gives_the_real_prefixes_and_lengths():
 # FIPS 204, table 2: public key and signature sizes in bytes.
 ML_DSA = {"ML-DSA-44": (1312, 2420), "ML-DSA-65": (1952, 3309)}
 ED25519 = (32, 64)
+# The classical component of the profile: a point of P-384 uncompressed, and the longest DER signature.
+P384 = (97, 103)
 
 
 def _encoded_length(prefix: bytes, payload_bytes: int) -> int:
@@ -379,8 +384,9 @@ def _reference_transfer():
 
 def _measured_sizes() -> dict[str, list[int | None]]:
     """Rows of the cost table: today, hybrid with ML-DSA-44, hybrid with
-    ML-DSA-65. A hybrid key or signature is the Ed25519 one followed by
-    the ML-DSA one, encoded as today."""
+    ML-DSA-65. A hybrid key or signature is the one of P-384, the key
+    uncompressed and the signature at its longest, followed by the ML-DSA
+    one, encoded as today."""
     tx = _reference_transfer()
     full = len(json.dumps(tx.to_dict(), sort_keys=True, separators=(",", ":")).encode())
     key_now, sig_now = len(tx.sender_pubkey), len(tx.signature or "")
@@ -397,10 +403,10 @@ def _measured_sizes() -> dict[str, list[int | None]]:
         "Certificate of 100 signatures": [100 * sig_now],
     }
     for pk, sig in ML_DSA.values():
-        key_chars = _encoded_length(PREFIX_PUBKEY, ED25519[0] + pk)
-        sig_chars = _encoded_length(PREFIX_SIGNATURE, ED25519[1] + sig)
-        rows["Public key, bytes"].append(ED25519[0] + pk)
-        rows["Signature, bytes"].append(ED25519[1] + sig)
+        key_chars = _encoded_length(PREFIX_PUBKEY, P384[0] + pk)
+        sig_chars = _encoded_length(PREFIX_SIGNATURE, P384[1] + sig)
+        rows["Public key, bytes"].append(P384[0] + pk)
+        rows["Signature, bytes"].append(P384[1] + sig)
         rows["Public key, encoded characters"].append(key_chars)
         rows["Signature, encoded characters"].append(sig_chars)
         rows["Transfer, signed payload"].append(tx.encoded_size() - key_now + key_chars)
@@ -445,11 +451,13 @@ def _public_texts() -> list[Path]:
 def test_every_mention_of_quantum_computers_links_to_the_inventory():
     """A sentence about quantum resistance, anywhere in the public texts,
     must send the reader to the page that states the current status. The
-    design note is exempt because its first lines do exactly that: its
-    profile is frozen, and a frozen profile is not an implementation."""
+    design note is exempt because its first lines do exactly that: the
+    seventh version of its profile is frozen and replaces the sixth, and
+    neither is an implementation."""
     design = DESIGN.read_text(encoding="utf-8")
     opening = design.split("\n## ", 1)[0]
-    assert "Profile frozen on 12 November 2026" in opening
+    assert "Seventh version of the profile, frozen on 25 December 2026 after its reviews" in opening
+    assert "the sixth, frozen on 12 November 2026" in opening
     assert "Nothing in this note is implemented." in opening
     assert "cryptographic-inventory.md" in opening
     assert "no part of Kern is post-quantum" in opening

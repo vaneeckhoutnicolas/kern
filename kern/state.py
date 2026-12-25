@@ -18,6 +18,7 @@ root a header commits to, and from a genesis the block of level 0.
     receive(schema, data, network_id)    the same for bytes read from outside, which it decodes
     state_root(network_id, state)        the root of a state, by the function the state names
     current_key(state, address, level)   the key of an address at a level, from the registry
+    current_backup_key(state, address, level)   its backup key at that level, which waits after a rotation
     unusable_keys(state)                 the keys of the registry that no signature could be verified with
     first_block_hash(genesis)            the hash of the block of level 0, the parent of the block of level 1
     SCHEMAS, LIMITS                      the three schemas, the two limits of a state
@@ -41,8 +42,8 @@ from typing import Any, Iterator, Mapping, Optional, Sequence
 from . import keys, schemas
 from .nesting import json_depth
 from .schemas import (AMOUNT, CHAIN, CODE, FIELDS, HASH, INT_MAX, LEVEL, NETWORK, NONCE, POSITIVE, ROUND,
-                          ROUND_MAX, SCHEMA_NAME, SUBJECT, TIME, Check, Refused, address, boolean, choice, claim,
-                          integer, key, list_of, map_of, obj)
+                          ROUND_MAX, SCHEMA_NAME, SUBJECT, TIME, Check, Refused, address, backup_key, boolean,
+                          choice, claim, integer, key, list_of, map_of, obj)
 
 # The limits of structure version 1 that bound a state.
 LIMITS = {
@@ -68,7 +69,7 @@ def _tranches(holding: dict, network_id: bytes) -> None:
 
 
 CONTRACT = obj("contract", [("code", CODE, True), ("storage", FIELDS, True)])
-KEY_ENTRY = obj("key entry", [("from", LEVEL, True), ("public_key", key, True)])
+KEY_ENTRY = obj("key entry", [("from", LEVEL, True), ("public_key", key, True), ("backup_key", backup_key, True)])
 VALIDATOR = obj("validator", [("address", address, True), ("stake", POSITIVE, True)])
 TRANCHE = obj("tranche", [("level", LEVEL, True), ("amount", POSITIVE, True)])
 DELEGATION = obj("delegation", [
@@ -225,6 +226,7 @@ CONSTANTS = obj("constants", [
     ("treasury_release_blocks", PERIOD, True),
     ("protocol_bond", AMOUNT, True),
     ("treasury_bond", AMOUNT, True),
+    ("backup_key_delay_blocks", PERIOD, True),
 ], [_unbonding_covers_an_epoch, _delay_within_the_wait])
 
 # ---------------------------------------------------------------------------
@@ -347,15 +349,16 @@ def _levels_of_keys(state: dict, network_id: bytes) -> None:
 
 def _first_key(state: dict, network_id: bytes) -> None:
     for holder, entries in state["keys"].items():
-        first = keys.public_key_from_text(entries[0]["public_key"])
-        if keys.account_address(network_id, first) != holder:
-            raise Refused("inconsistent", f"keys.{holder}.0", "not the key whose hash is the address")
+        first = entries[0]
+        if keys.account_address(network_id, keys.public_key_from_text(first["public_key"]),
+                                keys.backup_key_from_text(first["backup_key"])) != holder:
+            raise Refused("inconsistent", f"keys.{holder}.0", "not the pair of keys whose hash is the address")
 
 
 def key_parts(public_key: bytes) -> tuple[bytes, bytes]:
     """The ML-DSA part of a public key, its first 1,952 bytes, and its
-    Ed25519 part, its last 32."""
-    cut = len(public_key) - 32
+    ECDSA part, the 97 bytes of its point of P-384."""
+    cut = keys.MLDSA_PUBLIC_KEY_BYTES
     return public_key[:cut], public_key[cut:]
 
 
@@ -363,6 +366,7 @@ def _keys_once(state: dict, network_id: bytes) -> None:
     recorded: set[bytes] = set()
     for holder, entries in state["keys"].items():
         had: tuple[set[bytes], set[bytes]] = (set(), set())
+        backup_keys: set[bytes] = set()
         for position, entry in enumerate(entries):
             public_key = keys.public_key_from_text(entry["public_key"])
             if public_key in recorded:
@@ -372,6 +376,11 @@ def _keys_once(state: dict, network_id: bytes) -> None:
                 if part in earlier:
                     raise Refused("inconsistent", f"keys.{holder}.{position}", "a part of an earlier key")
                 earlier.add(part)
+            # A backup key is held to no address: only the one that had it may not have it again.
+            backup = keys.backup_key_from_text(entry["backup_key"])
+            if backup in backup_keys:
+                raise Refused("inconsistent", f"keys.{holder}.{position}", "a backup key this address has had")
+            backup_keys.add(backup)
 
 
 def held(state: Mapping[str, Any]) -> int:
@@ -699,6 +708,34 @@ def current_key(state: Mapping[str, Any], holder: str, level: int) -> Optional[b
             break
         current = entry["public_key"]
     return None if current is None else keys.public_key_from_text(current)
+
+
+# A backup key that a rotation records becomes current `backup_key_delay_blocks`
+# levels after the public key it comes with (note, section 6.4). The hybrid key
+# alone authorizes a rotation: without the wait, whoever forges hybrid
+# signatures could replace a backup key before an emergency is declared. The
+# wait is a constant of the state: a network fixes it at its genesis, and no
+# proposal changes it.
+
+
+def current_backup_key(state: Mapping[str, Any], holder: str, level: int) -> Optional[bytes]:
+    """The backup key of an address at a level, as its rotations give it
+    (note, section 6.4). The first entry of an address gives its backup key
+    from its own `from`: it replaces nothing. A later entry, which a
+    rotation recorded, gives its backup key only `backup_key_delay_blocks`
+    levels after its `from`, the constant of the state; until then the
+    backup key of the entry before is still the one that counts, however
+    many rotations come in between. None when the address has no backup key
+    at that level. The function reads rotations and nothing else: what an
+    emergency does to a backup key that still waits when it starts (note,
+    section 6.6) is not a rule of this module."""
+    current, delay = None, state["constants"]["backup_key_delay_blocks"]
+    for position, entry in enumerate(state["keys"].get(holder, ())):
+        # The levels of the entries grow, and so do these: the first one above the level ends the search.
+        if entry["from"] + (delay if position else 0) > level:
+            break
+        current = entry["backup_key"]
+    return None if current is None else keys.backup_key_from_text(current)
 
 
 def unusable_keys(state: Mapping[str, Any]) -> list[str]:

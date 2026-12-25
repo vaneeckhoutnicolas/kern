@@ -185,7 +185,8 @@ def test_what_the_profile_computes_from_a_transaction_is_what_the_file_gives(rea
         assert schemas.witness_leaf(NETWORK, value).hex() == record["witness_leaf"], record["name"]
         assert schemas.transaction_size(value) == record["bytes"], record["name"]
         # The witness is no part of what is signed: the identifier does not see it, and the witness leaf does.
-        bare = {name: item for name, item in value.items() if name not in ("signature", "public_key", "second_signature")}
+        bare = {name: item for name, item in value.items()
+                if name not in ("signature", "public_key", "backup_key", "second_signature")}
         assert schemas.signed_transaction(value) == ref.canonical_json(bare), record["name"]
         assert schemas.transaction_id(NETWORK, bare) == schemas.transaction_id(NETWORK, value), record["name"]
         assert schemas.transaction_id(OTHER, value) != schemas.transaction_id(NETWORK, value), record["name"]
@@ -202,21 +203,71 @@ def test_what_the_profile_computes_from_a_transaction_is_what_the_file_gives(rea
         assert schemas.attestation_id(NETWORK, value).hex() == record["attestation_id"], record["name"]
 
 
+def test_a_transaction_carries_its_two_keys_or_neither(read):
+    """A first transaction carries a public key and a backup key, whose
+    hash is its sender; any other one carries neither. One key without
+    the other is refused by the module and by the reference, at the same
+    place, as a rule that ties two fields. The two keys are not
+    interchangeable: each has its text form."""
+    first, plain = read["objects"]["transfer_first"], read["objects"]["transfer"]
+    for name in ("public_key", "backup_key"):
+        alone = {field: item for field, item in first.items() if field != name}
+        assert said("transaction", alone) == ("inconsistent", "") == reference("transaction", alone), name
+        added = {**plain, name: first[name]}
+        assert said("transaction", added) == ("inconsistent", "") == reference("transaction", added), name
+    both = {**plain, "public_key": first["public_key"], "backup_key": first["backup_key"]}
+    assert said("transaction", both) == ("accepted", "") == reference("transaction", both)
+    swapped = {**first, "public_key": first["backup_key"], "backup_key": first["public_key"]}
+    assert said("transaction", swapped) == ("bad_key", "public_key") == reference("transaction", swapped)
+    for name, text in (("public_key", first["backup_key"]), ("backup_key", first["public_key"])):
+        wrong = {**first, name: text}
+        assert said("transaction", wrong) == ("bad_key", name) == reference("transaction", wrong), name
+    # A form that is wrong is said before the rule that ties the two fields.
+    short = {field: item for field, item in first.items() if field != "public_key"}
+    short["backup_key"] = first["backup_key"][:-1]
+    assert said("transaction", short) == ("bad_key", "backup_key") == reference("transaction", short)
+
+
+def test_a_change_of_keys_names_a_new_public_key_and_a_new_backup_key(read):
+    rotation = read["objects"]["rotate_key"]
+    assert set(rotation["params"]) == {"new_public_key", "new_backup_key"}
+    for name in ("new_public_key", "new_backup_key"):
+        without = sv.copy(rotation)
+        del without["params"][name]
+        assert said("transaction", without) == ("missing_field", f"params.{name}") == reference("transaction", without)
+    wrong = sv.copy(rotation)
+    wrong["params"]["new_backup_key"] = rotation["params"]["new_public_key"]
+    assert said("transaction", wrong) == ("bad_key", "params.new_backup_key") == reference("transaction", wrong)
+    # The witness of a rotation is its two signatures: the new keys are in what is signed, not in the witness.
+    assert set(schemas.WITNESS_FIELDS) & set(rotation) == {"signature", "second_signature"}
+    assert b"new_backup_key" in schemas.signed_transaction(rotation)
+
+
 def test_the_witness_leaf_says_what_the_witness_carries(read):
-    """Bit 0 of its flags says that the public key is carried, bit 1 that
-    a second signature is: three transactions of the file differ by that."""
+    """Bit 0 of its flags says that the two keys are carried, the public
+    key and then the backup key, bit 1 that a second signature is: three
+    transactions of the file differ by that."""
     plain, first, rotation = (read["objects"][name] for name in ("transfer", "transfer_first", "rotate_key"))
-    assert "public_key" not in plain and "public_key" in first and "second_signature" in rotation
+    assert "public_key" not in plain and "backup_key" not in plain and "second_signature" in rotation
+    assert "public_key" in first and "backup_key" in first
+    both = {name: first[name] for name in ("public_key", "backup_key")}
 
     def leaf(tx: dict, flags: int) -> bytes:
-        public_key = keys.public_key_from_text(tx["public_key"]) if "public_key" in tx else b""
+        carried = b""
+        if "public_key" in tx:
+            carried = keys.public_key_from_text(tx["public_key"]) + keys.backup_key_from_text(tx["backup_key"])
         second = keys.signature_from_text(tx["second_signature"]) if "second_signature" in tx else b""
-        return keys.H("kern.witness", NETWORK, schemas.transaction_id(NETWORK, tx) + bytes([flags]) + public_key
+        return keys.H("kern.witness", NETWORK, schemas.transaction_id(NETWORK, tx) + bytes([flags]) + carried
                       + keys.signature_from_text(tx["signature"]) + second)
 
-    for tx, flags in ((plain, 0), (first, 1), (rotation, 2), ({**rotation, "public_key": first["public_key"]}, 3)):
+    for tx, flags in ((plain, 0), (first, 1), (rotation, 2), ({**rotation, **both}, 3)):
         assert schemas.witness_leaf(NETWORK, tx) == leaf(tx, flags)
         assert all(schemas.witness_leaf(NETWORK, tx) != leaf(tx, other) for other in range(4) if other != flags)
+    # The leaf holds the backup key as it holds the public key: another one, another leaf, the same identifier.
+    moved = {**first, "backup_key": keys.backup_key_text(bytes(keys.BACKUP_KEY_BYTES))}
+    assert said("transaction", moved) == ("accepted", "") and moved["backup_key"] != first["backup_key"]
+    assert schemas.witness_leaf(NETWORK, moved) != schemas.witness_leaf(NETWORK, first)
+    assert schemas.transaction_id(NETWORK, moved) == schemas.transaction_id(NETWORK, first)
     # Another signature under the same transaction: the same identifier, another leaf.
     other = {**plain, "signature": first["signature"]}
     assert plain["signature"] != first["signature"]
@@ -261,7 +312,7 @@ def test_the_two_roots_of_a_block_are_the_roots_of_its_transactions(read):
 
 
 def test_every_refused_object_of_the_chapter_is_refused_by_the_rule_the_file_names(read):
-    assert len(read["refused"]) == 173
+    assert len(read["refused"]) == 187
     rules: Counter = Counter()
     for record, schema, value in read["refused"]:
         rule, where = said(schema, value)
@@ -288,7 +339,7 @@ def test_every_mutation_the_file_asks_for_gets_the_verdict_and_the_rule_of_the_r
             assert (rule == "accepted") == expected, (record["name"], change, path, rule)
             assert (rule, where) == reference(record["schema"], changed), (record["name"], change, path)
             count += 1
-    assert (objects, count) == (36, 1633)
+    assert (objects, count) == (36, 1661)
 
 
 # ---------------------------------------------------------------------------
@@ -439,7 +490,7 @@ def test_an_answer_is_checked_against_its_request_as_the_reference_checks_it(rea
 POOL = [0, 1, -1, 2**63 - 1, 2**63, -(2**63), 2**32 - 1, 2**32, True, False, "", "x", "\xe9", "kn1", "0" * 96,
         "f" * 64, [], {}, [0], {"zz": 0}, "preendorse", "endorse", "propose", "transfer", "call", "yes", "trie",
         1_000_001, 131_072]
-MEMBERS = ["zz", "kind", "level", "signature", "public_key", "params", "valid_round", "proof"]
+MEMBERS = ["zz", "kind", "level", "signature", "public_key", "backup_key", "params", "valid_round", "proof"]
 
 
 def _paths(value, prefix: str = ""):
@@ -500,7 +551,7 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
         assert said(record["schema"], value) == theirs, (record["name"], theirs)
         answers[theirs[0]] += 1
     # What was drawn is worth the comparison: one object in nine is still accepted, and eleven rules refuse the others.
-    assert answers["accepted"] == 447 and sum(answers.values()) == 4000
+    assert answers["accepted"] == 445 and sum(answers.values()) == 4000
     assert set(answers) == {"accepted"} | (set(schemas.RULES) - {"not_canonical"})
 
 
@@ -585,7 +636,8 @@ def test_a_value_of_another_type_is_not_taken_for_a_bad_address_a_bad_key_or_a_b
     address is expected is `wrong_type`. The same for a key and for a
     signature."""
     tx = read["objects"]["transfer_first"]
-    for field, rule in (("sender", "bad_address"), ("public_key", "bad_key"), ("signature", "bad_signature")):
+    for field, rule in (("sender", "bad_address"), ("public_key", "bad_key"), ("backup_key", "bad_key"),
+                        ("signature", "bad_signature")):
         assert said("transaction", {**tx, field: "x"}) == (rule, field) == reference("transaction", {**tx, field: "x"})
         for other in ([], {}, 0, True):
             assert said("transaction", {**tx, field: other}) == ("wrong_type", field), (field, other)
@@ -640,8 +692,9 @@ def test_a_transaction_signed_by_its_sender_verifies_with_its_key_and_no_other(r
     assert schemas.verify_transaction(NETWORK, tx, other.public_key) is False
     assert schemas.verify_transaction(OTHER, tx, pair.public_key) is False
     assert schemas.verify_transaction(NETWORK, {**tx, "amount": tx["amount"] + 1}, pair.public_key) is False
-    # The witness is not signed: the transaction that carries its key verifies with the same signature.
-    carried = {**tx, "public_key": keys.public_key_text(pair.public_key)}
+    # The witness is not signed: the transaction that carries its two keys verifies with the same signature.
+    carried = {**tx, "public_key": keys.public_key_text(pair.public_key),
+               "backup_key": keys.backup_key_text(pair.backup_key)}
     assert said("transaction", carried) == ("accepted", "")
     assert schemas.verify_transaction(NETWORK, carried, pair.public_key) is True
     # The signature of the file is written by rule: it has the form of one and is the signature of nothing.
@@ -693,6 +746,7 @@ def test_a_change_of_key_is_signed_by_the_old_key_and_by_the_new_one(read, pairs
     rotation = sv.copy(read["objects"]["rotate_key"])
     rotation["sender"] = pair.address
     rotation["params"]["new_public_key"] = keys.public_key_text(other.public_key)
+    rotation["params"]["new_backup_key"] = keys.backup_key_text(other.backup_key)
     rotation["signature"] = schemas.sign_transaction(pair, rotation)
     rotation["second_signature"] = schemas.sign_transaction(other, rotation, "kern.rotate")
     assert said("transaction", rotation) == ("accepted", "")
@@ -707,6 +761,12 @@ def test_a_change_of_key_is_signed_by_the_old_key_and_by_the_new_one(read, pairs
     renamed = sv.copy(rotation)
     renamed["params"]["new_public_key"] = keys.public_key_text(pair.public_key)
     assert schemas.verify_rotation(NETWORK, renamed) is False
+    # Both signatures cover the new backup key: it is a field of what is signed.
+    moved = sv.copy(rotation)
+    moved["params"]["new_backup_key"] = keys.backup_key_text(pair.backup_key)
+    assert said("transaction", moved) == ("accepted", "")
+    assert schemas.verify_transaction(NETWORK, moved, pair.public_key) is False
+    assert schemas.verify_rotation(NETWORK, moved) is False
     with pytest.raises(AssertionError):
         schemas.sign_transaction(pair, rotation, "kern.header")
 

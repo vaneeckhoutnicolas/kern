@@ -95,7 +95,7 @@ def test_the_file_is_what_its_builder_writes():
 
 
 def test_every_accepted_object_is_accepted_and_is_the_object_the_file_pins(read):
-    assert len(read["accepted"]) == 125
+    assert len(read["accepted"]) == 126
     for record, value in read["accepted"]:
         assert sch.verdict(record["schema"], value, NETWORK) == "accepted", record["name"]
         encoding = ref.canonical_json(value)
@@ -106,7 +106,7 @@ def test_every_accepted_object_is_accepted_and_is_the_object_the_file_pins(read)
 
 
 def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
-    assert len(read["refused"]) == 396
+    assert len(read["refused"]) == 414
     for record, schema, value in read["refused"]:
         assert sch.verdict(schema, value, NETWORK) == record["rule"], record["why"]
         assert sv.pin(ref.canonical_json(value)) == {"bytes": record["bytes"], "pin": record["pin"]}, record["why"]
@@ -116,7 +116,7 @@ def test_a_refused_object_is_a_change_or_two_away_from_an_accepted_one(read):
     """So that it is refused for the reason it gives: what it is made
     from is accepted, and it differs by what its vector says."""
     edited = [record for record in FILE["refused"] if "from" in record]
-    assert len(edited) == 395
+    assert len(edited) == 413
     for record in edited:
         assert 1 <= len(record.get("remove", [])) + len(record.get("set", {})) <= 3, record["why"]
     alone = [record for record in FILE["refused"] if "from" not in record]
@@ -307,7 +307,7 @@ def test_the_document_ties_an_answer_to_its_request():
 
 
 def test_one_change_away_from_an_accepted_object_is_refused(read):
-    """The mutations the file asks for: 2,894 objects, each one change
+    """The mutations the file asks for: 2,963 objects, each one change
     away from an accepted one. All are refused but an accepted object
     without one of its optional members."""
     count = 0
@@ -320,12 +320,12 @@ def test_one_change_away_from_an_accepted_object_is_refused(read):
             answer = sch.verdict(record["schema"], changed, NETWORK)
             assert (answer == "accepted") == (expected == "accepted"), (record["name"], change, path, answer)
             count += 1
-    assert count == 2894
+    assert count == 2963
+    assert f"{count:,} objects" in (test_one_change_away_from_an_accepted_object_is_refused.__doc__ or "")
     optional = {(record["name"], path) for record, _ in read["accepted"] if "mutations" in record
                 for path in record["mutations"]["optional"]}
     revoked = [f"attestations.{pair * 48}.revoked_at" for pair in ("a2", "a4")]
     assert optional == {
-        ("transfer_first", "public_key"),
         ("propose_swap_and_parameter", "params.payload.params"),
         ("propose_treasury", "params.payload.memo"),
         ("propose_again", "valid_round"),
@@ -338,6 +338,9 @@ def test_one_change_away_from_an_accepted_object_is_refused(read):
     }
     # `ended_at` and `bond` of a proposal are optional in their table and tied by a rule: neither can be removed.
     assert not any(path.endswith((".ended_at", ".bond")) for _, path in optional)
+    # So are the two keys of a first transaction, which go together: one removed leaves a transaction that is refused.
+    assert not any(path in ("public_key", "backup_key") for _, path in optional)
+    assert {"public_key", "backup_key"} <= set(read["objects"]["transfer_first"])
     # Inside a block or a frame nothing is optional: a public key removed changes the witness root, and a
     # valid round removed leaves a proof without its reason.
     asked = {record["name"]: record["mutations"] for record, _ in read["accepted"] if "mutations" in record}
@@ -385,18 +388,27 @@ def test_what_the_profile_computes_from_each_accepted_object(read):
             sv.derived(record["name"], record["schema"], value, NETWORK), record["name"]
     # An identifier does not depend on the witness; a witness leaf does, and states what the witness holds.
     first, later = read["objects"]["transfer_first"], read["objects"]["transfer"]
-    stripped = {k: v for k, v in first.items() if k != "public_key"}
+    stripped = {k: v for k, v in first.items() if k not in ("public_key", "backup_key")}
     assert sch.transaction_id(NETWORK, first) == sch.transaction_id(NETWORK, stripped)
     assert sch.witness_leaf(NETWORK, first) != sch.witness_leaf(NETWORK, stripped)
-    assert sch.transaction_size(first) - sch.transaction_size(stripped) == len(',"public_key":""') + 2651
-    assert set(first) - set(later) == {"public_key"}
+    assert sch.transaction_size(first) - sch.transaction_size(stripped) == \
+        len(',"public_key":""') + 2737 + len(',"backup_key":""') + 69
+    assert set(first) - set(later) == {"public_key", "backup_key"}
+    # The two keys go together: one without the other is no transaction, and the leaf holds both, in that order.
+    for name in ("public_key", "backup_key"):
+        assert sch.verdict("transaction", {k: v for k, v in first.items() if k != name}, NETWORK) == "inconsistent"
+    assert sch.witness_leaf(NETWORK, first) == ref.H(
+        "kern.witness", NETWORK, sch.transaction_id(NETWORK, first) + bytes([1])
+        + ref.key_from_text(first["public_key"]) + ref.backup_key_from_text(first["backup_key"])
+        + ref.signature_from_text(first["signature"]))
     rotate = read["objects"]["rotate_key"]
+    assert set(rotate["params"]) == {"new_public_key", "new_backup_key"}
     flags = lambda tx: ("public_key" in tx) | 2 * ("second_signature" in tx)                 # noqa: E731
     assert [flags(tx) for tx in read["objects"]["block"]["transactions"]] == [1, 0, 2] and flags(rotate) == 2
     # The three sizes the document quotes.
     assert (by_name("transfer")["bytes"], by_name("transfer_first")["bytes"], by_name("rotate_key")["bytes"]) == \
-        (4791, 7458, 11899)
-    for size in ("4,791", "7,458", "11,899"):
+        (4843, 7681, 12178)
+    for size in ("4,843", "7,681", "12,178"):
         assert size in SECTION
 
 
@@ -526,15 +538,15 @@ def test_a_block_and_its_certificate_always_fit_in_a_frame(read):
     limit, frame = sch.LIMITS, read["objects"]["frame_proposal_largest"]
     assert sum(sch.transaction_size(tx) for tx in frame["block"]["transactions"]) == limit["block_bytes"]
     assert len(frame["proof"]["signatures"]) == limit["certificate_signatures"]
-    assert by_name("frame_proposal_largest")["bytes"] == 13_093_853 < limit["frame_bytes"]
-    assert "13,093,853 bytes" in SECTION
+    assert by_name("frame_proposal_largest")["bytes"] == 13_147_205 < limit["frame_bytes"]
+    assert "13,147,205 bytes" in SECTION
     # Only a reply that carries several blocks reaches the bound of a frame.
     assert by_name("frame_blocks_largest")["object"]["kind"] == "blocks"
     assert "Only a `blocks` frame can reach the bound" in SECTION
     # A smaller transaction adds a comma to a block for less than its own size, and no transaction is
     # smaller than one signature: the bound on the sizes bounds the block.
     smallest = sch.transaction_size(read["objects"]["undelegate_stake"])
-    assert smallest > 4504 and limit["block_bytes"] // smallest < 2000
+    assert smallest > 4556 and limit["block_bytes"] // smallest < 2000
     # The same block with a certificate, as a `block` frame carries it, is lighter than the proposal.
     final = {"kind": "block", "block": frame["block"], "certificate": {**frame["proof"], "kind": "endorse"}}
     assert len(ref.canonical_json(final)) < by_name("frame_proposal_largest")["bytes"]
@@ -688,6 +700,35 @@ def _table(text: str) -> list[tuple[str, ...]]:
 PARTS = _parts()
 
 
+def test_the_page_says_of_a_key_and_of_a_signature_what_the_note_decides():
+    """Sentences of the page that follow the note: the rule a key passes
+    when it is recorded, how long the text of a signature is, what the
+    witness leaf is read with, and the wait of a backup key, which is the
+    constant of the state and no number of the page."""
+    from kern import keys
+
+    assert "does not check that a key passes rule 1 of section 2.6 of the note" in DOCUMENT
+    assert "rule 2 of section 2.5" not in DOCUMENT
+    lengths = f"{keys.SIGNATURE_TEXT_MIN_CHARACTERS:,} to {keys.SIGNATURE_TEXT_MAX_CHARACTERS:,}"
+    assert f"| 98, 64 or 32, and 36 characters | {lengths}, 96 and 75 characters |" in DOCUMENT
+    assert "the witness leaf is read with the lengths of scheme 1" in DOCUMENT and "has fixed lengths" not in DOCUMENT
+    assert DOCUMENT.count("1,209,600") == 1 and "The value of the note is 1,209,600" in DOCUMENT
+    assert DOCUMENT.count("`backup_key_delay_blocks`") >= 5
+
+
+def test_the_level_of_an_entry_is_the_level_from_which_its_public_key_is_current():
+    """`from` is the level from which the public key of an entry is
+    current. Its backup key is current from that level when the entry is
+    the first of its address, and `backup_key_delay_blocks` levels later
+    when a rotation records it (section 9.14). The table of the page and
+    the sentence of the vectors of the note give `from` to the public
+    key, and say of no entry that both its keys are current from it."""
+    (row,) = [row for row in _table(PARTS["Key entry"]) if row[0] == "`from`"]
+    assert row == ("`from`", "`level`", "required", "The level from which the public key is current")
+    assert ("`from` is the level from which the public key of the pair is current: the backup key of a pair that a "
+            "rotation records is current later (section 6.4).") in PROFILE["state_registry_rule"]
+
+
 def test_the_section_says_what_it_is():
     opening = SECTION.split("\n### ", 1)[0]
     assert "> **Status.** Draft for review, in three chapters: what is signed and what travels, what is kept, "\
@@ -732,7 +773,7 @@ def test_every_table_of_the_document_is_the_table_of_the_reference():
 
 def test_every_rule_of_the_reference_is_a_sentence_of_the_document():
     rules = sch.rules()
-    assert sum(len(sentences) for sentences in rules.values()) == 162
+    assert sum(len(sentences) for sentences in rules.values()) == 163
     for name, sentences in rules.items():
         listed = [line[2:] for line in PARTS[name].splitlines() if line.startswith("- ")]
         assert listed[:len(sentences)] == sentences, name
@@ -807,7 +848,7 @@ def test_the_root_of_a_state_is_the_one_of_the_note(read):
     the state is hashed as it is; with `trie` the three tables keyed by
     address leave the object, and one hash stands for them."""
     states = _kept(read, "state")
-    assert len(states) == 23
+    assert len(states) == 24
     for name, state in states.items():
         record = by_name(name)
         assert record["accounts_root"] == ref.accounts_root(NETWORK, state).hex(), name
@@ -878,7 +919,7 @@ def test_every_rule_of_chapter_2_is_broken_alone_by_a_refused_object(read):
         with sv.without(record["breaks"]):
             assert sch.verdict(schema, value, NETWORK) == "accepted", record["why"]
         broken[record["breaks"]] += 1
-    assert set(broken) == set(sentences) and sum(broken.values()) == 104
+    assert set(broken) == set(sentences) and sum(broken.values()) == 106
     assert min(broken.values()) >= 1 and broken[sv.the_rule("Nothing happened after `level`")] == 8
     # `without` has put every rule back.
     assert [sentence for obj in sch.CHAPTER_2 for sentence, _ in obj.rules] == sentences
@@ -895,7 +936,7 @@ def test_every_rule_of_chapter_2_is_broken_alone_by_a_refused_object(read):
 
 def test_a_state_is_refused_for_its_form_before_its_rules(read):
     refused = collections.Counter(record["rule"] for record, schema, _ in read["refused"] if schema in KEPT)
-    assert refused == {"inconsistent": 104, "out_of_range": 18, "unknown_field": 9, "bad_text": 7, "missing_field": 7,
+    assert refused == {"inconsistent": 106, "out_of_range": 20, "unknown_field": 9, "bad_text": 7, "missing_field": 7,
                        "bad_address": 5, "wrong_type": 1, "bad_key": 1}
     # The names of today are not names of structure version 1.
     for why in ("the level under its name of today", "the parameters of the issuance under their name of today",
@@ -910,7 +951,7 @@ def test_a_state_is_refused_for_its_form_before_its_rules(read):
         assert presence == "required", name
     assert [name for name, _, _ in sch.STATE_PARAMETERS.fields] == [name for name, _, _ in sch.PARAMETERS.fields]
     assert [type_ for _, type_, _ in sch.STATE_PARAMETERS.fields] == [type_ for _, type_, _ in sch.PARAMETERS.fields]
-    assert len(sch.STATE.fields) == 19 and len(sch.CONSTANTS.fields) == 13
+    assert len(sch.STATE.fields) == 19 and len(sch.CONSTANTS.fields) == 14
 
 
 def test_a_state_reaches_the_ends_of_its_ranges(read):
@@ -986,6 +1027,25 @@ def test_a_state_reaches_the_ends_of_its_ranges(read):
     nothing_ahead = sv.the_rule("Nothing happened after `level`")
     ahead = [record for record in FILE["refused"] if record.get("breaks") == nothing_ahead]
     assert all(level + 1 in record["set"].values() for record in ahead) and len(ahead) == 8
+
+
+def test_the_wait_of_a_backup_key_is_refused_one_level_past_each_end_of_its_range(read):
+    """`backup_key_delay_blocks` is a period, 1 to 2^32 - 1 levels, and the
+    vectors hold it at both ends, in two accepted states. One level less
+    is no wait at all, which is what the wait rules out, and one level
+    more is out of range too: each is a refused vector, and no other
+    refused vector changes that constant. Three programs refuse the two:
+    the reference in this file, `kern.state` in tests/test_state.py, and
+    the Go program with tables of its own."""
+    wait, objects = "constants.backup_key_delay_blocks", read["objects"]
+    ends = [objects[name]["constants"]["backup_key_delay_blocks"] for name in ("state_lowest", "state_highest")]
+    assert ends == [1, sch.ROUND_MAX] == [1, 2**32 - 1]
+    past = {"a wait of 0 levels for a new backup key: no wait at all": 0,
+            "a wait of 2^32 levels for a new backup key": 2**32}
+    assert [record["why"] for record in FILE["refused"] if wait in record.get("set", {})] == list(past)
+    for why, levels in past.items():
+        record = _refused(why)
+        assert (record["from"], record["set"], record["rule"]) == ("state_full", {wait: levels}, "out_of_range"), why
 
 
 def test_a_weight_is_never_more_than_what_backs_it(read):
@@ -1132,9 +1192,9 @@ def test_what_a_block_charges(read):
     # `max_block_bytes` bounds a block whether the fee floor is on or not, and a block can fill it to the byte.
     large = next(record for record in FILE["charges"] if record.get("rule") == "block_too_large")
     assert large["state"]["parameters"]["fee_floor_enabled"] is False
-    filled = whys["28 transfers that fill a block of 134,054 bytes to the byte"]
+    filled = whys["28 transfers that fill a block of 135,510 bytes to the byte"]
     sizes = [sch.transaction_size(tx) for tx in vectors.expand(filled["transactions"])]
-    assert len(sizes) == 28 and sum(sizes) == filled["state"]["parameters"]["max_block_bytes"] == 134_054
+    assert len(sizes) == 28 and sum(sizes) == filled["state"]["parameters"]["max_block_bytes"] == 135_510
     assert "then" in filled and filled["then"]["failed"] == []
     over_by_one = whys["the same block when `max_block_bytes` is one byte less"]
     assert over_by_one["rule"] == "block_too_large" and over_by_one["transactions"] == filled["transactions"]
@@ -1427,7 +1487,14 @@ def test_the_document_says_what_is_kept_and_what_a_block_does():
     assert "**The ends of the ranges.**" in steps and "No network reaches these numbers." in steps
     registry = PARTS["9.14 The key registry"] + PARTS["Key entry"]
     assert re.findall(r"^(\d)\. ", registry, flags=re.M) == list("123")
-    for sentence in ("records the new key from level `H` + 1 (note, section 6.4)",
+    for sentence in ("records the new public key and the new backup key with the level `H` + 1: the public key is "
+                     "current from that level, the backup key from `H` + 1 + `backup_key_delay_blocks` (note, "
+                     "section 6.4)",
+                     "The backup key that is current at a level is that of the first entry from its `from`, and that "
+                     "of a later entry only from `backup_key_delay_blocks` levels after its `from`, the constant of "
+                     "the state",
+                     "when its new backup key is one its sender has had",
+                     "no address has the same backup key twice, while two addresses may have the same one",
                      "A `rotate_key` whose second signature does not verify is another matter: the block that holds "
                      "it is invalid (section 9.16)."):
         assert sentence in registry, sentence
@@ -1731,26 +1798,29 @@ def _why(family: str, start: str) -> dict:
 
 def test_the_key_a_first_transaction_carries():
     """The seventh rule of what a block charges, cut in five, read a second
-    time from its sentences: who carries a key, which key, and what the
-    registry holds afterwards."""
-    import ed25519_reference as ed
-    assert len(FILE["first_transactions"]) == 19 and FILE["key_rules"] == sch.KEY_RULES
+    time from its sentences: who carries its two keys, which ones, and
+    what the registry holds afterwards."""
+    import p384_reference as p384
+    assert len(FILE["first_transactions"]) == 22 and FILE["key_rules"] == sch.KEY_RULES
     vectors, alone, kinds = sv.Vectors(NETWORK), {}, set()
     for record in FILE["first_transactions"]:
         before, sent = vectors.expand(record["before"]), vectors.expand(record["transactions"])
         assert all(sch.verdict("transaction", tx, NETWORK) == "accepted" for tx in sent), record["why"]
         result = sch.first_keys(NETWORK, before, sent)
         had = {address: [entry["public_key"] for entry in entries] for address, entries in before["keys"].items()}
-        expected, new = None, []
+        expected, new, backups = None, [], {}
         for at, tx in enumerate(sent):
-            sender, carried, breaks = tx["sender"], tx.get("public_key"), []
+            sender, carried, backup, breaks = tx["sender"], tx.get("public_key"), tx.get("backup_key"), []
+            assert (carried is None) == (backup is None)        # a transaction carries both, or neither
             if carried is None:
                 breaks += [] if sender in had else ["key_missing"]
             else:
                 key = ref.key_from_text(carried)
+                pair = ref.account_address(NETWORK, key, ref.backup_key_from_text(backup))
                 breaks += ["key_carried_again"] if sender in had else []
-                breaks += ["key_of_another"] if ref.account_address(NETWORK, key) != sender else []
-                breaks += ["not_a_key"] if not ed.is_a_key(key[-32:]) else []
+                breaks += ["key_of_another"] if pair != sender else []
+                breaks += ["not_a_key"] if p384.decode_public_key(key[-97:]) is None else []
+                # The public key alone: a backup key that another address has is not looked at.
                 breaks += ["key_known"] if any(carried in held for owner, held in had.items() if owner != sender) else []
             rule = _first_broken(breaks, sch.KEY_RULES)
             if rule is not None:
@@ -1759,6 +1829,7 @@ def test_the_key_a_first_transaction_carries():
                 break
             if carried is not None:
                 had[sender] = [carried]
+                backups[sender] = backup
                 new.append(sender)
                 kinds.add(tx["kind"])
         if expected is not None:
@@ -1770,21 +1841,30 @@ def test_the_key_a_first_transaction_carries():
         # A key is recorded from the level of the block, for its sender, and nothing else moves.
         assert set(then["keys"]) == set(before["keys"]) | set(new)
         for address, entries in then["keys"].items():
-            assert entries == ([{"from": before["level"], "public_key": had[address][0]}] if address in new
+            assert entries == ([{"from": before["level"], "public_key": had[address][0],
+                                 "backup_key": backups[address]}] if address in new
                                else before["keys"][address]), record["why"]
     assert set(alone) == set(sch.KEY_RULES) and kinds == {"transfer", "undelegate_stake"}
-    # The fillers: what passes the check of the note, and the two ways not to pass it.
-    part = lambda n: sv.filler("key", n, ref.PUBLIC_KEY_BYTES)[-32:]                         # noqa: E731
-    assert all(ed.is_a_key(part(n)) for n in (300, 338, 356, 359, 422))
-    assert ed.decode_strictly(part(301)) is None and ed.decode_strictly(part(305)) is not None
-    assert not ed.is_a_key(part(305)) and not any(ed.is_a_key(part(n)) for n in range(100, 163))
+    # The fillers: the ECDSA part of a key of a number from 0 is a point of P-384, the one of a number
+    # below 0 is 0x04 and bytes that are no point. The ML-DSA part is filler bytes in both cases.
+    part = lambda n: sv.filler_key(n)[ref.MLDSA_PUBLIC_KEY_BYTES:]                         # noqa: E731
+    assert all(p384.decode_public_key(part(n)) is not None for n in (300, 338, 356, 359, 422, *range(100, 163)))
+    for n in (-301, -305):
+        assert part(n)[0] == 0x04 and p384.decode_public_key(part(n)) is None
+        assert part(n)[1:] == sv.filler("key point", n, 96)
+        assert sv.filler_key(n)[:ref.MLDSA_PUBLIC_KEY_BYTES] == sv.filler("key", n, ref.MLDSA_PUBLIC_KEY_BYTES)
+    for n in (0, 300):
+        scalar = p384.scalar_from_bytes(sv.filler("key point", n, 56))
+        assert part(n) == p384.public_key(scalar)
     assert _why("first_transactions", "the level from which a key is recorded i")["before"]["level"] == sch.INT_MAX
     known, twin = _why("first_transactions", "the key of a new account was recorded be"), _why("first_transactions", "the same block on a registry that does n")
     assert known["transactions"] == twin["transactions"] and (known["rule"], "then" in twin) == ("key_known", True)
     assert _bullets("The key a first transaction carries") == list(sch.KEY_RULES.values()) == \
         sch.rules()["The key a first transaction carries"]
     part_ = PARTS["The key a first transaction carries"]
-    for sentence in ("a first transaction whose operation fails has recorded its key, as it has paid its fee",
+    for sentence in ("a first transaction whose operation fails has recorded its keys, as it has paid its fee",
+                     "A backup key has nothing to check but its length, which its text form fixes.",
+                     "It does not look at backup keys: two addresses may have the same one (note, section 6.5).",
                      "a sender that has a key carries none, not even its own", "and verifies no signature",
                      "the vectors name the first one, in the order of the list"):
         assert sentence in part_, sentence
@@ -2167,8 +2247,9 @@ def test_a_chain_of_eight_blocks_holds_the_kinds_the_document_names(read):
         for tx in block["transactions"]:
             kinds.add(tx["kind"])
             assert ("public_key" in tx) == (tx["sender"] not in state["keys"] and tx["sender"] not in carried)
+            assert ("backup_key" in tx) == ("public_key" in tx)
             if "public_key" in tx:
-                carried[tx["sender"]] = (block["header"]["level"], tx["public_key"])
+                carried[tx["sender"]] = (block["header"]["level"], tx["public_key"], tx["backup_key"])
         state = result["state"]
         states.append(state)
     # Ten kinds: the eight of the last four parts of section 9.16, and two more. The other four kinds of the
@@ -2188,9 +2269,9 @@ def test_a_chain_of_eight_blocks_holds_the_kinds_the_document_names(read):
                                  "What a contract does"]
     # Every key the chain recorded is the key its account carried, from the level of that block.
     assert len(carried) == 4 and set(state["keys"]) == set(start["keys"]) | set(carried)
-    for address, (level, key) in carried.items():
-        assert state["keys"][address] == [{"from": level, "public_key": key}]
-        assert ref.account_address(NETWORK, ref.key_from_text(key)) == address
+    for address, (level, key, backup) in carried.items():
+        assert state["keys"][address] == [{"from": level, "public_key": key, "backup_key": backup}]
+        assert ref.account_address(NETWORK, ref.key_from_text(key), ref.backup_key_from_text(backup)) == address
     a, b, c = (validator["address"] for validator in start["validators"])
     protocol = [s["governance"]["protocol"][0] if s["governance"]["protocol"] else None for s in states]
     treasury = [s["governance"]["treasury"][0] if s["governance"]["treasury"] else None for s in states]
@@ -2538,9 +2619,9 @@ def test_chapter_3_reaches_both_ends_of_every_range_and_passes_every_limit(read)
 
 def test_the_sizes_the_document_quotes_for_chapter_3(read):
     limit = sch.LIMITS
-    assert by_name("batch_1024")["bytes"] == 106_490 < limit["transaction_bytes"]
+    assert by_name("batch_1024")["bytes"] == 106_542 < limit["transaction_bytes"]
     assert by_name("evm_state_largest")["bytes"] == 9_029_047 < limit["frame_bytes"]
-    assert "weighs 106,490 bytes: it fits in the size of a transaction" in PARTS["Limits"]
+    assert "weighs 106,542 bytes: it fits in the size of a transaction" in PARTS["Limits"]
     assert "the largest state weighs 9,029,047 bytes, which fit in a frame" in PARTS["Limits"]
     assert "p = " + str(sch.BN254_P) in PARTS["Types"]
     # No object of the chapter nests deeper than the document says.

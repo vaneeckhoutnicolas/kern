@@ -195,5 +195,202 @@
     "801b7fe16a2990d13d4e22f13d24d214c560a3b357c666afa87a2e3605e505d5"
    ]
   }
+ },
+ "seventh_version": {
+  "description": "The seventh version of the profile (docs/hybrid-signatures.md, section 19) gives every identity a backup key, and the address of an account commits to it. It also replaces Ed25519 by ECDSA on P-384 in the composite signature of scheme 1 (id-MLDSA65-ECDSA-P384-SHA512): every public key, every address and every composite signature of the vectors changes. The derivation of keys is another one, under a label of its own: every value a seed gives changes, the key a contract account signs with among them. It changes the values listed under `changed`, and no other: `was` is the digest recorded at the freeze, under `files`, and `is` the digest of the value the file holds now. `grown` gives the lists that gained items at their end, with their length now. tests/test_vectors.py fails when a value changes that is not listed here, when a listed value is no longer the one recorded, and when this list itself changes.",
+  "changed": {
+   "profile.json": {
+    "derivation[0]": {
+     "was": "7c68480c7ec38025020cdf3c8bd28738f77bcb18eac0415c4e34c4df28159898",
+     "is": "8f450820f411f5a9c58dd3c0bc9d746f37c4c01b058a2c5fe7d0053fe56915dc"
+    },
+    "derivation[1]": {
+     "was": "4623cfa5d064b0f9e537a32d03f99ae728315afc1d9b39b8945f2759e1f31b69",
+     "is": "0804dc3e3f417a1dd13ef5e5783dd1f7e03806ff987a064d66c3d25fd5220452"
+    },
+    "address": {
+     "was": "1a1d1c6384f1fc156d236007d9b3ea944ef62d831ffc49428e0aec5b0bcd3aa3",
+     "is": "86bc34e0110dea000ad82cd6f2a8650ec26bee66cf3b035f81422525abcd7bc4"
+    },
+    "witness": {
+     "was": "1eb443cd7b403ad63bf90747bd79754633cd41d9fba34ca6e96e1ebd87a72881",
+     "is": "621c87dbb6e317abc3dc0accfad0584cee06e335053a7719488511510132d809"
+    },
+    "evm": {
+     "was": "212f74b1db1a350a84db6e83d791b7826adb791c87255dcc230623290cedb440",
+     "is": "ba7302e7450b793f32e29a7b92440e028a7ad283dfebf286a65f4993a99c6b23"
+    },
+    "state[3]": {
+     "was": "7f61ce9782e80447de38d395767a569a062c6b31748c3cc570433e646ac5546b",
+     "is": "0be7629272f8d5ac9373a7b2e6341c18784fe4a6086e091d9cd3976d755ca883"
+    },
+    "state[4]": {
+     "was": "c6f9b305c4504247921b93ab3d15bfa4f4e81c657b2ea7f983632017e2017007",
+     "is": "fdc59a53144a42f13e9c68c15e8c14676f9b6defdb738109539572b8355710ff"
+    },
+    "state[5]": {
+     "was": "7ddd2a66409375e7490b6b039d146b1590af4d5ac62a0f3a82ea36b747715646",
+     "is": "35f554712bb40f63ad9c57c4a274915dcb68236255027ad7c2600bb1cf85d9a9"
+    },
+    "state[6]": {
+     "was": "4a30cf45cf1a0b1e526460aebdbf4918181947288bdc01c0c72fd630de669f6f",
+     "is": "4d32eda1f03592e3578e0d5718081bc5d8e541bf5e94c4e8eec69e0e6a59abb6"
+    },
+    "state[7]": {
+     "was": "ca4ccffcf7939d1fab2d3cf8a803ca2cfaa34b63f7637d3e847484ec46e17d33",
+     "is": "6c96ed74b0fe4103f8e698b760649038fb13481b584a9dcd7a983f46bb952bb3"
+    },
+    "state[8]": {
+     "was": "b9cd7e1f8473ab24a22214bbb84be67791daab2bebe18195d30a84a11c25b77b",
+     "is": "33c5c7cf7348f0cc64b008acb7f5720638a1c5ca0f658124ad27b91147c6607f"
+    },
+    "state_registry_rule": {
+     "was": "dcb77617586a110e85663ae6c41e5fed2973fc2e0d5befcbd8f51c52c2cf3e0c",
+     "is": "e9053d6b09804714b678a7ce9bf5996dee1ec63ba77ad398f7b17a0f9a1ea40a"
+    }
+   },
+   "composite_signatures.json": {
+    "description": {
+     "was": "7907f2b3956df1b2726b6163912900b46a6956239e203041e0b872a9f9a26657",
+     "is": "6d9888f2da11300bbbc733ae8bdbf2b012cc35d58d0b3c033661ecf3d60c2e32"
+    },
+    "public_key": {
+     "was": "a153eccd1da57c436b8782e648932e1b0b4005af5fbf9f296312b0cf8be0c975",
+     "is": "189132b5dc42ac8fb8ccfed5cddc2f3daaa5eda01651c57b7b0376ac30148109"
+    },
+    "python[0]": {
+     "was": "cc3e6f07c4b5887a6a846538d1973bb30beba5a9f17ba560b95abc7bd22b9b9d",
+     "is": "41ad7bf77bff18df5a038e847335bce05a4d0a4d4b7078ade897f994e4ac9587"
+    },
+    "python[1]": {
+     "was": "07e426fe951b84d65200c9716d3cc4b860927b55921fad08ef9b9a30f2397ee2",
+     "is": "bcc735d2964b25d10e36a649074e5c33358d6db4e000e7c2095352f60e529fe3"
+    },
+    "python[2]": {
+     "was": "b29017800b081a22229c24ead7ff2a2644b960ea99861d33591cb8d868b14314",
+     "is": "692513a8a1dbdb7c4d2ec745cb7969015672eff4efeb6b9de885bc17ac41164f"
+    },
+    "python[3]": {
+     "was": "78eb24c2d1e8eaf3bb6ba5120a9a679de8d0fd5e585f6fc87d2e03a32923bd0a",
+     "is": "9f72dce650ac8ed5578b8de179b2ba709b161833de5e45f5375e6cd4a5ad0b14"
+    },
+    "python[4]": {
+     "was": "9f06d02ae6f68398de7a6eac25ac48d08d05da07d8c7713210aa52985ed5c2a5",
+     "is": "6d731088d10868b31659774afca2bdfc7a6d572c2665609d83c1fcd604e2fbbd"
+    },
+    "python[5]": {
+     "was": "0f98525a2c1d1333390605c81b0940d8d2e7ee701caa6a49be5622f023e5fc54",
+     "is": "ea75f509b412aa44ea1bc397f218acc68d671598357acaa364363d7171fd2b73"
+    },
+    "python[6]": {
+     "was": "e1906f346c133647a528784af2341548fdd9dc897137c265ddd2d00b32b1bcb7",
+     "is": "d5ff260d0fdcec0c5a61cd63bf4828dfa130f7c6bdc323526f0a7961335506e5"
+    },
+    "go[0]": {
+     "was": "575825339ebfa08ff93015876908d921135ede5446016572b0804086a2f8fd3b",
+     "is": "8796ef6b14b7cd408610b69ff1994d496e24e94d3a4ddba6f11e7a547ad54e73"
+    },
+    "go[1]": {
+     "was": "2429d22f2bd677e88a5a10a00cb554eb3646638b9994c45c4e29904f45e23286",
+     "is": "b231317d30e70ffb7c9121d57be14cfc7722d96986f9f9359b1929def8303422"
+    },
+    "go[2]": {
+     "was": "ab43af5b7921354e52bd84f3efa598a22f4d9a832a666dfe24d4085966bfa46e",
+     "is": "339939ce60eed5828d9071cdbfe9da9585e77b00ef371aab357925e7fccfbd7d"
+    },
+    "go[3]": {
+     "was": "530d4520fddda0f0c1aba47bb07cbb99a8c702c0453dc054f1fa081b1e5d5632",
+     "is": "e3bb62c00c29a0e0f372fbe0636a14eee082f544e90f8b47084ebe856869ecef"
+    },
+    "go[4]": {
+     "was": "b525d19b31d414404f1a9f576de31a02b44e1867f0a86c77e4edef748f57d862",
+     "is": "2724bc458fb3ad2e8290eaa295875f1ed10563a6632f44644ed7afe573ce4751"
+    },
+    "go[5]": {
+     "was": "30b6f120439df4b8edb17de7181b1d7104ef4d57f6a080f93706b9259980443f",
+     "is": "fe905a41abef6aebf4af84ebf915f72d04fd87b785f54dd7229f47ff7515c0f9"
+    },
+    "go[6]": {
+     "was": "2309ac544c070e437b700d61b25f1c014f924c48cde733d5aa14ad332a787f8f",
+     "is": "310bf8ede2795db1e2e3e7025f495e880039c69fb25d90907c6d3a643f72c2e6"
+    },
+    "invalid[0]": {
+     "was": "ef9be172e54d4ad22385497d4e9b6df636a0611dd2e6bbf2fba31e951d0cff94",
+     "is": "5ef12f47d08ce4401d99edcbe5dfbb03d3af36189e58c2d35dfb0c9f404338fb"
+    },
+    "invalid[1]": {
+     "was": "060e762cfefb211aab465ebd79dedbce5f0a965eb5b8335f5ed184b9ae7d4a14",
+     "is": "9e9eb50c01434cb10b1c43a01b33d91205e3e6f1dc58cd1b521781c95b0ee76a"
+    },
+    "invalid[2]": {
+     "was": "5a14931990dd0a2b749cd646f0ed4002d17e20b63f8a48a38616cb19250ed8c6",
+     "is": "9920ab3cf5148eda2fa358dd5d1132f92cb2db8152b3113d525ecc99c43b08fd"
+    },
+    "invalid[3]": {
+     "was": "089f05384bc86200875903eed5ad3b8b93839bff71504fb728330e6864c54529",
+     "is": "bf3e81d6c92e270ab9f87ff21bc378c68fd9789a091c809687164ee102c17685"
+    },
+    "invalid[4]": {
+     "was": "84f4d574e3733fc17d515cb4153742547d191bd2db046dfd76e48e37261ce085",
+     "is": "22c32a297d75b561894e8c42025915e81857a723a7907bc9623609cde0311d1a"
+    },
+    "invalid[5]": {
+     "was": "9c3ae7f3d028f5778549b19970ad2ff479cee17cb7e3344fd6bdcbd23904aec6",
+     "is": "6d2a5abf1037ff84ff2da207f7295829322d9e12bb6e5ff494702468159462de"
+    },
+    "invalid[6]": {
+     "was": "ed46a6a845365ed7aee78b8d06dfe6bea6f2ce5016504cf4ad7781ba03248001",
+     "is": "c72e79b1557e45054b091f4084154ca2242ef4b0877520ad17de659043661798"
+    },
+    "invalid[7]": {
+     "was": "32c4ca0973bf98b7c394510506b2fc9de10c8c7b41799d4180d9669f81c3a11c",
+     "is": "ee71751debacf80a81d775e00a4462b2334f333109232431ac7485370b87f6a7"
+    },
+    "invalid[8]": {
+     "was": "df4c8add678f042449d465da810f2d61ad6a893c8599147594897591a5bc10ef",
+     "is": "3bd65735c018bf7d34e311bba17a7d619b957331895f11e3686e70367452af73"
+    },
+    "invalid[9]": {
+     "was": "9eaa900d6b1245bfd7fffc25640fc6aeea4c34c3ac8f630eff30df48adb5a0c3",
+     "is": "c98648a4aca0e6af40a199c9f85d77b542cb753690b4844b20e63c9491c9869e"
+    },
+    "invalid[10]": {
+     "was": "e29c4a8cd74ce4dee99f1c47312484b9fe2a059ad6b9dd613c585e9a96f5da5b",
+     "is": "b408af70a39a4357e80a822632a7f5eeb57c66cf2f7e993d98571cfd607cf788"
+    },
+    "invalid[11]": {
+     "was": "a81280d5ab42ee0c085693e0001aed056d90203df422db8bc85a4e238cb4946f",
+     "is": "cec4f0b172ee65a196d15265b949fda88dc1542b7e926964f40a192e3bd8386a"
+    },
+    "invalid[12]": {
+     "was": "6f00c0d1e9efe20c1b39f9bb8494e8524b3d5a05d7919136b1329a38f22696da",
+     "is": "e83b8fbbfa59a84fe36263d4d95ff2f2e15da515fb92a9eb3f6107fdd895400c"
+    },
+    "invalid[13]": {
+     "was": "4eb1cf919c4ec0fcd2c1af75c0507c8a2db8df936945b70d5fc0521342f7709e",
+     "is": "d44fb947eecec01f176309614e24fffcf05ca097ec22a7c366336903fee7ef63"
+    },
+    "invalid[14]": {
+     "was": "ccc8bb3158aad77beb6e47ccc8b9985d553e9b63b4fe9e7161c2334b3af2e13e",
+     "is": "240898f45060fe86f7320deb7ff18886e30bb132292833663cc6cba8e990d2fe"
+    },
+    "invalid[15]": {
+     "was": "a85c3108a5d2c7fe60d2c3e84a64c2b8955209ae4f95257dc02e69d2925f97a8",
+     "is": "c79f91bd9cf1ec2374e99c6986eda9118f61082d8f20f57876cf3904aeecc461"
+    },
+    "invalid[16]": {
+     "was": "801b7fe16a2990d13d4e22f13d24d214c560a3b357c666afa87a2e3605e505d5",
+     "is": "e063e994f2296d10600db068824151f2e8225c7899e2aabacb4b7edcee8c18d6"
+    }
+   }
+  },
+  "grown": {
+   "profile.json": {
+    "contexts": 9
+   },
+   "composite_signatures.json": {
+    "invalid": 19
+   }
+  }
  }
 }

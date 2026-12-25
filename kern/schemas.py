@@ -152,6 +152,16 @@ def key(value: Any, network_id: bytes) -> None:
         raise Refused("bad_key", detail=str(exc)) from None
 
 
+def backup_key(value: Any, network_id: bytes) -> None:
+    """The text form of a backup key. The rule it breaks is the one a public
+    key breaks: a text that is not the form of the key that stands there."""
+    written = _text(value)                           # a refusal of its own, not a ValueError to translate
+    try:
+        keys.backup_key_from_text(written)
+    except ValueError as exc:
+        raise Refused("bad_key", detail=str(exc)) from None
+
+
 def signature(value: Any, network_id: bytes) -> None:
     written = _text(value)                           # a refusal of its own, not a ValueError to translate
     try:
@@ -340,7 +350,7 @@ def vote_of(certificate: Mapping[str, Any], validator: str) -> dict:
 # Section 9.5: transactions
 # ---------------------------------------------------------------------------
 
-WITNESS_FIELDS = ("signature", "public_key", "second_signature")
+WITNESS_FIELDS = ("signature", "public_key", "backup_key", "second_signature")
 PPM = integer(0, 1_000_000)
 
 
@@ -414,7 +424,8 @@ KINDS: dict[str, list[tuple[str, Check]]] = {
     "revoke_attestation": [("params", obj("revoke_attestation", [("attestation_id", HASH, True)]))],
     "slash_attestation_equivocation": [("params", obj("slash_attestation_equivocation", [
         ("attestation_id_1", HASH, True), ("attestation_id_2", HASH, True)]))],
-    "rotate_key": [("params", obj("rotate_key", [("new_public_key", key, True)]))],
+    "rotate_key": [("params", obj("rotate_key", [
+        ("new_public_key", key, True), ("new_backup_key", backup_key, True)]))],
 }
 
 
@@ -422,6 +433,13 @@ def _transaction_size(tx: dict, network_id: bytes) -> None:
     size = len(keys.canonical_json(tx))
     if size > LIMITS["transaction_bytes"]:
         raise Refused("too_long", detail=f"a transaction of {size} bytes")
+
+
+def _both_keys_or_neither(tx: dict, network_id: bytes) -> None:
+    """A first transaction carries the two keys whose hash is its sender;
+    any other one carries none. One key without the other is neither."""
+    if ("public_key" in tx) != ("backup_key" in tx):
+        raise Refused("inconsistent", detail="public_key and backup_key go together")
 
 
 def _transaction_of(kind: str) -> Check:
@@ -434,10 +452,10 @@ def _transaction_of(kind: str) -> Check:
         ("chain_id", CHAIN, True),
     ]
     fields += [(name, type_, True) for name, type_ in KINDS[kind]]
-    fields += [("signature", signature, True), ("public_key", key, False)]
+    fields += [("signature", signature, True), ("public_key", key, False), ("backup_key", backup_key, False)]
     if kind == "rotate_key":
         fields.append(("second_signature", signature, True))
-    return obj("transaction", fields, [_transaction_size])
+    return obj("transaction", fields, [_transaction_size, _both_keys_or_neither])
 
 
 _TRANSACTION_BY_KIND = variants("transaction", "kind", {kind: _transaction_of(kind) for kind in KINDS})
@@ -472,13 +490,15 @@ def transaction_size(tx: Mapping[str, Any]) -> int:
 
 
 def witness_leaf(network_id: bytes, tx: Mapping[str, Any]) -> bytes:
-    """H("kern.witness", identifier || flags || [public key] || signature
-    || [second signature]). Bit 0 of the flags says that the public key is
-    carried, bit 1 that a second signature is."""
-    public_key = keys.public_key_from_text(tx["public_key"]) if "public_key" in tx else b""
+    """H("kern.witness", identifier || flags || [public key || backup key]
+    || signature || [second signature]). Bit 0 of the flags says that the
+    two keys are carried, bit 1 that a second signature is."""
+    carried = b""
+    if "public_key" in tx:
+        carried = keys.public_key_from_text(tx["public_key"]) + keys.backup_key_from_text(tx["backup_key"])
     second = keys.signature_from_text(tx["second_signature"]) if "second_signature" in tx else b""
-    flags = (1 if public_key else 0) | (2 if second else 0)
-    return keys.H("kern.witness", network_id, transaction_id(network_id, tx) + bytes([flags]) + public_key
+    flags = (1 if carried else 0) | (2 if second else 0)
+    return keys.H("kern.witness", network_id, transaction_id(network_id, tx) + bytes([flags]) + carried
                   + keys.signature_from_text(tx["signature"]) + second)
 
 
