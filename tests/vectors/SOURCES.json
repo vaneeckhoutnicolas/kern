@@ -107,6 +107,16 @@
    "sha256": "e26b2bb9ab8d45ed570ba6828c7e40b6fa3e1545bb8bc2c449c77531760133e0"
   },
   {
+   "path": "wycheproof/ecdsa_secp384r1_sha384_test.json",
+   "upstream_path": "testvectors_v1/ecdsa_secp384r1_sha384_test.json",
+   "repository": "https://github.com/C2SP/wycheproof",
+   "commit": "65ca494727a52944c204441c860b039e6786b99b",
+   "date": "2026-11-11",
+   "licence": "Apache-2.0",
+   "bytes": 375442,
+   "sha256": "8a5b3ae1760975143414811f13588c24d951d9d8c904195087ba327591dfe9cc"
+  },
+  {
    "path": "wycheproof/LICENSE",
    "upstream_path": "LICENSE",
    "repository": "https://github.com/C2SP/wycheproof",
@@ -124,6 +134,11 @@
   {
    "path": "kern/ed25519_edge_cases.json",
    "generator": "tests/ed25519_reference.py",
+   "licence": "Apache-2.0"
+  },
+  {
+   "path": "kern/p384_edge_cases.json",
+   "generator": "tests/p384_reference.py",
    "licence": "Apache-2.0"
   },
   {

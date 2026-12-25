@@ -26,6 +26,7 @@ Nothing in the node uses the module (tests/test_crypto_inventory.py).
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import random
 import sys
@@ -170,7 +171,7 @@ def test_its_tables_are_the_tables_of_the_reference_field_by_field():
         assert len(_rules(mine)) == len(theirs.rules), theirs.name
         rules[theirs.name] = len(theirs.rules)
     assert (rules["state"], rules["genesis"], rules["account"], sum(rules.values())) == (25, 4, 1, 41)
-    assert (len(state.STATE.fields), len(state.CONSTANTS.fields), len(state.STATE_PARAMETERS.fields)) == (19, 13, 9)
+    assert (len(state.STATE.fields), len(state.CONSTANTS.fields), len(state.STATE_PARAMETERS.fields)) == (19, 14, 9)
     assert all(required for _, _, required in state.STATE.fields + state.STATE_PARAMETERS.fields)
 
 
@@ -195,7 +196,7 @@ def test_the_module_reads_neither_the_reference_nor_a_file():
 # ---------------------------------------------------------------------------
 
 def test_every_accepted_object_is_accepted_with_what_the_profile_computes_from_it(read):
-    assert Counter(record["schema"] for record, _ in read["accepted"]) == {"state": 23, "account": 3, "genesis": 5}
+    assert Counter(record["schema"] for record, _ in read["accepted"]) == {"state": 24, "account": 3, "genesis": 5}
     for record, value in read["accepted"]:
         schema, name = record["schema"], record["name"]
         assert said(schema, value) == ("accepted", ""), name
@@ -214,7 +215,7 @@ def test_every_accepted_object_is_accepted_with_what_the_profile_computes_from_i
 
 
 def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
-    assert Counter(schema for _, schema, _ in read["refused"]) == {"state": 121, "account": 5, "genesis": 26}
+    assert Counter(schema for _, schema, _ in read["refused"]) == {"state": 125, "account": 5, "genesis": 26}
     rules: Counter = Counter()
     for record, schema, value in read["refused"]:
         rule, where = said(schema, value)
@@ -223,7 +224,7 @@ def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
         rules[rule] += 1
     # Eight rules. The others are about bytes, about a signature, or about a size and a nesting no state has.
     assert set(rules) == set(schemas.RULES) - {"not_canonical", "too_deep", "too_long", "bad_signature"}
-    assert rules["inconsistent"] == 104
+    assert rules["inconsistent"] == 106
 
 
 def test_every_mutation_the_file_asks_for_gets_the_verdict_and_the_rule_of_the_reference(read):
@@ -242,7 +243,7 @@ def test_every_mutation_the_file_asks_for_gets_the_verdict_and_the_rule_of_the_r
             assert (rule == "accepted") == expected, (record["name"], change, path, rule)
             assert (rule, where) == reference(record["schema"], changed), (record["name"], change, path)
             counts[record["name"]] += 1
-    assert counts == {"state_first": 191, "state_full": 724, "account": 8, "account_contract": 12, "genesis": 205}
+    assert counts == {"state_first": 200, "state_full": 747, "account": 8, "account_contract": 12, "genesis": 214}
 
 
 def _rules_seen(read, small: int = 200_000) -> dict[tuple[str, str], int]:
@@ -480,14 +481,152 @@ def test_the_key_of_an_address_at_a_level_is_the_last_one_not_above_it(read):
     assert state.current_key(value, "no such address", 0) is None
 
 
-def test_a_key_no_signature_could_be_verified_with_is_found_before_a_node_starts(read):
-    """A schema reads a key as a text, so the keys of the vectors, bytes
-    that fill 1,984 places, are keys of the registry. The check the note
-    makes of a key before it is recorded (its section 4.5, rule 4) is a
-    question apart."""
-    first = read["states"]["state_first"]
-    assert state.unusable_keys(first) == [f"keys.{holder}.0" for holder in first["keys"]] and len(first["keys"]) == 3
-    real = sv.copy(first)
+def test_a_backup_key_a_rotation_records_is_current_after_the_wait_its_state_fixes(read):
+    """Note, section 6.4: a rotation in the block of level H makes its public
+    key current from H + 1 and its backup key only from H + 1 +
+    `backup_key_delay_blocks`, a constant of the state. The hybrid key
+    alone authorizes a rotation: the wait is what keeps a forger of hybrid
+    signatures from replacing a backup key before an emergency. The first
+    backup key of an address replaces nothing. The wait is the one of the
+    state the function is given and of no other: the 1,209,600 levels of
+    the note, 14 days at one level per second, on a network that takes
+    them, and fewer on a network of tests."""
+    assert not hasattr(state, "BACKUP_KEY_DELAY") and 1_209_600 == 14 * 24 * 60 * 60
+    constants = [name for name, _, _ in state.CONSTANTS.fields]                        # type: ignore[attr-defined]
+    assert "backup_key_delay_blocks" in constants
+    firsts, rotated, waits = 0, 0, set()
+    for name, value in read["states"].items():
+        delay = value["constants"]["backup_key_delay_blocks"]
+        waits.add(delay)
+        for holder, entries in value["keys"].items():
+            first = keys.backup_key_from_text(entries[0]["backup_key"])
+            if entries[0]["from"] > 0:
+                assert state.current_backup_key(value, holder, entries[0]["from"] - 1) is None, name
+            assert state.current_backup_key(value, holder, entries[0]["from"]) == first, name
+            firsts += 1
+            if len(entries) == 2:
+                second = keys.backup_key_from_text(entries[1]["backup_key"])
+                start = entries[1]["from"]
+                assert first != second, name
+                assert state.current_key(value, holder, start) == keys.public_key_from_text(entries[1]["public_key"])
+                for level, expected in ((start, first), (start + delay - 1, first), (start + delay, second)):
+                    assert state.current_backup_key(value, holder, level) == expected, (name, level)
+                rotated += 1
+    assert firsts > 1000 and rotated >= 3 and len(waits) >= 3
+    assert state.current_backup_key(read["states"]["state_quick_rotated"], "no such address", 10**9) is None
+
+    # Three pairs, the second and the third recorded before the second waited its time: each waits its own.
+    value = read["states"]["state_quick_rotated"]
+    pairs = [entry for entries in value["keys"].values() for entry in entries][:3]
+    assert len({entry["backup_key"] for entry in pairs}) == len({entry["public_key"] for entry in pairs}) == 3
+    b0, b1, b2 = (keys.backup_key_from_text(entry["backup_key"]) for entry in pairs)
+    p1, p2 = (keys.public_key_from_text(entry["public_key"]) for entry in pairs[1:])
+    # The same registry under three waits: the one of a network of tests, the one of these vectors and
+    # the one of the note. The backup keys follow the wait of the state; the public keys do not wait.
+    for delay in (11, 400, 1_209_600):
+        value = dict(value, constants=dict(value["constants"], backup_key_delay_blocks=delay),
+                     keys={"kn1three": [dict(pairs[0], **{"from": 0}), dict(pairs[1], **{"from": 10}),
+                                        dict(pairs[2], **{"from": 20})]})
+        expected = {0: b0, 10: b0, 20: b0, 10 + delay - 1: b0, 10 + delay: b1, 20 + delay - 1: b1, 20 + delay: b2,
+                    10**12: b2}
+        for level, backup in expected.items():
+            assert state.current_backup_key(value, "kn1three", level) == backup, (delay, level)
+        assert state.current_key(value, "kn1three", 10) == p1 and state.current_key(value, "kn1three", 20) == p2
+
+
+BACKUPS = [bytes([mark]) * keys.BACKUP_KEY_BYTES for mark in (1, 2, 3)]
+LAST_LEVEL, LONGEST_WAIT = 2**63 - 1, 2**32 - 1
+THE_WAIT = "constants.backup_key_delay_blocks"
+
+
+def _rotations(delay: int, *levels: int) -> dict:
+    """What `current_backup_key` reads of a state: the constant, and the
+    entries of one address, one for each level given, the first pair of
+    the address and then the pairs its rotations record. The public keys
+    are not read."""
+    entries = [{"from": level, "public_key": "kpk1.unread", "backup_key": keys.backup_key_text(backup)}
+               for level, backup in zip(levels, BACKUPS)]
+    return {"constants": {"backup_key_delay_blocks": delay}, "keys": {"holder": entries}}
+
+
+def _backup_keys(value: dict, *levels: int) -> list:
+    return [state.current_backup_key(value, "holder", level) for level in levels]
+
+
+def _with_the_wait(value: dict, delay: int) -> dict:
+    return dict(value, constants=dict(value["constants"], backup_key_delay_blocks=delay))
+
+
+def test_the_shortest_wait_a_state_can_fix_is_one_level_and_it_is_the_one_applied(read):
+    """`backup_key_delay_blocks` is a period: one level at least. With no
+    wait at all a rotation would replace a backup key at the next level,
+    which is what the wait rules out: such a value is no state. Under a
+    wait of one level, the backup key of a rotation recorded with the
+    level 10 is current from level 11, and under a wait of a few levels
+    that many levels after 10: the function applies the wait of the state,
+    however short."""
+    full = read["states"]["state_full"]
+    for delay, expected in ((1, ("accepted", "")), (0, ("out_of_range", THE_WAIT))):
+        changed = _with_the_wait(full, delay)
+        assert said("state", changed) == expected == reference("state", changed), delay
+    b0, b1, b2 = BACKUPS
+    assert _backup_keys(_rotations(1, 0, 10, 20), 0, 9, 10, 11, 19, 20, 21) == [b0, b0, b0, b1, b1, b1, b2]
+    for delay in (2, 5, 10):
+        assert _backup_keys(_rotations(delay, 0, 10, 20), 10 + delay - 1, 10 + delay) == [b0, b1], delay
+
+
+def test_the_longest_wait_a_state_can_fix_is_the_one_applied(read):
+    """A period is 2^32 - 1 levels at most, and one level more is no
+    state. Under the longest wait a backup key waits that long, each
+    rotation its own: the function shortens nothing."""
+    full = read["states"]["state_full"]
+    for delay, expected in ((LONGEST_WAIT, ("accepted", "")), (LONGEST_WAIT + 1, ("out_of_range", THE_WAIT))):
+        changed = _with_the_wait(full, delay)
+        assert said("state", changed) == expected == reference("state", changed), delay
+    b0, b1, b2 = BACKUPS
+    levels = (10 + LONGEST_WAIT - 1, 10 + LONGEST_WAIT, 20 + LONGEST_WAIT - 1, 20 + LONGEST_WAIT)
+    assert _backup_keys(_rotations(LONGEST_WAIT, 0, 10, 20), *levels) == [b0, b1, b1, b2]
+
+
+def test_a_wait_longer_than_the_value_of_the_note_is_applied_whole():
+    """1,209,600 levels is the value of the note for a network that holds
+    value, and no bound of the function: a network that fixes a longer
+    wait gets every level of it."""
+    b0, b1, b2 = BACKUPS
+    for delay in (1_209_601, 2 * 1_209_600, 100_000_000):
+        levels = (10 + 1_209_600, 10 + delay - 1, 10 + delay, 20 + delay - 1, 20 + delay)
+        assert _backup_keys(_rotations(delay, 0, 10, 20), *levels) == [b0, b0, b1, b1, b2], delay
+
+
+def test_a_wait_that_ends_above_the_last_level_never_ends():
+    """A rotation recorded so late that its wait ends above the last level
+    there is, 2^63 - 1: the sum of its level and of the wait is no level,
+    and no number a signed 64-bit integer holds. Its backup key is never
+    current, and the backup key before it stays current up to the last
+    level. A wait that ends at the last level does end."""
+    b0, b1, _ = BACKUPS
+    assert _backup_keys(_rotations(LONGEST_WAIT, 0, LAST_LEVEL - 5), LAST_LEVEL - 5, LAST_LEVEL) == [b0, b0]
+    assert _backup_keys(_rotations(5, 0, LAST_LEVEL - 5), LAST_LEVEL - 1, LAST_LEVEL) == [b0, b1]
+
+
+def test_the_page_says_as_the_function_does_that_an_emergency_is_no_rule_of_the_registry():
+    """Section 9.14 of the page and `current_backup_key` give one rule: the
+    backup key of an address at a level, as its rotations give it. Both
+    say, in the same words, that what an emergency does to a backup key
+    that still waits when it starts is written in the note, section 6.6,
+    and is no rule of theirs."""
+    page = (ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8")
+    registry = page[page.index("\n### 9.14 The key registry\n"):page.index("\n### 9.15 ")]
+    both = "what an emergency does to a backup key that still waits when it starts (note, section 6.6) is not a rule"
+    assert both + " of this section." in registry
+    assert both + " of this module." in " ".join((state.current_backup_key.__doc__ or "").split())
+
+
+def _with_real_keys(read):
+    """The first state of the file, with three real pairs of keys in the
+    place of the keys of its three validators. Returns that state and the
+    three pairs."""
+    real = sv.copy(read["states"]["state_first"])
     pairs = [keys.Keypair(bytes([seed]) * 32, NETWORK) for seed in (1, 2, 3)]
     for validator, entry, pair in zip(real["validators"], real["consensus_set"], pairs):
         was = validator["address"]
@@ -495,26 +634,107 @@ def test_a_key_no_signature_could_be_verified_with_is_found_before_a_node_starts
         if was in real["balances"]:
             real["balances"][pair.address] = real["balances"].pop(was)
         validator["address"] = entry["address"] = pair.address
-        real["keys"][pair.address] = [{"from": 0, "public_key": keys.public_key_text(pair.public_key)}]
+        real["keys"][pair.address] = [{"from": 0, "public_key": keys.public_key_text(pair.public_key),
+                                       "backup_key": keys.backup_key_text(pair.backup_key)}]
     assert said("state", real) == ("accepted", "") == reference("state", real)
+    return real, pairs
+
+
+def test_a_key_no_signature_could_be_verified_with_is_found_before_a_node_starts(read):
+    """A schema reads a key as a text, so a state can hold a key that no
+    signature could be verified with. The check the note makes of a key
+    before it is recorded (its section 4.5, rule 4) is a question apart,
+    which a node asks of its genesis before it starts. The fillers of the
+    vectors pass it: the ECDSA part of a filler of a number from 0 is a
+    point of P-384."""
+    first = read["states"]["state_first"]
+    assert state.unusable_keys(first) == [] and len(first["keys"]) == 3
+    real, pairs = _with_real_keys(read)
     assert state.unusable_keys(real) == []
-    # One key whose Ed25519 part is not a point of the subgroup of prime order, among real ones.
+    # One key whose ECDSA part is no point of the curve, among real ones: one bit of its y flipped.
     holder = pairs[1].address
-    broken = pairs[1].public_key[:-32] + bytes(32)
+    broken = pairs[1].public_key[:-1] + bytes([pairs[1].public_key[-1] ^ 1])
     assert not keys.public_key_is_valid(broken)
-    real["keys"][holder] = [{"from": 0, "public_key": keys.public_key_text(broken)}]
+    backup = keys.backup_key_text(pairs[1].backup_key)
+    real["keys"][holder] = [{"from": 0, "public_key": keys.public_key_text(broken), "backup_key": backup}]
     assert state.unusable_keys(real) == [f"keys.{holder}.0"]
     # Every key an address has had is looked at, not its first one alone: here a rotation to a key of that kind.
-    later = keys.Keypair(bytes([9]) * 32, NETWORK).public_key[:-32] + bytes(32)
-    real["keys"][holder] = [{"from": 0, "public_key": keys.public_key_text(pairs[1].public_key)},
-                            {"from": 1, "public_key": keys.public_key_text(later)}]
+    other = keys.Keypair(bytes([9]) * 32, NETWORK)
+    later = other.public_key[:-1] + bytes([other.public_key[-1] ^ 1])
+    real["keys"][holder] = [{"from": 0, "public_key": keys.public_key_text(pairs[1].public_key), "backup_key": backup},
+                            {"from": 1, "public_key": keys.public_key_text(later),
+                             "backup_key": keys.backup_key_text(other.backup_key)}]
     assert said("state", real) == ("accepted", "") == reference("state", real)
     assert state.unusable_keys(real) == [f"keys.{holder}.1"]
+    # A backup key is 48 bytes, and any 48 bytes are one (note, section 4.5, rule 4): its text form is all there
+    # is to check of it, and the schema of the state does. A text that is not one is refused there.
+    real["keys"][holder][1]["backup_key"] = backup[:-1]
+    assert said("state", real) == ("bad_key", f"keys.{holder}.1.backup_key") == reference("state", real)
 
 
 # ---------------------------------------------------------------------------
 # The genesis and the block of level 0 (section 9.15)
 # ---------------------------------------------------------------------------
+
+def test_an_address_has_a_public_key_and_a_backup_key_and_its_first_pair_is_the_one_whose_hash_it_is(read):
+    """The registry holds two keys for an address, a public key and a
+    backup key, never one without the other (note, section 4.5, rule 2).
+    The address is the hash of its first pair, the public key and then the
+    backup key. A rotation replaces both. And a backup key is held to no
+    address: only the address that had it may not have it again."""
+    real, pairs = _with_real_keys(read)
+    pair, holder = pairs[0], pairs[0].address
+    first = real["keys"][holder][0]
+    assert set(first) == {"from", "public_key", "backup_key"}
+    assert keys.account_address(NETWORK, pair.public_key, pair.backup_key) == holder
+    for name in ("public_key", "backup_key"):
+        changed = sv.copy(real)
+        del changed["keys"][holder][0][name]
+        assert said("state", changed) == ("missing_field", f"keys.{holder}.0.{name}") == reference("state", changed)
+    # One key of the pair replaced by the key of another: the hash of the pair is no longer the address.
+    other = keys.Keypair(bytes([7]) * 32, NETWORK)
+    for name, text in (("public_key", keys.public_key_text(other.public_key)),
+                       ("backup_key", keys.backup_key_text(other.backup_key))):
+        changed = sv.copy(real)
+        changed["keys"][holder][0][name] = text
+        assert said("state", changed) == ("inconsistent", f"keys.{holder}.0") == reference("state", changed), name
+    # The two keys are not read for one another: each has its text form.
+    changed = sv.copy(real)
+    changed["keys"][holder][0]["backup_key"] = first["public_key"]
+    assert said("state", changed) == ("bad_key", f"keys.{holder}.0.backup_key") == reference("state", changed)
+    # What follows needs levels, which a first state does not have: the state in which every table holds something.
+    full = read["states"]["state_full"]
+    holder, neighbour = [address for address, entries in full["keys"].items() if len(entries) == 1][:2]
+
+    def another(mark: int) -> tuple[str, str]:
+        """Two texts no key of the file has: for a schema, any bytes of the right size are a key."""
+        return (keys.public_key_text(hashlib.shake_256(b"a public key %d" % mark).digest(keys.PUBLIC_KEY_BYTES)),
+                keys.backup_key_text(hashlib.shake_256(b"a backup key %d" % mark).digest(keys.BACKUP_KEY_BYTES)))
+
+    first = full["keys"][holder][0]
+    (second_key, second_backup), (third_key, _) = another(1), another(2)
+    # A rotation gives the address another public key and another backup key.
+    rotated = sv.copy(full)
+    rotated["keys"][holder].append({"from": 500, "public_key": second_key, "backup_key": second_backup})
+    assert said("state", rotated) == ("accepted", "") == reference("state", rotated)
+    # One that keeps the backup key it replaces is refused, and so is one that comes back to it later.
+    kept = sv.copy(rotated)
+    kept["keys"][holder][1]["backup_key"] = first["backup_key"]
+    assert said("state", kept) == ("inconsistent", f"keys.{holder}.1") == reference("state", kept)
+    back = sv.copy(rotated)
+    back["keys"][holder].append({"from": 900, "public_key": third_key, "backup_key": first["backup_key"]})
+    assert said("state", back) == ("inconsistent", f"keys.{holder}.2") == reference("state", back)
+    # Another address may have a backup key this one has, or has had: what holds for public keys, which are
+    # recorded once in the life of a network, is not asked of backup keys (note, sections 4.5 and 6.5).
+    shared = sv.copy(rotated)
+    for position, (level, backup) in enumerate(((600, first["backup_key"]), (700, second_backup)), 1):
+        shared["keys"][neighbour].append({"from": level, "public_key": another(10 + position)[0],
+                                          "backup_key": backup})
+    assert said("state", shared) == ("accepted", "") == reference("state", shared)
+    # While the public key of another address is refused there.
+    shared["keys"][neighbour][2]["public_key"] = first["public_key"]
+    assert said("state", shared) == ("inconsistent", f"keys.{neighbour}.2") == reference("state", shared)
+
 
 def test_a_genesis_is_read_on_the_network_it_names(read):
     genesis = read["objects"]["genesis"]
@@ -718,10 +938,10 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
     apart, name the same rule at the same place, or both accept."""
     rng = random.Random(20261203)
     small = [(record, value) for record, value in read["accepted"] if record["bytes"] <= 200_000]
-    assert len(small) == 29                     # all but the two that hold 1,024 validators
+    assert len(small) == 30                     # all but the two that hold 1,024 validators
     answers: Counter = Counter()
     places = set()
-    for _ in range(4000):
+    for _ in range(5000):
         record, value = rng.choice(small)
         for _ in range(rng.choice([1, 1, 1, 2, 3])):
             value = _changed(value, rng, small)
@@ -730,9 +950,11 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
         answers[theirs[0]] += 1
         if theirs[0] == "inconsistent":
             places.add(theirs[1].split(".")[1 if record["schema"] == "genesis" and "." in theirs[1] else 0])
-    # What was drawn is worth the comparison: one object in eleven is still accepted, eight rules refuse the
-    # others, and the rules that tie members together refuse at many places.
-    assert sum(answers.values()) == 4000 and answers["accepted"] == 353
+    # What was drawn is worth the comparison: one object in thirteen is still accepted, eight rules refuse the
+    # others, and the rules that tie members together refuse at many places. Five thousand objects since the
+    # registry holds a backup key beside each public key: a change falls on the text of a key more often, and
+    # reaches those rules less often.
+    assert sum(answers.values()) == 5000 and answers["accepted"] == 397
     assert set(answers) == {"accepted"} | (set(schemas.RULES) - {"not_canonical", "too_deep", "too_long",
                                                                   "bad_signature"})
     assert answers["inconsistent"] >= 200 and len(places) >= 12
@@ -908,7 +1130,7 @@ def test_two_things_wrong_at_once_get_the_answer_of_the_reference(read):
                 assert said("state", value) == theirs, (one["why"], other["why"])
                 compared += 1
                 answers[theirs[0]] += 1
-    assert compared == 1283 and answers["inconsistent"] > compared // 2, answers
+    assert compared == 1331 and answers["inconsistent"] > compared // 2, answers
 
 
 def test_a_state_is_a_state_of_one_network(read):

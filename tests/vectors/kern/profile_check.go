@@ -4,18 +4,20 @@
 // A second implementation of the signature profile of Kern
 // (docs/hybrid-signatures.md), written with the Go standard library alone
 // and independently of tests/profile_reference.py. It recomputes every
-// value of profile.json and every verdict of ed25519_edge_cases.json,
-// verifies the composite signatures of composite_signatures.json, those
-// made in Python and those it made itself, refuses what must be refused,
-// and fails on the first difference.
+// value of profile.json, every verdict of ed25519_edge_cases.json and of
+// p384_edge_cases.json, which it reads next to the first, verifies the
+// composite signatures of composite_signatures.json, those made in Python
+// and those it made itself, refuses what must be refused, and fails on
+// the first difference.
 //
 //	go run profile_check.go profile.json ed25519_edge_cases.json composite_signatures.json
 //
 // With -official it runs the official vectors kept whole in the directory
 // given, the files tests/test_composite.py runs in Python, and must reach
 // the same verdicts: RFC 10073 for the combination Kern uses, NIST and
-// Project Wycheproof for ML-DSA-65, Project Wycheproof for Ed25519 under
-// the rule of section 2.5.
+// Project Wycheproof for ML-DSA-65, Project Wycheproof for ECDSA on P-384
+// with SHA-384 under the rule of section 2.6, and for Ed25519 under the
+// rule of section 2.5.
 //
 //	go run profile_check.go -official ..
 //
@@ -41,7 +43,10 @@ package main
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/mldsa"
 	"crypto/sha256"
@@ -216,7 +221,7 @@ func merkleRoot(network []byte, items [][]byte) []byte {
 
 // ---------------------------------------------------------------- section 3.2: key derivation
 
-const derivationLabel = "KERN-KEY-DERIVATION-V1"
+const derivationLabel = "KERN-KEY-DERIVATION-V2"
 
 func hmac512(key, data []byte) []byte {
 	m := hmac.New(sha512.New, key)
@@ -226,12 +231,169 @@ func hmac512(key, data []byte) []byte {
 
 func extract(seed []byte) []byte { return hmac512(make([]byte, 64), seed) }
 
-func info(network []byte, component string) []byte {
-	return join([]byte(derivationLabel), []byte{0x01}, network, []byte(component))
+// infoOf is the info of one expansion. The scheme number is the first
+// thing that differs between the backup key of an identity, of scheme 1,
+// and its key of an emergency, of scheme 2: the two are of one parameter
+// set, and expand components of the same names.
+func infoOf(scheme byte, network []byte, component string) []byte {
+	return join([]byte(derivationLabel), []byte{scheme}, network, []byte(component))
+}
+
+func info(network []byte, component string) []byte { return infoOf(0x01, network, component) }
+
+// deriveOf is the output of one component: the first bytes of T(1). 32 of
+// them for the seed of ML-DSA and for the key for contracts, 56 for the
+// scalar of P-384, 24 for each of the three values of a key of FIPS 205,
+// whose n is 24 bytes.
+func deriveOf(scheme byte, seed, network []byte, component string) []byte {
+	size := 32
+	if strings.HasPrefix(component, "slhdsa192") {
+		size = 24
+	} else if component == "ecdsap384" {
+		size = 56
+	}
+	return hmac512(extract(seed), join(infoOf(scheme, network, component), []byte{0x01}))[:size]
 }
 
 func derive(seed, network []byte, component string) []byte {
-	return hmac512(extract(seed), join(info(network, component), []byte{0x01}))[:32]
+	return deriveOf(0x01, seed, network, component)
+}
+
+// ---------------------------------------------------------------- section 3.2: the key generation of FIPS 205
+//
+// The backup key of an identity and its keys of an emergency are public
+// keys of SLH-DSA. The standard library has no SLH-DSA: what follows is
+// slh_keygen_internal (FIPS 205, algorithm 18) for the two parameter sets
+// Kern uses, and nothing else of the standard. It signs nothing and
+// verifies nothing. With -official it rebuilds the keys of NIST that the
+// repository keeps.
+
+// What the key generation needs of a parameter set: n, the bytes of a hash
+// value and of each of the three values a key is built from; d, the layers
+// of the hypertree; hp, the height of one of its trees.
+type slhSet struct{ n, d, hp int }
+
+var slhSets = map[string]slhSet{
+	"SLH-DSA-SHAKE-192s": {24, 7, 9},
+	"SLH-DSA-SHAKE-192f": {24, 22, 3},
+}
+
+// The types of an address that the key generation uses.
+const (
+	slhWotsHash = 0
+	slhWotsPK   = 1
+	slhTree     = 2
+	slhWotsPRF  = 5
+)
+
+// slhShake is SHAKE256 of its inputs one after the other, on n bytes: PRF,
+// F, H and T of the standard are this function for these two sets.
+func slhShake(n int, parts ...[]byte) []byte {
+	hash := sha3.NewSHAKE256()
+	for _, part := range parts {
+		hash.Write(part)
+	}
+	out := make([]byte, n)
+	hash.Read(out)
+	return out
+}
+
+// slhWord is one word of an address: 4 bytes, the most significant first.
+func slhWord(value int) []byte {
+	return binary.BigEndian.AppendUint32(nil, uint32(value))
+}
+
+// slhHead is the first 20 bytes of the 32 of an address: its layer, its
+// tree on 12 bytes, and its type. A key generation computes one tree, tree
+// 0 of the top layer, so the tree is written as 8 zero bytes and one word.
+func slhHead(layer, tree, kind int) []byte {
+	head := slhWord(layer)
+	head = append(head, make([]byte, 8)...)
+	head = append(head, slhWord(tree)...)
+	return append(head, slhWord(kind)...)
+}
+
+// slhWotsPublicKey is wots_pkGen: each of the 2n+3 chains starts from a
+// secret value and is walked to its end, 15 steps away; the ends are
+// compressed to one hash value.
+func slhWotsPublicKey(n int, skSeed, pkSeed []byte, layer, tree, keypair int) []byte {
+	pair, zero := slhWord(keypair), slhWord(0)
+	secretHead, stepHead := slhHead(layer, tree, slhWotsPRF), slhHead(layer, tree, slhWotsHash)
+	ends := make([]byte, 0, (2*n+3)*n)
+	for chain := 0; chain < 2*n+3; chain++ {
+		index := slhWord(chain)
+		value := slhShake(n, pkSeed, secretHead, pair, index, zero, skSeed)
+		for position := 0; position < 15; position++ {
+			value = slhShake(n, pkSeed, stepHead, pair, index, slhWord(position), value)
+		}
+		ends = append(ends, value...)
+	}
+	return slhShake(n, pkSeed, slhHead(layer, tree, slhWotsPK), pair, zero, zero, ends)
+}
+
+// slhTreeRoot is the root of one tree of the hypertree, as xmss_node gives
+// it: the WOTS+ public keys of its leaves, then each node from its two
+// children.
+func slhTreeRoot(n, hp int, skSeed, pkSeed []byte, layer, tree int) []byte {
+	level := make([][]byte, 1<<hp)
+	for leaf := range level {
+		level[leaf] = slhWotsPublicKey(n, skSeed, pkSeed, layer, tree, leaf)
+	}
+	head, zero := slhHead(layer, tree, slhTree), slhWord(0)
+	for height := 1; height <= hp; height++ {
+		above := make([][]byte, len(level)/2)
+		for index := range above {
+			above[index] = slhShake(n, pkSeed, head, zero, slhWord(height), slhWord(index), level[2*index], level[2*index+1])
+		}
+		level = above
+	}
+	return level[0]
+}
+
+// slhKeygen is slh_keygen_internal: the secret key, then the public key,
+// of the key pair that three values of n bytes give. The public key is
+// PK.seed and the root of the top tree; the secret key is SK.seed, SK.prf
+// and the public key.
+func slhKeygen(name string, skSeed, skPrf, pkSeed []byte) (secret, public []byte, err error) {
+	set, known := slhSets[name]
+	if !known {
+		return nil, nil, fmt.Errorf("unknown parameter set %q", name)
+	}
+	if len(skSeed) != set.n || len(skPrf) != set.n || len(pkSeed) != set.n {
+		return nil, nil, fmt.Errorf("each of the three values is %d bytes", set.n)
+	}
+	public = join(pkSeed, slhTreeRoot(set.n, set.hp, skSeed, pkSeed, set.d-1, 0))
+	return join(skSeed, skPrf, public), public, nil
+}
+
+const backupKeySize = 48
+
+// What a seed gives beside its hybrid key: under scheme 1 the backup key
+// of the identity, under schemes 2 and 3 its two keys of an emergency.
+type slhKeyOf struct {
+	name       string
+	components []string
+}
+
+var slhKeysOf = map[byte]slhKeyOf{
+	1: {"SLH-DSA-SHAKE-192s", []string{"slhdsa192s-sk-seed", "slhdsa192s-sk-prf", "slhdsa192s-pk-seed"}},
+	2: {"SLH-DSA-SHAKE-192s", []string{"slhdsa192s-sk-seed", "slhdsa192s-sk-prf", "slhdsa192s-pk-seed"}},
+	3: {"SLH-DSA-SHAKE-192f", []string{"slhdsa192f-sk-seed", "slhdsa192f-sk-prf", "slhdsa192f-pk-seed"}},
+}
+
+// slhPublicKey is the public key a seed gives under a scheme number, on
+// one network: PK.seed, then PK.root, 48 bytes.
+func slhPublicKey(scheme byte, seed, network []byte) []byte {
+	of, known := slhKeysOf[scheme]
+	if !known {
+		panic(fmt.Sprintf("no key of FIPS 205 under scheme %d", scheme))
+	}
+	_, public, err := slhKeygen(of.name, deriveOf(scheme, seed, network, of.components[0]),
+		deriveOf(scheme, seed, network, of.components[1]), deriveOf(scheme, seed, network, of.components[2]))
+	if err != nil {
+		panic(err)
+	}
+	return public
 }
 
 // ---------------------------------------------------------------- sections 5 and 6
@@ -260,12 +422,19 @@ func addressFromHash(network, digest []byte) string {
 	return base58(join(body, h("kern.checksum", network, body)[:4]))
 }
 
-func accountAddress(network, publicKey []byte) (string, []byte) {
-	digest := h("kern.addr", network, join([]byte{0x01}, publicKey))
+// accountAddress is the address of an account: the hash of the scheme
+// number, the public key and the backup key, in that order. It commits to
+// both keys.
+func accountAddress(network, publicKey, backupKey []byte) (string, []byte) {
+	digest := h("kern.addr", network, join([]byte{0x01}, publicKey, backupKey))
 	return addressFromHash(network, digest), digest
 }
 
-func witnessLeaf(network, transactionID, signature, publicKey, second []byte) []byte {
+// witnessLeaf is the leaf of a transaction in the witness tree. Bit 0 of
+// the flags says that the transaction carries the two keys of its sender,
+// the public key and then the backup key; bit 1 that it carries a second
+// signature.
+func witnessLeaf(network, transactionID, signature, publicKey, backupKey, second []byte) []byte {
 	flags := byte(0)
 	if publicKey != nil {
 		flags |= 1
@@ -273,7 +442,7 @@ func witnessLeaf(network, transactionID, signature, publicKey, second []byte) []
 	if second != nil {
 		flags |= 2
 	}
-	return h("kern.witness", network, join(transactionID, []byte{flags}, publicKey, signature, second))
+	return h("kern.witness", network, join(transactionID, []byte{flags}, publicKey, backupKey, signature, second))
 }
 
 func pattern(length, factor, offset int) []byte {
@@ -281,6 +450,14 @@ func pattern(length, factor, offset int) []byte {
 	for i := range out {
 		out[i] = byte((factor*i + offset) % 256)
 	}
+	return out
+}
+
+// framedPattern is a pattern whose bytes 3,309 and 3,310 are 0x30 and the
+// number of bytes after them, as the ECDSA part of a signature begins.
+func framedPattern(length, factor, offset int) []byte {
+	out := pattern(length, factor, offset)
+	out[mldsaSignatureSize], out[mldsaSignatureSize+1] = 0x30, byte(length-mldsaSignatureSize-2)
 	return out
 }
 
@@ -306,6 +483,24 @@ func decodeText(prefix string, size int, text string) ([]byte, error) {
 		return nil, errors.New("not the one text of these bytes")
 	}
 	return data, nil
+}
+
+// decodeSignatureText reads the text of a signature: 3,317 to 3,412 bytes
+// written as one text, then framed as section 6.3 says.
+func decodeSignatureText(text string) ([]byte, error) {
+	for size := signatureMinSize; size <= signatureMaxSize; size++ {
+		if len(text) == len("ksig1.")+(4*size+2)/3 {
+			data, err := decodeText("ksig1.", size, text)
+			if err != nil {
+				return nil, err
+			}
+			if !isFramed(data) {
+				return nil, errors.New("an ECDSA part that does not begin with 0x30 and its length")
+			}
+			return data, nil
+		}
+	}
+	return nil, errors.New("not the prefix and a length of the text of a signature")
 }
 
 // ---------------------------------------------------------------- section 4.1: the other byte layouts
@@ -556,18 +751,220 @@ func lenientVerify(publicKey, message, signature []byte) bool {
 	return len(publicKey) == 32 && ed25519.Verify(ed25519.PublicKey(publicKey), message, signature)
 }
 
+// ---------------------------------------------------------------- section 2.6: ECDSA on P-384, one verdict
+//
+// The rule of Kern for the ECDSA component of a composite signature,
+// checked here with big integers, then the equation by crypto/ecdsa: the
+// library is a test of conformance, not the definition.
+
+var (
+	p384Params = elliptic.P384().Params()
+	p384HalfN  = new(big.Int).Rsh(p384Params.N, 1) // (n - 1) / 2: the highest s Kern accepts
+)
+
+const (
+	p384Size          = 48
+	ecdsaKeySize      = 97  // 0x04, then x and y on 48 bytes each
+	ecdsaSignatureMin = 8   // DER: r and s of one byte each
+	ecdsaSignatureMax = 103 // DER: r on 49 bytes, s on 48, being low
+)
+
+// p384PublicKeyIsValid is rule 1: 97 bytes, 0x04, x and y each below p, on
+// the curve. The cofactor is 1: such a point is in the group of order n.
+func p384PublicKeyIsValid(publicKey []byte) bool {
+	if len(publicKey) != ecdsaKeySize || publicKey[0] != 0x04 {
+		return false
+	}
+	x, y := new(big.Int).SetBytes(publicKey[1:1+p384Size]), new(big.Int).SetBytes(publicKey[1+p384Size:])
+	p := p384Params.P
+	if x.Cmp(p) >= 0 || y.Cmp(p) >= 0 {
+		return false
+	}
+	right := new(big.Int).Mul(x, x)
+	right.Mul(right, x)
+	right.Sub(right, new(big.Int).Mul(big.NewInt(3), x))
+	right.Add(right, p384Params.B)
+	right.Mod(right, p)
+	return new(big.Int).Mod(new(big.Int).Mul(y, y), p).Cmp(right) == 0
+}
+
+// derInteger reads the INTEGER of rule 2 that starts at at: 0x02, one byte
+// of length from 1 to 49, the shortest big-endian encoding of a positive
+// number. It returns the number and where it ends.
+func derInteger(data []byte, at int) (*big.Int, int, bool) {
+	if at+2 > len(data) || data[at] != 0x02 {
+		return nil, 0, false
+	}
+	length := int(data[at+1])
+	end := at + 2 + length
+	if length < 1 || length > p384Size+1 || end > len(data) {
+		return nil, 0, false
+	}
+	if data[at+2]&0x80 != 0 {
+		return nil, 0, false // a negative number
+	}
+	if length > 1 && data[at+2] == 0 && data[at+3]&0x80 == 0 {
+		return nil, 0, false // a zero byte that is not needed
+	}
+	return new(big.Int).SetBytes(data[at+2 : end]), end, true
+}
+
+// signatureValues is rules 2 to 4 with the highest s given: the low bound
+// for the rule of Kern, n - 1 for the reading of the RFC.
+func signatureValues(signature []byte, highest *big.Int) (*big.Int, *big.Int, bool) {
+	if len(signature) < ecdsaSignatureMin || len(signature) > ecdsaSignatureMax+1 {
+		return nil, nil, false
+	}
+	if signature[0] != 0x30 || int(signature[1]) != len(signature)-2 {
+		return nil, nil, false
+	}
+	r, at, ok := derInteger(signature, 2)
+	if !ok {
+		return nil, nil, false
+	}
+	s, end, ok := derInteger(signature, at)
+	if !ok || end != len(signature) {
+		return nil, nil, false
+	}
+	one := big.NewInt(1)
+	if r.Cmp(one) < 0 || r.Cmp(p384Params.N) >= 0 || s.Cmp(one) < 0 || s.Cmp(highest) > 0 {
+		return nil, nil, false
+	}
+	return r, s, true
+}
+
+func equationHolds(publicKey, message, signature []byte) bool {
+	public, err := ecdsa.ParseUncompressedPublicKey(elliptic.P384(), publicKey)
+	if err != nil {
+		return false
+	}
+	digest := sha512.Sum384(message)
+	return ecdsa.VerifyASN1(public, digest[:], signature)
+}
+
+// p384Verify is the rule of Kern: the key, the encoding with the low s,
+// then the equation of FIPS 186-5 with SHA-384.
+func p384Verify(publicKey, message, signature []byte) bool {
+	if !p384PublicKeyIsValid(publicKey) {
+		return false
+	}
+	if _, _, ok := signatureValues(signature, p384HalfN); !ok {
+		return false
+	}
+	return equationHolds(publicKey, message, signature)
+}
+
+// p384VerifyAsTheRFC is what RFC 10073 and FIPS 186-5 accept: the same,
+// with a high s as well.
+func p384VerifyAsTheRFC(publicKey, message, signature []byte) bool {
+	if !p384PublicKeyIsValid(publicKey) {
+		return false
+	}
+	if _, _, ok := signatureValues(signature, new(big.Int).Sub(p384Params.N, big.NewInt(1))); !ok {
+		return false
+	}
+	return equationHolds(publicKey, message, signature)
+}
+
+func derOfInteger(value *big.Int) []byte {
+	body := value.Bytes()
+	if len(body) == 0 || body[0]&0x80 != 0 {
+		body = append([]byte{0}, body...)
+	}
+	return join([]byte{0x02, byte(len(body))}, body)
+}
+
+// derSignature writes r and s as the rule reads them.
+func derSignature(r, s *big.Int) []byte {
+	content := join(derOfInteger(r), derOfInteger(s))
+	return join([]byte{0x30, byte(len(content))}, content)
+}
+
+// twin is the other signature of the same message anyone can write without
+// the key: (r, n - s).
+func twin(signature []byte) []byte {
+	r, s, ok := signatureValues(signature, new(big.Int).Sub(p384Params.N, big.NewInt(1)))
+	if !ok {
+		panic("not a signature in DER with r and s in range")
+	}
+	return derSignature(r, new(big.Int).Sub(p384Params.N, s))
+}
+
+// p384Scalar is the private scalar of FIPS 186-5, appendix A.2.1, from the
+// 56 bytes of its component: d = (c mod (n - 1)) + 1.
+func p384Scalar(material []byte) *big.Int {
+	d := new(big.Int).Mod(new(big.Int).SetBytes(material), new(big.Int).Sub(p384Params.N, big.NewInt(1)))
+	return d.Add(d, big.NewInt(1))
+}
+
+func p384PrivateKey(d *big.Int) *ecdsa.PrivateKey {
+	key, err := ecdsa.ParseRawPrivateKey(elliptic.P384(), d.FillBytes(make([]byte, p384Size)))
+	if err != nil {
+		panic(err)
+	}
+	return key
+}
+
+// p384PublicKey is the point of a scalar, written uncompressed.
+func p384PublicKey(d *big.Int) []byte {
+	public, err := p384PrivateKey(d).PublicKey.Bytes()
+	if err != nil {
+		panic(err)
+	}
+	return public
+}
+
+// ecPrivateKey is the ECPrivateKey of RFC 5915 that RFC 10073 puts in a
+// composite private key: version 1, the scalar on 48 bytes, the OID of
+// secp384r1, no public key. 64 bytes.
+func ecPrivateKey(d *big.Int) []byte {
+	return join(unhex("303e0201010430"), d.FillBytes(make([]byte, p384Size)), unhex("a00706052b81040022"))
+}
+
+// p384Sign writes the ECDSA component the way the vectors are signed: the
+// nonce of RFC 6979, which crypto/ecdsa uses when it is given no source of
+// randomness, then the low s, then the DER of the rule. A node draws its
+// nonce (section 2.6); the vectors must be rebuilt byte for byte.
+func p384Sign(d *big.Int, message []byte) []byte {
+	digest := sha512.Sum384(message)
+	written, err := p384PrivateKey(d).Sign(nil, digest[:], crypto.SHA384)
+	if err != nil {
+		panic(err)
+	}
+	r, s, ok := signatureValues(written, new(big.Int).Sub(p384Params.N, big.NewInt(1)))
+	if !ok {
+		panic("crypto/ecdsa wrote a signature that the grammar of the rule refuses")
+	}
+	if s.Cmp(p384HalfN) > 0 {
+		s = new(big.Int).Sub(p384Params.N, s)
+	}
+	return derSignature(r, s)
+}
+
 // ---------------------------------------------------------------- section 2.1: composite signatures
 
 const (
 	prefix             = "CompositeAlgorithmSignatures2025"
-	label              = "COMPSIG-MLDSA65-Ed25519-SHA512"
+	label              = "COMPSIG-MLDSA65-ECDSA-P384-SHA512"
 	mldsaPublicKeySize = 1952
 	mldsaSignatureSize = 3309
-	publicKeySize      = 1984
-	signatureSize      = 3373
+	publicKeySize      = mldsaPublicKeySize + ecdsaKeySize      // 2,049
+	signatureMinSize   = mldsaSignatureSize + ecdsaSignatureMin // 3,317
+	signatureMaxSize   = mldsaSignatureSize + ecdsaSignatureMax // 3,412
 )
 
+// isFramed is section 6.3: what makes the bytes of a signature readable
+// without a length next to them. Its ECDSA part begins as DER does: 0x30,
+// then the number of bytes that follow.
+func isFramed(signature []byte) bool {
+	return len(signature) >= signatureMinSize && len(signature) <= signatureMaxSize &&
+		signature[mldsaSignatureSize] == 0x30 && int(signature[mldsaSignatureSize+1]) == len(signature)-mldsaSignatureSize-2
+}
+
+// The seven purposes of a hybrid key, then the two of a backup key: a
+// hybrid key signs in none of the last two.
 var purposes = []string{"kern.tx", "kern.header", "kern.propose", "kern.preendorse", "kern.endorse", "kern.batch", "kern.rotate"}
+var backupPurposes = []string{"kern.rescue", "kern.emergency"}
 
 func signingContext(purpose string, network []byte) []byte {
 	return join([]byte(purpose), []byte{0}, network)
@@ -584,12 +981,12 @@ func compositePublicKey(seed, network []byte) []byte {
 	if err != nil {
 		panic(err)
 	}
-	return join(sk.PublicKey().Bytes(), ed25519.NewKeyFromSeed(derive(seed, network, "ed25519")).Public().(ed25519.PublicKey))
+	return join(sk.PublicKey().Bytes(), p384PublicKey(p384Scalar(derive(seed, network, "ecdsap384"))))
 }
 
 // compositeSign signs with both components. ML-DSA is used in its
-// deterministic mode so that these signatures can be rebuilt; a node signs
-// in the randomized mode.
+// deterministic mode, and ECDSA with the nonce of RFC 6979, so that these
+// signatures can be rebuilt; a node draws the randomness of both.
 func compositeSign(seed, network, message, context []byte) []byte {
 	sk, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), derive(seed, network, "mldsa65"))
 	if err != nil {
@@ -600,18 +997,19 @@ func compositeSign(seed, network, message, context []byte) []byte {
 	if err != nil {
 		panic(err)
 	}
-	return join(first, ed25519.Sign(ed25519.NewKeyFromSeed(derive(seed, network, "ed25519")), m))
+	return join(first, p384Sign(p384Scalar(derive(seed, network, "ecdsap384")), m))
 }
 
-// compositeVerify is true only if both components are valid: the Ed25519
-// one under the rule of section 2.5, the ML-DSA one with the Label as its
+// compositeVerify is true only if both components are valid: the ECDSA
+// one under the rule of section 2.6, the ML-DSA one with the Label as its
 // context.
 func compositeVerify(publicKey, message, signature, context []byte) bool {
-	if len(publicKey) != publicKeySize || len(signature) != signatureSize || len(context) > 255 {
+	if len(publicKey) != publicKeySize || len(signature) < signatureMinSize || len(signature) > signatureMaxSize ||
+		len(context) > 255 {
 		return false
 	}
 	m := representative(message, context)
-	if !strictVerify(publicKey[mldsaPublicKeySize:], m, signature[mldsaSignatureSize:]) {
+	if !p384Verify(publicKey[mldsaPublicKeySize:], m, signature[mldsaSignatureSize:]) {
 		return false
 	}
 	pk, err := mldsa.NewPublicKey(mldsa.MLDSA65(), publicKey[:mldsaPublicKeySize])
@@ -682,6 +1080,12 @@ func checkSignatures(s signatures) {
 	own := ownSignatures(s)
 	for i, c := range s.Go {
 		check("signature rebuilt byte for byte: "+c.Purpose, i < len(own) && own[i] == c)
+	}
+	// The ECDSA part is the one of RFC 6979 with the low s: the two programs wrote the same one.
+	for i, c := range s.Python {
+		mine := unhex(c.Signature)
+		check("same ECDSA part in Python and in Go: "+c.Purpose, i < len(s.Go) &&
+			bytes.Equal(mine[mldsaSignatureSize:], unhex(s.Go[i].Signature)[mldsaSignatureSize:]))
 	}
 	context := signingContext("kern.tx", network)
 	for _, c := range s.Invalid {
@@ -770,31 +1174,43 @@ func checkOfficial(dir string) {
 	message, context := unbase64(rfc.M), unbase64(rfc.Ctx)
 	found := 0
 	for _, t := range rfc.Tests {
-		if t.TcID != "id-MLDSA65-Ed25519-SHA512" {
+		if t.TcID != "id-MLDSA65-ECDSA-P384-SHA512" {
 			continue
 		}
 		found++
 		pk, sk, plain, withContext := unbase64(t.PK), unbase64(t.SK), unbase64(t.S), unbase64(t.SWithContext)
-		sizes := len(sk) == 64 && len(pk) == publicKeySize && len(plain) == signatureSize && len(withContext) == signatureSize
+		sizes := len(sk) == 96 && len(pk) == publicKeySize && len(plain) == 3411 && len(withContext) == 3412
 		check("RFC 10073: sizes of the private key, the public key and the signatures", sizes && len(context) > 0)
 		if !sizes {
 			continue
 		}
-		// Serialization: ML-DSA seed then Ed25519 seed; ML-DSA part then Ed25519 part.
+		// Serialization: the ML-DSA seed, then the ECPrivateKey without its public key; the ML-DSA
+		// key, then the point uncompressed; the ML-DSA signature, then the ECDSA one in DER.
 		first, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), sk[:32])
 		if err != nil {
 			panic(err)
 		}
-		public := join(first.PublicKey().Bytes(), ed25519.NewKeyFromSeed(sk[32:]).Public().(ed25519.PublicKey))
-		check("RFC 10073: the published seeds give the published public key", bytes.Equal(public, pk))
+		d := new(big.Int).SetBytes(sk[32+7 : 32+7+p384Size])
+		check("RFC 10073: the ECDSA part of the private key is the ECPrivateKey of Kern", bytes.Equal(sk[32:], ecPrivateKey(d)))
+		public := join(first.PublicKey().Bytes(), p384PublicKey(d))
+		check("RFC 10073: the published private key gives the published public key", bytes.Equal(public, pk))
 		check("RFC 10073: the published signature verifies", compositeVerify(pk, message, plain, nil))
-		check("RFC 10073: the published signature with a context verifies", compositeVerify(pk, message, withContext, context))
+		// The signature with a context has a high s: valid for the RFC, refused by the rule of Kern;
+		// its twin, with the low s, is accepted.
+		m := representative(message, context)
+		check("RFC 10073: the signature with a context is valid for the RFC, both halves",
+			p384VerifyAsTheRFC(pk[mldsaPublicKeySize:], m, withContext[mldsaSignatureSize:]) &&
+				mldsaVerifies(pk[:mldsaPublicKeySize], m, withContext[:mldsaSignatureSize], []byte(label)))
+		check("RFC 10073: the signature with a context is refused by the rule, for its high s",
+			!compositeVerify(pk, message, withContext, context))
+		twinned := join(withContext[:mldsaSignatureSize], twin(withContext[mldsaSignatureSize:]))
+		check("RFC 10073: its twin with the low s is accepted", len(twinned) == 3411 && compositeVerify(pk, message, twinned, context))
 		check("RFC 10073: a signature without context is refused with one", !compositeVerify(pk, message, plain, context))
-		check("RFC 10073: a signature with a context is refused without it", !compositeVerify(pk, message, withContext, nil))
+		check("RFC 10073: a signature with a context is refused without it", !compositeVerify(pk, message, twinned, nil))
 		check("RFC 10073: another message is refused", !compositeVerify(pk, join(message, []byte(".")), plain, nil))
 	}
 	check("RFC 10073: 21 combinations, one of them the combination of Kern", len(rfc.Tests) == 21 && found == 1)
-	fmt.Println("RFC 10073: id-MLDSA65-Ed25519-SHA512 among", len(rfc.Tests), "combinations: the public key from its seeds, 2 signatures verified, 3 refusals")
+	fmt.Println("RFC 10073: id-MLDSA65-ECDSA-P384-SHA512 among", len(rfc.Tests), "combinations: the public key from its private key, 2 signatures verified, one of them as its twin, 3 refusals")
 
 	// NIST: key generation and signature verification for ML-DSA-65.
 	var keyGen struct {
@@ -821,6 +1237,35 @@ func checkOfficial(dir string) {
 		}
 	}
 	check("NIST: one group of 25 keys for ML-DSA-65", groups == 1 && nistKeys == 25)
+
+	// NIST, SLH-DSA: the key generation, for the two parameter sets of Kern, with the
+	// key generation of this program. The file is an extract: the test groups of these
+	// two sets.
+	var slhKeyGen struct {
+		TestGroups []struct {
+			ParameterSet string `json:"parameterSet"`
+			Tests        []struct {
+				TcID   int    `json:"tcId"`
+				SkSeed string `json:"skSeed"`
+				SkPrf  string `json:"skPrf"`
+				PkSeed string `json:"pkSeed"`
+				SK     string `json:"sk"`
+				PK     string `json:"pk"`
+			} `json:"tests"`
+		} `json:"testGroups"`
+	}
+	load("nist-acvp/SLH-DSA-keyGen-FIPS205.json", &slhKeyGen)
+	slhKeys := map[string]int{}
+	for _, g := range slhKeyGen.TestGroups {
+		for _, t := range g.Tests {
+			secret, public, err := slhKeygen(g.ParameterSet, unhex(t.SkSeed), unhex(t.SkPrf), unhex(t.PkSeed))
+			check(fmt.Sprintf("NIST SLH-DSA key generation %d", t.TcID),
+				err == nil && bytes.Equal(secret, unhex(t.SK)) && bytes.Equal(public, unhex(t.PK)))
+			slhKeys[g.ParameterSet]++
+		}
+	}
+	check("NIST: two groups of 10 keys, for SLH-DSA-SHAKE-192s and SLH-DSA-SHAKE-192f",
+		len(slhKeyGen.TestGroups) == 2 && slhKeys["SLH-DSA-SHAKE-192s"] == 10 && slhKeys["SLH-DSA-SHAKE-192f"] == 10)
 
 	var sigVer struct {
 		TestGroups []struct {
@@ -861,6 +1306,8 @@ func checkOfficial(dir string) {
 	check("NIST: one group for ML-DSA-65, external and pure: 3 valid, 12 invalid", groups == 1 && nistValid == 3 && nistInvalid == 12)
 	check("NIST: the four ways the invalid cases were made", len(reasons) == 4 && reasons["modified signature - z"] &&
 		reasons["modified signature - hint"] && reasons["modified signature - commitment"] && reasons["modified message"])
+	fmt.Printf("NIST: %d SLH-DSA keys from their three values, for SLH-DSA-SHAKE-192s and SLH-DSA-SHAKE-192f\n",
+		slhKeys["SLH-DSA-SHAKE-192s"]+slhKeys["SLH-DSA-SHAKE-192f"])
 	fmt.Printf("NIST: %d ML-DSA-65 keys from their seeds, %d signature verifications (%d valid, %d invalid)\n",
 		nistKeys, nistValid+nistInvalid, nistValid, nistInvalid)
 
@@ -957,6 +1404,52 @@ func checkOfficial(dir string) {
 	fmt.Printf("Wycheproof ML-DSA-65: %d verifications (%d valid, %d invalid); %d keys from their seeds, %d seeds refused, "+
 		"%d signatures verified, %d of them rebuilt byte for byte, %d context refused, %d vectors without a message\n",
 		wpValid+wpInvalid, wpValid, wpInvalid, seedKeys, refusedSeeds, verified, rebuilt, refusedContexts, withoutMessage)
+
+	// Project Wycheproof: ECDSA on P-384 with SHA-384, in two classes. The vectors give the
+	// verdict of the RFC and of FIPS 186-5; the rule of Kern refuses, besides, every valid
+	// signature whose s is high, and accepts its twin.
+	var ecdsaVectors struct {
+		NumberOfTests int `json:"numberOfTests"`
+		TestGroups    []struct {
+			Type      string `json:"type"`
+			SHA       string `json:"sha"`
+			PublicKey struct {
+				Curve        string `json:"curve"`
+				Uncompressed string `json:"uncompressed"`
+			} `json:"publicKey"`
+			Tests []struct {
+				TcID   int    `json:"tcId"`
+				Msg    string `json:"msg"`
+				Sig    string `json:"sig"`
+				Result string `json:"result"`
+			} `json:"tests"`
+		} `json:"testGroups"`
+	}
+	load("wycheproof/ecdsa_secp384r1_sha384_test.json", &ecdsaVectors)
+	ecdsaVerdicts := map[string]int{}
+	for _, g := range ecdsaVectors.TestGroups {
+		pk := unhex(g.PublicKey.Uncompressed)
+		check("Wycheproof ECDSA: a group of P-384 with SHA-384, and its key passes rule 1",
+			g.Type == "EcdsaVerify" && g.SHA == "SHA-384" && g.PublicKey.Curve == "secp384r1" && p384PublicKeyIsValid(pk))
+		for _, t := range g.Tests {
+			msg, sig, valid := unhex(t.Msg), unhex(t.Sig), t.Result == "valid"
+			check(fmt.Sprintf("Wycheproof ECDSA %d, %s, as the RFC reads it", t.TcID, t.Result),
+				p384VerifyAsTheRFC(pk, msg, sig) == valid)
+			ours := p384Verify(pk, msg, sig)
+			ecdsaVerdicts[fmt.Sprintf("%s %t", t.Result, ours)]++
+			if valid && !ours {
+				_, s, _ := signatureValues(sig, new(big.Int).Sub(p384Params.N, big.NewInt(1)))
+				check(fmt.Sprintf("Wycheproof ECDSA %d: refused for its high s alone, its twin accepted", t.TcID),
+					s.Cmp(p384HalfN) > 0 && p384Verify(pk, msg, twin(sig)))
+			}
+		}
+	}
+	check("Wycheproof ECDSA: 105 groups, 504 cases; the rule accepts 105 valid, refuses 89 valid for their high s and the 310 invalid",
+		len(ecdsaVectors.TestGroups) == 105 && ecdsaVectors.NumberOfTests == 504 && len(ecdsaVerdicts) == 3 &&
+			ecdsaVerdicts["valid true"] == 105 && ecdsaVerdicts["valid false"] == 89 && ecdsaVerdicts["invalid false"] == 310)
+	fmt.Printf("Wycheproof ECDSA P-384: the verdicts of the RFC on %d cases; under the rule, %d valid accepted, %d valid "+
+		"refused for their high s, their twins accepted, %d invalid refused\n", ecdsaVectors.NumberOfTests,
+		ecdsaVerdicts["valid true"], ecdsaVerdicts["valid false"], ecdsaVerdicts["invalid false"])
 
 	// Project Wycheproof: Ed25519, under the rule of section 2.5.
 	var eddsa struct {
@@ -1154,7 +1647,20 @@ func aKey(v any) string {
 	if !ok {
 		return "wrong_type"
 	}
-	if _, err := decodeText("kpk1.", 1984, s); err != nil {
+	if _, err := decodeText("kpk1.", publicKeySize, s); err != nil {
+		return "bad_key"
+	}
+	return ""
+}
+
+// aBackupKey is the text form of a backup key: 48 bytes, and any 48 bytes
+// are one (note, section 4.5, rule 4).
+func aBackupKey(v any) string {
+	s, ok := v.(string)
+	if !ok {
+		return "wrong_type"
+	}
+	if _, err := decodeText("kbk1.", backupKeySize, s); err != nil {
 		return "bad_key"
 	}
 	return ""
@@ -1165,7 +1671,7 @@ func aSignature(v any) string {
 	if !ok {
 		return "wrong_type"
 	}
-	if _, err := decodeText("ksig1.", 3373, s); err != nil {
+	if _, err := decodeSignatureText(s); err != nil {
 		return "bad_signature"
 	}
 	return ""
@@ -1461,7 +1967,8 @@ var kinds = map[string]map[string]schema{
 	"slash_attestation_equivocation": {"params": object(map[string]field{
 		"attestation_id_1": required(aHash), "attestation_id_2": required(aHash),
 	})},
-	"rotate_key": {"params": object(map[string]field{"new_public_key": required(aKey)})},
+	"rotate_key": {"params": object(map[string]field{"new_public_key": required(aKey),
+		"new_backup_key": required(aBackupKey)})},
 }
 
 func aTransaction(v any) string {
@@ -1492,7 +1999,7 @@ func aTransaction(v any) string {
 	fields := map[string]field{
 		"kind": required(oneOf(name)), "sender": required(anAddress), "nonce": required(integer(0, maxInt)),
 		"fee": required(anAmount), "gas_limit": required(integer(0, maxInt)), "chain_id": required(aChain),
-		"signature": required(aSignature), "public_key": optional(aKey),
+		"signature": required(aSignature), "public_key": optional(aKey), "backup_key": optional(aBackupKey),
 	}
 	for member, is := range own {
 		fields[member] = required(is)
@@ -1500,10 +2007,19 @@ func aTransaction(v any) string {
 	if name == "rotate_key" {
 		fields["second_signature"] = required(aSignature)
 	}
-	return object(fields)(v)
+	return object(fields, bothKeysOrNeither)(v)
 }
 
-var witnessFields = []string{"signature", "public_key", "second_signature"}
+// A transaction carries its public key and its backup key together, or
+// neither: the first transaction of an account, and no other.
+func bothKeysOrNeither(tx map[string]any) string {
+	if hasMember(tx, "public_key") != hasMember(tx, "backup_key") {
+		return "inconsistent"
+	}
+	return ""
+}
+
+var witnessFields = []string{"signature", "public_key", "backup_key", "second_signature"}
 
 func transactionID(tx map[string]any) []byte {
 	return h("kern.tx", schemaNetwork, without(tx, witnessFields...))
@@ -1523,9 +2039,24 @@ func bytesOf(o map[string]any, name, prefix string, size int) []byte {
 	return data
 }
 
+// signatureOf is the bytes of a signature a transaction carries, of its
+// own length: section 6.3 frames it, so that the leaf reads one way.
+func signatureOf(o map[string]any, name string) []byte {
+	text, present := o[name]
+	if !present {
+		return nil
+	}
+	data, err := decodeSignatureText(text.(string))
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
 func witnessLeafOf(tx map[string]any) []byte {
-	return witnessLeaf(schemaNetwork, transactionID(tx), bytesOf(tx, "signature", "ksig1.", 3373),
-		bytesOf(tx, "public_key", "kpk1.", 1984), bytesOf(tx, "second_signature", "ksig1.", 3373))
+	return witnessLeaf(schemaNetwork, transactionID(tx), signatureOf(tx, "signature"),
+		bytesOf(tx, "public_key", "kpk1.", publicKeySize), bytesOf(tx, "backup_key", "kbk1.", backupKeySize),
+		signatureOf(tx, "second_signature"))
 }
 
 var aHeader = object(map[string]field{
@@ -1874,7 +2405,8 @@ var (
 
 var aContract = ruled(map[string]field{"code": required(aCode), "storage": required(someFields)})
 
-var aKeyEntry = ruled(map[string]field{"from": required(aLevel), "public_key": required(aKey)})
+var aKeyEntry = ruled(map[string]field{"from": required(aLevel), "public_key": required(aKey),
+	"backup_key": required(aBackupKey)})
 
 var aValidator = ruled(map[string]field{"address": required(anAddress), "stake": required(aPositive)})
 
@@ -2008,6 +2540,7 @@ var theConstants = ruled(map[string]field{
 	"treasury_proposal_blocks": required(aPeriod), "treasury_vote_blocks": required(aPeriod),
 	"guardian_delay_blocks": required(aPeriod), "treasury_release_blocks": required(aPeriod),
 	"protocol_bond": required(anAmount), "treasury_bond": required(anAmount),
+	"backup_key_delay_blocks": required(aPeriod),
 },
 	// Past the delay the other guardians can release a payment: the delay ends with the wait at the latest.
 	rule("`guardian_delay_blocks` is not above `treasury_release_blocks`.", func(o map[string]any) bool {
@@ -2053,7 +2586,11 @@ func validatorsOf(state map[string]any) map[string]bool {
 }
 
 func keyBytes(entry any) []byte {
-	return bytesOf(entry.(map[string]any), "public_key", "kpk1.", 1984)
+	return bytesOf(entry.(map[string]any), "public_key", "kpk1.", publicKeySize)
+}
+
+func backupBytes(entry any) []byte {
+	return bytesOf(entry.(map[string]any), "backup_key", "kbk1.", backupKeySize)
 }
 
 // everythingIn adds up what exists in a state: what accounts hold and what
@@ -2311,25 +2848,28 @@ var aState = ruled(map[string]field{
 		"`delegation_unbonding`, of the bonds of `attestations` and of the bonds of the proposals of `governance`.",
 		func(s map[string]any) bool { return everythingIn(s).Cmp(amountAt(s, "total_supply")) == 0 }),
 	// Keys.
-	rule("A key stands once in `keys`, and no key of an address has the ML-DSA part or the Ed25519 part of an earlier "+
-		"key of that address.", func(s map[string]any) bool {
-		recorded := map[string]bool{}
-		for _, entries := range mapAt(s, "keys") {
-			first, second := map[string]bool{}, map[string]bool{}
-			for _, entry := range entries.([]any) {
-				key := keyBytes(entry)
-				mldsa, ed25519 := string(key[:1952]), string(key[1952:])
-				if recorded[string(key)] || first[mldsa] || second[ed25519] {
-					return false
+	// A backup key is held to no address: only the address that had it may not have it again.
+	rule("A public key stands once in `keys`, and no key of an address has the ML-DSA part or the ECDSA part of an "+
+		"earlier key of that address. No address has the same backup key twice; two addresses may have the same one.",
+		func(s map[string]any) bool {
+			recorded := map[string]bool{}
+			for _, entries := range mapAt(s, "keys") {
+				first, second, backups := map[string]bool{}, map[string]bool{}, map[string]bool{}
+				for _, entry := range entries.([]any) {
+					key, backup := keyBytes(entry), string(backupBytes(entry))
+					mldsaPart, ecdsaPart := string(key[:mldsaPublicKeySize]), string(key[mldsaPublicKeySize:])
+					if recorded[string(key)] || first[mldsaPart] || second[ecdsaPart] || backups[backup] {
+						return false
+					}
+					recorded[string(key)], first[mldsaPart], second[ecdsaPart], backups[backup] = true, true, true, true
 				}
-				recorded[string(key)], first[mldsa], second[ed25519] = true, true, true
 			}
-		}
-		return true
-	}),
-	rule("The first key of an address is the key whose hash is that address.", func(s map[string]any) bool {
+			return true
+		}),
+	rule("The first pair of keys of an address is the pair whose hash is that address.", func(s map[string]any) bool {
 		for address, entries := range mapAt(s, "keys") {
-			if hashed, _ := accountAddress(schemaNetwork, keyBytes(entries.([]any)[0])); hashed != address {
+			first := entries.([]any)[0]
+			if hashed, _ := accountAddress(schemaNetwork, keyBytes(first), backupBytes(first)); hashed != address {
 				return false
 			}
 		}
@@ -3063,7 +3603,7 @@ func slashBlock(before map[string]any, operations []any) map[string]any {
 
 // ------------------------------------------------- what each kind of transaction does
 
-// The rules of the operations and of the key a first transaction carries,
+// The rules of the operations and of the keys a first transaction carries,
 // each list in the order of the document: a vector names the first rule
 // that is broken.
 var (
@@ -3118,9 +3658,11 @@ func (c credits) balances() map[string]any {
 	return out
 }
 
-// keyRule looks at the key a transaction carries, on the registry as the
-// transactions before it left it. It gives the rule the transaction
-// breaks, or records the key it carries from the level of the block.
+// keyRule looks at the two keys a transaction carries, on the registry as
+// the transactions before it left it. It gives the rule the transaction
+// breaks, or records the keys it carries from the level of the block. The
+// address of the sender is the hash of the pair; what no address may have
+// had is the public key alone.
 func keyRule(keys map[string]any, level uint64, tx map[string]any) string {
 	sender := textAt(tx, "sender")
 	_, hasOne := keys[sender]
@@ -3130,10 +3672,10 @@ func keyRule(keys map[string]any, level uint64, tx map[string]any) string {
 		}
 		return "key_missing"
 	}
-	carried := bytesOf(tx, "public_key", "kpk1.", 1984)
-	hashed, _ := accountAddress(schemaNetwork, carried)
+	carried, backup := bytesOf(tx, "public_key", "kpk1.", publicKeySize), bytesOf(tx, "backup_key", "kbk1.", backupKeySize)
+	hashed, _ := accountAddress(schemaNetwork, carried, backup)
 	breaks := map[string]bool{"key_carried_again": hasOne, "key_of_another": hashed != sender,
-		"not_a_key": !isAKey(carried[len(carried)-32:])}
+		"not_a_key": !p384PublicKeyIsValid(carried[mldsaPublicKeySize:])}
 	for _, entries := range keys {
 		for _, entry := range entries.([]any) {
 			if bytes.Equal(keyBytes(entry), carried) {
@@ -3144,7 +3686,8 @@ func keyRule(keys map[string]any, level uint64, tx map[string]any) string {
 	if rule := firstOf(keyRules, breaks); rule != "" {
 		return rule
 	}
-	keys[sender] = []any{map[string]any{"from": levelOf(level), "public_key": tx["public_key"]}}
+	keys[sender] = []any{map[string]any{"from": levelOf(level), "public_key": tx["public_key"],
+		"backup_key": tx["backup_key"]}}
 	return ""
 }
 
@@ -3929,6 +4472,24 @@ func fillerOf(what string, n int64, length int) []byte {
 	return sha3.SumSHAKE256([]byte(fmt.Sprintf("kern schema vectors, %s %d", what, n)), length)
 }
 
+// fillerKey is the key n of $key: an ML-DSA part of filler bytes, then a
+// point of P-384 for n from 0, and 0x04 and bytes that are no point for n
+// below 0.
+func fillerKey(n int64) []byte {
+	mldsaPart := fillerOf("key", n, mldsaPublicKeySize)
+	if n < 0 {
+		return join(mldsaPart, []byte{0x04}, fillerOf("key point", n, 2*p384Size))
+	}
+	return join(mldsaPart, p384PublicKey(p384Scalar(fillerOf("key point", n, p384Size+8))))
+}
+
+// fillerSignature is the signature n of $sig: filler bytes, framed.
+func fillerSignature(n int64) []byte {
+	out := fillerOf("signature", n, signatureMaxSize)
+	out[mldsaSignatureSize], out[mldsaSignatureSize+1] = 0x30, byte(signatureMaxSize-mldsaSignatureSize-2)
+	return out
+}
+
 func deepCopy(v any) any {
 	switch t := v.(type) {
 	case map[string]any:
@@ -3989,18 +4550,26 @@ func (s *schemaVectors) directive(name string, argument any, index int64) any {
 	case "$index":
 		return json.Number(strconv.FormatInt(index+number(argument), 10))
 	case "$key":
-		return textOf("kpk1.", fillerOf("key", count(argument), 1984))
+		return textOf("kpk1.", fillerKey(count(argument)))
 	case "$sig":
-		return textOf("ksig1.", fillerOf("signature", count(argument), 3373))
+		return textOf("ksig1.", fillerSignature(count(argument)))
 	case "$address":
 		return addressFromHash(schemaNetwork, fillerOf("address", count(argument), 48))
+	case "$backup":
+		return textOf("kbk1.", fillerOf("backup key", count(argument), backupKeySize))
 	case "$account":
-		address, _ := accountAddress(schemaNetwork, fillerOf("key", count(argument), 1984))
+		n := count(argument)
+		address, _ := accountAddress(schemaNetwork, fillerKey(n), fillerOf("backup key", n, backupKeySize))
+		return address
+	case "$account_of":
+		parts := argument.([]any)
+		address, _ := accountAddress(schemaNetwork, fillerKey(count(parts[0])),
+			fillerOf("backup key", count(parts[1]), backupKeySize))
 		return address
 	case "$key_of_parts":
 		parts := argument.([]any)
-		first, second := fillerOf("key", count(parts[0]), 1984), fillerOf("key", count(parts[1]), 1984)
-		return textOf("kpk1.", join(first[:1952], second[1952:]))
+		first, second := fillerKey(count(parts[0])), fillerKey(count(parts[1]))
+		return textOf("kpk1.", join(first[:mldsaPublicKeySize], second[mldsaPublicKeySize:]))
 	case "$canonical":
 		encoding, err := canonicalJSON(s.expand(argument, index))
 		if err != nil {
@@ -4834,11 +5403,23 @@ type vectors struct {
 			Output string `json:"output"`
 		} `json:"components"`
 		Composite         string `json:"composite_private"`
-		Ed25519           string `json:"ed25519_public_key"`
+		Scalar            string `json:"ecdsap384_scalar"`
+		ECDSAKey          string `json:"ecdsap384_public_key"`
 		Ed25519Standalone string `json:"ed25519_standalone_public_key"`
-		MLDSADigest       string `json:"mldsa65_public_key_sha3_384"`
-		CompositeDigest   string `json:"composite_public_key_sha3_384"`
-		Address           string `json:"address"`
+		BackupKey         string `json:"backup_public_key"`
+		EmergencyKeys     []struct {
+			Scheme       int    `json:"scheme"`
+			ParameterSet string `json:"parameter_set"`
+			Components   []struct {
+				Name   string `json:"name"`
+				Info   string `json:"info"`
+				Output string `json:"output"`
+			} `json:"components"`
+			PublicKey string `json:"public_key"`
+		} `json:"emergency_keys"`
+		MLDSADigest     string `json:"mldsa65_public_key_sha3_384"`
+		CompositeDigest string `json:"composite_public_key_sha3_384"`
+		Address         string `json:"address"`
 	} `json:"derivation"`
 	Contexts []struct {
 		Purpose string `json:"purpose"`
@@ -4913,6 +5494,7 @@ type vectors struct {
 			Kind   string `json:"kind"`
 			Factor int    `json:"factor"`
 			Offset int    `json:"offset"`
+			Bytes  int    `json:"bytes"`
 			Text   string `json:"text"`
 		} `json:"accepted"`
 		Refused []struct {
@@ -5025,37 +5607,69 @@ func main() {
 		seed, net := unhex(d.Seed), unhex(d.NetworkID)
 		check("salt", d.Salt == hex.EncodeToString(make([]byte, 64)))
 		check("PRK", same(extract(seed), d.PRK))
-		for _, c := range d.Components {
+		names := make([]string, len(d.Components))
+		for i, c := range d.Components {
+			names[i] = c.Name
 			check("info "+c.Name, same(info(net, c.Name), c.Info))
 			check("output "+c.Name, same(derive(seed, net, c.Name), c.Output))
 		}
-		check("composite private key", same(join(derive(seed, net, "mldsa65"), derive(seed, net, "ed25519")), d.Composite))
-		for name, want := range map[string]string{"ed25519": d.Ed25519, "ed25519-standalone": d.Ed25519Standalone} {
-			public := ed25519.NewKeyFromSeed(derive(seed, net, name)).Public().(ed25519.PublicKey)
-			check("public key "+name, same(public, want))
+		check("the six components of scheme 1", strings.Join(names, " ") ==
+			"mldsa65 ecdsap384 ed25519-standalone "+strings.Join(slhKeysOf[1].components, " "))
+		// The scalar of P-384 from its 56 bytes, then the ECPrivateKey after the seed of ML-DSA.
+		scalar := p384Scalar(derive(seed, net, "ecdsap384"))
+		check("scalar of P-384", same(scalar.FillBytes(make([]byte, p384Size)), d.Scalar))
+		check("composite private key", same(join(derive(seed, net, "mldsa65"), ecPrivateKey(scalar)), d.Composite))
+		check("public key of P-384", same(p384PublicKey(scalar), d.ECDSAKey) && p384PublicKeyIsValid(unhex(d.ECDSAKey)))
+		contractKey := ed25519.NewKeyFromSeed(derive(seed, net, "ed25519-standalone")).Public().(ed25519.PublicKey)
+		check("public key ed25519-standalone", same(contractKey, d.Ed25519Standalone))
+		// The values that need slh_keygen_internal, with the key generation of this program:
+		// the backup key, and the two keys of an emergency, under their scheme numbers.
+		backup := slhPublicKey(1, seed, net)
+		check("backup key", len(backup) == backupKeySize && same(backup, d.BackupKey))
+		check("two keys of an emergency", len(d.EmergencyKeys) == 2 && d.EmergencyKeys[0].Scheme == 2 && d.EmergencyKeys[1].Scheme == 3)
+		for _, e := range d.EmergencyKeys {
+			of, known := slhKeysOf[byte(e.Scheme)]
+			if !known || e.Scheme == 1 || len(e.Components) != 3 {
+				check(fmt.Sprintf("a key of an emergency under scheme %d", e.Scheme), false)
+				continue
+			}
+			for i, c := range e.Components {
+				what := fmt.Sprintf("%s of scheme %d", c.Name, e.Scheme)
+				check("info "+what, c.Name == of.components[i] && same(infoOf(byte(e.Scheme), net, c.Name), c.Info))
+				check("output "+what, same(deriveOf(byte(e.Scheme), seed, net, c.Name), c.Output))
+			}
+			check(fmt.Sprintf("emergency key of scheme %d", e.Scheme),
+				e.ParameterSet == of.name && same(slhPublicKey(byte(e.Scheme), seed, net), e.PublicKey) && e.PublicKey != d.BackupKey)
 		}
-		// The three values that need ML-DSA.KeyGen_internal, with crypto/mldsa.
+		// The three values that need ML-DSA.KeyGen_internal, with crypto/mldsa. The address
+		// needs the backup key too.
 		public := compositePublicKey(seed, net)
 		mldsaDigest, compositeDigest := sha3.Sum384(public[:mldsaPublicKeySize]), sha3.Sum384(public)
-		address, _ := accountAddress(net, public)
+		address, _ := accountAddress(net, public, backup)
 		check("ML-DSA public key", len(public) == publicKeySize && same(mldsaDigest[:], d.MLDSADigest))
-		check("composite public key", same(compositeDigest[:], d.CompositeDigest) && same(public[mldsaPublicKeySize:], d.Ed25519))
+		check("composite public key", same(compositeDigest[:], d.CompositeDigest) && same(public[mldsaPublicKeySize:], d.ECDSAKey))
 		check("address of the derived key", address == d.Address)
 	}
-	for _, c := range v.Contexts {
-		check("context "+c.Purpose, same(signingContext(c.Purpose, network), c.Context))
+	every := append(append([]string{}, purposes...), backupPurposes...)
+	check("nine contexts: seven of a hybrid key, then two of a backup key", len(v.Contexts) == len(every))
+	for i, c := range v.Contexts {
+		check("context "+c.Purpose, i < len(every) && c.Purpose == every[i] && same(signingContext(c.Purpose, network), c.Context))
 	}
-	key := pattern(1984, 7, 3)
-	address, digest := accountAddress(network, key)
+	key, backup := pattern(publicKeySize, 7, 3), pattern(backupKeySize, 11, 5)
+	address, digest := accountAddress(network, key, backup)
 	check("address", address == v.Address.Address && same(digest, v.Address.Hash))
-	addressOther, _ := accountAddress(other, key)
+	addressOther, _ := accountAddress(other, key, backup)
 	check("address on another network", addressOther == v.Address.OtherNetwork)
-	id, sig, second := unhex(v.Witness.TransactionID), pattern(3373, 5, 1), pattern(3373, 3, 2)
+	sixth, _ := accountAddress(network, key, nil)
+	check("the address of the public key alone is another address", sixth != address && len(sixth) == len(address))
+	// The longest signature, then the shortest, framed as section 6.3 says: each tells its length.
+	id, sig, second := unhex(v.Witness.TransactionID), framedPattern(signatureMaxSize, 5, 1), framedPattern(signatureMinSize, 3, 2)
+	check("witness: the two signatures are framed", isFramed(sig) && isFramed(second))
 	check("transaction identifier", same(h("kern.tx", network, []byte("a transaction")), v.Witness.TransactionID))
-	check("witness: signature", same(witnessLeaf(network, id, sig, nil, nil), v.Witness.Leaves["0"]))
-	check("witness: key and signature", same(witnessLeaf(network, id, sig, key, nil), v.Witness.Leaves["1"]))
-	check("witness: two signatures", same(witnessLeaf(network, id, sig, nil, second), v.Witness.Leaves["2"]))
-	check("witness: key and two signatures", same(witnessLeaf(network, id, sig, key, second), v.Witness.Leaves["3"]))
+	check("witness: signature", same(witnessLeaf(network, id, sig, nil, nil, nil), v.Witness.Leaves["0"]))
+	check("witness: two keys and signature", same(witnessLeaf(network, id, sig, key, backup, nil), v.Witness.Leaves["1"]))
+	check("witness: two signatures", same(witnessLeaf(network, id, sig, nil, nil, second), v.Witness.Leaves["2"]))
+	check("witness: two keys and two signatures", same(witnessLeaf(network, id, sig, key, backup, second), v.Witness.Leaves["3"]))
 
 	contractHash := h("kern.addr.contract", network, unhex(v.ContractAddress.TransactionID))
 	check("contract address", same(contractHash, v.ContractAddress.Hash) && addressFromHash(network, contractHash) == v.ContractAddress.Address)
@@ -5097,21 +5711,25 @@ func main() {
 	}
 
 	// Section 5: one text per value.
-	type textKind struct {
-		prefix string
-		size   int
+	decoders := map[string]func(string) ([]byte, error){
+		"public_key": func(text string) ([]byte, error) { return decodeText("kpk1.", publicKeySize, text) },
+		"signature":  decodeSignatureText,
+		"backup_key": func(text string) ([]byte, error) { return decodeText("kbk1.", backupKeySize, text) },
 	}
-	kinds := map[string]textKind{"public_key": {"kpk1.", publicKeySize}, "signature": {"ksig1.", signatureSize}}
+	prefixes := map[string]string{"public_key": "kpk1.", "signature": "ksig1.", "backup_key": "kbk1."}
 	for _, c := range v.TextForms.Accepted {
-		k, known := kinds[c.Kind]
-		data := pattern(k.size, c.Factor, c.Offset)
-		decoded, err := decodeText(k.prefix, k.size, c.Text)
-		check(fmt.Sprintf("text of a %s, bytes (%d, %d)", c.Kind, c.Factor, c.Offset),
-			known && textOf(k.prefix, data) == c.Text && err == nil && bytes.Equal(decoded, data))
+		decode, known := decoders[c.Kind]
+		data := pattern(c.Bytes, c.Factor, c.Offset)
+		if c.Kind == "signature" {
+			data = framedPattern(c.Bytes, c.Factor, c.Offset)
+		}
+		decoded, err := decode(c.Text)
+		check(fmt.Sprintf("text of a %s, %d bytes (%d, %d)", c.Kind, c.Bytes, c.Factor, c.Offset),
+			known && textOf(prefixes[c.Kind], data) == c.Text && err == nil && bytes.Equal(decoded, data))
 	}
 	for _, c := range v.TextForms.Refused {
-		for kind, k := range kinds { // by the decoder of its kind, and by the other one
-			_, err := decodeText(k.prefix, k.size, c.Text)
+		for kind, decode := range decoders { // by the decoder of its kind, and by the two others
+			_, err := decode(c.Text)
 			check("refused as a "+kind+": "+c.Kind+", "+c.Why, err != nil)
 		}
 	}
@@ -5157,16 +5775,62 @@ func main() {
 	}
 	check("public keys are in the vectors", len(edge.PublicKeys) > 0)
 
+	// The cases of the rule of section 2.6, read next to those of Ed25519.
+	raw, err = os.ReadFile(filepath.Join(filepath.Dir(os.Args[2]), "p384_edge_cases.json"))
+	if err != nil {
+		panic(err)
+	}
+	var p384Edge struct {
+		Curve string `json:"curve"`
+		Hash  string `json:"hash"`
+		Cases []struct {
+			Name      string `json:"name"`
+			PublicKey string `json:"public_key"`
+			Message   string `json:"message"`
+			Signature string `json:"signature"`
+			Valid     bool   `json:"valid"`
+			RFC       bool   `json:"rfc"`
+			Rules     bool   `json:"rules_1_to_4"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &p384Edge); err != nil {
+		panic(err)
+	}
+	p384Valid, p384RFC, p384Rules := 0, 0, 0
+	for _, c := range p384Edge.Cases {
+		pk, msg, sig := unhex(c.PublicKey), unhex(c.Message), unhex(c.Signature)
+		check("P-384 rule: "+c.Name, p384Verify(pk, msg, sig) == c.Valid)
+		check("P-384 as the RFC reads it: "+c.Name, p384VerifyAsTheRFC(pk, msg, sig) == c.RFC)
+		// Rules 1 to 4 alone, before the equation: what the library would be
+		// asked about at all. A library that accepts r and s both 0 is never asked.
+		_, _, read := signatureValues(sig, p384HalfN)
+		check("P-384 rules 1 to 4 alone: "+c.Name, (p384PublicKeyIsValid(pk) && read) == c.Rules)
+		if c.Rules {
+			p384Rules++
+		}
+		if c.Valid {
+			p384Valid++
+		}
+		if c.RFC {
+			p384RFC++
+		}
+	}
+	check("the cases of P-384: 31, 3 valid under the rule, 5 for the RFC, 6 through rules 1 to 4",
+		p384Edge.Curve == "P-384" && p384Edge.Hash == "SHA-384" && len(p384Edge.Cases) == 31 && p384Valid == 3 && p384RFC == 5 &&
+			p384Rules == 6)
+
 	s := readSignatures(os.Args[3])
 	checkSignatures(s)
 
-	fmt.Printf("%d canonical encodings, %d refusals, %d hashes, %d Merkle roots, %d derivations with their ML-DSA keys, %d contexts, 2 addresses, 4 witness leaves\n",
+	fmt.Printf("%d canonical encodings, %d refusals, %d hashes, %d Merkle roots, %d derivations with their ML-DSA and SLH-DSA keys, %d contexts, 2 addresses, 4 witness leaves\n",
 		len(v.CanonicalJSON), len(v.NotCanonical), len(v.Hash), len(v.Merkle), len(v.Derivation), len(v.Contexts))
 	fmt.Printf("1 contract address, %d proposer draws, 3 Mini-EVM addresses, %d objects, %d trie leaves, %d trie roots, %d state roots\n",
 		len(v.Proposer), len(v.Objects), len(v.Trie.Leaves), len(v.Trie.Roots), len(v.State))
 	fmt.Printf("%d Ed25519 cases, %d of them accepted by the standard library alone and refused by the rule\n", len(edge.Cases), lenientOnly)
 	fmt.Printf("%d Ed25519 public keys under rule 2 alone, %d of them refused; %d text forms accepted, %d spellings refused\n",
 		len(edge.PublicKeys), keysRefused, len(v.TextForms.Accepted), len(v.TextForms.Refused))
+	fmt.Printf("%d cases of the rule of P-384: %d valid, %d more valid for the RFC, which accepts a high s, %d through rules 1 to 4\n",
+		len(p384Edge.Cases), p384Valid, p384RFC-p384Valid, p384Rules)
 	fmt.Printf("%d composite signatures made in Python and %d made in Go verified, %d invalid cases refused\n",
 		len(s.Python), len(s.Go), len(s.Invalid))
 	if failures > 0 {

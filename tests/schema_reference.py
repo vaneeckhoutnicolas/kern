@@ -39,7 +39,7 @@ from typing import Any, Callable, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))      # the reference of the profile stands next to this file
 
-import ed25519_reference as ed                                # noqa: E402
+import p384_reference as p384                                 # noqa: E402
 import profile_reference as ref                               # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -82,7 +82,7 @@ RULES = {
     "out_of_range": "an integer is outside its range, or a list or a map has too few or too many entries",
     "bad_text": "a string is not one of the values allowed, or has a wrong length or a character outside its alphabet",
     "bad_address": "a string is not an address of this network",
-    "bad_key": "a string is not the text form of a public key of scheme 1",
+    "bad_key": "a string is not the text form of a public key or of a backup key of scheme 1",
     "bad_signature": "a string is not the text form of a signature of scheme 1",
     "inconsistent": "a rule that ties several fields together is broken",
 }
@@ -350,7 +350,22 @@ class Key(Type):
             refuse("bad_key", where, str(exc))
 
     def words(self):
-        return "`kpk1.` and 2,646 characters: the one text form of a public key (note, section 5)"
+        return "`kpk1.` and 2,732 characters: the one text form of a public key (note, section 5)"
+
+
+@dataclass(frozen=True)
+class BackupKey(Type):
+    json = "string"
+
+    def check(self, value, cx, where):
+        text = _string(value, where)
+        try:
+            ref.backup_key_from_text(text)
+        except ValueError as exc:
+            refuse("bad_key", where, str(exc))
+
+    def words(self):
+        return "`kbk1.` and 64 characters: the one text form of a backup key (note, section 5)"
 
 
 @dataclass(frozen=True)
@@ -365,7 +380,8 @@ class Signature(Type):
             refuse("bad_signature", where, str(exc))
 
     def words(self):
-        return "`ksig1.` and 4,498 characters: the one text form of a signature (note, section 5)"
+        return ("`ksig1.` and 4,423 to 4,550 characters: the one text form of a signature (note, section 5), "
+                "framed as section 6.3 of the note says")
 
 
 @dataclass(frozen=True)
@@ -586,6 +602,7 @@ TIME = Named("time", Int(0, INT_MAX, "in seconds since 1 January 1970"))
 ADDRESS = Named("address", Address())
 HASH = Named("hash", Text(96, 96, r"[0-9a-f]{96}", _HEX))
 KEY = Named("key", Key())
+BACKUP_KEY = Named("backup_key", BackupKey())
 SIGNATURE = Named("signature", Signature())
 NETWORK = Named("network", Text(64, 64, r"[0-9a-f]{64}", _HEX))
 CHAIN = Named("chain", Text(1, 64, r"[a-z][a-z0-9-]*",
@@ -610,7 +627,8 @@ ROLLUP = Named("rollup", CHAIN.inner)
 WORD = Decimal("word", HIGHEST["word"])
 FIELD_ELEMENT = Decimal("field element", HIGHEST["field element"], "p - 1")
 
-NAMED_TYPES = [LEVEL, ROUND, NONCE, AMOUNT, GAS, TIME, ADDRESS, HASH, KEY, SIGNATURE, NETWORK, CHAIN, NAME,
+NAMED_TYPES = [LEVEL, ROUND, NONCE, AMOUNT, GAS, TIME, ADDRESS, HASH, KEY, BACKUP_KEY, SIGNATURE, NETWORK, CHAIN,
+               NAME,
                SCHEMA_NAME, SUBJECT, CODE, MEMO, VALUE, CLAIM, FIELDS, POSITIVE, PERIOD,
                ROLLUP, Bytes(0, 0), WORD, FIELD_ELEMENT]
 
@@ -666,7 +684,7 @@ def signed_message(message: dict) -> bytes:
 # Transactions
 # ---------------------------------------------------------------------------
 
-WITNESS_FIELDS = ("signature", "public_key", "second_signature")
+WITNESS_FIELDS = ("signature", "public_key", "backup_key", "second_signature")
 KIND_FIELDS = ("recipient", "amount", "code", "initial_storage", "entry", "params")
 
 PPM = Int(0, 1_000_000)
@@ -773,6 +791,7 @@ PARAMS = {                                      # the `params` of the kinds that
     ]),
     "rotate_key": Obj("rotate_key", [
         ("new_public_key", KEY, "required"),
+        ("new_backup_key", BACKUP_KEY, "required"),
     ]),
 }
 
@@ -812,6 +831,11 @@ def _transaction_bounds(tx, cx, where):
         refuse("too_long", where, f"a transaction of {number(size)} bytes")
 
 
+def _both_keys_or_neither(tx, cx, where):
+    if ("public_key" in tx) != ("backup_key" in tx):
+        refuse("inconsistent", where, "public_key and backup_key go together")
+
+
 def _transaction_of(kind: str) -> Obj:
     fields: list[tuple[str, Type, str]] = [
         ("kind", Choice(tuple(KINDS)), "required"),
@@ -822,12 +846,14 @@ def _transaction_of(kind: str) -> Obj:
         ("chain_id", CHAIN, "required"),
     ]
     fields += [(name, type_, "required") for name, type_ in KINDS[kind].items()]
-    fields += [("signature", SIGNATURE, "required"), ("public_key", KEY, "optional")]
+    fields += [("signature", SIGNATURE, "required"), ("public_key", KEY, "optional"),
+               ("backup_key", BACKUP_KEY, "optional")]
     if kind == "rotate_key":
         fields.append(("second_signature", SIGNATURE, "required"))
     return Obj("transaction", fields, [
         (f"Its canonical encoding, which is its size, is at most {number(LIMITS['transaction_bytes'])} bytes.",
          _transaction_bounds),
+        ("It carries `public_key` and `backup_key` together, or neither.", _both_keys_or_neither),
     ])
 
 
@@ -865,7 +891,8 @@ def witness_leaf(network_id: bytes, tx: dict) -> bytes:
     """The leaf of the witness tree for this transaction (note, section 6.3)."""
     return ref.witness_leaf(
         network_id, transaction_id(network_id, tx), ref.signature_from_text(tx["signature"]),
-        ref.key_from_text(tx["public_key"]) if "public_key" in tx else None,
+        (ref.key_from_text(tx["public_key"]), ref.backup_key_from_text(tx["backup_key"]))
+        if "public_key" in tx else None,
         ref.signature_from_text(tx["second_signature"]) if "second_signature" in tx else None)
 
 
@@ -1240,6 +1267,7 @@ CONTRACT = Obj("contract", [
 KEY_ENTRY = Obj("key entry", [
     ("from", LEVEL, "required"),
     ("public_key", KEY, "required"),
+    ("backup_key", BACKUP_KEY, "required"),
 ])
 
 VALIDATOR = Obj("validator", [
@@ -1416,6 +1444,7 @@ CONSTANTS = Obj("constants", [
     ("treasury_release_blocks", PERIOD, "required"),
     ("protocol_bond", AMOUNT, "required"),
     ("treasury_bond", AMOUNT, "required"),
+    ("backup_key_delay_blocks", PERIOD, "required"),
 ], [
     ("`delegation_unbonding_blocks` is not lower than `epoch_blocks`.", _unbonding_covers_an_epoch),
     ("`guardian_delay_blocks` is not above `treasury_release_blocks`.", _others_can_release),
@@ -1554,13 +1583,15 @@ def _levels_of_keys(state, cx, where):
 
 def _first_key(state, cx, where):
     for address, entries in state["keys"].items():
-        if ref.account_address(cx.network_id, ref.key_from_text(entries[0]["public_key"])) != address:
-            refuse("inconsistent", _join(where, f"keys.{address}.0"), "not the key whose hash is the address")
+        first = entries[0]
+        if ref.account_address(cx.network_id, ref.key_from_text(first["public_key"]),
+                               ref.backup_key_from_text(first["backup_key"])) != address:
+            refuse("inconsistent", _join(where, f"keys.{address}.0"), "not the pair of keys whose hash is the address")
 
 
 def key_parts(public_key: bytes) -> tuple[bytes, bytes]:
     """The two parts of a public key: the ML-DSA part, its first 1,952
-    bytes, and the Ed25519 part, its last 32."""
+    bytes, and the ECDSA part, its last 97."""
     return public_key[:ref.MLDSA_PUBLIC_KEY_BYTES], public_key[ref.MLDSA_PUBLIC_KEY_BYTES:]
 
 
@@ -1568,6 +1599,7 @@ def _keys_once(state, cx, where):
     recorded: set[bytes] = set()
     for address, entries in state["keys"].items():
         parts: tuple[set[bytes], set[bytes]] = (set(), set())
+        backup_keys: set[bytes] = set()
         for i, entry in enumerate(entries):
             public_key = ref.key_from_text(entry["public_key"])
             if public_key in recorded:
@@ -1577,6 +1609,10 @@ def _keys_once(state, cx, where):
                 if part in had:
                     refuse("inconsistent", _join(where, f"keys.{address}.{i}"), "a part of an earlier key")
                 had.add(part)
+            backup_key = ref.backup_key_from_text(entry["backup_key"])
+            if backup_key in backup_keys:
+                refuse("inconsistent", _join(where, f"keys.{address}.{i}"), "a backup key this address has had")
+            backup_keys.add(backup_key)
 
 
 def held(state: dict) -> int:
@@ -1775,9 +1811,10 @@ STATE = Obj("state", [
     ("Every address of `nonces` is in `keys`, and every address of `keys` is in `nonces` or is a validator.",
      _who_has_a_key),
     ("In `keys`, the levels `from` of an address grow, and none is above `level` plus 1.", _levels_of_keys),
-    ("The first key of an address is the key whose hash is that address.", _first_key),
-    ("A key stands once in `keys`, and no key of an address has the ML-DSA part or the Ed25519 part of an earlier "
-     "key of that address.", _keys_once),
+    ("The first pair of keys of an address is the pair whose hash is that address.", _first_key),
+    ("A public key stands once in `keys`, and no key of an address has the ML-DSA part or the ECDSA part of an "
+     "earlier key of that address. No address has the same backup key twice; two addresses may have the same one.",
+     _keys_once),
     ("`total_supply` is the sum of `balances`, of the stakes of `validators`, of the amounts of `delegations` and of "
      "`delegation_unbonding`, of the bonds of `attestations` and of the bonds of the proposals of `governance`.",
      _supply),
@@ -1954,7 +1991,8 @@ BLOCK_RULES = {
 }
 SIGNATURE_RULES = [
     "The sender of each transaction has a key: the one `keys` holds for it, in which case the transaction carries "
-    "no `public_key`, or the one the transaction carries, whose hash is the sender and which no address has had.",
+    "no `public_key` and no `backup_key`, or the pair the transaction carries, whose hash is the sender and whose "
+    "`public_key` no address has had.",
     "Every signature verifies: `signature` with the key of the sender, and in a `rotate_key` `second_signature` "
     "with the new key.",
 ]
@@ -2027,11 +2065,11 @@ def charge(state: dict, proposer: str, transactions: list[dict]) -> dict:
 # it is recorded. It reads the bytes of the key and verifies no signature.
 
 KEY_RULES = {
-    "key_missing": "A sender that has no key in `keys` carries its `public_key`.",
+    "key_missing": "A sender that has no key in `keys` carries its `public_key` and its `backup_key`.",
     "key_carried_again": "A sender that has a key in `keys` carries none.",
-    "key_of_another": "The hash of the key a transaction carries is the address of its sender.",
-    "not_a_key": "That key passes the check the note makes of a key before it is recorded (its section 4.5, rule 4).",
-    "key_known": "No address has had that key.",
+    "key_of_another": "The hash of the two keys a transaction carries is the address of its sender.",
+    "not_a_key": "Those keys pass the check the note makes of keys before they are recorded (its section 4.5, rule 4).",
+    "key_known": "No address has had that `public_key`.",
 }
 
 
@@ -2046,13 +2084,13 @@ def _keyed(network_id: bytes, keys: dict, level: int, tx: dict) -> str | None:
     if sender in keys:
         return "key_carried_again"
     public_key = ref.key_from_text(tx["public_key"])
-    if ref.account_address(network_id, public_key) != sender:
+    if ref.account_address(network_id, public_key, ref.backup_key_from_text(tx["backup_key"])) != sender:
         return "key_of_another"
-    if not ed.is_a_key(key_parts(public_key)[1]):
+    if p384.decode_public_key(key_parts(public_key)[1]) is None:
         return "not_a_key"
     if any(ref.key_from_text(entry["public_key"]) == public_key for entries in keys.values() for entry in entries):
         return "key_known"
-    keys[sender] = [{"from": level, "public_key": tx["public_key"]}]
+    keys[sender] = [{"from": level, "public_key": tx["public_key"], "backup_key": tx["backup_key"]}]
     return None
 
 

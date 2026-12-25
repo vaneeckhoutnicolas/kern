@@ -153,7 +153,7 @@ The complete table, with the domains of rollups, governance, attestations and th
 
 **Frozen**. A change to a different curve would require a hard fork (validators would need to re-key).
 
-Planned before the freeze takes effect: hybrid signatures, Ed25519 together with the post-quantum ML-DSA, from the genesis of the first network beyond the devnet. The plan and its cost are in the [cryptographic inventory](cryptographic-inventory.md); none of it is in the node, and the formats of sections 2.1 to 2.7 are those of the devnet until it is. The formats that will replace them are written first, in section 9, and reviewed before any of them is implemented.
+Planned before the freeze takes effect: hybrid signatures, ECDSA on the curve P-384 together with the post-quantum ML-DSA, from the genesis of the first network beyond the devnet. The plan and its cost are in the [cryptographic inventory](cryptographic-inventory.md); none of it is in the node, and the formats of sections 2.1 to 2.7 are those of the devnet until it is. The formats that will replace them are written first, in section 9, and reviewed before any of them is implemented.
 
 ### 2.8 KVM (EVM rollup) opcode set
 
@@ -458,8 +458,9 @@ A table lists the fields of an object.
 | `time` | integer | 0 to 2^63 - 1, in seconds since 1 January 1970 |
 | `address` | string | 75 characters: an address of this network, with its checksum (note, section 5) |
 | `hash` | string | 96 characters: the digits and the letters a to f |
-| `key` | string | `kpk1.` and 2,646 characters: the one text form of a public key (note, section 5) |
-| `signature` | string | `ksig1.` and 4,498 characters: the one text form of a signature (note, section 5) |
+| `key` | string | `kpk1.` and 2,732 characters: the one text form of a public key (note, section 5) |
+| `backup_key` | string | `kbk1.` and 64 characters: the one text form of a backup key (note, section 5) |
+| `signature` | string | `ksig1.` and 4,423 to 4,550 characters: the one text form of a signature (note, section 5), framed as section 6.3 of the note says |
 | `network` | string | 64 characters: the digits and the letters a to f |
 | `chain` | string | 1 to 64 characters: the letters a to z, the digits and the hyphen, the first one a letter |
 | `name` | string | 1 to 64 characters: letters without accent, digits and the underscore, the first one not a digit |
@@ -478,7 +479,7 @@ A table lists the fields of an object.
 | `field element` | string | 1 to 77 digits, without a zero in front: a number from 0 to p - 1 |
 
 - An `address` is an address of the network on which the object is read: the same text fails its checksum on any other. The type says nothing of what the address designates, an account or a contract.
-- A `key` and a `signature` are checked as texts. A schema verifies no signature, and does not check that a key passes rule 2 of section 2.5 of the note: that is done when a key is recorded and each time a signature is verified.
+- A `key` and a `signature` are checked as texts. A schema verifies no signature, and does not check that a key passes rule 1 of section 2.6 of the note: that is done when a key is recorded and each time a signature is verified.
 - A `value` is what a contract holds in a field of its storage or takes as a parameter. Skald has four types, and an address is written as a string. The same type bounds what a contract stores (section 9.12).
 - A `claim` is what an attestation states. The protocol compares two claims and hashes them, and never reads inside one.
 - A `rollup` names a rollup as a `chain` names a network. The two types have the same form, and nothing compares one with the other.
@@ -517,12 +518,12 @@ Where they come from:
 
 - **64 and 32** are the two limits the node applies since November 2026 ([consensus-wire.md](consensus-wire.md)). They become rules of the structure version, the same in every client: the JSON library of Go reads 10,000 levels, so a client in Go measures by itself.
 - **16,777,216 bytes** is the cap of a frame today, counted the same way: on the bytes that follow the four bytes of length, which are not part of it (section 9.8).
-- **131,072 bytes per transaction.** A transfer weighs 4,791 bytes, 7,458 when it carries the public key of its account, and a change of key 11,899. The largest example contract of the repository is 14,896 bytes of source.
+- **131,072 bytes per transaction.** A transfer weighs 4,843 bytes, 7,681 when it carries the two keys of its account, and a change of keys 12,178: these are the sizes with the longest signatures, whose ECDSA part has a length that varies (note, section 2.6). The largest example contract of the repository is 14,896 bytes of source.
 - **8,388,608 bytes per block** is the largest value the parameter `max_block_bytes` can take, not its default, which is chosen from measurements (note, section 7). It is set so that a block and a certificate always fit in one frame (section 9.8).
 - **1,024 signatures per certificate** is a bound of the format of a certificate. That a network of structure version 1 has at most 1,024 validators is another rule, of the validator set, which chapter 2 states (section 9.12): the two go together, and neither follows from the other. The note measures up to 100 validators and projects beyond; these bounds are limits of the format, not a claim about performance.
 - **65,536 bytes of code, 4,096 bytes per text, 256 fields.** The example contracts declare 32 fields at most, and their longest name has 39 characters.
 - **16,384 bytes per claim, 64 recipients, 256 bytes of memo**: room for what exists, with a margin.
-- **1,024 transactions per batch, 32,768 bytes per request.** A batch that names 1,024 transactions weighs 106,490 bytes: it fits in the size of a transaction. The tests of the repository post batches of two transactions and requests of four bytes.
+- **1,024 transactions per batch, 32,768 bytes per request.** A batch that names 1,024 transactions weighs 106,542 bytes: it fits in the size of a transaction. The tests of the repository post batches of two transactions and requests of four bytes.
 - **1,024 words, 1,048,576 bytes, 16,384 slots** are the sizes the Mini-EVM applies to its state (section 2.9): the stack is the one of Ethereum, and the largest state weighs 9,029,047 bytes, which fit in a frame.
 - **257 points** make a key for 256 public inputs. The tests of the repository use three points at most.
 
@@ -592,15 +593,17 @@ A transaction travels as one object: what its sender signs, and its witness, whi
 | `chain_id` | `chain` | signed | required | The name of the chain, as the genesis gives it |
 | `signature` | `signature` | witness | required | The signature of the sender, in the context `kern.tx` |
 | `public_key` | `key` | witness | optional | The public key of the sender: carried by the first transaction of an account, and by no other (note, sections 4.5 and 6.1) |
+| `backup_key` | `backup_key` | witness | optional | The backup key of the sender: carried with `public_key`, and never without it (note, sections 4.5 and 6.5) |
 | `second_signature` | `signature` | witness | required in `rotate_key`, absent elsewhere | The signature of the new key, in the context `kern.rotate` (note, section 6.4) |
 
 - Its canonical encoding, which is its size, is at most 131,072 bytes.
+- It carries `public_key` and `backup_key` together, or neither.
 
-**What is signed.** The transaction without its three witness fields, as canonical JSON. The sender signs those bytes in the context `kern.tx`; in a `rotate_key`, the new key signs the same bytes in the context `kern.rotate`. The identifier of the transaction is `H("kern.tx", ...)` of the same bytes (note, section 4.1): it does not depend on the witness.
+**What is signed.** The transaction without its four witness fields, as canonical JSON. The sender signs those bytes in the context `kern.tx`; in a `rotate_key`, the new key signs the same bytes in the context `kern.rotate`. The identifier of the transaction is `H("kern.tx", ...)` of the same bytes (note, section 4.1): it does not depend on the witness.
 
 **Its size.** The number of bytes of the canonical encoding of the whole object, witness included. It is what the fee floor and the size of a block count (note, section 7).
 
-**Its witness leaf.** `H("kern.witness", identifier || flags || [public key] || signature || [second signature])`, with the bytes that the text forms stand for (note, section 6.3). Bit 0 of the flags is set when `public_key` is present, bit 1 when `second_signature` is.
+**Its witness leaf.** `H("kern.witness", identifier || flags || [public key || backup key] || signature || [second signature])`, with the bytes that the text forms stand for (note, section 6.3). Bit 0 of the flags is set when the two keys are present, bit 1 when `second_signature` is.
 
 A kind has the fields of its row, and no other: a cell that is empty is a field the kind does not have.
 
@@ -759,9 +762,10 @@ The identifier of the attestation is `H("kern.attestation.id", ...)` of the cano
 
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
-| `new_public_key` | `key` | required | The key of the sender from the next level on (note, section 6.4) |
+| `new_public_key` | `key` | required | The public key of the sender from the next level on (note, section 6.4) |
+| `new_backup_key` | `backup_key` | required | Its backup key, current `backup_key_delay_blocks` levels after the next level: one this sender has not had (note, sections 6.4 and 6.5) |
 
-**An example.** The transfer of the vectors of the note, as it travels after the first transaction of its account. What is signed is the object without `signature`; its identifier is the one of the note, `90d56b99...2b6d1d64`, and its size is 4,791 bytes.
+**An example.** The transfer of the vectors of the note, as it travels after the first transaction of its account. What is signed is the object without `signature`; its identifier is the one of the note, `90d56b99...2b6d1d64`, and its size is 4,843 bytes, with a signature of the longest length.
 
 ```json
 {
@@ -773,7 +777,7 @@ The identifier of the attestation is `H("kern.attestation.id", ...)` of the cano
   "recipient": "kn1VaoeDd1RiNvRjxxNwt6aVbot67RG22Gyc5YtwmJyyZ8SkNPtZppv7HQGEhPyHheHMyKqVrqs",
   "amount": 25,
   "chain_id": "kern-devnet",
-  "signature": "ksig1.<4,498 characters>"
+  "signature": "ksig1.<4,550 characters>"
 }
 ```
 
@@ -950,7 +954,7 @@ The node that asked checks the first two on what it receives, with the rule of t
 
 The node that asked asks again from the level after the last one it received, until it has what it asked for or an answer brings no block.
 
-**A block always fits.** The heaviest frame that carries one block is a `proposal` whose block holds 8,388,608 bytes of transactions and whose `proof` holds 1,024 signatures: 13,093,853 bytes in the vectors, under the 16,777,216 of a frame. A `block` frame with the same block and a certificate of the same size is lighter by one message. Only a `blocks` frame can reach the bound, and the vectors hold one of 16,777,216 bytes, to the byte.
+**A block always fits.** The heaviest frame that carries one block is a `proposal` whose block holds 8,388,608 bytes of transactions and whose `proof` holds 1,024 signatures: 13,147,205 bytes in the vectors, under the 16,777,216 of a frame. A `block` frame with the same block and a certificate of the same size is lighter by one message. Only a `blocks` frame can reach the bound, and the vectors hold one of 16,777,216 bytes, to the byte.
 
 **The body of an injection request.** `POST /chain/inject_transaction` takes one `transaction`, in its canonical encoding: the body goes through the four checks of section 9.4, like a frame.
 
@@ -970,8 +974,8 @@ With one request waiting at most, the answer to a request is the next `blocks` f
 | Subject | The devnet | Structure version 1 | Why |
 |---|---|---|---|
 | A field that has no value | `null`, or a default | Absent | Note, 4.3 |
-| Public keys | In every transaction, header and vote | `public_key` in the first transaction of an account, and nowhere else | Note, 6.1 |
-| Signatures, hashes, addresses | 98, 64 or 32, and 36 characters | 4,504, 96 and 75 characters | Note, 4.2 and 5 |
+| Public keys | In every transaction, header and vote | `public_key` and `backup_key` in the first transaction of an account, and nowhere else | Note, 6.1 |
+| Signatures, hashes, addresses | 98, 64 or 32, and 36 characters | 4,429 to 4,556, 96 and 75 characters | Note, 4.2 and 5 |
 | `chain_id` | Optional | Required | Note, 3.1 |
 | A transaction that lacks what its kind needs, or has more | Included in a block, fails, pays its fee | Not a transaction: refused when received, and the block that holds it is invalid | Note, 4.3: an object has exactly the fields of its schema |
 | Parameters of a call | An object by name, a list by position, one value, or `null` | A map of names to values | One form for one call |
@@ -1048,13 +1052,13 @@ Structure version 1 has one signature scheme, scheme 1, and refuses everything e
 
 What structure version 1 already holds for that day:
 
-- the address of an account survives a change of key, since `rotate_key` replaces the key and keeps the address (note, section 6.4);
+- the address of an account survives a change of key, since `rotate_key` replaces the two keys and keeps the address (note, section 6.4);
 - the registry keeps every key an address has had, with the level from which it was current, so what was signed before a change can still be verified (note, sections 6.1 and 6.4);
 - a key and a signature state their scheme in their text form, and the scheme number enters the derivation of keys and every address (note, sections 3.2 and 5);
 - a block states its structure version, and another structure is another number (note, section 6.3);
 - a genesis names its signature scheme, and one that names another is refused (section 9.15).
 
-What it does not hold, and cannot without new rules: `rotate_key` takes a key of scheme 1 only, the witness leaf has fixed lengths, and nothing says from which level a key of another scheme could be recorded, what a key of scheme 1 could still sign afterwards, or how the validators would pass from one scheme to the other. Those rules belong to the amendment that would introduce the scheme, in a new version of the profile, reviewed as this one was.
+What it does not hold, and cannot without new rules: `rotate_key` takes a key of scheme 1 only, the witness leaf is read with the lengths of scheme 1, and nothing says from which level a key of another scheme could be recorded, what a key of scheme 1 could still sign afterwards, or how the validators would pass from one scheme to the other. Those rules belong to the amendment that would introduce the scheme, in a new version of the profile, reviewed as this one was.
 
 ### 9.11 Vectors
 
@@ -1078,7 +1082,7 @@ For chapter 2 it holds:
 - **rewards** (`rewards`): a part of a state and a proposer, with what is staked, the rate, the reward and what each address receives; among them numbers that pass 2^64 on the way, and a supply at the end of its range;
 - **votes** (`tallies`): the weights of a snapshot and the votes of a track, with the weights of the yes and of the no, the quorum and the outcome;
 - **reports of offences** (`slashes`): the tables a slash reads and the reports of one block, with what each one does or the rule that makes it fail (`slash_rules`), what each address receives, what is burned and the tables afterwards;
-- **the key a first transaction carries** (`first_transactions`): a key registry and the transactions of one block, with the registry they leave, or the rule that makes the block invalid (`key_rules`) and the transaction that breaks it. Some fillers have an Ed25519 part that passes the check of the note, and others do not;
+- **the key a first transaction carries** (`first_transactions`): a key registry and the transactions of one block, with the registry they leave, or the rule that makes the block invalid (`key_rules`) and the transaction that breaks it. Some fillers have an ECDSA part that passes the check of the note, and others do not;
 - **delegations** (`delegations`), **proposals and votes** (`proposals`) and **attestations** (`attestations`): the tables these kinds read and write and the operations of one block, with what each one does or the rule that makes it fail (`delegating_rules`, `proposing_rules`, `attesting_rules`), and the tables afterwards;
 - **contracts** (`contracts`): originations and calls of one block, as whole transactions, with what the language says of each (`language`), what each one does or the rule that makes it fail (`contract_rules`), and the balances and the contracts afterwards. Neither program executes a contract: section 9.16 says what the vectors hold of the language, and what they do not;
 - **whole blocks** (`transitions`): a state, a block, and the state the block leads to, with its root; or the rule that makes the block invalid, one of `whole_block_rules`, of `block_rules` or of `key_rules`;
@@ -1149,8 +1153,8 @@ Section 9.3 bounds every list and every map of an object that travels. A state i
 - A guardian is not `treasury_address`, an address of `contracts` or a validator.
 - Every address of `nonces` is in `keys`, and every address of `keys` is in `nonces` or is a validator.
 - In `keys`, the levels `from` of an address grow, and none is above `level` plus 1.
-- The first key of an address is the key whose hash is that address.
-- A key stands once in `keys`, and no key of an address has the ML-DSA part or the Ed25519 part of an earlier key of that address.
+- The first pair of keys of an address is the pair whose hash is that address.
+- A public key stands once in `keys`, and no key of an address has the ML-DSA part or the ECDSA part of an earlier key of that address. No address has the same backup key twice; two addresses may have the same one.
 - `total_supply` is the sum of `balances`, of the stakes of `validators`, of the amounts of `delegations` and of `delegation_unbonding`, of the bonds of `attestations` and of the bonds of the proposals of `governance`.
 - A delegation names a validator other than its delegator, and so does a delegation that is unbonding.
 - Nothing happened after `level`: the level of a tranche, `unbonding_from`, `issued_at`, `revoked_at`, the level of a slashed vote, `ended_at` and the level of a double vote are not above it.
@@ -1166,13 +1170,13 @@ Section 9.3 bounds every list and every map of an object that travels. A state i
 - A proposal that is over ended less than `delegation_unbonding_blocks` levels before `level`.
 - A vote and a slashed vote are those of a validator.
 
-The rules on `contracts`, `nonces` and `keys` are those of the note for addresses and keys (sections 4.5, 6.1 and 6.4), read on a state: an address is an account or a contract and never both, a key is recorded once, and a rotation takes no part of an earlier key of its address. A contract has no key, and so no nonce, since an address that has sent a transaction has a key. A part of the key of another address is not refused, for the reason the note gives (its section 6.4). A schema reads a key as a text (section 9.2): that its Ed25519 part passes rule 2 of section 2.5 of the note is checked when the key is recorded, by a transaction or from a genesis (section 9.15).
+The rules on `contracts`, `nonces` and `keys` are those of the note for addresses and keys (sections 4.5, 6.1 and 6.4), read on a state: an address is an account or a contract and never both, a key is recorded once, and a rotation takes no part of an earlier key of its address. A contract has no key, and so no nonce, since an address that has sent a transaction has a key. A part of the key of another address is not refused, for the reason the note gives (its section 6.4). A schema reads a key as a text (section 9.2): that its ECDSA part passes rule 1 of section 2.6 of the note is checked when the key is recorded, by a transaction or from a genesis (section 9.15).
 
 `total_supply` is not a counter kept beside the tables: it is what they add up to. What a block mints enters a balance, what it burns leaves one, and a stake, a delegation or a bond is an amount that left a balance and has not come back. Every amount of a state is therefore a part of its supply, and the supply never passes 2^63 - 1 (section 9.16).
 
 **The treasury.** `treasury_address` holds what the protocol sets aside: its share of each reward, and the half of a lost bond that is not burned. It has no key, and no transaction is sent by it (section 9.16). One thing moves what it holds: a treasury proposal that the validators voted and that a guardian released. It is therefore never a validator, and whoever must sign to spend funds of its own, a foundation for instance, holds another address. It can be the address of a contract, which has no key either, and anyone can send funds to it. Being a contract opens no other way out: the execution of a contract takes nothing from what `treasury_address` holds, whatever its code says.
 
-**The guardians.** `guardians` lists three to eight accounts, fixed by the genesis like the validators: no kind of transaction adds one or removes one, and a guardian changes its key with a `rotate_key`, like any account. The first of the list is the first guardian. A guardian does one thing: it releases a payment that the validators voted, or, for the first one, cancels it (section 9.16). It holds nothing of the treasury, pays nothing that was not voted, and names no recipient. A guardian signs, so it is neither the treasury nor a contract; and it is not a validator, whose key stays on a machine that signs at every block.
+**The guardians.** `guardians` lists three to eight accounts, fixed by the genesis like the validators: no kind of transaction adds one or removes one, and a guardian changes its keys with a `rotate_key`, like any account. The first of the list is the first guardian. A guardian does one thing: it releases a payment that the validators voted, or, for the first one, cancels it (section 9.16). It holds nothing of the treasury, pays nothing that was not voted, and names no recipient. A guardian signs, so it is neither the treasury nor a contract; and it is not a validator, whose key stays on a machine that signs at every block.
 
 The rules from the delegations that unbond onward say that a state holds nothing overdue. What is due at a level is done by the block of that level (section 9.16): the state after that block holds no delegation to release, no bond to return, no proposal in a phase that has ended, and neither a proposal nor a slashed vote that nothing can be reported about any more.
 
@@ -1367,13 +1371,16 @@ These are the nine parameters of section 9.5, each in the range it has there. A 
 | `treasury_release_blocks` | `period` | required | How long a payment that passed waits to be released: at the end it is rejected |
 | `protocol_bond` | `amount` | required | What a protocol proposal holds while it is not over |
 | `treasury_bond` | `amount` | required | The same for a treasury proposal |
+| `backup_key_delay_blocks` | `period` | required | How long the backup key that a rotation records waits before it is current (section 9.14) |
 
 - `delegation_unbonding_blocks` is not lower than `epoch_blocks`.
 - `guardian_delay_blocks` is not above `treasury_release_blocks`.
 
-A network fixes these numbers at its genesis and never changes them: no proposal of structure version 1 can. The node of today reads the first three from its genesis, with a default, and has eight others in its code. It does not have the two that time a payment: it pays when a vote passes.
+A network fixes these numbers at its genesis and never changes them: no proposal of structure version 1 can. The node of today reads the first three from its genesis, with a default, and has eight others in its code. It does not have the two that time a payment: it pays when a vote passes. Nor does it have the wait of a backup key: it holds no backup key.
 
 `guardian_delay_blocks` is how long after a vote only the first guardian can release a payment, and `treasury_release_blocks` the whole wait of that payment. The first is not above the second: past the delay the other guardians can release, in the last block of the wait at the latest.
+
+`backup_key_delay_blocks` is the wait of section 9.14. A rotation is authorized by the hybrid key alone, and the backup key it records counts only that many levels later, so that whoever forges hybrid signatures cannot replace a backup key just before an emergency (note, section 6.4). The value of the note is 1,209,600, about 14 days at one level per second. The schema takes any period: it does not know what a network is for. A genesis with a lower number gives a network whose backup keys are protected for that many levels and no more: a network of tests can want that, a network that holds value cannot.
 
 `delegation_unbonding_blocks` is the period the others lean on: a delegation that has ended stays held that long, an offence can be reported that long, and a proposal that is over stays in the state that long. It is never shorter than an epoch.
 
@@ -1406,26 +1413,27 @@ The vectors of the note fix the two computations on small examples of six or sev
 
 ### 9.14 The key registry
 
-`keys` holds, for each address that has a key, the keys it has had, the oldest first. The examples of the note already have that shape:
+`keys` holds, for each address that has keys, the pairs of keys it has had, a public key and a backup key, the oldest first. The examples of the note already have that shape:
 
 #### Key entry
 
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
-| `from` | `level` | required | The level from which the key is current |
-| `public_key` | `key` | required | The key |
+| `from` | `level` | required | The level from which the public key is current |
+| `public_key` | `key` | required | The public key |
+| `backup_key` | `backup_key` | required | The backup key that goes with it (note, section 6.5) |
 
-The key that is current at a level is the last one whose `from` is not above that level. A signature made for level `n` is verified with the key that was current at level `n` (note, section 6.1): the key of the block for what the block holds, an earlier one for a vote quoted as evidence.
+The public key that is current at a level is that of the last entry whose `from` is not above that level. The backup key that is current at a level is that of the first entry from its `from`, and that of a later entry only from `backup_key_delay_blocks` levels after its `from`, the constant of the state (section 9.12): the last of those not above that level (note, section 6.4). This is the backup key as rotations give it, and nothing else: what an emergency does to a backup key that still waits when it starts (note, section 6.6) is not a rule of this section. A signature made for level `n` is verified with the key that was current at level `n` (note, section 6.1): the key of the block for what the block holds, an earlier one for a vote quoted as evidence.
 
-A key enters the registry in three ways:
+Keys enter the registry in three ways, a public key and a backup key together each time:
 
-1. The genesis records the key of each validator, from level 0.
-2. The first transaction of an account carries its key, whose hash is the address. The key is recorded from the level of that block, and it is the key that transaction is verified with. Section 9.16 states, as five rules of a block, when a transaction carries a key and which one.
-3. A `rotate_key` in the block of level `H` records the new key from level `H` + 1 (note, section 6.4).
+1. The genesis records the two keys of each validator, from level 0.
+2. The first transaction of an account carries its two keys, whose hash is the address. They are recorded from the level of that block, and the public key is the one that transaction is verified with. Section 9.16 states, as five rules of a block, when a transaction carries keys and which ones.
+3. A `rotate_key` in the block of level `H` records the new public key and the new backup key with the level `H` + 1: the public key is current from that level, the backup key from `H` + 1 + `backup_key_delay_blocks` (note, section 6.4).
 
-A key is checked before it is recorded (note, section 4.5, rule 4), and nothing ever leaves the registry. The rules of section 9.12 are those of the note, read on a state: the first key of an address is the one whose hash is the address; a key stands once in the whole registry; a key of an address takes no part of an earlier key of that address; and since one rotation of an address takes effect in a block, the last `from` of an address is `level` plus 1 at most.
+A key is checked before it is recorded (note, section 4.5, rule 4), and nothing ever leaves the registry. The rules of section 9.12 are those of the note, read on a state: the first pair of keys of an address is the one whose hash is the address; a public key stands once in the whole registry; a key of an address takes no part of an earlier key of that address; no address has the same backup key twice, while two addresses may have the same one, since nothing proves that a sender holds the backup key it records (note, section 6.5); and since one rotation of an address takes effect in a block, the last `from` of an address is `level` plus 1 at most.
 
-**A rotation that fails.** A `rotate_key` fails, and pays its fee, when its new key is or has been the key of an address, when it takes a part of an earlier key of its sender, or when a rotation of its sender is already due at the next level. It records nothing, and the first rotation of an address that succeeds in a block is the one that is applied (note, section 6.4). A `rotate_key` whose second signature does not verify is another matter: the block that holds it is invalid (section 9.16).
+**A rotation that fails.** A `rotate_key` fails, and pays its fee, when its new public key is or has been the key of an address, when it takes a part of an earlier key of its sender, when its new backup key is one its sender has had, or when a rotation of its sender is already due at the next level. It records nothing, and the first rotation of an address that succeeds in a block is the one that is applied (note, section 6.4). A `rotate_key` whose second signature does not verify is another matter: the block that holds it is invalid (section 9.16).
 
 ### 9.15 The genesis and the block of level 0
 
@@ -1499,28 +1507,28 @@ A block holds only transactions it charges. It is valid only if all of the follo
 - The `nonce` of each transaction is the nonce of its sender when its turn comes: the number of transactions of that sender applied before it. A sender whose nonce is 2^63 - 1 sends nothing more: its nonce could not go up.
 - The sender of each transaction holds its `fee` when its turn comes.
 - No transaction is sent by `treasury_address`.
-- The sender of each transaction has a key: the one `keys` holds for it, in which case the transaction carries no `public_key`, or the one the transaction carries, whose hash is the sender and which no address has had.
+- The sender of each transaction has a key: the one `keys` holds for it, in which case the transaction carries no `public_key` and no `backup_key`, or the pair the transaction carries, whose hash is the sender and whose `public_key` no address has had.
 - Every signature verifies: `signature` with the key of the sender, and in a `rotate_key` `second_signature` with the new key.
 
 A block that breaks one of them is invalid: this is the rule that section 9.1 announced. Today a transaction that cannot be charged stays in its block and changes nothing. In structure version 1 it has no place there, so every transaction of a block has paid its fee. The proposer of the node already builds its blocks that way.
 
-Once these hold for a transaction, its fee moves from its sender to the proposer, the nonce of its sender goes up by one, the key it carries is recorded from the level of the block, and its operation is applied. The operation succeeds, or it fails and changes nothing else (section 9.1): a transfer whose sender does not hold the amount, a call that the contract refuses, a rotation to a key that was recorded before.
+Once these hold for a transaction, its fee moves from its sender to the proposer, the nonce of its sender goes up by one, the keys it carries are recorded from the level of the block, and its operation is applied. The operation succeeds, or it fails and changes nothing else (section 9.1): a transfer whose sender does not hold the amount, a call that the contract refuses, a rotation to a key that was recorded before.
 
-`max_block_bytes` bounds every block, whether the fee floor is on or not. The vectors of this part hold the first six rules, on blocks of transfers: what each block leaves, or the rule that makes it invalid and the transaction that breaks it. The seventh is that of the note for the key of an account (its section 4.5): the next part cuts it in five rules, each with its vectors. The eighth is that of the note for signatures (its sections 6.3 and 6.4): a schema verifies no signature, and its tests come with the implementation.
+`max_block_bytes` bounds every block, whether the fee floor is on or not. The vectors of this part hold the first six rules, on blocks of transfers: what each block leaves, or the rule that makes it invalid and the transaction that breaks it. The seventh is that of the note for the keys of an account (its section 4.5): the next part cuts it in five rules, each with its vectors. The eighth is that of the note for signatures (its sections 6.3 and 6.4): a schema verifies no signature, and its tests come with the implementation.
 
 #### The key a first transaction carries
 
-An account that a state funds has no key until it sends: its first transaction carries its key, in `public_key`, and no later one does (note, section 4.5). The seventh rule above is five rules, looked at in this order for each transaction, on the registry as the transactions before it left it:
+An account that a state funds has no key until it sends: its first transaction carries its two keys, in `public_key` and `backup_key`, and no later one does (note, section 4.5). The seventh rule above is five rules, looked at in this order for each transaction, on the registry as the transactions before it left it:
 
-- A sender that has no key in `keys` carries its `public_key`.
+- A sender that has no key in `keys` carries its `public_key` and its `backup_key`.
 - A sender that has a key in `keys` carries none.
-- The hash of the key a transaction carries is the address of its sender.
-- That key passes the check the note makes of a key before it is recorded (its section 4.5, rule 4).
-- No address has had that key.
+- The hash of the two keys a transaction carries is the address of its sender.
+- Those keys pass the check the note makes of keys before they are recorded (its section 4.5, rule 4).
+- No address has had that `public_key`.
 
-A block that breaks one of them is invalid. When they hold, a transaction that carries a key adds an entry to `keys` for its sender: `from` is the level of the block, and the key is the one it carries (section 9.14). The key is recorded before the operation is applied and whatever the operation does: a first transaction whose operation fails has recorded its key, as it has paid its fee. Any kind of transaction can be the first of its account, and that of a guardian can be the release of a payment.
+A block that breaks one of them is invalid. When they hold, a transaction that carries keys adds an entry to `keys` for its sender: `from` is the level of the block, and the two keys are the ones it carries (section 9.14). They are recorded before the operation is applied and whatever the operation does: a first transaction whose operation fails has recorded its keys, as it has paid its fee. Any kind of transaction can be the first of its account, and that of a guardian can be the release of a payment.
 
-The second rule holds whatever the key: a sender that has a key carries none, not even its own. The fourth is rule 2 of section 2.5 of the note, on the Ed25519 part of the key: it reads the bytes of the key, and verifies no signature. The fifth looks at every key of the registry, the earlier keys of an address among them: a key that a rotation recorded for another address can no longer be the first key of the address it hashes to. The vectors hold the transactions of a block as the registry sees them, with the registry they leave, or the rule that makes the block invalid and the transaction that breaks it. A transaction that breaks several rules breaks the block all the same: the vectors name the first one, in the order of the list. Their keys are fillers, like every key of these vectors: the Ed25519 part of some passes the check, and that of others does not.
+The second rule holds whatever the keys: a sender that has a key carries none, not even its own. The fourth is rule 1 of section 2.6 of the note, on the ECDSA part of the public key: an uncompressed point of P-384. It reads the bytes of the key, and verifies no signature. A backup key has nothing to check but its length, which its text form fixes. The fifth looks at every public key of the registry, the earlier keys of an address among them: a public key that a rotation recorded for another address can no longer be the first public key of an address. It does not look at backup keys: two addresses may have the same one (note, section 6.5). The vectors hold the transactions of a block as the registry sees them, with the registry they leave, or the rule that makes the block invalid and the transaction that breaks it. A transaction that breaks several rules breaks the block all the same: the vectors name the first one, in the order of the list. Their keys are fillers, like every key of these vectors: the ECDSA part of some is a point of the curve and passes the check, and that of others is not.
 
 #### Deciding proposals
 

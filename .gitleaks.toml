@@ -10,6 +10,10 @@ description = "Documented example node keys/addresses and published test vectors
 regexes = [
   # Example baker public key shown in docs/running-a-node.md
   '''9XYenoNdH5oAsQ7r4wE74DpDMKpYLQDzMB95revzeR2ZXEU8UFo5f''',
+  # The text form of a backup key (docs/hybrid-signatures.md, section 5): `kbk1.` and the 48 bytes of a PUBLIC key
+  # of SLH-DSA-SHAKE-192s. The vectors hold it in members named `backup_key`, which the generic rule takes for an
+  # API key. Nothing secret has this form: a secret key of that scheme is 96 bytes, and no text form is given to it.
+  '''kbk1\.[A-Za-z0-9_-]{64}''',
 ]
 paths = [
   # Official test vectors, kept as unchanged copies of public files (tests/vectors/SOURCES.json).

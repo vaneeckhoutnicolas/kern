@@ -1,0 +1,317 @@
+{
+ "description": "Cases of the rule of Kern for ECDSA on P-384 with SHA-384 (docs/hybrid-signatures.md, section 2.6). valid: the verdict of the rule. rfc: the verdict of RFC 10073 and FIPS 186-5, which accept a high s. rules_1_to_4: whether the key and the signature pass rules 1 to 4, checked before the equation. All computed by tests/p384_reference.py, with no library.",
+ "curve": "P-384",
+ "hash": "SHA-384",
+ "cases": [
+  {
+   "name": "honest signature, low s",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": true,
+   "rfc": true,
+   "rules_1_to_4": true,
+   "note": ""
+  },
+  {
+   "name": "the twin of the honest signature, high s",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306502300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023100be89949f0d3abadf3d1e11908a189c7be127d9a2f172df5e129b57d64ff1754a84e92625f51ff7d5f947a63fc78e3049",
+   "valid": false,
+   "rfc": true,
+   "rules_1_to_4": false,
+   "note": "(r, n - s), made without the key: valid for the RFC, refused by Kern"
+  },
+  {
+   "name": "honest signature, another message",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e2070333834206564676520636173652e",
+   "signature": "306402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": true,
+   "note": ""
+  },
+  {
+   "name": "r with its top bit set, written on 49 bytes",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e2070333834206564676520636173652c2072206f6e2034392062797465732030",
+   "signature": "3065023100fd85115078e02f6116df8b5584cb9ccbdffa0503c5bec5a8c2917f570120a6b1a1642bbee67de38c98a7873da0abd60c02301c1a26cefa0516fe955eea68f32cab0667e8f229cdf788dd054b6d814b57bddac98674ce23b0e9e939892a41b41c5710",
+   "valid": true,
+   "rfc": true,
+   "rules_1_to_4": true,
+   "note": ""
+  },
+  {
+   "name": "the same r without its zero byte: a negative number",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e2070333834206564676520636173652c2072206f6e2034392062797465732030",
+   "signature": "30640230fd85115078e02f6116df8b5584cb9ccbdffa0503c5bec5a8c2917f570120a6b1a1642bbee67de38c98a7873da0abd60c02301c1a26cefa0516fe955eea68f32cab0667e8f229cdf788dd054b6d814b57bddac98674ce23b0e9e939892a41b41c5710",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "s is (n - 1) / 2, the highest low s",
+   "public_key": "04587df7b9aeb8aa38f1c5d13934ca25ecd84fa484d57f3868310fc5f25b2032ea3c3063eb54c690abce94236e174cb4dc694851b777a390c9cabbbdd164c872a7dabbd3685820bc57e7b43c13ba345d35ac2bb473e377b97b5f173832679e6ebd",
+   "message": "6b65726e2070333834206564676520636173652c20732061742074686520626f756e64",
+   "signature": "30640230606519bc02d5f5050c732bc7c636834f6715edcf1c86ba6ab347bb243317760cd5b70f327bd47fcb1b5c9ba6213ba74b02307fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294b9",
+   "valid": true,
+   "rfc": true,
+   "rules_1_to_4": true,
+   "note": ""
+  },
+  {
+   "name": "s is (n + 1) / 2, the lowest high s: the twin of the case above",
+   "public_key": "04587df7b9aeb8aa38f1c5d13934ca25ecd84fa484d57f3868310fc5f25b2032ea3c3063eb54c690abce94236e174cb4dc694851b777a390c9cabbbdd164c872a7dabbd3685820bc57e7b43c13ba345d35ac2bb473e377b97b5f173832679e6ebd",
+   "message": "6b65726e2070333834206564676520636173652c20732061742074686520626f756e64",
+   "signature": "30640230606519bc02d5f5050c732bc7c636834f6715edcf1c86ba6ab347bb243317760cd5b70f327bd47fcb1b5c9ba6213ba74b02307fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294ba",
+   "valid": false,
+   "rfc": true,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "an empty signature",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "r with a zero byte it does not need",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "30650231000d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "the length of the sequence in the long form",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "30816402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "one byte after s",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306502300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a00",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "the length of the sequence one too short",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306302300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "r and s swapped",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "3064023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a02300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": true,
+   "note": ""
+  },
+  {
+   "name": "r is 0",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "3035020100023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "s is 0",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "303502300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d020100",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "r and s both 0",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "3006020100020100",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": "what some verifiers took for a signature of any message under any key (CVE-2022-21449)"
+  },
+  {
+   "name": "r is n",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "3065023100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "r is r + n",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "30650231010d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac0e54b774945ba9b5d6fe6f769c635833bc55834d942038c0023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "s is n",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306502300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "r and s as two raw numbers of 48 bytes, without DER",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "0d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d41766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "an INTEGER tag other than 0x02 for s",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d033041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "the public key compressed",
+   "public_key": "020b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf1",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": "RFC 10073 writes the key uncompressed; Kern accepts that form only"
+  },
+  {
+   "name": "the public key in the hybrid form of X9.62",
+   "public_key": "060b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "the public key with y replaced by p - y",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf1c238bf69bbc664e4895d9c8797c3525c8a04b557fb958e5be5412ca28f3072f10db77bd9fc428747061bfdc2587f4f39",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": true,
+   "note": "a point of the curve, another key: the signature does not hold"
+  },
+  {
+   "name": "a public key whose x is p",
+   "public_key": "04fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff3dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c6",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "a public key whose y is p",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf1fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "a point of the curve whose x, 0, is written as p",
+   "public_key": "04fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffffc306610fb0ae5a159cf45c06069f22a6c5eb3641c602d42dea2c4b4f75550793406d80d2b91ad54f9048bd487af1ade1",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": "(0, the square root of b) is a point; x is written as 0 + p, which is not below p"
+  },
+  {
+   "name": "a point of the curve whose y, 1, is written as p + 1",
+   "public_key": "042261b2bf605c22f2f3aef6338719b2c486388ad5240719a5257315969ef01ba27f0a104c89704773a81fdabee6ab5c78fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff000000000000000100000000",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": "(x, 1) is a point; y is written as 1 + p, which is not below p"
+  },
+  {
+   "name": "a public key off the curve",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0c7",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "the point at infinity, written as one zero byte",
+   "public_key": "00",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  },
+  {
+   "name": "the public key one byte short",
+   "public_key": "040b918885cfc7561bff24d4463cbe095740a8e19c8fbc1e072227b9a3490b5c6a592720f0893a49f26bf8472e4302cdf13dc7409644399b1b76a26378683cada375fb4aa8046a71a41abed35d70cf8d0df248842503bd78b8f9e4023ea780b0",
+   "message": "6b65726e207033383420656467652063617365",
+   "signature": "306402300d1b6e24aa685eb8f76e04d08bd1ab6f20af7b6cc68db7ac46f169f2a0247bd67ee461c453b2b0b8cf6969e2c75b0f4d023041766b60f2c54520c2e1ee6f75e763841ed8265d0e8d20a1b4c7f5aba445b894d330e78c5390afa4f3a4732b0536f92a",
+   "valid": false,
+   "rfc": false,
+   "rules_1_to_4": false,
+   "note": ""
+  }
+ ]
+}

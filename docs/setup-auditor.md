@@ -37,13 +37,16 @@ python3.11 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 pip install -e ".[dev]"
+
+# OpenSSL 3.2 or later, as linked by cryptography: kern/composite.py does not load on an older one
+python3 -c "from cryptography.hazmat.backends.openssl.backend import backend; print(backend.openssl_version_text())"
 ```
 
 **Verification**:
 
 ```bash
 pytest tests/ -v
-# Expected: 3768 passed, none skipped (v1.1-rc) — record exact counts in your audit notes
+# Expected: 3816 passed, none skipped (v1.1-rc) — record exact counts in your audit notes
 # Record the test run time and resource usage too
 
 python -c "import kern; print(kern.__file__)"

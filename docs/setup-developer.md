@@ -6,6 +6,7 @@
 
 **Prerequisites**:
 - Python 3.11 or later (`python3 --version`)
+- OpenSSL 3.2 or later, as linked by the `cryptography` package (`python3 -c "from cryptography.hazmat.backends.openssl.backend import backend; print(backend.openssl_version_text())"`): `kern/composite.py` does not load on an older one, which cannot sign deterministically (RFC 6979)
 - Git 2.30 or later (`git --version`)
 - 4 GB RAM, 10 GB disk free
 - Familiarity with Python, pytest, and basic git workflow
@@ -72,7 +73,7 @@ pytest tests/ -v
 
 **Verification**: You should see exactly:
 ```
-======================= 3768 passed in several minutes ========================
+======================= 3816 passed in several minutes ========================
 ```
 
 If any test fails on a fresh clone, that's a bug. Open an issue immediately.

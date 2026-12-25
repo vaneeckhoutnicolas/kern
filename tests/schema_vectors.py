@@ -15,8 +15,9 @@ directives, which both programs carry out in the same way, and pins every
 object by the length of its canonical encoding and the start of its
 SHA3-384. The fillers are not keys of anyone, and no signature in these
 vectors verifies: verifying signatures is not what a schema does. The
-Ed25519 part of a few fillers passes the check the note makes of a key,
-and the vectors of first transactions use them.
+ECDSA part of a filler key of a number from 0 is a point of P-384, which
+passes the check the note makes of a key, and the one of a number below
+0 is no point of the curve: the vectors of first transactions use both.
 
     python tests/schema_vectors.py            rebuilds schemas.json
 """
@@ -24,6 +25,7 @@ and the vectors of first transactions use them.
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import sys
@@ -32,6 +34,7 @@ from typing import Any, Callable, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))      # the references stand next to this file
 
+import p384_reference as p384                                 # noqa: E402
 import profile_reference as ref                               # noqa: E402
 import schema_reference as sch                                # noqa: E402
 from schema_reference import INT_MAX, INT_MIN, LIMITS, ROUND_MAX  # noqa: E402
@@ -42,13 +45,21 @@ DIRECTIVES = {
     "$ref": "the object of the accepted vector of that name, which stands earlier in the file",
     "$index": "inside the item of a $list or of a $map, the number of the item, from 0, plus the argument; "
               "elsewhere, the argument",
-    "$key": "the text form of the 1,984 bytes SHAKE256('kern schema vectors, key N'), N being the argument in decimal",
-    "$sig": "the text form of the 3,373 bytes SHAKE256('kern schema vectors, signature N')",
+    "$key": "the text form of the 2,049 bytes of the key N, N being the argument in decimal: the 1,952 bytes "
+            "SHAKE256('kern schema vectors, key N'), its ML-DSA part, then its ECDSA part. For N from 0, the point of "
+            "P-384 of the scalar (c mod (n - 1)) + 1, written uncompressed, c being the 56 bytes SHAKE256('kern schema "
+            "vectors, key point N') read big-endian and n the order of the curve. For N below 0, 0x04 and the 96 bytes "
+            "SHAKE256('kern schema vectors, key point N'), which are no point of the curve",
+    "$sig": "the text form of the 3,412 bytes SHAKE256('kern schema vectors, signature N'), bytes 3,309 and 3,310 "
+            "replaced by 0x30 and 101, as the note frames a signature",
     "$address": "the address of this network whose hash is the 48 bytes SHAKE256('kern schema vectors, address N')",
-    "$account": "the address of the account whose public key is the key N of $key: the hash of that key (note, "
-                "section 5)",
+    "$backup": "the text form of the 48 bytes SHAKE256('kern schema vectors, backup key N')",
+    "$account": "the address of the account whose public key is the key N of $key and whose backup key is the key N "
+                "of $backup: the hash of the two (note, section 5)",
+    "$account_of": "[n, m]: the address of the account whose public key is the key n of $key and whose backup key "
+                   "is the key m of $backup",
     "$key_of_parts": "[n, m]: the text form of the first 1,952 bytes of the key n of $key, its ML-DSA part, followed "
-                     "by the last 32 bytes of the key m, its Ed25519 part",
+                     "by the last 97 bytes of the key m, its ECDSA part",
     "$text": "[count, piece]: the piece written count times",
     "$concat": "[parts]: the parts one after the other, an integer in decimal",
     "$canonical": "the canonical JSON of the argument, once its directives are carried out, as a text",
@@ -59,6 +70,24 @@ DIRECTIVES = {
 
 def filler(what: str, n: int, length: int) -> bytes:
     return hashlib.shake_256(f"kern schema vectors, {what} {n}".encode("ascii")).digest(length)
+
+
+@functools.lru_cache(maxsize=None)
+def filler_key(n: int) -> bytes:
+    """The key n of $key: an ML-DSA part of filler bytes, then a point of
+    P-384 for n from 0, and bytes that are no point for n below 0."""
+    mldsa_part = filler("key", n, ref.MLDSA_PUBLIC_KEY_BYTES)
+    if n < 0:
+        return mldsa_part + b"\x04" + filler("key point", n, 2 * p384.SIZE)
+    return mldsa_part + p384.public_key(p384.scalar_from_bytes(filler("key point", n, p384.SIZE + 8)))
+
+
+def filler_signature(n: int) -> bytes:
+    """The signature n of $sig: filler bytes, framed as the note frames a
+    signature. It verifies nothing."""
+    data = bytearray(filler("signature", n, ref.SIGNATURE_MAX_BYTES))
+    data[ref.MLDSA_SIGNATURE_BYTES:ref.MLDSA_SIGNATURE_BYTES + 2] = bytes([0x30, ref.SIGNATURE_MAX_BYTES - 3311])
+    return bytes(data)
 
 
 def copy(value: Any) -> Any:
@@ -73,6 +102,11 @@ class Vectors:
     def __init__(self, network_id: bytes) -> None:
         self.network_id = network_id
         self.objects: dict[str, Any] = {}                    # accepted vectors, by name, directives carried out
+
+    def account_of(self, key: int, backup: int) -> str:
+        """The address of the two fillers: the hash of the public key and
+        of the backup key (note, section 5)."""
+        return ref.account_address(self.network_id, filler_key(key), filler("backup key", backup, ref.BACKUP_KEY_BYTES))
 
     def expand(self, value: Any, index: int = 0) -> Any:
         """A value of the file with its directives carried out. A directive
@@ -89,16 +123,21 @@ class Vectors:
         if name == "$index":
             return index + argument
         if name == "$key":
-            return ref.key_text(filler("key", self.expand(argument, index), ref.PUBLIC_KEY_BYTES))
+            return ref.key_text(filler_key(self.expand(argument, index)))
         if name == "$sig":
-            return ref.signature_text(filler("signature", self.expand(argument, index), ref.SIGNATURE_BYTES))
+            return ref.signature_text(filler_signature(self.expand(argument, index)))
         if name == "$address":
             return ref.address_from_hash(self.network_id, filler("address", self.expand(argument, index), 48))
+        if name == "$backup":
+            return ref.backup_key_text(filler("backup key", self.expand(argument, index), ref.BACKUP_KEY_BYTES))
         if name == "$account":
-            public_key = filler("key", self.expand(argument, index), ref.PUBLIC_KEY_BYTES)
-            return ref.account_address(self.network_id, public_key)
+            number = self.expand(argument, index)
+            return self.account_of(number, number)
+        if name == "$account_of":
+            key, backup = (self.expand(part, index) for part in argument)
+            return self.account_of(key, backup)
         if name == "$key_of_parts":
-            first, second = (filler("key", self.expand(part, index), ref.PUBLIC_KEY_BYTES) for part in argument)
+            first, second = (filler_key(self.expand(part, index)) for part in argument)
             return ref.key_text(sch.key_parts(first)[0] + sch.key_parts(second)[1])
         if name == "$text":
             count, piece = argument
@@ -243,6 +282,7 @@ CONSTANTS_OF_THE_VECTORS = {
     "protocol_adoption_blocks": 100, "treasury_proposal_blocks": 200, "treasury_vote_blocks": 100,
     "guardian_delay_blocks": 50, "treasury_release_blocks": 150,
     "protocol_bond": 100_000_000, "treasury_bond": 10_000_000,
+    "backup_key_delay_blocks": 400,
 }
 
 
@@ -370,9 +410,8 @@ DESCRIPTION = (
     "`first_transactions` holds the transactions of one block as the key registry sees them: `before` gives the level"
     " of the block and `keys`; `then` gives the registry afterwards, or `rule` names, by a key of `key_rules`, the "
     "rule that makes the block invalid, the first one broken in the order of that table, and `at` the position of the"
-    " transaction that breaks it. The fillers 300, 338, 356, 359 and 422 have an Ed25519 part that passes the check "
-    "of the note; 301 has one that is no point of the curve, and 305 one that is a point outside the subgroup of "
-    "prime order. `delegations`, `proposals` and `attestations` hold the operations of one block, for three families "
+    " transaction that breaks it. The keys of the numbers from 0 have an ECDSA part that passes the check of the "
+    "note, a point of P-384; those of -301 and -305 have one that is no point of the curve. `delegations`, `proposals` and `attestations` hold the operations of one block, for three families "
     "of kinds: `before` gives the level of the block and the tables the operations read and write, with "
     "`delegation_unbonding_blocks` for the first family and the two bonds for the second; an operation is its "
     "`sender`, its `kind`, its `params` where its kind has some, its `amount` where it moves one, and its `nonce` for"
@@ -598,6 +637,20 @@ class Builder(Vectors):
 
     # -- chapter 2: what is kept -----------------------------------------------
 
+    def key_pair(self, key: Any, backup: Any = None) -> dict:
+        """The two keys a first transaction carries, as directives. The
+        backup key has the number of the public key unless one is given."""
+        return {"public_key": {"$key": key}, "backup_key": {"$backup": key if backup is None else backup}}
+
+    def key_entry(self, level: Any, key: Any, backup: Any = None) -> dict:
+        """An entry of the key registry, as directives."""
+        return {"from": level, **self.key_pair(key, backup)}
+
+    def new_keys(self, key: Any) -> dict:
+        """The parameters of a `rotate_key`, as directives: the new public
+        key and the new backup key."""
+        return {"new_public_key": {"$key": key}, "new_backup_key": {"$backup": key}}
+
     def account(self, key: int) -> str:
         return self.expand({"$account": key})
 
@@ -624,7 +677,7 @@ class Builder(Vectors):
             "balances": {self.account(100): 5_000_000, self.address(1): 70_000_000_000_000, self.address(2): 1,
                          self.address(9): 14_000_000_000_000},
             "nonces": {}, "contracts": {},
-            "keys": {self.account(100 + i): [{"from": 0, "public_key": {"$key": 100 + i}}] for i in range(validators)},
+            "keys": {self.account(100 + i): [self.key_entry(0, 100 + i)] for i in range(validators)},
             "validators": listed, "consensus_set": copy(listed),
             "delegations": {}, "delegation_unbonding": [], "attestations": {}, "consensus_slashes": [],
             "governance": {"protocol": [], "treasury": []},
@@ -652,14 +705,14 @@ class Builder(Vectors):
             "nonces": {a: 6, b: 3, c: 1, d: 3, e: 5, f: 2, g: 2},
             "contracts": {contract: {"code": "contract Counter { storage { count: int } }", "storage": {"count": 7}}},
             "keys": {
-                a: [{"from": 0, "public_key": {"$key": 100}}],
-                b: [{"from": 0, "public_key": {"$key": 101}}],
-                c: [{"from": 0, "public_key": {"$key": 102}}],
-                q: [{"from": 0, "public_key": {"$key": 103}}],
-                d: [{"from": 12, "public_key": {"$key": 110}}, {"from": 400, "public_key": {"$key": 111}}],
-                e: [{"from": 50, "public_key": {"$key": 120}}, {"from": 1001, "public_key": {"$key": 121}}],
-                f: [{"from": 90, "public_key": {"$key": 130}}],
-                g: [{"from": 95, "public_key": {"$key": 135}}],
+                a: [self.key_entry(0, 100)],
+                b: [self.key_entry(0, 101)],
+                c: [self.key_entry(0, 102)],
+                q: [self.key_entry(0, 103)],
+                d: [self.key_entry(12, 110), self.key_entry(400, 111)],
+                e: [self.key_entry(50, 120), self.key_entry(1001, 121)],
+                f: [self.key_entry(90, 130)],
+                g: [self.key_entry(95, 135)],
             },
             "validators": listed, "consensus_set": snapshot,
             "delegations": {e: {"validator": a, "amount": 700,
@@ -762,6 +815,9 @@ class Builder(Vectors):
         variant("state_part_of_another_key", "the key due for one address has the ML-DSA part of a key of another "
                 "address: only a part of an earlier key of the same address is refused",
                 **{f"keys.{e}.1.public_key": {"$key_of_parts": [110, 121]}})
+        variant("state_backup_key_of_another", "the keys due for one address have the backup key of another "
+                "address: only a backup key the same address has had is refused",
+                **{f"keys.{e}.1.backup_key": {"$backup": 110}})
         variant("state_treasury_contract", "the treasury at the address of a contract: a contract has no key either",
                 treasury_address=contract)
         variant("state_about_to_change", "what the block of the next level does is not done yet: a delegation that "
@@ -822,9 +878,9 @@ class Builder(Vectors):
             payment("d9", 700, "passed"),
             payment("da", 701, "voting", votes={a: "yes"}),
         ]
-        waiting["keys"].update({first: [{"from": 721, "public_key": {"$key": 160}}],
-                                second: [{"from": 950, "public_key": {"$key": 161}}],
-                                third: [{"from": 1000, "public_key": {"$key": 162}}]})
+        waiting["keys"].update({first: [self.key_entry(721, 160)],
+                                second: [self.key_entry(950, 161)],
+                                third: [self.key_entry(1000, 162)]})
         waiting["nonces"].update({first: 3, second: 1, third: 1})
         self.yes("state_payments", "state", "payments, at level 1,000: one the first guardian released in the block "
                  "that followed its vote, one released in the last block of its wait, one that nobody released, one "
@@ -843,7 +899,7 @@ class Builder(Vectors):
                                                                 "stake": 1_000_000}]}
         bound["consensus_set"] = copy(bound["validators"])
         bound["keys"] = {"$map": [LIMITS["validators"], {"$account": {"$index": 1000}},
-                                  [{"from": 0, "public_key": {"$key": {"$index": 1000}}}]]}
+                                  [self.key_entry(0, {"$index": 1000})]]}
         self.yes("state_1024_validators", "state", "as many validators as a network can have, each with its key",
                  self.with_supply(bound))
 
@@ -864,8 +920,8 @@ class Builder(Vectors):
             "level": top, "chain_id": "k" + "0-9" * 21, "state_root_function": "trie",
             "balances": {x: top - 1 - 5 - 7},
             "nonces": {x: top},
-            "keys": {self.account(100): [{"from": 0, "public_key": {"$key": 100}}],
-                     x: [{"from": top, "public_key": {"$key": 140}}]},
+            "keys": {self.account(100): [self.key_entry(0, 100)],
+                     x: [self.key_entry(top, 140)]},
             "validators": [{"address": self.account(100), "stake": 1}],
             "consensus_set": [{"address": self.account(100), "stake": 6}],
             "delegations": {x: {"validator": self.account(100), "amount": 5,
@@ -906,6 +962,10 @@ class Builder(Vectors):
                                                                         "level": 960, "punished": False}]}})
         no("out_of_range", "an epoch of 0 blocks", set={"constants.epoch_blocks": 0})
         no("out_of_range", "a period of 2^32 blocks", set={"constants.treasury_vote_blocks": ROUND_MAX + 1})
+        no("out_of_range", "a wait of 0 levels for a new backup key: no wait at all",
+           set={"constants.backup_key_delay_blocks": 0})
+        no("out_of_range", "a wait of 2^32 levels for a new backup key",
+           set={"constants.backup_key_delay_blocks": ROUND_MAX + 1})
         no("out_of_range", "a parameter beyond its range, as in a proposal", set={"parameters.i_max_ppm": 1_000_001})
         no("out_of_range", "a block size under the largest transaction", set={"parameters.max_block_bytes": 131_071})
         no("bad_text", "a function that is neither json nor trie", set={"state_root_function": "merkle"})
@@ -920,7 +980,7 @@ class Builder(Vectors):
         no("bad_address", "a balance under an address of another network",
            set={"balances." + ref.address_from_hash(bytes(32), filler("address", 1, 48)): 1})
         no("bad_key", "a key of another scheme in the registry",
-           set={f"keys.{f}.0.public_key": {"$concat": ["kpk2.", {"$text": [2646, "A"]}]}})
+           set={f"keys.{f}.0.public_key": {"$concat": ["kpk2.", {"$text": [2732, "A"]}]}})
         no("missing_field", "no treasury", remove=["treasury_address"])
         no("missing_field", "no guardians", remove=["guardians"])
         no("out_of_range", "two guardians: the two that release without the first would be all there is",
@@ -975,17 +1035,21 @@ class Builder(Vectors):
         rule("Every address of `nonces`", "an account that has sent a transaction and has no key",
              set={f"nonces.{one}": 1})
         rule("Every address of `nonces`", "a key for an address that has sent nothing and is not a validator",
-             set={f"keys.{self.account(150)}": [{"from": 10, "public_key": {"$key": 150}}]})
+             set={f"keys.{self.account(150)}": [self.key_entry(10, 150)]})
         rule("the levels `from`", "two keys of an address current from the same level", set={f"keys.{d}.1.from": 12})
         rule("the levels `from`", "a key due two levels ahead", set={f"keys.{e}.1.from": 1002})
-        rule("The first key of an address", "a first key whose hash is not the address",
-             set={f"keys.{f}.0.public_key": {"$key": 199}})
-        rule("A key stands once", "the key of one address given to another by a rotation",
+        rule("The first pair of keys", "a first public key that is not the one whose hash, with the backup key, "
+             "is the address", set={f"keys.{f}.0.public_key": {"$key": 199}})
+        rule("The first pair of keys", "a first backup key that is not the one whose hash, with the public key, "
+             "is the address", set={f"keys.{f}.0.backup_key": {"$backup": 199}})
+        rule("A public key stands once", "the key of one address given to another by a rotation",
              set={f"keys.{e}.1.public_key": {"$key": 111}})
-        rule("A key stands once", "a rotation that keeps the ML-DSA part of the key it replaces",
+        rule("A public key stands once", "a rotation that keeps the ML-DSA part of the key it replaces",
              set={f"keys.{d}.1.public_key": {"$key_of_parts": [110, 111]}})
-        rule("A key stands once", "a rotation that keeps the Ed25519 part of the key it replaces",
+        rule("A public key stands once", "a rotation that keeps the ECDSA part of the key it replaces",
              set={f"keys.{d}.1.public_key": {"$key_of_parts": [111, 110]}})
+        rule("A public key stands once", "a rotation that keeps the backup key it replaces",
+             set={f"keys.{d}.1.backup_key": {"$backup": 110}})
         rule("`total_supply` is the sum", "a supply one above what exists", set={"total_supply": supply + 1})
         rule("`total_supply` is the sum", "a supply one below what exists", set={"total_supply": supply - 1})
         rule("A delegation names a validator", "a delegation to an address that is not a validator, which no "
@@ -1202,7 +1266,7 @@ class Builder(Vectors):
         rule("one key, current from level 0", "a validator whose key is current from level 1",
              set={f"state.keys.{a}.0.from": 1})
         rule("one key, current from level 0", "a validator with a second key, due at level 1",
-             set={f"state.keys.{a}.1": {"from": 1, "public_key": {"$key": 190}}})
+             set={f"state.keys.{a}.1": self.key_entry(1, 190)})
         rule("`consensus_set` is `validators`", "a snapshot that gives a validator another weight",
              set={"state.consensus_set.0.stake": 2})
         # The rules of a state are rules of a genesis.
@@ -1302,7 +1366,7 @@ class Builder(Vectors):
         block("the second transaction of a block is sent by the treasury address", {s1: 5000, treasury: 5000}, {},
               [transfer(41, 0, 10), transfer(49, 0, 10, sig=2)], "sent_by_treasury", 1)
         floor = PARAMETERS_OF_TODAY["fee_floor_base"] + PARAMETERS_OF_TODAY["fee_floor_per_byte"] * size
-        assert (size, floor) == (4790, 9680), (size, floor)
+        assert (size, floor) == (4842, 9784), (size, floor)
         block(f"the fee floor on: a transfer of {size:,} bytes pays {floor:,} at least, and this one does",
               {s1: floor}, {}, [transfer(41, 0, 0, fee=floor)], fee_floor_enabled=True)
         block("the fee floor on: a fee one mukrn under the floor", {s1: floor}, {}, [transfer(41, 0, 0, fee=floor - 1)],
@@ -1317,7 +1381,7 @@ class Builder(Vectors):
         block("one transfer more: the block is too large", {}, {}, many(fits + 1), "block_too_large",
               max_block_bytes=smallest)
         filled = sum(sch.transaction_size(tx) for tx in self.expand(many(fits + 1)))
-        assert filled == 134_054, filled
+        assert filled == 135_510, filled
         block(f"{fits + 1} transfers that fill a block of {filled:,} bytes to the byte", {}, {}, many(fits + 1),
               max_block_bytes=filled)
         block("the same block when `max_block_bytes` is one byte less", {}, {}, many(fits + 1), "block_too_large",
@@ -1966,11 +2030,11 @@ class Builder(Vectors):
             "nonces": {a: 6, b: 3, c: 1, d: 3, e: 5, f: 2, g: 2, late: 1},
             "contracts": {},
             "keys": {
-                a: [{"from": 0, "public_key": {"$key": 100}}], b: [{"from": 0, "public_key": {"$key": 101}}],
-                c: [{"from": 0, "public_key": {"$key": 102}}], q: [{"from": 0, "public_key": {"$key": 103}}],
-                d: [{"from": 12, "public_key": {"$key": 110}}], e: [{"from": 50, "public_key": {"$key": 120}}],
-                f: [{"from": 90, "public_key": {"$key": 130}}], g: [{"from": 95, "public_key": {"$key": 135}}],
-                late: [{"from": 1150, "public_key": {"$key": 137}}],
+                a: [self.key_entry(0, 100)], b: [self.key_entry(0, 101)],
+                c: [self.key_entry(0, 102)], q: [self.key_entry(0, 103)],
+                d: [self.key_entry(12, 110)], e: [self.key_entry(50, 120)],
+                f: [self.key_entry(90, 130)], g: [self.key_entry(95, 135)],
+                late: [self.key_entry(1150, 137)],
             },
             "validators": [{"address": a, "stake": 400_000_000}, {"address": b, "stake": 300_000_000},
                            {"address": c, "stake": 200_000_000}, {"address": q, "stake": 1}],
@@ -2329,8 +2393,8 @@ class Builder(Vectors):
         which accounts send their first transaction, and blocks that a key
         makes invalid. With the blocks above, the whole blocks hold every
         kind of transaction but a `rotate_key`. The accounts 300, 338, 356,
-        359 and 422 have a key whose Ed25519 part passes the check of the
-        note."""
+        359 and 422 have a key whose ECDSA part passes the check of the
+        note, as every key of a number from 0 has."""
         a, b, c = (self.account(100 + i) for i in range(3))
         d, e, f, g = (self.account(n) for n in (300, 338, 356, 359))
         treasury = self.address(9)
@@ -2339,7 +2403,7 @@ class Builder(Vectors):
 
         def sent(kind: str, account: int, nonce: int, sig: int, key: bool = False, **fields: Any) -> dict:
             if key:
-                fields["public_key"] = {"$key": account}
+                fields.update(self.key_pair(account))
             return self.tx(kind, nonce=nonce, sig=sig, sender={"$account": account}, **fields)
 
         def ballot(account: int, nonce: int, sig: int, vote: str, proposal: str, track: str = "protocol") -> dict:
@@ -2378,9 +2442,9 @@ class Builder(Vectors):
              sent("call", 338, 1, 5, recipient=k, amount=7, entry="pay", params={})],
             name="after_quick_1",
             answers={3: {"declares": fields, "holds": True}, 4: {"takes": {}, "leaves": stored(7)}})
-        key_of = lambda account: self.expand({"$key": account})                              # noqa: E731
-        assert one["keys"][d] == [{"from": 1, "public_key": key_of(300)}] and one["nonces"] == {d: 2, a: 1, e: 2}
-        assert one["keys"][e] == [{"from": 1, "public_key": key_of(338)}]
+        entry_of = lambda level, account: self.expand([self.key_entry(level, account)])      # noqa: E731
+        assert one["keys"][d] == entry_of(1, 300) and one["nonces"] == {d: 2, a: 1, e: 2}
+        assert one["keys"][e] == entry_of(1, 338)
         assert one["delegations"] == {d: {"validator": a, "amount": 30 * million,
                                           "tranches": [{"level": 1, "amount": 30 * million}]}}
         assert one["consensus_set"] == start["consensus_set"]
@@ -2486,7 +2550,7 @@ class Builder(Vectors):
              sent("call", 338, 4, 20, recipient=k, amount=0, entry="add", params={"by": 3})],
             name="after_quick_6", answers={1: {"takes": {"by": "int"}, "leaves": stored(10)}})
         assert (theirs(six)["phase"], theirs(six)["ended_at"], "bond" in theirs(six)) == ("executed", 6, False)
-        assert held(six, f) - held(five, f) == 15 * million and six["keys"][g] == [{"from": 6, "public_key": key_of(359)}]
+        assert held(six, f) - held(five, f) == 15 * million and six["keys"][g] == entry_of(6, 359)
         assert six["contracts"][k]["storage"] == stored(10) and held(six, e) - held(five, e) > -1_000
         minted = six["total_supply"] - five["total_supply"]
         assert held(six, treasury) - held(five, treasury) == minted * 50_000 // million - 5 * million
@@ -2515,19 +2579,19 @@ class Builder(Vectors):
         # -- blocks that a key makes invalid
         transfer = lambda account, nonce, sig, key=None, fee=1000: {                        # noqa: E731
             **self.tx("transfer", nonce=nonce, sig=sig, sender={"$account": account}, recipient={"$address": 2},
-                      amount=0, **({} if key is None else {"public_key": {"$key": key}})), "fee": fee}
+                      amount=0, **({} if key is None else self.key_pair(key))), "fee": fee}
         whole("a block of level 1 on `state_quick` in which an account that has no key sends without one",
               "state_quick", a, [transfer(300, 0, 30)], rule="key_missing", at=0)
         whole("the first transaction of an account carries its key, and so does its second",
-              "state_quick", a, [delegation, {**statement, "public_key": {"$key": 300}}],
+              "state_quick", a, [delegation, {**statement, **self.key_pair(300)}],
               rule="key_carried_again", at=1)
         whole("an account carries the key of another", "state_quick", a,
-              [{**delegation, "public_key": {"$key": 338}}], rule="key_of_another", at=0)
+              [{**delegation, **self.key_pair(338)}], rule="key_of_another", at=0)
         whole("an account that holds nothing sends a transfer of 0 for a fee of 0, which a block can charge, with a "
-              "key whose Ed25519 part is no point of the curve",
-              "state_quick", a, [transfer(301, 0, 31, key=301, fee=0)], rule="not_a_key", at=0)
+              "key whose ECDSA part is no point of the curve",
+              "state_quick", a, [transfer(-301, 0, 31, key=-301, fee=0)], rule="not_a_key", at=0)
         rotated = self.quick_state()
-        rotated["keys"][c].append({"from": 1, "public_key": {"$key": 422}})
+        rotated["keys"][c].append(self.key_entry(1, 422))
         self.yes("state_quick_rotated", "state", "`state_quick` in which a validator has a second key, which is "
                  "current from level 1: the key of another address", rotated)
         whole("the account whose address is the hash of that key sends its first transaction with it: the key was "
@@ -2541,20 +2605,20 @@ class Builder(Vectors):
     def first_transactions(self) -> None:
         """The key a first transaction carries: what the transactions of a
         block do to the key registry, or the rule that makes the block
-        invalid. The fillers 300 and 338 are keys whose Ed25519 part passes
-        the check of the note; 301 is no point of the curve, and 305 is a
-        point outside the subgroup of prime order."""
+        invalid. The fillers 300 and 338 are keys whose ECDSA part passes
+        the check of the note; the ECDSA parts of -301 and -305 are no
+        point of the curve."""
         validator, treasury = self.account(100), self.address(2)
-        registry = {validator: [{"from": 0, "public_key": {"$key": 100}}]}
-        entry = lambda key, level=7: [{"from": level, "public_key": {"$key": key}}]          # noqa: E731
+        registry = {validator: [self.key_entry(0, 100)]}
+        entry = lambda key, level=7, backup=None: [self.key_entry(level, key, backup)]       # noqa: E731
 
         def sent(account: int, key: int | None = None, nonce: int = 0, sig: int = 1, kind: str = "transfer",
-                 **fields: Any) -> dict:
+                 backup: int | None = None, sender: Any = None, **fields: Any) -> dict:
             if kind == "transfer":
                 fields = {"recipient": {"$address": 2}, "amount": 1, **fields}
             if key is not None:
-                fields["public_key"] = {"$key": key}
-            return self.tx(kind, nonce=nonce, sig=sig, sender={"$account": account}, **fields)
+                fields.update(self.key_pair(key, backup))
+            return self.tx(kind, nonce=nonce, sig=sig, sender=sender or {"$account": account}, **fields)
 
         def carried(why: str, transactions: list, then: dict | None = None, rule: str = "", at: int | None = None,
                     keys: dict | None = None, level: int = 7) -> None:
@@ -2573,13 +2637,14 @@ class Builder(Vectors):
 
         new, other = self.account(300), self.account(338)
         assert treasury != new
-        carried("the first transaction of an account carries its key: the key is recorded from the level of the block",
+        carried("the first transaction of an account carries its two keys: they are recorded from the level of the "
+                "block",
                 [sent(300, 300)], {**registry, new: entry(300)})
-        carried("its second transaction, in the same block, carries none: it finds the key the first one recorded",
+        carried("its second transaction, in the same block, carries none: it finds the keys the first one recorded",
                 [sent(300, 300), sent(300, nonce=1, sig=2)], {**registry, new: entry(300)})
         carried("an account whose key the state holds carries none, and the registry does not change",
                 [sent(100, nonce=4)], registry)
-        carried("two new accounts in one block, each with its key, around a transaction of an account that has one",
+        carried("two new accounts in one block, each with its keys, around a transaction of an account that has them",
                 [sent(338, 338), sent(100, nonce=4, sig=2), sent(300, 300, sig=3)],
                 {**registry, new: entry(300), other: entry(338)})
         carried("any kind of transaction can be the first of its account: here the end of a delegation",
@@ -2592,30 +2657,41 @@ class Builder(Vectors):
                 [sent(300)], rule="key_missing", at=0)
         carried("the second transaction of the block is the one that carries no key",
                 [sent(300, 300), sent(338, sig=2)], rule="key_missing", at=1)
-        carried("a new account carries its key a second time, in the block that recorded it",
+        carried("a new account carries its keys a second time, in the block that recorded them",
                 [sent(300, 300), sent(300, 300, nonce=1, sig=2)], rule="key_carried_again", at=1)
-        carried("an account whose key the state holds carries that key again",
+        carried("an account whose keys the state holds carries them again",
                 [sent(100, 100, nonce=4)], rule="key_carried_again", at=0)
-        carried("a new account carries the key of another one, which passes the check",
+        carried("a new account carries the keys of another one, which pass the check",
                 [sent(300, 338)], rule="key_of_another", at=0)
-        carried("the Ed25519 part of the key is no point of the curve",
-                [sent(301, 301)], rule="not_a_key", at=0)
-        carried("the Ed25519 part of the key is a point of the curve outside the subgroup of prime order",
-                [sent(305, 305)], rule="not_a_key", at=0)
-        rotated = {validator: [{"from": 0, "public_key": {"$key": 100}}, {"from": 5, "public_key": {"$key": 338}}]}
+        carried("a new account carries its public key with the backup key of another one: the hash of the two keys "
+                "is not the sender",
+                [sent(300, 300, backup=338)], rule="key_of_another", at=0)
+        carried("a new account carries its backup key with the public key of another one",
+                [sent(300, 338, backup=300)], rule="key_of_another", at=0)
+        carried("the ECDSA part of the key is no point of the curve",
+                [sent(-301, -301)], rule="not_a_key", at=0)
+        rotated = {validator: [self.key_entry(0, 100), self.key_entry(5, 338)]}
         carried("the key of a new account was recorded before, for another address, by a rotation: the hash of the "
                 "key is the sender, the key passes the check, and the block is invalid",
                 [sent(338, 338)], rule="key_known", at=0, keys=rotated)
         carried("the same block on a registry that does not hold that key",
                 [sent(338, 338)], {**registry, other: entry(338)})
+        mixed = {"$account_of": [338, 300]}
+        carried("the public key alone is looked at: an account whose address is the hash of that public key and of "
+                "another backup key sends its first transaction, and the block is invalid",
+                [sent(338, 338, backup=300, sender=mixed)], rule="key_known", at=0, keys=rotated)
+        carried("a backup key is not held to one address: two new accounts with two public keys and the same backup "
+                "key, in one block",
+                [sent(300, 300), sent(338, 338, backup=300, sender=mixed, sig=2)],
+                {**registry, new: entry(300), self.expand(mixed): entry(338, backup=300)})
         # -- several rules broken: the first one, in the order of the list
         carried("an account that has a key carries another one, which is not its own: the rule on a second key "
                 "comes first", [sent(100, 338, nonce=4)], rule="key_carried_again", at=0)
         carried("a key that is not that of the sender and passes no check: the hash is looked at first",
-                [sent(300, 301)], rule="key_of_another", at=0)
-        unchecked = {validator: [{"from": 0, "public_key": {"$key": 100}}, {"from": 5, "public_key": {"$key": 305}}]}
+                [sent(300, -301)], rule="key_of_another", at=0)
+        unchecked = {validator: [self.key_entry(0, 100), self.key_entry(5, -305)]}
         carried("a key that passes no check and that the registry holds for another address: the check comes "
-                "first", [sent(305, 305)], rule="not_a_key", at=0, keys=unchecked)
+                "first", [sent(-305, -305)], rule="not_a_key", at=0, keys=unchecked)
 
     def delegations(self) -> None:
         """Delegations and their ends in one block. Addresses are short
@@ -3248,7 +3324,7 @@ class Builder(Vectors):
         no("wrong_type", "a batch number as a text", set={"batch_index": "3"})
         no("bad_address", "a sequencer of another network", set={"sequencer": elsewhere})
         no("bad_signature", "a signature of another scheme",
-           set={"signature": {"$concat": ["ksig2.", {"$text": [4498, "A"]}]}})
+           set={"signature": {"$concat": ["ksig2.", {"$text": [4550, "A"]}]}})
 
         # -- forced inclusion requests (section 9.21)
         self.yes("request", "inclusion request", "a forced inclusion request: the object of the note (its vector "
@@ -3417,8 +3493,8 @@ class Builder(Vectors):
         other = frozen_tx["recipient"]
 
         yes("transfer_first", "transaction", "the first transaction of an account: its nonce is 0, and it carries "
-            "the public key", {**frozen_tx, "nonce": 0, "signature": {"$sig": 0}, "public_key": {"$key": 1}},
-            mutate=True)
+            "its public key and its backup key",
+            {**frozen_tx, "nonce": 0, "signature": {"$sig": 0}, **self.key_pair(1)}, mutate=True)
         value = yes("transfer", "transaction", "the next transaction of that account: no key. What it signs is the "
                     "transfer of the profile vectors, so its identifier is theirs",
                     {**frozen_tx, "signature": {"$sig": 1}}, mutate=True)
@@ -3560,8 +3636,9 @@ class Builder(Vectors):
         yes("slash_attestation_equivocation", "transaction", "a report of two attestations that contradict each other",
             tx("slash_attestation_equivocation", params={"attestation_id_1": self.attestation,
                                                          "attestation_id_2": "c3" * 48}), mutate=True)
-        yes("rotate_key", "transaction", "a change of key: the new key, and a second signature made with it",
-            tx("rotate_key", params={"new_public_key": {"$key": 2}}, second_signature={"$sig": 2}), mutate=True)
+        yes("rotate_key", "transaction", "a change of keys: the new public key and the new backup key, and a second "
+            "signature made with the new public key",
+            tx("rotate_key", params=self.new_keys(2), second_signature={"$sig": 2}), mutate=True)
         largest = self.largest(1, 1)
         yes("transaction_largest", "transaction", "a transaction of 131,072 bytes", largest)
 
@@ -3589,15 +3666,31 @@ class Builder(Vectors):
         no("transfer", "bad_text", "a chain name of 65 characters", set={"chain_id": {"$text": [65, "k"]}})
         no("transfer", "bad_text", "an empty chain name", set={"chain_id": ""})
         no("transfer", "bad_signature", "a signature of another scheme",
-           set={"signature": {"$concat": ["ksig2.", {"$text": [4498, "A"]}]}})
-        no("transfer", "bad_signature", "a signature one character short",
-           set={"signature": {"$concat": ["ksig1.", {"$text": [4497, "A"]}]}})
-        no("transfer", "bad_signature", "a signature whose unused bits are not zero",
-           set={"signature": {"$concat": ["ksig1.", {"$text": [4497, "A"]}, "B"]}})
+           set={"signature": {"$concat": ["ksig2.", {"$text": [4550, "A"]}]}})
+        no("transfer", "bad_signature", "a signature one character short of the longest: a length that no number "
+           "of bytes has", set={"signature": {"$concat": ["ksig1.", {"$text": [4549, "A"]}]}})
+        no("transfer", "bad_signature", "a signature of the longest length whose unused bits are not zero",
+           set={"signature": {"$concat": ["ksig1.", {"$text": [4549, "A"]}, "B"]}})
+        no("transfer", "bad_signature", "a signature whose ECDSA part does not begin with 0x30 and its length: "
+           "3,412 bytes of zeros", set={"signature": {"$concat": ["ksig1.", {"$text": [4549, "A"]}, "A"]}})
         no("transfer_first", "bad_key", "a public key of another scheme",
-           set={"public_key": {"$concat": ["kpk2.", {"$text": [2646, "A"]}]}})
+           set={"public_key": {"$concat": ["kpk2.", {"$text": [2732, "A"]}]}})
         no("transfer_first", "bad_key", "a public key one character short",
-           set={"public_key": {"$concat": ["kpk1.", {"$text": [2645, "A"]}]}})
+           set={"public_key": {"$concat": ["kpk1.", {"$text": [2731, "A"]}]}})
+        no("transfer_first", "bad_key", "a backup key one character short",
+           set={"backup_key": {"$concat": ["kbk1.", {"$text": [63, "A"]}]}})
+        no("transfer_first", "bad_key", "a backup key one character too long",
+           set={"backup_key": {"$concat": ["kbk1.", {"$text": [65, "A"]}]}})
+        no("transfer_first", "bad_key", "a backup key that ends with a padding character",
+           set={"backup_key": {"$concat": ["kbk1.", {"$text": [63, "A"]}, "="]}})
+        no("transfer_first", "bad_key", "the key of an emergency, which has the same size, where a backup key stands",
+           set={"backup_key": {"$concat": ["kpk2.", {"$text": [64, "A"]}]}})
+        no("transfer_first", "bad_key", "a public key where a backup key stands", set={"backup_key": {"$key": 1}})
+        no("transfer_first", "bad_key", "a backup key where a public key stands", set={"public_key": {"$backup": 1}})
+        no("transfer_first", "inconsistent", "a public key without its backup key", remove=["backup_key"])
+        no("transfer_first", "inconsistent", "a backup key without its public key", remove=["public_key"])
+        no("transfer", "inconsistent", "a backup key in a transaction that carries no public key",
+           set={"backup_key": {"$backup": 1}})
         no("transfer", "unknown_field", "a transfer with a code", set={"code": "contract C {}"})
         no("transfer", "unknown_field", "a transfer with parameters", set={"params": {}})
         no("transfer", "unknown_field", "a transfer with a second signature", set={"second_signature": {"$sig": 2}})
@@ -3708,9 +3801,17 @@ class Builder(Vectors):
                set={"params.claim": {"a": empty}})
         no("rotate_key", "missing_field", "a change of key without the second signature", remove=["second_signature"])
         no("rotate_key", "bad_key", "a new key of another scheme",
-           set={"params.new_public_key": {"$concat": ["kpk2.", {"$text": [2646, "A"]}]}})
+           set={"params.new_public_key": {"$concat": ["kpk2.", {"$text": [2732, "A"]}]}})
+        no("rotate_key", "missing_field", "a change of keys without a new backup key",
+           remove=["params.new_backup_key"])
+        no("rotate_key", "missing_field", "a change of keys without a new public key",
+           remove=["params.new_public_key"])
+        no("rotate_key", "bad_key", "a new backup key one character short",
+           set={"params.new_backup_key": {"$concat": ["kbk1.", {"$text": [63, "A"]}]}})
+        no("rotate_key", "bad_key", "a public key where the new backup key stands",
+           set={"params.new_backup_key": {"$key": 2}})
         no("rotate_key", "bad_signature", "a second signature of another scheme",
-           set={"second_signature": {"$concat": ["ksig2.", {"$text": [4498, "A"]}]}})
+           set={"second_signature": {"$concat": ["ksig2.", {"$text": [4550, "A"]}]}})
         no("transaction_largest", "too_long", "a transaction of 131,073 bytes",
            set={"code": {"$text": [largest["code"]["$text"][0] + 1, "x"]}})
 
@@ -3788,7 +3889,7 @@ class Builder(Vectors):
         yes("block_empty", "block", "a block without a transaction: both roots are the root of an empty tree",
             self.block(8, 0, level7, [], 41), mutate=True)
         call = tx("call", nonce=2, sig=3, recipient={"$address": 2}, amount=0, entry="increment", params={})
-        rotate = tx("rotate_key", nonce=3, sig=4, params={"new_public_key": {"$key": 2}}, second_signature={"$sig": 2})
+        rotate = tx("rotate_key", nonce=3, sig=4, params=self.new_keys(2), second_signature={"$sig": 2})
         three = [{"$ref": "transfer_first"}, call, rotate]
         yes("block", "block", "a block of three transactions, whose witness leaves have the flags 1, 0 and 2",
             self.block(8, 0, level7, three, 42), mutate=True, free=("transactions.1.params",))

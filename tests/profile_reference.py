@@ -15,10 +15,14 @@ the vectors:
     python tests/profile_reference.py                       profile.json
     python tests/profile_reference.py signatures [go.json]  composite_signatures.json
 
-Both commands use the `cryptography` package, for ML-DSA. The profile is
-frozen: the first command must give back every value the file already
-holds, which tests/test_vectors.py checks, and the second is not to be run
-again, since it makes new signatures (signing is randomized) where the
+Both commands use the `cryptography` package, for ML-DSA, and
+tests/p384_reference.py, for ECDSA on P-384 with no library; the first
+uses the module kern/slhdsa.py, for the key generation of FIPS 205 that a
+backup key and an emergency key need. The profile is frozen: the first
+command must give back every value the file already holds, but those the
+seventh version changes, which tests/test_vectors.py lists and checks,
+and the second is not to be run again once the seventh version is frozen,
+since it makes new signatures (the ML-DSA part is randomized) where the
 file must keep the ones it has. The signatures the Go program made are
 kept, or taken from the file given, which is the output of
 `go run profile_check.go -sign`.
@@ -31,6 +35,8 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
+
+import p384_reference as p384                                # ECDSA on P-384, no library (section 2.6)
 
 SCHEME = 1
 NETWORK_ID_BYTES = 32
@@ -129,8 +135,14 @@ def merkle_root(network_id: bytes, items: list[bytes]) -> bytes:
 # Section 3.2: key derivation (HKDF with SHA-512, RFC 5869)
 # ---------------------------------------------------------------------------
 
-DERIVATION_LABEL = b"KERN-KEY-DERIVATION-V1"
-COMPONENTS = ("mldsa65", "ed25519", "ed25519-standalone")
+DERIVATION_LABEL = b"KERN-KEY-DERIVATION-V2"
+COMPONENTS = ("mldsa65", "ecdsap384", "ed25519-standalone")
+# The three secret values FIPS 205 builds the backup key from (seventh version).
+BACKUP_COMPONENTS = ("slhdsa192s-sk-seed", "slhdsa192s-sk-prf", "slhdsa192s-pk-seed")
+BACKUP_PARAMETER_SET = "SLH-DSA-SHAKE-192s"
+# The emergency keys: the same expansion under another scheme number.
+EMERGENCY = {2: ("SLH-DSA-SHAKE-192s", ("slhdsa192s-sk-seed", "slhdsa192s-sk-prf", "slhdsa192s-pk-seed")),
+             3: ("SLH-DSA-SHAKE-192f", ("slhdsa192f-sk-seed", "slhdsa192f-sk-prf", "slhdsa192f-pk-seed"))}
 
 
 def hkdf_extract(seed: bytes) -> bytes:
@@ -141,22 +153,37 @@ def hkdf_extract(seed: bytes) -> bytes:
     return hmac.new(bytes(64), seed, hashlib.sha512).digest()
 
 
-def derivation_info(network_id: bytes, component: str) -> bytes:
-    if len(network_id) != NETWORK_ID_BYTES or component not in COMPONENTS:
-        raise ValueError("network identifier of 32 bytes, known component")
-    return DERIVATION_LABEL + bytes([SCHEME]) + network_id + component.encode("ascii")
+def derivation_info(network_id: bytes, component: str, scheme: int = SCHEME) -> bytes:
+    """The info of one expansion. The scheme number is the first thing
+    that differs between the backup key (scheme 1) and the emergency key
+    of an account (scheme 2), which are of the same parameter set."""
+    known = COMPONENTS + BACKUP_COMPONENTS if scheme == SCHEME else EMERGENCY.get(scheme, ("", ()))[1]
+    if len(network_id) != NETWORK_ID_BYTES or component not in known:
+        raise ValueError("network identifier of 32 bytes, known component of a known scheme")
+    return DERIVATION_LABEL + bytes([scheme]) + network_id + component.encode("ascii")
 
 
-def derive(seed: bytes, network_id: bytes, component: str) -> bytes:
-    """The 32-byte seed of one component: the first 32 bytes of
-    T(1) = HMAC-SHA-512(PRK, info || 0x01)."""
-    info = derivation_info(network_id, component)
-    return hmac.new(hkdf_extract(seed), info + b"\x01", hashlib.sha512).digest()[:32]
+def derive(seed: bytes, network_id: bytes, component: str, scheme: int = SCHEME) -> bytes:
+    """The output of one component: the first bytes of
+    T(1) = HMAC-SHA-512(PRK, info || 0x01). 32 of them for the seed of
+    ML-DSA and for the key for contracts, 56 for the scalar of P-384, 24
+    for each of the three values of a key of FIPS 205, whose `n` is 24
+    bytes."""
+    info = derivation_info(network_id, component, scheme)
+    size = 56 if component == "ecdsap384" else 32 if component in COMPONENTS else 24
+    return hmac.new(hkdf_extract(seed), info + b"\x01", hashlib.sha512).digest()[:size]
+
+
+def p384_scalar(seed: bytes, network_id: bytes) -> int:
+    """The private scalar of the ECDSA component: d = (c mod (n - 1)) + 1,
+    c being the 448 bits of its output (FIPS 186-5, appendix A.2.1)."""
+    return p384.scalar_from_bytes(derive(seed, network_id, "ecdsap384"))
 
 
 def composite_private_key(seed: bytes, network_id: bytes) -> bytes:
-    """ML-DSA seed, then Ed25519 seed: the 64 bytes of RFC 10073."""
-    return derive(seed, network_id, "mldsa65") + derive(seed, network_id, "ed25519")
+    """ML-DSA seed, then the ECPrivateKey of the scalar without its public
+    key: the 96 bytes of RFC 10073."""
+    return derive(seed, network_id, "mldsa65") + p384.private_key_der(p384_scalar(seed, network_id))
 
 
 # ---------------------------------------------------------------------------
@@ -164,12 +191,17 @@ def composite_private_key(seed: bytes, network_id: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 
 PREFIX = b"CompositeAlgorithmSignatures2025"
-LABEL = b"COMPSIG-MLDSA65-Ed25519-SHA512"
+LABEL = b"COMPSIG-MLDSA65-ECDSA-P384-SHA512"
 MLDSA_PUBLIC_KEY_BYTES, MLDSA_SIGNATURE_BYTES = 1952, 3309
-PUBLIC_KEY_BYTES, SIGNATURE_BYTES = 1984, 3373
+PUBLIC_KEY_BYTES = MLDSA_PUBLIC_KEY_BYTES + p384.PUBLIC_KEY_BYTES                           # 2,049
+SIGNATURE_MIN_BYTES = MLDSA_SIGNATURE_BYTES + p384.SIGNATURE_MIN_BYTES                     # 3,317
+SIGNATURE_MAX_BYTES = MLDSA_SIGNATURE_BYTES + p384.SIGNATURE_MAX_BYTES                     # 3,412
 
 PURPOSES = ("kern.tx", "kern.header", "kern.propose", "kern.preendorse",
-            "kern.endorse", "kern.batch", "kern.rotate")
+            "kern.endorse", "kern.batch", "kern.rotate", "kern.rescue", "kern.emergency")
+# The first seven are those of a hybrid key. The last two are those of a
+# backup key and of nothing else (section 6.2).
+HYBRID_PURPOSES, BACKUP_PURPOSES = PURPOSES[:7], PURPOSES[7:]
 
 
 def signing_context(purpose: str, network_id: bytes) -> bytes:
@@ -181,7 +213,7 @@ def signing_context(purpose: str, network_id: bytes) -> bytes:
 def message_representative(message: bytes, context: bytes) -> bytes:
     """M' of RFC 10073, section 2.2: Prefix || Label || len(ctx) || ctx ||
     SHA-512(M). The ML-DSA component signs it with the Label as its own
-    context, the Ed25519 component signs it as it is."""
+    context, the ECDSA component signs it with SHA-384."""
     if len(context) > 255:
         raise ValueError("a context is at most 255 bytes")
     return PREFIX + LABEL + bytes([len(context)]) + context + hashlib.sha512(message).digest()
@@ -213,36 +245,71 @@ def address_from_hash(network_id: bytes, digest: bytes) -> str:
     return base58(body + H("kern.checksum", network_id, body)[:4])
 
 
-def account_address(network_id: bytes, public_key: bytes) -> str:
-    return address_from_hash(network_id, H("kern.addr", network_id, bytes([SCHEME]) + public_key))
+BACKUP_KEY_BYTES = 48
+
+
+def account_address(network_id: bytes, public_key: bytes, backup_key: bytes) -> str:
+    """The address commits to both keys of an identity: the scheme number,
+    the 2,049 bytes of the hybrid key, the 48 bytes of the backup key."""
+    if len(public_key) != PUBLIC_KEY_BYTES or len(backup_key) != BACKUP_KEY_BYTES:
+        raise ValueError("public key of 2,049 bytes, backup key of 48 bytes")
+    return address_from_hash(network_id, H("kern.addr", network_id, bytes([SCHEME]) + public_key + backup_key))
+
+
+def backup_key_text(backup_key: bytes) -> str:
+    """The text form of a backup key: `kbk1.` and its 48 bytes in
+    base64url, 69 characters. 48 bytes fill 64 characters: no padding to
+    leave out, and no unused bit."""
+    if len(backup_key) != BACKUP_KEY_BYTES:
+        raise ValueError("backup key of 48 bytes")
+    return "kbk1." + base64.urlsafe_b64encode(backup_key).decode("ascii")
 
 
 def key_text(public_key: bytes) -> str:
-    """The text form of a public key: `kpk1.` and its 1,984 bytes in
-    base64url without padding, 2,651 characters."""
+    """The text form of a public key: `kpk1.` and its 2,049 bytes in
+    base64url without padding, 2,737 characters."""
     if len(public_key) != PUBLIC_KEY_BYTES:
-        raise ValueError("public key of 1,984 bytes")
+        raise ValueError("public key of 2,049 bytes")
     return "kpk1." + base64.urlsafe_b64encode(public_key).rstrip(b"=").decode("ascii")
 
 
+def signature_is_framed(signature: bytes) -> bool:
+    """Section 6.3: what makes the bytes of a signature readable without a
+    length next to them. 3,317 to 3,412 bytes, the 3,309 of the ML-DSA
+    part, then an ECDSA part that begins as DER does: 0x30, then the
+    number of bytes that follow. The rest of the DER is checked when the
+    signature is verified (section 2.6)."""
+    cut = MLDSA_SIGNATURE_BYTES
+    return (SIGNATURE_MIN_BYTES <= len(signature) <= SIGNATURE_MAX_BYTES
+            and signature[cut] == 0x30 and signature[cut + 1] == len(signature) - cut - 2)
+
+
 def signature_text(signature: bytes) -> str:
-    """The text form of a signature: `ksig1.` and its 3,373 bytes in
-    base64url without padding, 4,504 characters."""
-    if len(signature) != SIGNATURE_BYTES:
-        raise ValueError("signature of 3,373 bytes")
+    """The text form of a signature: `ksig1.` and its 3,317 to 3,412 bytes
+    in base64url without padding, 4,429 to 4,556 characters."""
+    if not signature_is_framed(signature):
+        raise ValueError("signature of 3,317 to 3,412 bytes whose ECDSA part begins with 0x30 and its length")
     return "ksig1." + base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
 
 
 _B64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 
-def _decode_text(text: str, prefix: str, size: int) -> bytes:
-    """One text per value: the exact prefix, the exact length, the 64
-    characters of base64url and unused bits at zero. Everything else is
-    refused, padding and white space included."""
-    characters = len(prefix) + (4 * size + 2) // 3            # base64 without padding
-    if not isinstance(text, str) or len(text) != characters or not text.startswith(prefix):
-        raise ValueError("not the prefix and the length of this text form")
+def text_characters(prefix: str, size: int) -> int:
+    """The length of the text of `size` bytes: base64 without padding."""
+    return len(prefix) + (4 * size + 2) // 3
+
+
+def _decode_text(text: str, prefix: str, smallest: int, largest: int | None = None) -> bytes:
+    """One text per value: the exact prefix, a length that a number of
+    bytes of the kind has, the 64 characters of base64url and unused bits
+    at zero. Everything else is refused, padding and white space
+    included."""
+    sizes = range(smallest, (smallest if largest is None else largest) + 1)
+    if not isinstance(text, str) or not text.startswith(prefix):
+        raise ValueError("not the prefix of this text form")
+    if len(text) not in {text_characters(prefix, size) for size in sizes}:
+        raise ValueError("not a length of this text form")
     body = text[len(prefix):]
     if any(c not in _B64URL for c in body):
         raise ValueError("a character that is not one of the 64 of base64url")
@@ -253,13 +320,22 @@ def _decode_text(text: str, prefix: str, size: int) -> bytes:
 
 
 def key_from_text(text: str) -> bytes:
-    """The 1,984 bytes of a public key written as `kpk1.`, or ValueError."""
+    """The 2,049 bytes of a public key written as `kpk1.`, or ValueError."""
     return _decode_text(text, "kpk1.", PUBLIC_KEY_BYTES)
 
 
 def signature_from_text(text: str) -> bytes:
-    """The 3,373 bytes of a signature written as `ksig1.`, or ValueError."""
-    return _decode_text(text, "ksig1.", SIGNATURE_BYTES)
+    """The 3,317 to 3,412 bytes of a signature written as `ksig1.`, or
+    ValueError. The bytes are framed as section 6.3 says."""
+    signature = _decode_text(text, "ksig1.", SIGNATURE_MIN_BYTES, SIGNATURE_MAX_BYTES)
+    if not signature_is_framed(signature):
+        raise ValueError("an ECDSA part that does not begin with 0x30 and its length")
+    return signature
+
+
+def backup_key_from_text(text: str) -> bytes:
+    """The 48 bytes of a backup key written as `kbk1.`, or ValueError."""
+    return _decode_text(text, "kbk1.", BACKUP_KEY_BYTES)
 
 
 def contract_address(network_id: bytes, transaction_id: bytes) -> str:
@@ -275,20 +351,25 @@ def contract_address(network_id: bytes, transaction_id: bytes) -> str:
 # ---------------------------------------------------------------------------
 
 def witness_leaf(network_id: bytes, transaction_id: bytes, signature: bytes,
-                 public_key: bytes | None = None, second_signature: bytes | None = None) -> bytes:
-    """H("kern.witness", network, transaction_id || flags || [public key]
-    || signature || [second signature]). Bit 0 of the flags says that the
-    public key of the sender is carried (first transaction of an account),
-    bit 1 that a second signature is (the new key, in `rotate_key`)."""
-    if len(transaction_id) != HASH_BYTES or len(signature) != SIGNATURE_BYTES:
-        raise ValueError("identifier of 48 bytes, signature of 3,373 bytes")
-    if public_key is not None and len(public_key) != PUBLIC_KEY_BYTES:
-        raise ValueError("public key of 1,984 bytes")
-    if second_signature is not None and len(second_signature) != SIGNATURE_BYTES:
-        raise ValueError("signature of 3,373 bytes")
-    flags = (1 if public_key is not None else 0) | (2 if second_signature is not None else 0)
+                 keys: tuple[bytes, bytes] | None = None, second_signature: bytes | None = None) -> bytes:
+    """H("kern.witness", network, transaction_id || flags || [public key
+    || backup key] || signature || [second signature]). Bit 0 of the flags
+    says that the two keys of the sender are carried (first transaction of
+    an account): the public key, then the backup key, never one without
+    the other. Bit 1 says that a second signature is (the new key, in
+    `rotate_key`). A signature is 3,317 to 3,412 bytes: its ECDSA part
+    says its own length in its second byte, which makes the leaf readable
+    one way only."""
+    if len(transaction_id) != HASH_BYTES or not signature_is_framed(signature):
+        raise ValueError("identifier of 48 bytes, signature framed as section 6.3 says")
+    if keys is not None and (len(keys) != 2 or len(keys[0]) != PUBLIC_KEY_BYTES
+                             or len(keys[1]) != BACKUP_KEY_BYTES):
+        raise ValueError("public key of 2,049 bytes, then backup key of 48 bytes")
+    if second_signature is not None and not signature_is_framed(second_signature):
+        raise ValueError("second signature framed as section 6.3 says")
+    flags = (1 if keys is not None else 0) | (2 if second_signature is not None else 0)
     return H("kern.witness", network_id,
-             transaction_id + bytes([flags]) + (public_key or b"") + signature + (second_signature or b""))
+             transaction_id + bytes([flags]) + b"".join(keys or ()) + signature + (second_signature or b""))
 
 
 # ---------------------------------------------------------------------------
@@ -421,18 +502,39 @@ def state_root(network_id: bytes, state: dict) -> bytes:
 # The vectors
 # ---------------------------------------------------------------------------
 
-def _with_mldsa(mldsa_seed: bytes, ed25519_public_key: bytes, network_id: bytes) -> dict:
+def _with_slhdsa(seed: bytes, network_id: bytes) -> dict:
+    """The values that need slh_keygen_internal (FIPS 205, algorithm 18):
+    the backup key of the identity, and the two keys the same seed gives
+    for an emergency. They are computed with the module kern/slhdsa.py
+    here, which reproduces the official vectors of NIST, and by the Go
+    program with a key generation of its own."""
+    from kern import slhdsa
+
+    backup_key = slhdsa.keygen(BACKUP_PARAMETER_SET, *(derive(seed, network_id, c) for c in BACKUP_COMPONENTS))[1]
+    emergency = []
+    for scheme, (parameter_set, components) in EMERGENCY.items():
+        outputs = [derive(seed, network_id, c, scheme) for c in components]
+        emergency.append({
+            "scheme": scheme, "parameter_set": parameter_set,
+            "components": [{"name": c, "info": derivation_info(network_id, c, scheme).hex(), "output": o.hex()}
+                           for c, o in zip(components, outputs)],
+            "public_key": slhdsa.keygen(parameter_set, *outputs)[1].hex()})
+    return {"backup_public_key": backup_key.hex(), "emergency_keys": emergency}
+
+
+def _with_mldsa(mldsa_seed: bytes, ecdsa_public_key: bytes, backup_key: bytes, network_id: bytes) -> dict:
     """The values that need ML-DSA.KeyGen_internal (FIPS 204, algorithm 6).
     They are computed with the `cryptography` package here, and by the Go
-    program with its standard library."""
+    program with its standard library. The address needs the backup key
+    too."""
     from cryptography.hazmat.primitives.asymmetric import mldsa
 
     mldsa_public_key = mldsa.MLDSA65PrivateKey.from_seed_bytes(mldsa_seed).public_key().public_bytes_raw()
-    public_key = mldsa_public_key + ed25519_public_key
+    public_key = mldsa_public_key + ecdsa_public_key
     return {
         "mldsa65_public_key_sha3_384": hashlib.sha3_384(mldsa_public_key).hexdigest(),
         "composite_public_key_sha3_384": hashlib.sha3_384(public_key).hexdigest(),
-        "address": account_address(network_id, public_key),
+        "address": account_address(network_id, public_key, backup_key),
     }
 
 
@@ -499,36 +601,60 @@ def _example_addresses(network: bytes) -> list[str]:
     raise AssertionError("no pair found")
 
 
+def pattern(factor: int, offset: int, size: int) -> bytes:
+    """`size` bytes, byte i being (factor * i + offset) mod 256."""
+    return bytes((factor * i + offset) % 256 for i in range(size))
+
+
+def framed_pattern(factor: int, offset: int, size: int) -> bytes:
+    """The bytes of `pattern`, but bytes 3,309 and 3,310: 0x30 and the
+    number of bytes after them, as the ECDSA part of a signature begins
+    (section 6.3). Not a signature."""
+    data = bytearray(pattern(factor, offset, size))
+    data[MLDSA_SIGNATURE_BYTES:MLDSA_SIGNATURE_BYTES + 2] = bytes([0x30, size - MLDSA_SIGNATURE_BYTES - 2])
+    return bytes(data)
+
+
 # The bytes of the text forms that are accepted: byte i is (factor * i +
-# offset) mod 256. Chosen so that the last character of the texts of each
-# kind takes its four possible values: it holds two bits of the last byte,
-# then four unused bits that are zero.
+# offset) mod 256, on the number of bytes given, and a signature is framed
+# as section 6.3 says. A public key is 2,049 bytes and a backup key 48:
+# they fill their characters, with no unused bit, and the first backup key
+# is chosen to hold both characters that standard base64 writes otherwise.
+# A signature is 3,317 to 3,412 bytes: the first four are of 3,412 bytes,
+# whose last character holds two bits of the last byte, then four unused
+# bits that are zero, and they are chosen so that it takes its four
+# possible values; then the shortest and one that fills its characters.
 TEXT_FORM_PATTERNS = {
-    "public_key": ((7, 3), (7, 4), (11, 5), (3, 2)),
-    "signature": ((5, 1), (5, 0), (3, 2), (7, 3)),
+    "public_key": ((7, 3, 2049), (7, 4, 2049), (11, 5, 2049), (3, 2, 2049)),
+    "signature": ((5, 1, 3412), (5, 2, 3412), (5, 3, 3412), (5, 0, 3412), (3, 2, 3317), (7, 3, 3411)),
+    "backup_key": ((7, 0, 48), (11, 5, 48), (13, 3, 48), (3, 3, 48)),
 }
 
 
 def _text_form_vectors() -> dict:
     """Section 5: one text per value. The texts that are accepted, and
     spellings of the first one of each kind that must be refused."""
-    kinds = {"public_key": ("kpk1.", PUBLIC_KEY_BYTES, key_text, key_from_text),
-             "signature": ("ksig1.", SIGNATURE_BYTES, signature_text, signature_from_text)}
+    kinds = {"public_key": ("kpk1.", pattern, key_text, key_from_text),
+             "signature": ("ksig1.", framed_pattern, signature_text, signature_from_text),
+             "backup_key": ("kbk1.", pattern, backup_key_text, backup_key_from_text)}
     accepted, refused = [], []
-    for kind, (prefix, size, encode, decode) in kinds.items():
+    for kind, (prefix, make, encode, decode) in kinds.items():
         other_prefix = next(p for k, (p, *_) in kinds.items() if k != kind)
         texts = []
-        for factor, offset in TEXT_FORM_PATTERNS[kind]:
-            data = bytes((factor * i + offset) % 256 for i in range(size))
+        for factor, offset, size in TEXT_FORM_PATTERNS[kind]:
+            data = make(factor, offset, size)
             texts.append(encode(data))
             assert decode(texts[-1]) == data
-            accepted.append({"kind": kind, "factor": factor, "offset": offset, "text": texts[-1]})
-        assert sorted(t[-1] for t in texts) == list("AQgw")
+            accepted.append({"kind": kind, "factor": factor, "offset": offset, "bytes": size, "text": texts[-1]})
+        size = TEXT_FORM_PATTERNS[kind][0][2]
+        whole = size % 3 == 0                             # no unused bit in the last character
+        assert whole or sorted(t[-1] for t in texts[:4]) == list("AQgw")
 
         text, data = texts[0], decode(texts[0])
         body = text[len(prefix):]
         standard = body.replace("-", "+").replace("_", "/")
-        assert "-" in body and "_" in body and body[100] not in " \u00e9"
+        at = 100 if len(body) > 100 else 30
+        assert "-" in body and "_" in body and body[at] not in " \u00e9"
 
         def b64(raw: bytes) -> str:
             return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
@@ -539,9 +665,11 @@ def _text_form_vectors() -> dict:
             ("a space at the end", text + " "),
             ("a line feed at the end", text + "\n"),
             ("a space at the start", " " + text),
-            ("a space in place of a character", prefix + body[:100] + " " + body[101:]),
-            ("a letter outside ASCII in place of a character", prefix + body[:100] + "\u00e9" + body[101:]),
+            ("a space in place of a character", prefix + body[:at] + " " + body[at + 1:]),
+            ("a letter outside ASCII in place of a character", prefix + body[:at] + "\u00e9" + body[at + 1:]),
+        ] + ([] if whole else [
             ("the last character with one of its four unused bits set", text[:-1] + _B64URL[_B64URL.index(text[-1]) + 1]),
+        ]) + [
             ("one character short", text[:-1]),
             ("one character long", text + "A"),
             ("the text of one byte less", prefix + b64(data[:-1])),
@@ -554,7 +682,21 @@ def _text_form_vectors() -> dict:
             ("the bytes in hexadecimal after the prefix", prefix + data.hex()),
             ("the prefix alone", prefix),
             ("an empty text", ""),
-        ]
+        ] + ([("the prefix of an emergency key of scheme 2, which writes a key of the same size", "kpk2." + body)]
+             if kind == "backup_key" else []) + ([
+            ("an ECDSA part that does not begin with 0x30",
+             prefix + b64(data[:MLDSA_SIGNATURE_BYTES] + b"\x31" + data[MLDSA_SIGNATURE_BYTES + 1:])),
+            ("an ECDSA part whose second byte is one more than the number of bytes after it",
+             prefix + b64(data[:MLDSA_SIGNATURE_BYTES + 1] + bytes([data[MLDSA_SIGNATURE_BYTES + 1] + 1])
+                           + data[MLDSA_SIGNATURE_BYTES + 2:])),
+            ("an ECDSA part whose length is written in the long form of DER",
+             prefix + b64(data[:MLDSA_SIGNATURE_BYTES + 1] + b"\x81" + data[MLDSA_SIGNATURE_BYTES + 1:-1])),
+            ("the ML-DSA part alone", prefix + b64(data[:MLDSA_SIGNATURE_BYTES])),
+            ("an ECDSA part of 7 bytes, framed: one byte below the shortest",
+             prefix + b64(data[:MLDSA_SIGNATURE_BYTES] + b"\x30\x05" + bytes(5))),
+            ("an ECDSA part of 104 bytes, framed: one byte above the longest",
+             prefix + b64(data[:MLDSA_SIGNATURE_BYTES] + b"\x30\x66" + bytes(102))),
+        ] if kind == "signature" else [])
         for why, spelling in cases:
             assert spelling != text
             try:
@@ -565,10 +707,13 @@ def _text_form_vectors() -> dict:
                 raise AssertionError(f"{kind}: {why} is accepted")
     return {
         "rule": "The text forms of section 5: one text per value. Under `accepted`, `text` is the text of the "
-                "bytes whose byte i is (factor * i + offset) mod 256: 1,984 bytes for a public key, 3,373 for a "
-                "signature. They are not real keys or signatures. Under `refused`, `text` is a spelling that the "
-                "decoder of its kind must refuse: the first accepted text of that kind, changed as `why` says. "
-                "Added after the freeze of the profile, for a rule that exists: nothing above is changed.",
+                "`bytes` bytes whose byte i is (factor * i + offset) mod 256: 2,049 for a public key, 3,317 to "
+                "3,412 for a signature, 48 for a backup key. Bytes 3,309 and 3,310 of a signature are 0x30 and the "
+                "number of bytes after them, as section 6.3 frames a signature. They are not real keys or "
+                "signatures. Under `refused`, `text` is a spelling that the decoder of its kind must refuse: the "
+                "first accepted text of that kind, changed as `why` says. "
+                "Added after the freeze of the profile, for a rule that exists, and rewritten by the seventh "
+                "version, whose keys and signatures have other sizes.",
         "accepted": accepted,
         "refused": refused,
     }
@@ -580,9 +725,10 @@ def build_vectors() -> dict:
     seed = bytes(range(32))
     network = bytes(range(0xA0, 0xC0))
     other_network = bytes(range(0xC0, 0xE0))
-    key_bytes = bytes((7 * i + 3) % 256 for i in range(PUBLIC_KEY_BYTES))          # any 1,984 bytes
-    signature = bytes((5 * i + 1) % 256 for i in range(SIGNATURE_BYTES))           # any 3,373 bytes
-    second = bytes((3 * i + 2) % 256 for i in range(SIGNATURE_BYTES))
+    key_bytes = pattern(7, 3, PUBLIC_KEY_BYTES)                                     # any 2,049 bytes
+    backup_bytes = pattern(11, 5, BACKUP_KEY_BYTES)                                 # any 48 bytes
+    signature = framed_pattern(5, 1, SIGNATURE_MAX_BYTES)                           # 3,412 bytes, framed
+    second = framed_pattern(3, 2, SIGNATURE_MIN_BYTES)                              # 3,317 bytes, framed
     transaction_id = H("kern.tx", network, b"a transaction")
     items = [bytes([i]) * HASH_BYTES for i in range(8)]
 
@@ -591,13 +737,16 @@ def build_vectors() -> dict:
             "seed": seed.hex(), "network_id": net.hex(), "salt": bytes(64).hex(),
             "prk": hkdf_extract(seed).hex(),
             "components": [{"name": c, "info": derivation_info(net, c).hex(), "output": derive(seed, net, c).hex()}
-                           for c in COMPONENTS],
+                           for c in COMPONENTS + BACKUP_COMPONENTS],
+            "ecdsap384_scalar": format(p384_scalar(seed, net), "096x"),
             "composite_private": composite_private_key(seed, net).hex(),
-            "ed25519_public_key": ed25519_reference.public_key(derive(seed, net, "ed25519")).hex(),
+            "ecdsap384_public_key": p384.public_key(p384_scalar(seed, net)).hex(),
             "ed25519_standalone_public_key":
                 ed25519_reference.public_key(derive(seed, net, "ed25519-standalone")).hex(),
         }
-        out.update(_with_mldsa(derive(seed, net, "mldsa65"), bytes.fromhex(out["ed25519_public_key"]), net))
+        out.update(_with_slhdsa(seed, net))
+        out.update(_with_mldsa(derive(seed, net, "mldsa65"), bytes.fromhex(out["ecdsap384_public_key"]),
+                               bytes.fromhex(out["backup_public_key"]), net))
         return out
 
     # --- the byte layouts of section 4.1 ---
@@ -658,17 +807,24 @@ def build_vectors() -> dict:
     # A key registry in the state: the first key of an account, then the key a rotation
     # gave it, current from level 121. Its shape is an example; that it is hashed is the rule.
     first_key, rotated_key, another_key = (
-        key_text(bytes((m * i + c) % 256 for i in range(PUBLIC_KEY_BYTES))) for m, c in ((7, 3), (11, 5), (13, 7)))
+        key_text(pattern(m, c, PUBLIC_KEY_BYTES)) for m, c in ((7, 3), (11, 5), (13, 7)))
+    # A rotation gives a new public key and a new backup key: an entry holds the pair.
+    first_backup, rotated_backup, another_backup = (
+        backup_key_text(bytes((m * i + c) % 256 for i in range(BACKUP_KEY_BYTES)))
+        for m, c in ((17, 1), (19, 2), (23, 3)))
 
-    def registry(level: int, current: str) -> dict:
-        return {a: [{"from": 0, "public_key": first_key}, {"from": level, "public_key": current}]}
+    def registry(level: int, current: str, backup: str) -> dict:
+        return {a: [{"from": 0, "public_key": first_key, "backup_key": first_backup},
+                    {"from": level, "public_key": current, "backup_key": backup}]}
 
     with_registry = [
         (f"the function {function}, {what}", dict(state, state_root_function=function, keys=keys))
         for function in ("json", "trie")
-        for what, keys in (("with a key registry", registry(121, rotated_key)),
-                           ("the rotated key current one level later: another root", registry(122, rotated_key)),
-                           ("another key given by the rotation: another root", registry(121, another_key)))]
+        for what, keys in (("with a key registry", registry(121, rotated_key, rotated_backup)),
+                           ("the rotated key current one level later: another root",
+                            registry(122, rotated_key, rotated_backup)),
+                           ("another key given by the rotation: another root",
+                            registry(121, another_key, another_backup)))]
     accounts = [{"address": x, "position": trie_key(network, x).hex(), "object": account_object(network, state, x),
                  "value": canonical_json(account_object(network, state, x)).hex()} for x in sorted((a, b, c, d))]
     entries = [(bytes.fromhex(x["position"]), bytes.fromhex(x["value"])) for x in accounts]
@@ -696,19 +852,24 @@ def build_vectors() -> dict:
                    for n in (0, 1, 2, 3, 4, 5, 6, 7, 8)],
         "derivation": [derivation(network), derivation(other_network)],
         "contexts": [{"purpose": p, "context": signing_context(p, network).hex()} for p in PURPOSES],
-        "address": {"public_key_rule": "byte i is (7 * i + 3) mod 256, for 1,984 bytes: not a real key",
-                    "address": account_address(network, key_bytes),
-                    "address_other_network": account_address(other_network, key_bytes),
-                    "hash": H("kern.addr", network, bytes([SCHEME]) + key_bytes).hex()},
+        "address": {"public_key_rule": "byte i is (7 * i + 3) mod 256, for 2,049 bytes: not a real key",
+                    "backup_key_rule": "byte i is (11 * i + 5) mod 256, for 48 bytes: not a real key",
+                    "address": account_address(network, key_bytes, backup_bytes),
+                    "address_other_network": account_address(other_network, key_bytes, backup_bytes),
+                    "hash": H("kern.addr", network, bytes([SCHEME]) + key_bytes + backup_bytes).hex()},
         "witness": {"transaction_id": transaction_id.hex(),
-                    "public_key_rule": "byte i is (7 * i + 3) mod 256, for 1,984 bytes",
-                    "signature_rule": "byte i is (5 * i + 1) mod 256, for 3,373 bytes",
-                    "second_signature_rule": "byte i is (3 * i + 2) mod 256, for 3,373 bytes",
+                    "public_key_rule": "byte i is (7 * i + 3) mod 256, for 2,049 bytes",
+                    "backup_key_rule": "byte i is (11 * i + 5) mod 256, for 48 bytes",
+                    "signature_rule": "byte i is (5 * i + 1) mod 256, for 3,412 bytes, the longest, but bytes "
+                                      "3,309 and 3,310, which are 0x30 and 101",
+                    "second_signature_rule": "byte i is (3 * i + 2) mod 256, for 3,317 bytes, the shortest, but "
+                                             "bytes 3,309 and 3,310, which are 0x30 and 6",
                     "leaves_by_flags": {
                         "0": witness_leaf(network, transaction_id, signature).hex(),
-                        "1": witness_leaf(network, transaction_id, signature, key_bytes).hex(),
+                        "1": witness_leaf(network, transaction_id, signature, (key_bytes, backup_bytes)).hex(),
                         "2": witness_leaf(network, transaction_id, signature, None, second).hex(),
-                        "3": witness_leaf(network, transaction_id, signature, key_bytes, second).hex()}},
+                        "3": witness_leaf(network, transaction_id, signature, (key_bytes, backup_bytes),
+                                          second).hex()}},
         "contract_address": {"transaction_id": transaction_id.hex(),
                              "hash": H("kern.addr.contract", network, transaction_id).hex(),
                              "address": contract_address(network, transaction_id)},
@@ -737,12 +898,31 @@ def build_vectors() -> dict:
                                   ("the function trie: the accounts replaced by their root", in_trie),
                                   ("the function trie, another stake: another root", other_validators))]
                  + [{"what": what, "state": s, "root": state_root(network, s).hex()} for what, s in with_registry],
-        "state_registry_rule": "In the states that hold `keys`, a public key is the text kpk1. of 1,984 bytes that "
+        "state_registry_rule": "In the states that hold `keys`, a public key is the text kpk1. of 2,049 bytes that "
                                "are not a real key: byte i is (7 * i + 3), (11 * i + 5) or (13 * i + 7) mod 256. "
-                               "`from` is the level from which the key is current. The shape of the registry is "
-                               "an example: its schema comes with the registry. What these vectors fix is that "
-                               "it is hashed with the rest of the state, with both functions.",
+                               "A backup key is the text kbk1. of 48 bytes that are not a real key either: byte i "
+                               "is (17 * i + 1), (19 * i + 2) or (23 * i + 3) mod 256. An entry holds the pair. "
+                               "`from` is the level from which the public key of the pair is current: the backup "
+                               "key of a pair that a rotation records is current later (section 6.4). The shape "
+                               "of the registry is an example: its schema comes with the registry. What these "
+                               "vectors fix is that it is hashed with the rest of the state, with both functions.",
         "text_forms": _text_form_vectors(),
+        "seventh_version": "The seventh version of the note gives every identity a backup key, and the address of "
+                           "an account commits to it. It also replaces Ed25519 by ECDSA on P-384 in the composite "
+                           "signature of scheme 1 (id-MLDSA65-ECDSA-P384-SHA512): a public key is 2,049 bytes, a "
+                           "signature 3,317 to 3,412. The derivation of keys is another one, and its label is "
+                           "KERN-KEY-DERIVATION-V2: a seed gives none of the values it gave under the first label. "
+                           "In this file it changes the two derivations, the address, the witness leaf, the key "
+                           "and the address of the signer of the Mini-EVM, which come from a seed, the six states "
+                           "that hold a key registry and the sentence that describes them; it adds two contexts "
+                           "at the end of their list, and rewrites the text forms. "
+                           "tests/vectors/kern/freeze.json lists each changed value, of this file and of "
+                           "composite_signatures.json. Four values of each derivation need the key generation of "
+                           "FIPS 205 (backup_key, the public key of each of the two emergency keys, and address): "
+                           "they come from the module kern/slhdsa.py on one side and from a key generation written "
+                           "in the Go program on the other. The scalar and the public key of P-384 come from "
+                           "tests/p384_reference.py, with no library, on one side and from crypto/ecdsa on the "
+                           "other.",
     }
 
 
@@ -756,55 +936,54 @@ SIGNED_MESSAGE = b'{"kind":"example","text":"a message signed by both programs"}
 def _composite_keys(seed: bytes, network: bytes):
     from cryptography.hazmat.primitives.asymmetric import mldsa
 
-    import ed25519_reference
-
     mldsa_key = mldsa.MLDSA65PrivateKey.from_seed_bytes(derive(seed, network, "mldsa65"))
-    ed_seed = derive(seed, network, "ed25519")
-    public_key = mldsa_key.public_key().public_bytes_raw() + ed25519_reference.public_key(ed_seed)
-    return mldsa_key, ed_seed, public_key
+    scalar = p384_scalar(seed, network)
+    public_key = mldsa_key.public_key().public_bytes_raw() + p384.public_key(scalar)
+    return mldsa_key, scalar, public_key
 
 
 def composite_sign(seed: bytes, network: bytes, message: bytes, context: bytes) -> bytes:
     """A composite signature made with the `cryptography` package for
-    ML-DSA and with the arithmetic of ed25519_reference for Ed25519."""
-    import ed25519_reference
-
-    mldsa_key, ed_seed, _ = _composite_keys(seed, network)
+    ML-DSA and with the arithmetic of p384_reference for ECDSA: the nonce
+    of RFC 6979, the low s, DER."""
+    mldsa_key, scalar, _ = _composite_keys(seed, network)
     representative = message_representative(message, context)
-    return mldsa_key.sign(representative, LABEL) + ed25519_reference.sign(ed_seed, representative)
+    return mldsa_key.sign(representative, LABEL) + p384.sign(scalar, representative)
 
 
 def build_signature_vectors(go_signatures: list[dict] | None = None) -> dict:
     """Signatures in the seven contexts, made here, and what must be
     refused. The signatures made by the Go program are kept as they are:
     it rebuilds them itself, byte for byte."""
-    import ed25519_reference
-
     seed, network, other_network = bytes(range(32)), bytes(range(0xA0, 0xC0)), bytes(range(0xC0, 0xE0))
-    mldsa_key, ed_seed, public_key = _composite_keys(seed, network)
+    mldsa_key, scalar, public_key = _composite_keys(seed, network)
     message, other_message = SIGNED_MESSAGE, SIGNED_MESSAGE + b" "
     context = signing_context("kern.tx", network)
     good = composite_sign(seed, network, message, context)
     other = composite_sign(seed, network, other_message, context)
     representative = message_representative(message, context)
     cut = MLDSA_SIGNATURE_BYTES
-    identity = (1).to_bytes(32, "little")                # the point of order 1
+    point = p384.decode_public_key(public_key[MLDSA_PUBLIC_KEY_BYTES:])
+    compressed = bytes([2 + (point[1] & 1)]) + point[0].to_bytes(p384.SIZE, "big")
 
     def flipped(signature: bytes, position: int) -> bytes:
         return signature[:position] + bytes([signature[position] ^ 1]) + signature[position + 1:]
 
+    def longer_r(ecdsa_part: bytes) -> bytes:
+        """The same r and s, r written with a zero byte it does not need."""
+        return b"\x30" + bytes([ecdsa_part[1] + 1]) + b"\x02" + bytes([ecdsa_part[3] + 1]) + b"\x00" + ecdsa_part[4:]
+
     invalid = [
-        ("ML-DSA part of another message, Ed25519 part right", {"signature": other[:cut] + good[cut:]}),
-        ("Ed25519 part of another message, ML-DSA part right", {"signature": good[:cut] + other[cut:]}),
+        ("ML-DSA part of another message, ECDSA part right", {"signature": other[:cut] + good[cut:]}),
+        ("ECDSA part of another message, ML-DSA part right", {"signature": good[:cut] + other[cut:]}),
         ("one bit changed in the ML-DSA part", {"signature": flipped(good, 100)}),
-        ("one bit changed in the Ed25519 part", {"signature": flipped(good, cut + 40)}),
+        ("one bit changed in the ECDSA part, in s", {"signature": flipped(good, len(good) - 1)}),
         ("the two parts in the other order", {"signature": good[cut:] + good[:cut]}),
         ("signature one byte short", {"signature": good[:-1]}),
         ("signature one byte long", {"signature": good + b"\x00"}),
-        ("the Ed25519 part alone", {"signature": good[cut:]}),
+        ("the ECDSA part alone", {"signature": good[cut:]}),
         ("the ML-DSA part alone", {"signature": good[:cut]}),
-        ("an Ed25519 signature of the message itself, alone",
-         {"signature": ed25519_reference.sign(ed_seed, message)}),
+        ("an ECDSA signature of the message itself, alone", {"signature": p384.sign(scalar, message)}),
         ("ML-DSA part signed with an empty ML-DSA context instead of the Label",
          {"signature": mldsa_key.sign(representative) + good[cut:]}),
         ("signature made for another purpose",
@@ -814,24 +993,28 @@ def build_signature_vectors(go_signatures: list[dict] | None = None) -> dict:
         ("signature of another message", {"signature": other}),
         ("public key one byte short", {"signature": good, "public_key": public_key[:-1]}),
         ("public key of another seed", {"signature": good, "public_key": _composite_keys(bytes(32), network)[2]}),
-        ("Ed25519 public key of order 1, with the signature a lenient verifier accepts for it",
-         {"signature": good[:cut] + identity + bytes(32),
-          "public_key": public_key[:MLDSA_PUBLIC_KEY_BYTES] + identity}),
+        ("ECDSA public key written compressed, with the right signature: a library alone accepts that part",
+         {"signature": good, "public_key": public_key[:MLDSA_PUBLIC_KEY_BYTES] + compressed}),
+        ("ECDSA part with the high s, the twin of the right one: valid for the RFC, refused by section 2.6",
+         {"signature": good[:cut] + p384.twin(good[cut:])}),
+        ("ECDSA part whose r is written with a zero byte it does not need: BER, not DER",
+         {"signature": good[:cut] + longer_r(good[cut:])}),
     ]
     return {
-        "description": "Composite signatures (ML-DSA-65 with Ed25519, RFC 10073) made by two programs, and "
-                       "what must be refused. Every signature is of `message`, by the key of `seed` on the "
+        "description": "Composite signatures (ML-DSA-65 with ECDSA on P-384, RFC 10073) made by two programs, "
+                       "and what must be refused. Every signature is of `message`, by the key of `seed` on the "
                        "network `network_id`, in the context of its purpose. Those under `python` were made "
-                       "by tests/profile_reference.py with the `cryptography` package and are randomized. "
-                       "Those under `go` were made by profile_check.go with crypto/mldsa in its "
-                       "deterministic mode, so that it rebuilds them byte for byte. Under `invalid`, a "
-                       "field that is absent is the one given at the top, and every case is verified for "
-                       "the purpose kern.tx.",
+                       "by tests/profile_reference.py, with the `cryptography` package for ML-DSA, which is "
+                       "randomized, and tests/p384_reference.py for ECDSA. Those under `go` were made by "
+                       "profile_check.go with crypto/mldsa in its deterministic mode, so that it rebuilds them "
+                       "byte for byte. The ECDSA part of both is the one of RFC 6979 with the low s: the same "
+                       "bytes for one message and one context. Under `invalid`, a field that is absent is the "
+                       "one given at the top, and every case is verified for the purpose kern.tx.",
         "seed": seed.hex(), "network_id": network.hex(), "message": message.hex(),
         "public_key": public_key.hex(),
         "python": [{"purpose": p,
                     "signature": composite_sign(seed, network, message, signing_context(p, network)).hex()}
-                   for p in PURPOSES],
+                   for p in HYBRID_PURPOSES],
         "go": go_signatures if go_signatures is not None else [],
         "invalid": [{"why": why, **{k: v.hex() for k, v in fields.items()}} for why, fields in invalid],
     }
@@ -847,6 +1030,7 @@ if __name__ == "__main__":
     import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))       # kern.slhdsa, for the backup keys
     if sys.argv[1:2] == ["signatures"] and len(sys.argv) <= 3:
         if len(sys.argv) == 3:                            # the output of `go run profile_check.go -sign`
             kept = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))

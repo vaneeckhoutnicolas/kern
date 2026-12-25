@@ -6,18 +6,20 @@ docs/hybrid-signatures.md specifies the release in preparation byte for
 byte: canonical JSON, the hash function, Merkle trees, key derivation,
 signing contexts, text forms, addresses, the leaves of the second root of
 a block, the state trie and the state root, the data hashed under every
-domain, and one rule for the verification of Ed25519. Before any of it is
-implemented in the node, the specification is held by vectors that two
-independent implementations reproduce: tests/profile_reference.py and
-tests/ed25519_reference.py (Python standard library, checked here), and
-tests/vectors/kern/profile_check.go (Go standard library, run by the
-continuous integration on every pull request).
+domain, the rule for the verification of ECDSA on P-384, and the one for
+Ed25519, which precompile 0x01 verifies. Before any of it is implemented
+in the node, the specification is held by vectors that two independent
+implementations reproduce: tests/profile_reference.py,
+tests/p384_reference.py and tests/ed25519_reference.py (Python standard
+library, checked here), and tests/vectors/kern/profile_check.go (Go
+standard library, run by the continuous integration on every pull
+request).
 
 The two programs also exchange composite signatures, kept in
 tests/vectors/kern/composite_signatures.json. The Go program verifies them
 whole, and so does tests/test_composite.py with kern.composite. What is
 checked here needs no ML-DSA: the message both components sign and the
-Ed25519 half, with the references alone.
+ECDSA half, with the references alone.
 
 Nothing below touches the node: it still hashes with BLAKE2b and signs
 with Ed25519.
@@ -41,6 +43,7 @@ from nacl.signing import SigningKey, VerifyKey
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ed25519_reference as ed
+import p384_reference as p384
 import profile_reference as ref
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -159,48 +162,106 @@ def test_key_derivation_is_hkdf_sha512_with_the_stated_info():
     assert H(first["prk"]) == hmac.new(bytes(64), seed, hashlib.sha512).digest()
     outputs = {}
     for c in first["components"]:
-        info = b"KERN-KEY-DERIVATION-V1" + b"\x01" + NETWORK + c["name"].encode()
+        info = b"KERN-KEY-DERIVATION-V2" + b"\x01" + NETWORK + c["name"].encode()
         assert H(c["info"]) == info and len(info) == 22 + 1 + 32 + len(c["name"])
         t1 = hmac.new(H(first["prk"]), info + b"\x01", hashlib.sha512).digest()
-        assert H(c["output"]) == t1[:32] == ref.derive(seed, NETWORK, c["name"])
-        outputs[c["name"]] = t1[:32]
-    assert set(outputs) == {"mldsa65", "ed25519", "ed25519-standalone"} and len(set(outputs.values())) == 3
-    assert H(first["composite_private"]) == outputs["mldsa65"] + outputs["ed25519"]
+        # 32 bytes for the seed of ML-DSA and for the key for contracts, 56 for the scalar of
+        # P-384, 24 for the three values of the backup key: the `n` of SLH-DSA-SHAKE-192s.
+        size = 24 if c["name"].startswith("slhdsa192s-") else 56 if c["name"] == "ecdsap384" else 32
+        assert H(c["output"]) == t1[:size] == ref.derive(seed, NETWORK, c["name"])
+        outputs[c["name"]] = t1[:size]
+    assert list(outputs) == ["mldsa65", "ecdsap384", "ed25519-standalone",
+                             "slhdsa192s-sk-seed", "slhdsa192s-sk-prf", "slhdsa192s-pk-seed"]
+    assert len(set(outputs.values())) == 6 and [len(o) for o in outputs.values()] == [32, 56, 32, 24, 24, 24]
+    # The scalar of P-384, by the method of extra random bits of FIPS 186-5 (appendix A.2.1): the
+    # 448 bits of the output modulo n - 1, plus 1. Then the ECPrivateKey of RFC 5915 that RFC 10073
+    # puts after the seed of ML-DSA: version 1, the scalar on 48 bytes, the OID of secp384r1.
+    scalar = int.from_bytes(outputs["ecdsap384"], "big") % (p384.N - 1) + 1
+    assert scalar == int(first["ecdsap384_scalar"], 16) == ref.p384_scalar(seed, NETWORK)
+    assert H(first["composite_private"]) == (outputs["mldsa65"] + bytes.fromhex("303e0201010430")
+                                             + scalar.to_bytes(48, "big") + bytes.fromhex("a00706052b81040022"))
+    # The backup key: the public key FIPS 205 builds from the last three, PK.seed then PK.root.
+    from kern import slhdsa
+    for d in VECTORS["derivation"]:
+        by_name = {c["name"]: H(c["output"]) for c in d["components"]}
+        backup = slhdsa.keygen("SLH-DSA-SHAKE-192s", *(by_name[name] for name in ref.BACKUP_COMPONENTS))[1]
+        assert backup.hex() == d["backup_public_key"] and len(backup) == 48
+        assert backup[:24] == by_name["slhdsa192s-pk-seed"]
+        # The two keys of an emergency: the same expansion under another scheme number.
+        assert [(e["scheme"], e["parameter_set"]) for e in d["emergency_keys"]] == [
+            (2, "SLH-DSA-SHAKE-192s"), (3, "SLH-DSA-SHAKE-192f")]
+        for e in d["emergency_keys"]:
+            values = []
+            for c in e["components"]:
+                info = b"KERN-KEY-DERIVATION-V2" + bytes([e["scheme"]]) + H(d["network_id"]) + c["name"].encode()
+                t1 = hmac.new(H(d["prk"]), info + b"\x01", hashlib.sha512).digest()
+                assert H(c["info"]) == info and H(c["output"]) == t1[:24]
+                assert H(c["output"]) == ref.derive(seed, H(d["network_id"]), c["name"], e["scheme"])
+                values.append(t1[:24])
+            assert slhdsa.keygen(e["parameter_set"], *values)[1].hex() == e["public_key"]
+            assert [c["name"] for c in e["components"]] == list(ref.EMERGENCY[e["scheme"]][1])
+        # The backup key and the emergency key of an account are of the same parameter set, and
+        # the same components by name: the scheme byte alone makes them two keys.
+        account = d["emergency_keys"][0]
+        assert [c["name"] for c in account["components"]] == list(ref.BACKUP_COMPONENTS)
+        assert account["public_key"] != d["backup_public_key"]
+        assert len({d["backup_public_key"]} | {e["public_key"] for e in d["emergency_keys"]}) == 3
     # Another network: other keys, from the same seed and whatever the chain is called.
     second = VECTORS["derivation"][1]
     assert second["prk"] == first["prk"] and second["network_id"] != first["network_id"]
     assert not {c["output"] for c in first["components"]} & {c["output"] for c in second["components"]}
-    # The Ed25519 public keys, by a third implementation (libsodium).
+    # The public keys, by other implementations: the point of P-384 by the `cryptography`
+    # package, the key for contracts by libsodium.
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
     for d in VECTORS["derivation"]:
         by_name = {c["name"]: H(c["output"]) for c in d["components"]}
-        assert bytes(SigningKey(by_name["ed25519"]).verify_key).hex() == d["ed25519_public_key"]
+        point = ec.derive_private_key(int(d["ecdsap384_scalar"], 16), ec.SECP384R1()).public_key()
+        assert point.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint).hex() == d["ecdsap384_public_key"]
         assert bytes(SigningKey(by_name["ed25519-standalone"]).verify_key).hex() == d["ed25519_standalone_public_key"]
-        assert d["ed25519_public_key"] != d["ed25519_standalone_public_key"]
-    for bad_seed, bad_net, bad_name in ((seed[:31], NETWORK, "ed25519"), (seed, NETWORK[:31], "ed25519"),
-                                        (seed, NETWORK, "ed448")):
+    # The component of the sixth version is gone: its name is no component any more.
+    for bad_seed, bad_net, bad_name in ((seed[:31], NETWORK, "ecdsap384"), (seed, NETWORK[:31], "ecdsap384"),
+                                        (seed, NETWORK, "ed448"), (seed, NETWORK, "ed25519")):
         with pytest.raises(ValueError):
             ref.derive(bad_seed, bad_net, bad_name)
+    # A component belongs to its scheme: the fast parameter set is of scheme 3 alone, the hybrid
+    # key of scheme 1 alone, and there is no scheme 4.
+    for bad_name, bad_scheme in (("slhdsa192f-sk-seed", 1), ("slhdsa192f-sk-seed", 2), ("mldsa65", 2),
+                                 ("slhdsa192s-sk-seed", 3), ("slhdsa192s-sk-seed", 4), ("ed25519", 0)):
+        with pytest.raises(ValueError):
+            ref.derive(seed, NETWORK, bad_name, bad_scheme)
 
 
 def test_contexts_are_purpose_zero_byte_network():
     contexts = {c["purpose"]: H(c["context"]) for c in VECTORS["contexts"]}
     assert list(contexts) == ["kern.tx", "kern.header", "kern.propose", "kern.preendorse",
-                              "kern.endorse", "kern.batch", "kern.rotate"]
+                              "kern.endorse", "kern.batch", "kern.rotate", "kern.rescue", "kern.emergency"]
+    # The first seven are those of a hybrid key, the last two those of a backup key.
+    assert ref.HYBRID_PURPOSES == ref.PURPOSES[:7] and ref.BACKUP_PURPOSES == ("kern.rescue", "kern.emergency")
     for purpose, context in contexts.items():
         assert context == purpose.encode() + b"\x00" + NETWORK and len(context) <= 48
         assert ref.signing_context(purpose, OTHER) != context
-    assert len(set(contexts.values())) == 7
+    assert len(set(contexts.values())) == 9
     for bad in (("kern.consensus", NETWORK), ("kern.tx", NETWORK + b"\x00"), ("", NETWORK)):
         with pytest.raises(ValueError):
             ref.signing_context(*bad)
 
 
 def test_an_address_is_75_characters_and_belongs_to_one_network():
-    key = bytes((7 * i + 3) % 256 for i in range(1984))
-    address = ref.account_address(NETWORK, key)
+    key = ref.pattern(7, 3, 2049)
+    backup = bytes((11 * i + 5) % 256 for i in range(48))
+    address = ref.account_address(NETWORK, key, backup)
     assert address == VECTORS["address"]["address"]
     assert len(address) == 75 and address.startswith("kn1")
-    assert ref.account_address(OTHER, key) == VECTORS["address"]["address_other_network"] != address
+    assert ref.account_address(OTHER, key, backup) == VECTORS["address"]["address_other_network"] != address
+    # The address commits to both keys: the scheme number, the public key, the backup key.
+    assert H(VECTORS["address"]["hash"]) == ref.H("kern.addr", NETWORK, b"\x01" + key + backup)
+    assert ref.account_address(NETWORK, key, backup[::-1]) != address
+    assert ref.account_address(NETWORK, key[::-1], backup) != address
+    assert ref.address_from_hash(NETWORK, ref.H("kern.addr", NETWORK, b"\x01" + key)) != address   # the sixth version
+    for bad_key, bad_backup in ((key[:-1], backup), (key, backup[:-1]), (key, backup + b"\x00"), (key, b"")):
+        with pytest.raises(ValueError):
+            ref.account_address(NETWORK, bad_key, bad_backup)
     # Whatever the hash, with this prefix: 75 characters that begin with kn1.
     for digest in (bytes(48), b"\xff" * 48):
         text = ref.address_from_hash(NETWORK, digest)
@@ -215,20 +276,36 @@ def test_an_address_is_75_characters_and_belongs_to_one_network():
 def test_the_witness_leaf_covers_the_identifier_the_key_and_every_signature():
     w = VECTORS["witness"]
     tx_id = H(w["transaction_id"])
-    key = bytes((7 * i + 3) % 256 for i in range(1984))
-    sig = bytes((5 * i + 1) % 256 for i in range(3373))
-    second = bytes((3 * i + 2) % 256 for i in range(3373))
+    key = ref.pattern(7, 3, 2049)
+    backup = ref.pattern(11, 5, 48)
+    sig = ref.framed_pattern(5, 1, 3412)                  # the longest signature
+    second = ref.framed_pattern(3, 2, 3317)               # the shortest
+    assert sig[3309:3311] == b"\x30\x65" and second[3309:3311] == b"\x30\x06"
     leaves = {                                  # by value of the flags byte
         "0": ref.witness_leaf(NETWORK, tx_id, sig),
-        "1": ref.witness_leaf(NETWORK, tx_id, sig, key),
+        "1": ref.witness_leaf(NETWORK, tx_id, sig, (key, backup)),
         "2": ref.witness_leaf(NETWORK, tx_id, sig, None, second),
-        "3": ref.witness_leaf(NETWORK, tx_id, sig, key, second),
+        "3": ref.witness_leaf(NETWORK, tx_id, sig, (key, backup), second),
     }
     assert {k: v.hex() for k, v in leaves.items()} == w["leaves_by_flags"] and len(set(leaves.values())) == 4
+    # Bit 0 says that the two keys are carried: the public key, then the backup key.
     assert leaves["0"] == ref.H("kern.witness", NETWORK, tx_id + b"\x00" + sig)
-    assert leaves["1"] == ref.H("kern.witness", NETWORK, tx_id + b"\x01" + key + sig)
+    assert leaves["1"] == ref.H("kern.witness", NETWORK, tx_id + b"\x01" + key + backup + sig)
     assert leaves["2"] == ref.H("kern.witness", NETWORK, tx_id + b"\x02" + sig + second)
-    assert leaves["3"] == ref.H("kern.witness", NETWORK, tx_id + b"\x03" + key + sig + second)
+    assert leaves["3"] == ref.H("kern.witness", NETWORK, tx_id + b"\x03" + key + backup + sig + second)
+    assert leaves["1"] != ref.H("kern.witness", NETWORK, tx_id + b"\x01" + key + sig)             # the sixth version
+    assert ref.witness_leaf(NETWORK, tx_id, sig, (key, backup[::-1])) != leaves["1"]
+    # Never one key without the other, and each of its size.
+    for keys in ((key,), (key, b""), (backup, key), (key, backup, backup), (key, backup[:-1])):
+        with pytest.raises(ValueError):
+            ref.witness_leaf(NETWORK, tx_id, sig, keys)
+    # A signature says its length in the second byte of its ECDSA part: the bytes of a leaf are read
+    # one way only. One byte moved from the first signature to the second leaves either unframed.
+    moved_first, moved_second = sig[:-1], sig[-1:] + second
+    assert sig + second == moved_first + moved_second
+    for first_signature, second_signature in ((moved_first, second), (sig, moved_second)):
+        with pytest.raises(ValueError):
+            ref.witness_leaf(NETWORK, tx_id, first_signature, None, second_signature)
     # One byte of a signature, another transaction, another network: another leaf.
     other_sig = bytes([sig[0] ^ 1]) + sig[1:]
     assert ref.witness_leaf(NETWORK, tx_id, other_sig) != leaves["0"]
@@ -453,17 +530,24 @@ def test_a_change_in_the_key_registry_changes_the_state_root_with_both_functions
     from which each was current."""
     import base64
 
-    patterns = [bytes((m * i + c) % 256 for i in range(1984)) for m, c in ((7, 3), (11, 5), (13, 7))]
+    patterns = [ref.pattern(m, c, 2049) for m, c in ((7, 3), (11, 5), (13, 7))]
     first, rotated, another = (ref.key_text(key) for key in patterns)
+    backups = [bytes((m * i + c) % 256 for i in range(48)) for m, c in ((17, 1), (19, 2), (23, 3))]
+    first_backup, rotated_backup, another_backup = (ref.backup_key_text(key) for key in backups)
     by_function = {"json": VECTORS["state"][3:6], "trie": VECTORS["state"][6:9]}
     for function, (base, later, other_key) in by_function.items():
         states = [entry["state"] for entry in (base, later, other_key)]
         assert all(state["state_root_function"] == function for state in states)
         (address,) = states[0]["keys"]
-        # A first key, then the key a rotation gave, current from the level after its block.
-        assert states[0]["keys"][address] == [{"from": 0, "public_key": first}, {"from": 121, "public_key": rotated}]
-        assert states[1]["keys"][address] == [{"from": 0, "public_key": first}, {"from": 122, "public_key": rotated}]
-        assert states[2]["keys"][address] == [{"from": 0, "public_key": first}, {"from": 121, "public_key": another}]
+        # A first pair of keys, then the pair a rotation gave, current from the level after its
+        # block: a rotation replaces the public key and the backup key together.
+        start = {"from": 0, "public_key": first, "backup_key": first_backup}
+        assert states[0]["keys"][address] == [
+            start, {"from": 121, "public_key": rotated, "backup_key": rotated_backup}]
+        assert states[1]["keys"][address] == [
+            start, {"from": 122, "public_key": rotated, "backup_key": rotated_backup}]
+        assert states[2]["keys"][address] == [
+            start, {"from": 121, "public_key": another, "backup_key": another_backup}]
         # Nothing else differs between the three states, and each has its own root.
         assert all({k: v for k, v in state.items() if k != "keys"} ==
                    {k: v for k, v in states[0].items() if k != "keys"} for state in states)
@@ -480,13 +564,21 @@ def test_a_change_in_the_key_registry_changes_the_state_root_with_both_functions
         assert ref.state_root(NETWORK, bare).hex() != base["root"]
     # The same registry with the two functions: two roots.
     assert by_function["json"][0]["root"] != by_function["trie"][0]["root"]
-    # A public key in the registry is its text: kpk1. and 1,984 bytes in base64url without padding.
+    # A public key in the registry is its text: kpk1. and 2,049 bytes in base64url, which fill
+    # 2,732 characters: no padding to leave out.
     for text, key in zip((first, rotated, another), patterns):
-        assert len(text) == 2651 and text.startswith("kpk1.") and "=" not in text
-        assert base64.urlsafe_b64decode(text[5:] + "==") == key
+        assert len(text) == 2737 and text.startswith("kpk1.") and "=" not in text
+        assert base64.urlsafe_b64decode(text[5:]) == key
     with pytest.raises(ValueError):
         ref.key_text(patterns[0][:-1])
     assert "kpk1." in VECTORS["state_registry_rule"] and "`kpk1.`" in NOTE
+    # A backup key in the registry is its text: kbk1. and 48 bytes in base64url, which fill 64 characters.
+    for text, key in zip((first_backup, rotated_backup, another_backup), backups):
+        assert len(text) == 69 and text.startswith("kbk1.") and "=" not in text
+        assert base64.urlsafe_b64decode(text[5:]) == key
+    with pytest.raises(ValueError):
+        ref.backup_key_text(backups[0][:-1])
+    assert "kbk1." in VECTORS["state_registry_rule"] and "`kbk1.`" in NOTE
 
 
 def test_an_account_of_the_trie_is_a_balance_a_nonce_and_for_a_contract_two_hashes():
@@ -577,38 +669,37 @@ def test_the_reference_agrees_with_libsodium_on_ordinary_keys_and_signatures():
 
 MLDSA_KEY, MLDSA_SIG = ref.MLDSA_PUBLIC_KEY_BYTES, ref.MLDSA_SIGNATURE_BYTES
 
-# The cases of `invalid` whose Ed25519 half is right: only their ML-DSA half
+# The cases of `invalid` whose ECDSA half is right: only their ML-DSA half
 # refuses them. The Go program checks that; the node will once it has ML-DSA.
 WRONG_IN_MLDSA_ONLY = {
-    "ML-DSA part of another message, Ed25519 part right",
+    "ML-DSA part of another message, ECDSA part right",
     "one bit changed in the ML-DSA part",
     "ML-DSA part signed with an empty ML-DSA context instead of the Label",
 }
 
 
-def _ed25519_half_is_valid(public_key: bytes, message: bytes, signature: bytes, context: bytes) -> bool:
+def _ecdsa_half_is_valid(public_key: bytes, message: bytes, signature: bytes, context: bytes) -> bool:
     """What can be checked of a composite signature without ML-DSA: the
-    lengths, the message both components sign, and the Ed25519 component
-    under the rule of section 2.5."""
-    if len(public_key) != ref.PUBLIC_KEY_BYTES or len(signature) != ref.SIGNATURE_BYTES:
+    lengths, the message both components sign, and the ECDSA component
+    under the rule of section 2.6, computed with no library."""
+    if len(public_key) != ref.PUBLIC_KEY_BYTES or not ref.SIGNATURE_MIN_BYTES <= len(signature) <= ref.SIGNATURE_MAX_BYTES:
         return False
-    return _rule_over_libsodium(public_key[MLDSA_KEY:], ref.message_representative(message, context),
-                                signature[MLDSA_SIG:])
+    return p384.verify(public_key[MLDSA_KEY:], ref.message_representative(message, context), signature[MLDSA_SIG:])
 
 
 def test_both_components_sign_the_message_representative_of_rfc_10073():
     context = ref.signing_context("kern.tx", NETWORK)
     message = H(SIGNED["message"])
     representative = ref.message_representative(message, context)
-    assert representative == (b"CompositeAlgorithmSignatures2025" + b"COMPSIG-MLDSA65-Ed25519-SHA512"
+    assert representative == (b"CompositeAlgorithmSignatures2025" + b"COMPSIG-MLDSA65-ECDSA-P384-SHA512"
                               + bytes([len(context)]) + context + hashlib.sha512(message).digest())
-    assert len(representative) == 32 + 30 + 1 + 40 + 64
+    assert len(representative) == 32 + 33 + 1 + 40 + 64
     assert ref.message_representative(message, b"") == (ref.PREFIX + ref.LABEL + b"\x00"
                                                         + hashlib.sha512(message).digest())
-    assert ref.message_representative(message, bytes(255))[62] == 255
+    assert ref.message_representative(message, bytes(255))[65] == 255
     with pytest.raises(ValueError):
         ref.message_representative(message, bytes(256))
-    for stated in ("CompositeAlgorithmSignatures2025", "COMPSIG-MLDSA65-Ed25519-SHA512"):
+    for stated in ("CompositeAlgorithmSignatures2025", "COMPSIG-MLDSA65-ECDSA-P384-SHA512"):
         assert stated in NOTE
 
 
@@ -616,58 +707,69 @@ def test_the_signed_key_is_the_one_of_the_derivation_vectors():
     derivation = VECTORS["derivation"][0]
     assert (SIGNED["seed"], SIGNED["network_id"]) == (derivation["seed"], derivation["network_id"])
     public_key = H(SIGNED["public_key"])
-    assert len(public_key) == 1984
-    assert public_key[MLDSA_KEY:].hex() == derivation["ed25519_public_key"]
+    assert len(public_key) == 2049
+    assert public_key[MLDSA_KEY:].hex() == derivation["ecdsap384_public_key"]
     assert hashlib.sha3_384(public_key[:MLDSA_KEY]).hexdigest() == derivation["mldsa65_public_key_sha3_384"]
     assert hashlib.sha3_384(public_key).hexdigest() == derivation["composite_public_key_sha3_384"]
-    assert ref.account_address(NETWORK, public_key) == derivation["address"]
+    assert ref.account_address(NETWORK, public_key, H(derivation["backup_public_key"])) == derivation["address"]
 
 
 @pytest.mark.parametrize("maker", ["python", "go"])
-def test_signatures_of_both_programs_have_a_valid_ed25519_half_in_their_context_only(maker):
+def test_signatures_of_both_programs_have_a_valid_ecdsa_half_in_their_context_only(maker):
     public_key, message = H(SIGNED["public_key"]), H(SIGNED["message"])
-    assert [c["purpose"] for c in SIGNED[maker]] == list(ref.PURPOSES)
+    assert [c["purpose"] for c in SIGNED[maker]] == list(ref.HYBRID_PURPOSES)       # the seven of a hybrid key
     for c in SIGNED[maker]:
         signature = H(c["signature"])
-        assert len(signature) == 3373
-        assert _ed25519_half_is_valid(public_key, message, signature, ref.signing_context(c["purpose"], NETWORK))
+        assert ref.SIGNATURE_MIN_BYTES <= len(signature) <= ref.SIGNATURE_MAX_BYTES
+        assert ref.signature_is_framed(signature)
+        assert _ecdsa_half_is_valid(public_key, message, signature, ref.signing_context(c["purpose"], NETWORK))
         for other in ref.PURPOSES:
             if other != c["purpose"]:
-                assert not _ed25519_half_is_valid(public_key, message, signature, ref.signing_context(other, NETWORK))
-        assert not _ed25519_half_is_valid(public_key, message, signature, ref.signing_context(c["purpose"], OTHER))
-        assert not _ed25519_half_is_valid(public_key, message + b" ", signature,
-                                          ref.signing_context(c["purpose"], NETWORK))
-    # One of them with the arithmetic of RFC 8032 and no library.
-    first = SIGNED[maker][0]
-    representative = ref.message_representative(message, ref.signing_context(first["purpose"], NETWORK))
-    assert ed.strict_verify(public_key[MLDSA_KEY:], representative, H(first["signature"])[MLDSA_SIG:])
-    # Ed25519 is deterministic: both programs give the same half for the same message. The
+                assert not _ecdsa_half_is_valid(public_key, message, signature, ref.signing_context(other, NETWORK))
+        assert not _ecdsa_half_is_valid(public_key, message, signature, ref.signing_context(c["purpose"], OTHER))
+        assert not _ecdsa_half_is_valid(public_key, message + b" ", signature,
+                                        ref.signing_context(c["purpose"], NETWORK))
+    # The ECDSA half is the one of RFC 6979 with the low s: the reference writes it again, byte for
+    # byte, from the derived scalar. Both programs give the same half for the same message; the
     # ML-DSA halves differ, since one program signs in the randomized mode.
+    scalar = ref.p384_scalar(H(SIGNED["seed"]), NETWORK)
+    for c in SIGNED[maker]:
+        representative = ref.message_representative(message, ref.signing_context(c["purpose"], NETWORK))
+        assert H(c["signature"])[MLDSA_SIG:] == p384.sign(scalar, representative), c["purpose"]
     for mine, theirs in zip(SIGNED["python"], SIGNED["go"]):
         assert mine["signature"][2 * MLDSA_SIG:] == theirs["signature"][2 * MLDSA_SIG:]
         assert mine["signature"][:2 * MLDSA_SIG] != theirs["signature"][:2 * MLDSA_SIG]
     assert len({c["signature"] for c in SIGNED["python"] + SIGNED["go"]}) == 14
 
 
-def test_what_a_verifier_must_refuse_is_refused_as_far_as_ed25519_tells():
+def test_what_a_verifier_must_refuse_is_refused_as_far_as_ecdsa_tells():
     public_key, message = H(SIGNED["public_key"]), H(SIGNED["message"])
     context = ref.signing_context("kern.tx", NETWORK)
+    representative = ref.message_representative(message, context)
     passing = set()
     for c in SIGNED["invalid"]:
         key = H(c["public_key"]) if "public_key" in c else public_key
-        if _ed25519_half_is_valid(key, message, H(c["signature"]), context):
+        if _ecdsa_half_is_valid(key, message, H(c["signature"]), context):
             passing.add(c["why"])
     assert passing == WRONG_IN_MLDSA_ONLY
     reasons = [c["why"] for c in SIGNED["invalid"]]
-    assert len(reasons) == 17 == len(set(reasons))
-    # The case of section 2.5: a key whose Ed25519 part is the point of order 1, with
-    # the signature a verifier that only follows RFC 8032 accepts for it.
-    (case,) = [c for c in SIGNED["invalid"] if c["why"].startswith("Ed25519 public key of order 1")]
-    key, signature = H(case["public_key"]), H(case["signature"])
-    representative = ref.message_representative(message, context)
-    assert ed.lenient_verify(key[MLDSA_KEY:], representative, signature[MLDSA_SIG:])
-    assert not ed.strict_verify(key[MLDSA_KEY:], representative, signature[MLDSA_SIG:])
-    assert key[:MLDSA_KEY] == public_key[:MLDSA_KEY]                       # the ML-DSA part is the right one
+    assert len(reasons) == 19 == len(set(reasons))
+    by_why = {c["why"]: c for c in SIGNED["invalid"]}
+    # The twin: valid for the RFC, refused by the rule, for its s alone.
+    twin = H(by_why["ECDSA part with the high s, the twin of the right one: valid for the RFC, refused by "
+                    "section 2.6"]["signature"])
+    assert p384.verify_as_the_rfc(public_key[MLDSA_KEY:], representative, twin[MLDSA_SIG:])
+    assert not p384.verify(public_key[MLDSA_KEY:], representative, twin[MLDSA_SIG:])
+    assert p384.twin(twin[MLDSA_SIG:]) == H(SIGNED["python"][0]["signature"])[MLDSA_SIG:]
+    # The key written compressed: the same point, which the rule does not read.
+    compressed = by_why["ECDSA public key written compressed, with the right signature: a library alone accepts "
+                        "that part"]
+    key = H(compressed["public_key"])
+    assert key[:MLDSA_KEY] == public_key[:MLDSA_KEY] and len(key) == MLDSA_KEY + 49 and key[MLDSA_KEY] in (2, 3)
+    assert key[MLDSA_KEY + 1:] == public_key[MLDSA_KEY + 1:MLDSA_KEY + 49]                 # the same x
+    # BER: r with a zero byte it does not need. The same numbers, another writing, refused.
+    ber = H(by_why["ECDSA part whose r is written with a zero byte it does not need: BER, not DER"]["signature"])
+    assert len(ber) == len(H(SIGNED["python"][0]["signature"])) + 1 and p384.decode_signature(ber[MLDSA_SIG:]) is None
 
 
 # ---------------------------------------------------------------------------
@@ -675,67 +777,167 @@ def test_what_a_verifier_must_refuse_is_refused_as_far_as_ed25519_tells():
 # ---------------------------------------------------------------------------
 
 TEXT_KINDS = {
-    "public_key": ("kpk1.", ref.PUBLIC_KEY_BYTES, 2651, ref.key_text, ref.key_from_text),
-    "signature": ("ksig1.", ref.SIGNATURE_BYTES, 4504, ref.signature_text, ref.signature_from_text),
+    "public_key": ("kpk1.", ref.pattern, ref.key_text, ref.key_from_text),
+    "signature": ("ksig1.", ref.framed_pattern, ref.signature_text, ref.signature_from_text),
+    "backup_key": ("kbk1.", ref.pattern, ref.backup_key_text, ref.backup_key_from_text),
 }
 BASE64URL = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 
 
 def test_a_key_and_a_signature_have_one_text():
     forms = VECTORS["text_forms"]
-    assert [e["kind"] for e in forms["accepted"]] == ["public_key"] * 4 + ["signature"] * 4
+    assert [e["kind"] for e in forms["accepted"]] == ["public_key"] * 4 + ["signature"] * 6 + ["backup_key"] * 4
     for entry in forms["accepted"]:
-        prefix, size, characters, encode, decode = TEXT_KINDS[entry["kind"]]
-        data = bytes((entry["factor"] * i + entry["offset"]) % 256 for i in range(size))
+        prefix, make, encode, decode = TEXT_KINDS[entry["kind"]]
+        data = make(entry["factor"], entry["offset"], entry["bytes"])
         text = entry["text"]
         assert encode(data) == text and decode(text) == data
-        assert len(text) == characters and text.startswith(prefix) and set(text[len(prefix):]) <= BASE64URL
-    # The last character holds two bits of the last byte, then four unused bits that are
-    # zero: it is A, Q, g or w, and the accepted texts of each kind show the four.
-    for kind in TEXT_KINDS:
-        assert sorted(e["text"][-1] for e in forms["accepted"] if e["kind"] == kind) == list("AQgw")
+        assert len(text) == len(prefix) + (4 * entry["bytes"] + 2) // 3 and text.startswith(prefix)
+        assert set(text[len(prefix):]) <= BASE64URL
+    # A public key is 2,049 bytes and a backup key 48: both fill their characters, with no padding to
+    # leave out and no unused bit. The first backup key holds both characters that standard base64
+    # writes otherwise.
+    assert ref.PUBLIC_KEY_BYTES % 3 == 0 == ref.BACKUP_KEY_BYTES % 3
+    assert {len(e["text"]) for e in forms["accepted"] if e["kind"] == "public_key"} == {5 + 2732}
+    backups = [e["text"] for e in forms["accepted"] if e["kind"] == "backup_key"]
+    assert all(len(text) == 5 + 64 for text in backups) and "-" in backups[0] and "_" in backups[0]
+    # A signature is 3,317 to 3,412 bytes. Of 3,412 bytes, the last character holds two bits of the
+    # last byte, then four unused bits that are zero: it is A, Q, g or w, and the four texts of that
+    # length show the four. Then the shortest, and one of 3,411 bytes, which fills its characters.
+    signatures = [e for e in forms["accepted"] if e["kind"] == "signature"]
+    assert [e["bytes"] for e in signatures] == [3412] * 4 + [3317, 3411]
+    assert sorted(e["text"][-1] for e in signatures[:4]) == list("AQgw")
+    assert [len(e["text"]) for e in signatures] == [4556] * 4 + [4429, 4554]
+    # Each is framed: bytes 3,309 and 3,310 are 0x30 and the number of bytes after them.
+    for e in signatures:
+        data = ref.signature_from_text(e["text"])
+        assert data[3309] == 0x30 and data[3310] == e["bytes"] - 3311
     # The first text of each kind is the one of the bytes used elsewhere in the vectors.
     assert (forms["accepted"][0]["factor"], forms["accepted"][0]["offset"]) == (7, 3)
     assert (forms["accepted"][4]["factor"], forms["accepted"][4]["offset"]) == (5, 1)
-    for stated in ("`kpk1.`", "`ksig1.`", "(2,651 characters)", "(4,504 characters)", "**One text per value.**"):
+    for stated in ("`kpk1.`", "`ksig1.`", "(2,737 characters)", "(4,429 to 4,556 characters)",
+                   "**One text per value.**", "| `kbk1.` | The backup key of an identity of scheme 1 | 48 | 69 |"):
         assert stated in NOTE, stated
 
 
 def test_every_other_spelling_of_a_key_or_a_signature_is_refused():
     refused = VECTORS["text_forms"]["refused"]
-    assert len(refused) == 40 == len({(e["kind"], e["why"]) for e in refused})
+    assert len(refused) == 65 == len({(e["kind"], e["why"]) for e in refused})
     first = {kind: next(e["text"] for e in VECTORS["text_forms"]["accepted"] if e["kind"] == kind)
              for kind in TEXT_KINDS}
     for entry in refused:
         assert entry["text"] != first[entry["kind"]]
-        for kind, (_, _, _, _, decode) in TEXT_KINDS.items():     # by the decoder of its kind, and by the other
+        for kind, (_, _, _, decode) in TEXT_KINDS.items():        # by the decoder of its kind, and by the others
             with pytest.raises(ValueError):
                 decode(entry["text"])
     # What the note names: padding, another alphabet, spaces, a last character whose unused bits are set.
-    reasons = {e["why"] for e in refused if e["kind"] == "public_key"}
-    assert reasons == {e["why"] for e in refused if e["kind"] == "signature"}
+    reasons = {e["why"] for e in refused if e["kind"] == "signature"}
+    unused, emergency = ("the last character with one of its four unused bits set",
+                         "the prefix of an emergency key of scheme 2, which writes a key of the same size")
+    framing = {"an ECDSA part that does not begin with 0x30",
+               "an ECDSA part whose second byte is one more than the number of bytes after it",
+               "an ECDSA part whose length is written in the long form of DER", "the ML-DSA part alone",
+               "an ECDSA part of 7 bytes, framed: one byte below the shortest",
+               "an ECDSA part of 104 bytes, framed: one byte above the longest"}
+    # A public key fills its characters: no unused bit to set. A backup key neither, and it has one
+    # prefix more to refuse: the one of an emergency key, which writes a key of the same size and is
+    # another thing. A signature has six spellings of its own, about its frame.
+    assert framing <= reasons and unused in reasons
+    assert {e["why"] for e in refused if e["kind"] == "public_key"} == reasons - framing - {unused}
+    assert {e["why"] for e in refused if e["kind"] == "backup_key"} == reasons - framing - {unused} | {emergency}
+    (spelling,) = [e["text"] for e in refused if e["why"] == emergency]
+    assert spelling == "kpk2." + first["backup_key"][5:]
     for named in ("padding added", "the alphabet of standard base64: + and / in place of - and _",
                   "a space at the end", "the last character with one of its four unused bits set"):
         assert named in reasons, named
     # A text that differs from an accepted one in its unused bits only decodes, leniently, to the same bytes.
-    for kind, (prefix, _, _, _, decode) in TEXT_KINDS.items():
-        (spelling,) = [e["text"] for e in refused if e["kind"] == kind and "unused bits" in e["why"]]
-        assert base64.urlsafe_b64decode(spelling[len(prefix):] + "==") == decode(first[kind])
+    prefix, _, _, decode = TEXT_KINDS["signature"]
+    (spelling,) = [e["text"] for e in refused if e["kind"] == "signature" and "unused bits" in e["why"]]
+    assert base64.urlsafe_b64decode(spelling[len(prefix):] + "==") == decode(first["signature"])
+    # The frame: the same bytes, the ECDSA part changed, are refused by the decoder, which reads the
+    # base64 and then the frame.
+    for why in framing:
+        (spelling,) = [e["text"] for e in refused if e["kind"] == "signature" and e["why"] == why]
+        assert set(spelling[len(prefix):]) <= BASE64URL, why
 
 
 # ---------------------------------------------------------------------------
 # The note and the vectors say the same thing
 # ---------------------------------------------------------------------------
 
+def test_the_note_says_in_every_place_how_the_emergency_starts_and_how_long_a_backup_key_waits():
+    """Two rules the note decides once and repeats: declarations suffice to
+    start the emergency, however they arrive (section 6.6), which the table
+    of section 1 and test 22 of section 10 say too; and a new backup key
+    waits the constant its network fixes, of which 1,209,600 is the value
+    of the note, in section 6.4, in test 16 and in the table of section
+    19."""
+    assert "It starts at the level after the block in which" not in NOTE
+    assert NOTE.count("whether they arrive in a block, through the network or by hand") == 2
+    assert "from the block the design note of section 6.6 fixes" in NOTE
+    assert "`H` + 1 + 1,209,600" not in NOTE and "`H` + 1,209,600" not in NOTE
+    assert NOTE.count("`H` + 1 + `backup_key_delay_blocks`") == 2
+    assert "current `backup_key_delay_blocks` levels later (section 6.4)" in NOTE
+    assert "1,209,600 levels, about 14 days at one level per second, is the value of this note" in NOTE
+
+
+def test_the_note_writes_the_wait_of_a_backup_key_as_the_constant_wherever_it_states_the_rule():
+    """The wait of a new backup key is `backup_key_delay_blocks`, the
+    constant of the state, and 1,209,600 levels its value in this note for
+    a network that holds value (section 6.4). Sections 6.5 and 6.6 state
+    that wait three times, each time as the constant."""
+    for stated in ("replaced with it by a rotation, current only `backup_key_delay_blocks` levels after the new hybrid "
+                   "key (sections 4.5, 6.1 and 6.4)",
+                   "and the new one waits its own `backup_key_delay_blocks` levels (section 6.4)",
+                   "counts for nothing before its `backup_key_delay_blocks` levels (section 6.4)"):
+        assert stated in NOTE, stated
+
+
+def test_the_note_and_its_vectors_give_the_level_of_an_entry_to_its_public_key():
+    """The registry holds pairs of keys, each with one level: the level
+    from which its public key is current. The backup key of a pair that a
+    rotation records waits (section 6.4). Section 6.1 and the sentence
+    that describes the registries of the vectors say so in the same
+    words."""
+    waits = "the backup key of a pair that a rotation records is current later (section 6.4)."
+    assert "each pair with the level from which its public key was current: " + waits in NOTE
+    assert "`from` is the level from which the public key of the pair is current: " + waits in VECTORS[
+        "state_registry_rule"]
+
+
+def test_the_note_counts_the_cases_of_p384_as_their_file_holds_them():
+    """Section 2.6 says how many cases were built for it, and how many of
+    them are valid under the rule, valid for the RFC, and let through by
+    rules 1 to 4. Sections 10 and 17 name that number of cases again.
+    They are the numbers of tests/vectors/kern/p384_edge_cases.json, in
+    every place."""
+    cases = json.loads(p384.EDGE_CASES.read_text(encoding="utf-8"))["cases"]
+    count = len(cases)
+    valid, rfc, let_through = (sum(case[verdict] for case in cases) for verdict in ("valid", "rfc", "rules_1_to_4"))
+    assert (count, valid, rfc, let_through) == (31, 3, 5, 6)
+    for stated in (f"On {count} cases built for this note, {valid} are valid under the rule and {rfc} for the RFC, and "
+                   f"{let_through} pass rules 1 to 4, the equation deciding the other {let_through - valid}",
+                   f"The rule gives the same verdict on the {count} cases and on the 504 vectors",
+                   f"The {count} cases of section 17 and the Wycheproof vectors of P-384",
+                   f"`tests/vectors/kern/p384_edge_cases.json`: the {count} cases of section 2.6",
+                   f"{valid} of them are valid under the rule, and {rfc - valid} more for the RFC",
+                   f"{let_through} pass rules 1 to 4."):
+        assert stated in NOTE, stated
+    # Section 2.6 counts no other number of cases than these: all of them, and those the equation is asked about.
+    section = NOTE[NOTE.index("\n### 2.6 One verdict for ECDSA on P-384\n"):NOTE.index("\n## 3. Network identity")]
+    assert set(re.findall(r"\b(\d+) cases\b", section)) == {str(count), str(let_through)}
+
+
 def test_the_note_states_what_the_vectors_were_computed_with():
     for stated in ("tests/vectors/kern/profile.json", "tests/vectors/kern/ed25519_edge_cases.json",
+                   "tests/vectors/kern/p384_edge_cases.json",
                    "tests/vectors/kern/composite_signatures.json",
-                   "tests/vectors/kern/profile_check.go", "`KERN-KEY-DERIVATION-V1`",
+                   "tests/vectors/kern/profile_check.go", "`KERN-KEY-DERIVATION-V2`",
                    "`0x" + ref.ADDRESS_PREFIX.hex() + "`", "SHA3-384( len(domain) || domain || network_id || data )"):
         assert stated in NOTE, stated
     for purpose in ref.PURPOSES:
         assert re.search(rf"^\| `{re.escape(purpose)}` \|", NOTE, re.M), purpose
-    for component in ref.COMPONENTS:
+    for component in ref.COMPONENTS + ref.BACKUP_COMPONENTS + ref.EMERGENCY[3][1]:
         assert f"`{component}`" in NOTE, component
     # Every domain the reference hashes under is in the table of domains of the note.
     table = _domains_of_the_note()

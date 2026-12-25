@@ -6,10 +6,10 @@ the same files.
 
 | Directory | What | From |
 |---|---|---|
-| `rfc10073/` | Composite ML-DSA, every combination of the standard; Kern uses `id-MLDSA65-Ed25519-SHA512` | IETF, LAMPS working group |
+| `rfc10073/` | Composite ML-DSA, every combination of the standard; Kern uses `id-MLDSA65-ECDSA-P384-SHA512` | IETF, LAMPS working group |
 | `nist-acvp/` | ML-DSA key generation and signature verification (FIPS 204); Kern uses the ML-DSA-65 groups, and for verification the external, pure interface. SLH-DSA key generation, signature generation and signature verification (FIPS 205), as three extracts: the test groups of the two parameter sets of `kern/slhdsa.py` | NIST, ACVP Server |
-| `wycheproof/` | ML-DSA-65 (verification, and signing from seeds) and Ed25519, with many malformed inputs | Project Wycheproof, C2SP |
-| `kern/` | The reference vectors of the signature profile (`docs/hybrid-signatures.md`, section 17): its byte rules, the Ed25519 cases on which implementations disagree, composite signatures exchanged between two programs. The vectors of the schemas of structure version 1 (`docs/api-stability.md`, section 9). And the Go program that recomputes them | This repository |
+| `wycheproof/` | ML-DSA-65 (verification, and signing from seeds), ECDSA on P-384 with SHA-384, and Ed25519, with many malformed inputs | Project Wycheproof, C2SP |
+| `kern/` | The reference vectors of the signature profile (`docs/hybrid-signatures.md`, section 17): its byte rules, the cases of the rules for ECDSA on P-384 and for Ed25519 on which implementations disagree, composite signatures exchanged between two programs. The vectors of the schemas of structure version 1 (`docs/api-stability.md`, section 9). And the Go program that recomputes them | This repository |
 
 `SOURCES.json` lists every file of this directory with its origin.
 
@@ -29,8 +29,9 @@ the same files.
   `kern.state`, and compares that module with the reference the same way.
 - `tests/test_slhdsa.py` runs the three extracts of `nist-acvp/` through
   `kern.slhdsa`: every key, every signature and every verdict of the test
-  groups they keep. The Go program does not run them: the standard library
-  of Go has no SLH-DSA.
+  groups they keep. The Go program runs their twenty keys, with a key
+  generation written with its standard library, which has no SLH-DSA; it
+  does not sign or verify with it.
 - `kern/profile_check.go` does the same with the Go standard library alone.
   The continuous integration runs it on every pull request, on the vectors
   of `kern/` and, with `-official`, on the official files.
