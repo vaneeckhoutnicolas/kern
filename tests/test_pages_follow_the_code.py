@@ -134,7 +134,9 @@ def test_the_page_of_the_language_says_that_the_type_checker_reads_a_contract_fi
 def test_the_head_of_the_interpreter_says_the_same():
     head = " ".join(kern.skald.__doc__.split())
     assert ("It is statically typed: a type checker (kern.skald.typecheck) reads a contract before it is "
-            "originated, and this interpreter checks each value again at runtime.") in head
+            "originated, and this interpreter checks values again at runtime: what an operator takes, what a "
+            "condition and the message of a `require` are, what a field, a parameter or a `let` is given, and "
+            "what a view or an internal function that declares a type returns.") in head
     assert "would type-check at compile time" not in head and "MVP interpreter" not in head
 
 

@@ -741,7 +741,7 @@ def test_the_page_of_stability_names_the_third_change(monkeypatch):
     for sentence in (
         "A node applies a block, whenever it was made, with the rules of its own version, and refuses it when it "
         "does not reach the state the block names.",
-        "A block made before is refused when one of its transactions did what the four changes above refuse: when "
+        "A block made before is refused when one of its transactions did what the five changes above refuse: when "
         "it created a contract that is not created any more, or when it is a call that fails now and that changed "
         "the storage of the contract or paid it.",
         "A chain that holds such a block is not replayed with this version.",

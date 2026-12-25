@@ -151,15 +151,24 @@ def test_a_refused_parameter_leaves_the_storage_it_was_given():
     assert storage == START and type(storage["count"]) is int
 
 
-# A state from before this check can hold `true` in an integer field. It is
-# read as before, and counts for 1. Written back as it is, where a value
-# takes the type `int`, it is refused like any boolean.
+# A state from before this check can hold `true` in an integer field. An
+# execution that does not read the field leaves it there. No operator
+# computes with it: a boolean is not an integer for an operator either.
+# And written back as it is, where a value takes the type `int`, it is
+# refused like any boolean.
 LEFT = {**START, "count": True}
 
 
-def test_control_a_boolean_left_in_an_integer_field_is_read_as_before():
-    assert call("add", {"by": 1}, LEFT)["count"] == 2
-    assert interpret_view(TYPED, LEFT, "total", {}) == 2
+def test_a_boolean_left_in_an_integer_field_is_not_computed_with():
+    with pytest.raises(SkaldError) as refusal:
+        call("add", {"by": 1}, LEFT)
+    assert str(refusal.value) == "+ not defined on (bool, int)"
+    with pytest.raises(SkaldError) as refusal:
+        interpret_view(TYPED, LEFT, "total", {})
+    assert str(refusal.value) == "+ not defined on (bool, bool)"
+
+
+def test_control_a_boolean_left_in_an_integer_field_stays_where_no_execution_reads_it():
     assert call("turn", {"on": True}, LEFT) == {**LEFT, "flag": True}
 
 
@@ -342,6 +351,12 @@ ADDRESSES_GIVEN = [("origination", "sender"), ("origination", "self_addr"), ("ca
 INTEGERS_GIVEN = [("origination", "balance"), ("call", "amount"), ("call", "balance"), ("view", "balance")]
 
 
+def named(value) -> str:
+    """How an error names what is not the address it expects: a text as it
+    is written, and anything else by what it is."""
+    return repr(value) if isinstance(value, str) else type(value).__name__
+
+
 def given(function, **context):
     """One of the three functions on `Seen`, through code that reads nothing
     of what the execution is given."""
@@ -363,7 +378,7 @@ def test_control_the_contract_that_looks_at_what_it_is_given_is_well_typed():
 def test_what_is_not_an_address_is_refused_as_the_sender_and_as_the_contract(function, name, value):
     with pytest.raises(SkaldError) as refusal:
         given(function, **{name: value})
-    assert str(refusal.value) == f"{'self' if name == 'self_addr' else name}: expected address, got {value!r}"
+    assert str(refusal.value) == f"{'self' if name == 'self_addr' else name}: expected address, got {named(value)}"
 
 
 @pytest.mark.parametrize("function, name", INTEGERS_GIVEN)
@@ -378,7 +393,7 @@ def test_what_is_not_an_integer_is_refused_as_an_amount_and_as_a_balance(functio
 def test_a_call_and_a_view_do_not_take_none_for_an_address(function, name):
     with pytest.raises(SkaldError) as refusal:
         given(function, **{name: None})
-    assert str(refusal.value) == f"{'self' if name == 'self_addr' else name}: expected address, got None"
+    assert str(refusal.value) == f"{'self' if name == 'self_addr' else name}: expected address, got NoneType"
 
 
 ALONE = "contract Alone { storage { n: int, } invariant alone { sender == self } invariant empty { balance == 0 } }"
@@ -425,7 +440,7 @@ def test_a_refusal_comes_before_the_code_is_read():
     refused."""
     with pytest.raises(SkaldError) as refusal:
         interpret_origination("not a contract", None, sender=7)
-    assert str(refusal.value) == "sender: expected address, got 7"
+    assert str(refusal.value) == "sender: expected address, got int"
     with pytest.raises(SkaldError) as refusal:
         interpret_origination("not a contract", None, balance=True)
     assert str(refusal.value) == "balance: expected int, got bool"
@@ -436,7 +451,7 @@ def test_a_refusal_comes_before_the_code_is_read():
     for code, view in (("not a contract", "idle"), (SEEN, "missing"), (SEEN, "rest")):
         with pytest.raises(SkaldError) as refusal:
             interpret_view(code, BLANK, view, None, self_addr=7)
-        assert str(refusal.value) == "self: expected address, got 7"
+        assert str(refusal.value) == "self: expected address, got int"
     # The values are checked before the parameters are.
     with pytest.raises(SkaldError) as refusal:
         interpret_call(TYPED, START, "set", {"by": True}, sender=SOMEONE, amount=0, self_addr=ITSELF, balance=None)
@@ -446,9 +461,9 @@ def test_a_refusal_comes_before_the_code_is_read():
 def test_control_a_code_that_does_not_read_is_refused_as_before_when_what_it_is_given_is_right():
     with pytest.raises(SkaldError, match="expected one of .'contract',. at pos 0, got ID 'not'"):
         interpret_origination("not a contract", None, sender=SOMEONE, self_addr=ITSELF, balance=1)
-    with pytest.raises(SkaldError, match="no such entry: missing"):
+    with pytest.raises(SkaldError, match="no such entry: 'missing'"):
         interpret_call(SEEN, BLANK, "missing", None, sender=SOMEONE, amount=0, self_addr=ITSELF)
-    with pytest.raises(SkaldError, match="no such view: missing"):
+    with pytest.raises(SkaldError, match="no such view: 'missing'"):
         interpret_view(SEEN, BLANK, "missing", None, self_addr=ITSELF, balance=1)
 
 
@@ -468,7 +483,7 @@ def test_a_view_does_not_return_a_balance_that_is_not_an_integer(value):
 def test_a_view_does_not_return_a_contract_that_is_not_an_address(value):
     with pytest.raises(SkaldError) as refusal:
         interpret_view(SEEN, BLANK, "at", None, self_addr=value)
-    assert str(refusal.value) == f"self: expected address, got {value!r}"
+    assert str(refusal.value) == f"self: expected address, got {named(value)}"
 
 
 def test_a_call_does_not_compute_with_a_boolean():

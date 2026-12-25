@@ -300,8 +300,8 @@ FAMILIES = {        # contracts of 100 errors of one rule, for each rule of the 
         family(function="view peek() -> int", body="n = 1; " * SEVERAL + "n"),
     "locals that bear the name of a field":
         family(body="let n: int = 1; " * SEVERAL),
-    "locals of a type that does not exist":
-        family("internal quiet() { }", "".join(f"let x{k:03d}: nothing = quiet(); " for k in EACH)),
+    "locals of a type that does not exist":         # and `DECLARED`, below
+        family("internal quiet() -> nothing { }", "".join(f"let x{k:03d}: nothing = quiet(); " for k in EACH)),
     "locals that start with a value of another type":
         family(body="".join(f"let x{k:03d}: int = true; " for k in EACH)),
     "conditions of a require that are not conditions":
@@ -326,6 +326,8 @@ FAMILIES = {        # contracts of 100 errors of one rule, for each rule of the 
         family("internal one(a: int) { }", "one(); " * SEVERAL),
     "calls with an argument of another type":
         family("internal one(a: int) { }", "one(true); " * SEVERAL),
+    "calls that have no value, where the code expects one":
+        family("internal quiet() { }", "n = quiet(); " * SEVERAL),
     "functions that call themselves":
         family(" ".join(f"internal r{k:03d}() {{ r{k:03d}(); }}" for k in EACH)),
     "calls of a view to functions that write":
@@ -336,19 +338,22 @@ FAMILIES = {        # contracts of 100 errors of one rule, for each rule of the 
         family(" ".join(f"entry e{k:03d}() {{ n = true; }}" for k in EACH)),
 }
 TWO_RULES = wrong(60, WRITERS + " view peek() -> int { " + "".join(f"w{k:03d}(); " for k in EACH) + "n } ")
+# A `let` of a type that does not exist starts with a value of that type, or its statement holds a second
+# error. One function gives such a value in the family of that rule: its declaration is one error more.
+DECLARED = ("internal quiet", "unknown return type 'nothing'")
 
 
 def test_every_rule_reports_through_the_one_place_that_holds_the_bound():
-    """Read in the source of the checker: 31 rules report an error, two of
+    """Read in the source of the checker: 32 rules report an error, two of
     which no code reaches from the reader, and one of which serves the
-    views and the invariants. The 31 families above are those 29 rules,
+    views and the invariants. The 32 families above are those 30 rules,
     one of them twice, and a last one that spreads its errors over as many
     functions."""
     source = Path(typecheck.__file__).read_text(encoding="utf-8")
-    assert source.count("self._report(TypeError(") == 31
+    assert source.count("self._report(TypeError(") == 32
     assert source.count("self.errors.append(") == 2 and source.count(".errors.append(") == 2
     assert source.count("unknown statement {tag!r}") == source.count("unknown expression tag {tag!r}") == 1
-    assert len(FAMILIES) == 31
+    assert len(FAMILIES) == 32
 
 
 @pytest.mark.parametrize("code", FAMILIES.values(), ids=list(FAMILIES))
@@ -362,7 +367,7 @@ def test_the_errors_reported_are_the_first_that_a_check_without_the_bound_finds(
     said = errors(code)
     monkeypatch.setattr(typecheck, "MAX_ERRORS", 10 ** 9)
     every = errors(code)
-    assert len(every) == (160 if code is TWO_RULES else SEVERAL) and LAST not in every
+    assert len(every) == (160 if code is TWO_RULES else SEVERAL + every.count(DECLARED)) and LAST not in every
     assert said == every[:ERRORS] + [LAST]
 
 
@@ -370,7 +375,8 @@ def test_control_the_families_are_100_errors_of_one_rule_each_and_no_two_of_the_
     monkeypatch.setattr(typecheck, "MAX_ERRORS", 10 ** 9, raising=False)
     rules = {}
     for name, code in FAMILIES.items():
-        shapes = {re.sub(r"\d+", "0", f"[{where}] {detail}") for where, detail in errors(code)}
+        said = [error for error in errors(code) if error != DECLARED]
+        shapes = {re.sub(r"\d+", "0", f"[{where}] {detail}") for where, detail in said}
         assert len(shapes) == 1, name
         rules[name] = shapes.pop()
     assert len(set(rules.values())) == len(FAMILIES)
@@ -753,13 +759,17 @@ def on_track(tx, track: str):
     return tx.sign(BOB)
 
 
+# The message of a `require` is what a contract says to who calls it: a text, of 4,096 characters here, which
+# the error writes as it is. An invariant of this contract meets the `require` when the contract is created.
+LOUD = ('contract Loud { storage { n: int, } internal sure() -> bool { require n > 0 with "' + "m" * 4096
+        + '"; return true; } invariant kept { sure() } entry go() { n = 1; } }')
 LONG_TEXTS = {      # a transaction that fails, and the text of its error before a result keeps it
     "a creation with more errors than the check reports": (
         lambda address: make_origination(ALICE, widened(wrong(200)), None, 0),
         lambda tx: "type errors in contract:\n" + "\n".join(f"  - {error}" for error in type_check(tx.code))),
-    "a call to an entry point that the contract does not have": (
-        lambda address: make_call(BOB, address, "e" * 5000, {}, nonce=0),
-        lambda tx: "no such entry: " + "e" * 5000),
+    "a creation that a require refuses with a message as long as a text can be": (
+        lambda address: make_origination(ALICE, LOUD, None, 0),
+        lambda tx: "require: " + "m" * 4096),
     "a call to a contract that the state does not hold": (
         lambda address: make_call(BOB, "kn1" + "z" * 5000, "add", {"by": 1}, nonce=0),
         lambda tx: "contract kn1" + "z" * 5000 + " not found"),
@@ -1201,7 +1211,7 @@ def test_the_page_of_stability_names_the_fourth_change():
     ):
         assert sentence in stability[fourth:blocks], sentence
     for sentence in (
-        "A block made before is refused when one of its transactions did what the four changes above refuse: when "
+        "A block made before is refused when one of its transactions did what the five changes above refuse: when "
         "it created a contract that is not created any more, or when it is a call that fails now and that changed "
         "the storage of the contract or paid it.",
         "A chain that holds such a block is not replayed with this version.",

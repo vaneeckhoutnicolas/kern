@@ -6,7 +6,10 @@ kern.skald
 
 Skald is the contract language for Kern. It is statically typed: a type
 checker (kern.skald.typecheck) reads a contract before it is originated,
-and this interpreter checks each value again at runtime. It features:
+and this interpreter checks values again at runtime: what an operator
+takes, what a condition and the message of a `require` are, what a field,
+a parameter or a `let` is given, and what a view or an internal function
+that declares a type returns. It features:
 
 - Resource-typed storage: declared schema, no shadowing, atomic update.
 - Declarative invariants: predicates that must hold after every entry call.
@@ -30,6 +33,19 @@ A view writes nothing to storage, and neither does an invariant: the type
 checker refuses a view or an invariant that reaches an assignment to a
 storage field, and this interpreter refuses the assignment while a view
 runs or an invariant is checked.
+
+An operator takes operands of its type and nothing else. The type checker
+holds the rule on the types a code declares, and this interpreter holds it
+on the values, with a table of its own: an operator looks at its operands
+before it computes, and a boolean is not an integer. Neither leans on the
+other: a call and a view run a code whose types they do not check.
+
+A condition is a boolean, for an execution as for the type checker: the
+condition of an `if` or of a `require`, and what an invariant gives. The
+message of a `require` that refuses is a text. A call names an entry point
+that the contract has, and each parameter that the entry point declares
+when it names them. What is not so fails the execution by an error of the
+language (`SkaldError`), with a short text in ASCII.
 
 The reader takes the grammar that `docs/skald-language.md` writes, its
 words included, and nothing else; see that page for the complete syntax
@@ -76,6 +92,35 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 class SkaldError(Exception):
     """Raised on any Skald-level error: parse, type, runtime, invariant."""
+
+
+# The reader names a word that it does not expect, and an execution a text
+# that it is given where an address is expected, or as the name of an
+# entry point or of a view that the contract does not have, in ASCII and by
+# its first characters. How Python prints a character depends on its
+# version, and a word or a name is as long as whoever writes it makes it.
+# The number below bounds a text and nothing else: what is refused is
+# refused whatever is said of it.
+MAX_QUOTED_CHARS = 64
+
+
+def _quoted(text: str) -> str:
+    """How an error writes `text`: in ASCII, and its first
+    `MAX_QUOTED_CHARS` characters, with how many it has when it has more.
+    The text is cut before it is written, so that the error is short
+    whatever it names."""
+    shown = ascii(text[:MAX_QUOTED_CHARS])
+    if len(text) <= MAX_QUOTED_CHARS:
+        return shown
+    return f"{shown}... ({len(text)} characters)"
+
+
+def _named(value: Any) -> str:
+    """How an error names a value that is not what it expects, an address
+    or the name of a function: a text as `_quoted` writes it, and anything
+    else by what it is, as the errors of the three other types do. What
+    Python writes of a value depends on its version."""
+    return _quoted(value) if isinstance(value, str) else type(value).__name__
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +348,7 @@ class _Parser:
                 self.i += 1
                 return t
         raise SkaldError(
-            f"expected one of {kinds_or_values} at pos {t.pos}, got {t.kind} '{t.value}'"
+            f"expected one of {kinds_or_values} at pos {t.pos}, got {t.kind} {_quoted(t.value)}"
         )
 
     def accept(self, *kinds_or_values) -> Optional[Token]:
@@ -337,7 +382,7 @@ class _Parser:
                 functions[f.name] = f
             else:
                 t = self.peek()
-                raise SkaldError(f"unexpected token at pos {t.pos}: {t.value!a}")
+                raise SkaldError(f"unexpected token at pos {t.pos}: {_quoted(t.value)}")
         return Contract(storage_schema, invariants, functions)
 
     def parse_storage(self) -> List[Param]:
@@ -556,7 +601,7 @@ class _Parser:
                 self._depth = self._level(deepest + 1)
                 return ("call", name, args)
             return ("id", name)
-        raise SkaldError(f"unexpected token in expression at pos {t.pos}: {t.value!r}")
+        raise SkaldError(f"unexpected token in expression at pos {t.pos}: {_quoted(t.value)}")
 
 
 def _number(text: str) -> int:
@@ -578,6 +623,10 @@ _ESCAPE = re.compile(r"\\(.?)", re.DOTALL)
 def _escaped(match: "re.Match[str]") -> str:
     character = match.group(1)
     if character not in ESCAPES:
+        # Named by the character when it prints in ASCII, and by its code
+        # point when it does not.
+        if character and not " " <= character <= "~":
+            character = f" before U+{ord(character):04X}"
         raise SkaldError(f"unknown escape in a text: \\{character}")
     return ESCAPES[character]
 
@@ -598,7 +647,9 @@ def parse(src: str) -> Contract:
     # Nothing follows a contract but spaces and comments.
     after = parser.peek()
     if after.kind != "EOF":
-        raise SkaldError(f"unexpected token after the contract at pos {after.pos}: {after.value!a}")
+        raise SkaldError(
+            f"unexpected token after the contract at pos {after.pos}: {_quoted(after.value)}"
+        )
     return contract
 
 
@@ -607,6 +658,53 @@ def parse(src: str) -> Contract:
 # ---------------------------------------------------------------------------
 
 BUILTINS = {"sender", "amount", "self", "balance"}
+
+# What an operator takes (docs/skald-language.md, "Operators"): operands of
+# its type, and nothing else. An execution holds the rule on the values,
+# with the table below, and looks at the operands before it computes: what
+# Python makes of an operand of another type is no part of the language.
+# A call and a view run a code whose types they do not check, so nothing
+# here leans on the type checker, which holds the same rule on the types a
+# code declares, with a table of its own.
+#
+# For an execution a value is an integer, a boolean or a text, and an
+# address is a text. A boolean is not an integer: Python counts True and
+# False among its integers, and a contract does not. What is none of the
+# three is no operand of any operator: what a function that has no value
+# gives, for instance.
+
+_INT, _BOOL, _TEXT, _NO_VALUE = "int", "bool", "text", "no value"
+
+_INTEGERS = ((_INT, _INT),)
+_OF_ONE_TYPE = ((_INT, _INT), (_BOOL, _BOOL), (_TEXT, _TEXT))
+_OPERANDS: Dict[str, Tuple[Tuple[str, str], ...]] = {
+    "+":  ((_INT, _INT), (_TEXT, _TEXT)),
+    "-":  _INTEGERS,
+    "*":  _INTEGERS,
+    "/":  _INTEGERS,
+    "%":  _INTEGERS,
+    "<":  _INTEGERS,
+    ">":  _INTEGERS,
+    "<=": _INTEGERS,
+    ">=": _INTEGERS,
+    "==": _OF_ONE_TYPE,
+    "!=": _OF_ONE_TYPE,
+    "&&": ((_BOOL, _BOOL),),
+    "||": ((_BOOL, _BOOL),),
+}
+_UNARY_OPERANDS: Dict[str, str] = {"-": _INT, "!": _BOOL}
+
+
+def _kind(value: Any) -> str:
+    """What `value` is for an operator: an integer, a boolean, a text, or
+    none of them."""
+    if isinstance(value, bool):
+        return _BOOL
+    if type(value) is int:
+        return _INT
+    if isinstance(value, str):
+        return _TEXT
+    return _NO_VALUE
 
 
 def _coerce_default(type_: str) -> Any:
@@ -629,7 +727,7 @@ def _typecheck(value: Any, type_: str, *, where: str) -> None:
         raise SkaldError(f"{where}: expected bool, got {type(value).__name__}")
     if type_ == "address":
         if not (isinstance(value, str) and value.startswith("kn1")):
-            raise SkaldError(f"{where}: expected address, got {value!r}")
+            raise SkaldError(f"{where}: expected address, got {_named(value)}")
     # What a contract is given, a parameter or its initial storage, is
     # within the bounds of what it computes.
     try:
@@ -697,19 +795,21 @@ class _Interp:
         if tag == "id":
             return self.lookup(e[1])
         if tag == "unary":
-            v = self.eval_expr(e[2])
-            if e[1] == "-":
-                return -v
-            if e[1] == "!":
-                return not v
+            return _unary(e[1], self.eval_expr(e[2]))
         if tag == "bin":
             op, l, r = e[1], e[2], e[3]
             lv = self.eval_expr(l)
-            # short-circuit
-            if op == "&&":
-                return bool(lv) and bool(self.eval_expr(r))
-            if op == "||":
-                return bool(lv) or bool(self.eval_expr(r))
+            if op in ("&&", "||"):
+                # The left operand decides alone when it can: the right
+                # one is evaluated, and looked at, when it cannot.
+                if not any(_kind(lv) == left for left, _ in _OPERANDS[op]):
+                    raise SkaldError(f"{op} not defined on ({_kind(lv)}, not evaluated)")
+                if lv is (op == "||"):
+                    return lv
+                rv = self.eval_expr(r)
+                if (_kind(lv), _kind(rv)) not in _OPERANDS[op]:
+                    raise SkaldError(f"{op} not defined on ({_kind(lv)}, {_kind(rv)})")
+                return rv
             rv = self.eval_expr(r)
             return _binop(op, lv, rv)
         if tag == "call":
@@ -761,13 +861,18 @@ class _Interp:
             return None
         if tag == "require":
             cond, msg = s[1], s[2]
-            if not self.eval_expr(cond):
+            if not _condition(self.eval_expr(cond), "require condition"):
+                # The message is what the contract says to who calls it: a
+                # text, written as it is. It is evaluated when the
+                # requirement refuses, and looked at before it is written.
                 m = self.eval_expr(msg) if msg is not None else "requirement failed"
+                if not isinstance(m, str):
+                    raise SkaldError(f"require message must be string, got {_kind(m)}")
                 raise SkaldError(f"require: {m}")
             return None
         if tag == "if":
             cond, then_s, else_s = s[1], s[2], s[3]
-            block = then_s if self.eval_expr(cond) else else_s
+            block = then_s if _condition(self.eval_expr(cond), "if condition") else else_s
             for st in block:
                 r = self.exec_stmt(st)
                 if r is _RETURN:
@@ -816,7 +921,7 @@ class _Interp:
         saved_read_only = self.read_only
         for inv in self.contract.invariants:
             self.read_only = f"invariant {inv.name}"
-            holds = self.eval_expr(inv.expr)
+            holds = _condition(self.eval_expr(inv.expr), f"invariant '{inv.name}'")
             self.read_only = saved_read_only
             if not holds:
                 raise SkaldError(f"invariant '{inv.name}' violated")
@@ -825,27 +930,70 @@ class _Interp:
 _RETURN = object()  # sentinel
 
 
+def _condition(value: Any, what: str) -> bool:
+    """`value`, when it is a boolean: what the condition of an `if` or of
+    a `require` gives, or an invariant. Nothing else is true or false: an
+    integer chooses nothing for being zero or not, nor a text for being
+    empty or not. `what` names the place, in the words of the type
+    checker for the same rule on the types."""
+    if not isinstance(value, bool):
+        raise SkaldError(f"{what} must be bool, got {_kind(value)}")
+    return value
+
+
 def _binop(op: str, a: Any, b: Any) -> Any:
-    try:
-        if op == "+":   return a + b
-        if op == "-":   return a - b
-        if op == "*":   return a * b
-        if op == "/":   return a // b   # integer division
-        if op == "%":   return a % b
-        if op == "==":  return a == b
-        if op == "!=":  return a != b
-        if op == "<":   return a < b
-        if op == ">":   return a > b
-        if op == "<=":  return a <= b
-        if op == ">=":  return a >= b
-    except Exception as e:
-        raise SkaldError(f"binop {op} failed on {a!r}, {b!r}: {e}")
+    """`a op b`, for an operator that evaluates its two operands. They are
+    looked at first: nothing is computed with an operand that is not of
+    the type of the operator, and no integer is divided by zero."""
+    if op not in _OPERANDS:
+        raise SkaldError(f"unknown binop: {op}")
+    if (_kind(a), _kind(b)) not in _OPERANDS[op]:
+        raise SkaldError(f"{op} not defined on ({_kind(a)}, {_kind(b)})")
+    if op in ("/", "%") and b == 0:
+        raise SkaldError("division by zero" if op == "/" else "remainder by zero")
+    if op == "+":   return a + b
+    if op == "-":   return a - b
+    if op == "*":   return a * b
+    if op == "/":   return a // b   # integer division
+    if op == "%":   return a % b
+    if op == "==":  return a == b
+    if op == "!=":  return a != b
+    if op == "<":   return a < b
+    if op == ">":   return a > b
+    if op == "<=":  return a <= b
+    if op == ">=":  return a >= b
     raise SkaldError(f"unknown binop: {op}")
+
+
+def _unary(op: str, value: Any) -> Any:
+    """`op value`, for a prefix operator. The operand is looked at first."""
+    if op not in _UNARY_OPERANDS:
+        raise SkaldError(f"unknown unary: {op}")
+    if _kind(value) != _UNARY_OPERANDS[op]:
+        raise SkaldError(f"unary {op} not defined on {_kind(value)}")
+    return -value if op == "-" else not value
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
+def _arguments(fn: Func, params: Any) -> List[Any]:
+    """What `fn` is called with, from what its caller gives: a value for
+    each parameter under its name, a list of values, one value, or
+    nothing. A caller that names its parameters names each one that the
+    function declares: the first that it does not name fails the call."""
+    if isinstance(params, dict):
+        for p in fn.params:
+            if p.name not in params:
+                raise SkaldError(f"{fn.name}({p.name}): parameter not given")
+        return [params[p.name] for p in fn.params]
+    if isinstance(params, list):
+        return params
+    if params is None:
+        return []
+    return [params]
+
 
 def _given(sender: Any, amount: Any, self_addr: Any, balance: Any) -> None:
     """What an execution is given is of its type: an address for `sender`
@@ -858,7 +1006,7 @@ def _given(sender: Any, amount: Any, self_addr: Any, balance: Any) -> None:
     here: they are where an expression reads the value, as before."""
     for name, value in (("sender", sender), ("self", self_addr)):
         if not (isinstance(value, str) and value.startswith("kn1")):
-            raise SkaldError(f"{name}: expected address, got {value!r}")
+            raise SkaldError(f"{name}: expected address, got {_named(value)}")
     for name, value in (("amount", amount), ("balance", balance)):
         if type(value) is not int:
             raise SkaldError(f"{name}: expected int, got {type(value).__name__}")
@@ -946,21 +1094,12 @@ def interpret_call(
     _given(sender, amount, self_addr, balance)
     contract = parse(code)
     new_storage = copy.deepcopy(storage)
-    if entry not in contract.functions:
-        raise SkaldError(f"no such entry: {entry}")
+    if not isinstance(entry, str) or entry not in contract.functions:
+        raise SkaldError(f"no such entry: {_named(entry)}")
     fn = contract.functions[entry]
     if fn.kind != "entry":
         raise SkaldError(f"{entry} is a {fn.kind}, not an entry")
-
-    # params: either a dict {name: value} or a list, matching fn.params.
-    if isinstance(params, dict):
-        args = [params[p.name] for p in fn.params]
-    elif isinstance(params, list):
-        args = params
-    elif params is None:
-        args = []
-    else:
-        args = [params]
+    args = _arguments(fn, params)
 
     interp = _Interp(contract, new_storage, ctx={
         "sender": sender,
@@ -996,21 +1135,12 @@ def interpret_view(
     import copy
     _given("kn1" + "0" * 33, 0, self_addr, balance)
     contract = parse(code)
-    if view not in contract.functions:
-        raise SkaldError(f"no such view: {view}")
+    if not isinstance(view, str) or view not in contract.functions:
+        raise SkaldError(f"no such view: {_named(view)}")
     fn = contract.functions[view]
     if fn.kind != "view":
         raise SkaldError(f"{view} is a {fn.kind}, not a view")
-
-    args: List[Any]
-    if isinstance(params, dict):
-        args = [params[p.name] for p in fn.params]
-    elif isinstance(params, list):
-        args = params
-    elif params is None:
-        args = []
-    else:
-        args = [params]
+    args = _arguments(fn, params)
 
     interp = _Interp(contract, copy.deepcopy(storage), ctx={
         "sender": "kn1" + "0" * 33,

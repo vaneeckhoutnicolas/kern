@@ -166,7 +166,7 @@ def test_control_the_four_escapes(written, held):
 @pytest.mark.parametrize("written, named", [
     ("\\q", "q"), ("\\x41", "x"), ("\\u00e9", "u"), ("\\U0001fae8", "U"), ("\\101", "1"), ("\\0", "0"),
     ("\\N{BULLET}", "N"), ("\\N{SHAKING FACE}", "N"), ("\\r", "r"), ("\\a", "a"), ("\\b", "b"), ("\\f", "f"),
-    ("\\v", "v"), ("\\'", "'"), ("\\ ", " "), ("ab\\\u00e9", "\u00e9"),
+    ("\\v", "v"), ("\\'", "'"), ("\\ ", " "), ("ab\\\u00e9", " before U+00E9"),
 ])
 def test_an_escape_that_is_not_one_of_the_four_is_refused(written, named):
     code = contract('view v() -> string { return "' + written + '"; }')
@@ -176,7 +176,7 @@ def test_an_escape_that_is_not_one_of_the_four_is_refused(written, named):
 def test_a_reverse_solidus_escapes_one_of_four_characters_and_nothing_else():
     """The function that reads a text, given what no word of a code holds: a
     reverse solidus before a line feed, and one that nothing follows."""
-    for written, named in (("a" + BS + "\nb", "\n"), ("a" + BS, ""), (BS + BS + BS, "")):
+    for written, named in (("a" + BS + "\nb", " before U+000A"), ("a" + BS, ""), (BS + BS + BS, "")):
         with pytest.raises(SkaldError) as refusal:
             skald._unescape(written)
         assert str(refusal.value) == "unknown escape in a text: " + BS + named
