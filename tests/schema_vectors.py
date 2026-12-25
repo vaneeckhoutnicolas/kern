@@ -3564,11 +3564,11 @@ class Builder(Vectors):
             ["fields_out_of_bounds"])
         named = lambda length: "contract Long { storage { " + "a" * length + ": bool, } }"   # noqa: E731
         longest = originate(110, 3, named(64))
-        run("a field whose name is 64 characters long, then one whose name is 65: the language reads both codes, "
-            "and the second name is not a `name`",
+        run("a field whose name is 64 characters long, then one whose name is 65: the language reads the first "
+            "code and refuses the second, whose name is longer than a name of the language",
             [longest, originate(110, 4, named(65))],
-            {0: {"declares": {"a" * 64: "bool"}, "holds": True}, 1: {"declares": {"a" * 65: "bool"}}},
-            ["originated", "fields_out_of_bounds"],
+            {0: {"declares": {"a" * 64: "bool"}, "holds": True}, 1: {}},
+            ["originated", "code_refused"],
             then={"contracts": {at(longest): {"code": named(64), "storage": {"a" * 64: False}}}})
         declared = {"declares": fields}
         run("`initial_storage` names a field the code does not declare",

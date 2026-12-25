@@ -98,6 +98,8 @@ Outside a text and a comment, the alphabet is a part of ASCII. The digits are `0
 
 A word is as long as it can be: `==` is one operator, `12abc` is the number `12` then the name `abc`, and `if_` is a name where `if` is a keyword. A keyword is not a name. The names of the four types are names like any other, not keywords. A number is written in decimal digits, and the zeros it starts with change nothing: `007` is `7`. No rule of the grammar uses the full stop.
 
+A name is 64 characters at most. A code that writes a longer one is not read, wherever the name stands: the name of the contract, of a field, of a function, of a parameter, of a local, of a type or of an invariant, where it is declared and where it is used. A run of letters in a text or in a comment is not a name, and neither is a number.
+
 A comment runs from `//` to the end of its line: to the next line feed, or to the end of the code. A carriage return alone does not end it.
 
 A text holds the characters written between its quotation marks, as they are written: `"é"` is one character, two bytes in UTF-8, and a text may run over several lines. Four escapes write what cannot stand there as it is, or is hard to see: `\"` is a quotation mark, `\\` a reverse solidus, `\n` a line feed and `\t` a tabulation. Any other escape is refused. In a text, `//` does not start a comment.
@@ -215,11 +217,14 @@ What a contract computes is bounded, by the same numbers on every node:
 | A text | 4,096 bytes | The same, counted in UTF-8. An address is a text |
 | An execution | 10,000 steps | One step for each statement executed and each expression evaluated: in the entry, in the functions it calls and in the invariants checked after it |
 | The nesting of the code | 64 levels | The tree of each statement and of each invariant. A statement, an expression and a pair of parentheses are one level each, and a chain `a + b + c` is as deep as it is long |
+| A name | 64 characters | Every name the code writes, where it declares it and where it uses it: the contract, its fields, its functions, their parameters and their locals, the types and the invariants |
 | The nesting of an execution | 64 levels | A statement and an expression in progress are one level each, through the functions called |
 
 A value that leaves its bound, a step or a level too many, and the execution fails like one whose `require` refuses: storage is unchanged and the fee is debited. The same bounds hold for the invariants of an origination, which are an execution of their own, for the initial storage, and for a view.
 
-A code nested deeper than 64 levels is not read: its origination is refused. A number written with more digits than 64 bits hold is read, and fails where it is evaluated.
+A code nested deeper than 64 levels is not read: its origination is refused. Neither is a code that writes a name of more than 64 characters. A number written with more digits than 64 bits hold is read, and fails where it is evaluated.
+
+The bound on names bounds what the language says of a code that it refuses: an error names a few of these names, and the type checker reports 64 errors at most, with one more entry that says so when a contract has more ([typecheck.md](typecheck.md)).
 
 The parser, the type checker and the interpreter walk the code recursively. Without a bound on its nesting, a code nested deeply enough was read or refused according to the Python stack of the node that applied it, and a proposer could build a block that the nodes validating it refused. At the bound, reading, checking and running a code takes fewer than 250 frames of that stack, where Python allows 1,000 by default.
 

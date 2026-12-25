@@ -49,16 +49,31 @@ from .skald import interpret_origination, interpret_call, SkaldError
 
 MUKRN_PER_KRN = 1_000_000
 
+# What a result keeps of the text of an error. A result is not part of the
+# state: the bound decides nothing of what a transaction does.
+MAX_ERROR_CHARS = 1024
+
 
 @dataclass
 class ApplyResult:
-    """Outcome of applying a single transaction."""
+    """Outcome of applying a single transaction.
+
+    `error` holds 1,024 characters at most (`MAX_ERROR_CHARS`): the
+    beginning of a longer text, and how long the text was. Whoever builds
+    a result, the bound is held here: the application of a block keeps
+    1,024 characters at most for each of its transactions that fail."""
     ok: bool
     gas_used: int = 0
     error: Optional[str] = None
     new_contract: Optional[str] = None
     # v1.0-rc: free-form extras (e.g., slashing breakdown)
     extra: Optional[dict] = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.error, str) and len(self.error) > MAX_ERROR_CHARS:
+            cut = f" ... (cut: {len(self.error)} characters in all)"
+            # No longer than the bound, even when the bound is set below the length of these words.
+            self.error = (self.error[:max(MAX_ERROR_CHARS - len(cut), 0)] + cut)[:MAX_ERROR_CHARS]
 
 
 # The three tables of the state that are keyed by address. With the function

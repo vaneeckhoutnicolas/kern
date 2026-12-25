@@ -31,8 +31,13 @@ The checker walks the AST produced by `kern.skald.parse` and verifies:
 13. No invariant calls a function that assigns a storage field, at any
     depth of calls (the same search).
 
-The checker reports the *first* type error encountered. Future versions
-will accumulate and report all errors in one pass.
+The checker reports its errors in the order it finds them, which is the
+same in every process, and 64 at most (`MAX_ERRORS`): when a contract has
+more, the check stops, and one more entry says so. An error names five
+names of the code at most, and a call cycle by eight of its functions at
+most (`MAX_CYCLE_NAMES`). A name is 64 characters at most, which the
+reader holds (`kern.skald.MAX_NAME_CHARS`): what the checker says of a
+code is bounded, whatever the code holds.
 
 Public API:
 
@@ -55,6 +60,15 @@ Type = str
 
 PRIMITIVES = {"int", "bool", "string", "address"}
 
+# What a check says is bounded, with the length of a name, which the reader
+# bounds. The two numbers below bound a text and nothing else: a contract
+# is refused for its first error, whatever the check reports after it.
+MAX_ERRORS = 64             # the errors a check reports: it stops at the one after, and a
+                            # last entry says so
+MAX_CYCLE_NAMES = 8         # the functions an error names of a call cycle: a longer cycle
+                            # is written with its first ones, its last one and how many
+                            # they are
+
 
 @dataclass
 class TypeError(Exception):
@@ -63,6 +77,10 @@ class TypeError(Exception):
 
     def __str__(self) -> str:
         return f"[{self.where}] {self.detail}"
+
+
+class _Stopped(Exception):
+    """A check has reported `MAX_ERRORS` errors and found one more."""
 
 
 # Operator typing rules: (op, left, right) -> result type.
@@ -101,13 +119,29 @@ class TypeChecker:
     # ----------------------------------------------------------- entry points
 
     def check(self) -> List[TypeError]:
-        self._check_storage_schema()
-        self._check_invariants()
-        for fn in self.contract.functions.values():
-            self._check_function(fn)
-        self._check_no_recursion()
-        self._check_read_only()
+        try:
+            self._check_storage_schema()
+            self._check_invariants()
+            for fn in self.contract.functions.values():
+                self._check_function(fn)
+            self._check_no_recursion()
+            self._check_read_only()
+        except _Stopped:
+            pass                    # the last entry says that the check stopped
         return self.errors
+
+    def _report(self, error: TypeError) -> None:
+        """Keep `error`: every rule reports through here, in the order
+        the check finds its errors. A check reports `MAX_ERRORS` of them.
+        The one after is not kept: a last entry says so, and the check
+        stops there, so that it reads nothing more of the code."""
+        if len(self.errors) >= MAX_ERRORS:
+            self.errors.append(TypeError(
+                where="contract",
+                detail=f"too many errors: the checker reports the first {MAX_ERRORS} and stops",
+            ))
+            raise _Stopped()
+        self.errors.append(error)
 
     # ----------------------------------------------------------- call graph
 
@@ -145,11 +179,16 @@ class TypeChecker:
         carry is searched like a short one, where a search that recursed
         once for each function raised RecursionError, at a length that
         depended on the Python stack of the caller.
+
+        A call that leads back to a function of `path` closes a cycle: the
+        functions of `path` from that one on. The search meets each such
+        call once, since it looks once at each function that a function
+        calls, and no two of them close the same cycle. An error names the
+        functions of its cycle, `MAX_CYCLE_NAMES` at most (`_cycle`).
         """
         graph = self._call_graph()
 
         color: Dict[str, int] = {}  # 0=unvisited, 1=on-stack, 2=done
-        reported: set = set()
         path: List[str] = []
 
         for root in sorted(graph):
@@ -164,20 +203,15 @@ class TypeChecker:
                 for nxt in pending[-1]:
                     state = color.get(nxt, 0)
                     if state == 1:  # back-edge -> cycle
-                        i = path.index(nxt)
-                        cyc = path[i:] + [nxt]
-                        key = frozenset(cyc)
-                        if key not in reported:
-                            reported.add(key)
-                            self.errors.append(TypeError(
-                                where="contract",
-                                detail=(
-                                    "recursion is not allowed in Skald (call "
-                                    f"cycle: {' -> '.join(cyc)}); rewrite without "
-                                    "recursion so execution depth is statically "
-                                    "bounded and deterministic across all nodes"
-                                ),
-                            ))
+                        self._report(TypeError(
+                            where="contract",
+                            detail=(
+                                "recursion is not allowed in Skald (call "
+                                f"cycle: {self._cycle(path, path.index(nxt))}); rewrite without "
+                                "recursion so execution depth is statically "
+                                "bounded and deterministic across all nodes"
+                            ),
+                        ))
                     elif state == 0:
                         color[nxt] = 1
                         path.append(nxt)
@@ -187,6 +221,21 @@ class TypeChecker:
                     # Every callee of the last function of `path` is done.
                     color[path.pop()] = 2
                     pending.pop()
+
+    @staticmethod
+    def _cycle(path: List[str], start: int) -> str:
+        """How an error writes the cycle that the functions of `path`
+        make from `start` on: in the order of the calls, and the first
+        one again. A cycle of more than `MAX_CYCLE_NAMES` functions is
+        written with its first ones, its last one, which calls the
+        first, and how many functions it has: an error names
+        `MAX_CYCLE_NAMES` functions at most, however long the cycle is.
+        """
+        functions = len(path) - start
+        if functions <= MAX_CYCLE_NAMES:
+            return " -> ".join(path[start:] + [path[start]])
+        shown = path[start:start + MAX_CYCLE_NAMES - 1] + ["...", path[-1], path[start]]
+        return " -> ".join(shown) + f", {functions} functions"
 
     def _collect_calls_stmt(self, stmt, out: set) -> None:
         tag = stmt[0]
@@ -291,7 +340,7 @@ class TypeChecker:
             writer, field = reaches[callee]
             how = ("which it calls" if writer == callee
                    else f"which it reaches by calling {callee!r}")
-            self.errors.append(TypeError(
+            self._report(TypeError(
                 where=where,
                 detail=(
                     f"{what} cannot mutate storage field {field!r} "
@@ -305,12 +354,12 @@ class TypeChecker:
         seen: set = set()
         for p in self.contract.storage_schema:
             if p.name in seen:
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where="storage", detail=f"duplicate field {p.name!r}",
                 ))
             seen.add(p.name)
             if p.type_ not in PRIMITIVES:
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=f"storage.{p.name}",
                     detail=f"unknown type {p.type_!r} (allowed: {sorted(PRIMITIVES)})",
                 ))
@@ -322,7 +371,7 @@ class TypeChecker:
         for inv in self.contract.invariants:
             t = self._type_of_expr(inv.expr, locals_={}, where=f"invariant {inv.name}")
             if t is not None and t != "bool":
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=f"invariant {inv.name}",
                     detail=f"invariant must be bool, got {t}",
                 ))
@@ -335,17 +384,17 @@ class TypeChecker:
         seen: set = set()
         for p in fn.params:
             if p.name in seen:
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=f"{fn.kind} {fn.name}",
                     detail=f"duplicate parameter {p.name!r}",
                 ))
             if p.type_ not in PRIMITIVES:
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=f"{fn.kind} {fn.name}({p.name})",
                     detail=f"unknown parameter type {p.type_!r}",
                 ))
             if p.name in self.storage_types:
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=f"{fn.kind} {fn.name}",
                     detail=f"parameter {p.name!r} shadows storage field",
                 ))
@@ -354,14 +403,14 @@ class TypeChecker:
 
         # Return type must be primitive (or absent).
         if fn.return_type and fn.return_type not in PRIMITIVES:
-            self.errors.append(TypeError(
+            self._report(TypeError(
                 where=f"{fn.kind} {fn.name}",
                 detail=f"unknown return type {fn.return_type!r}",
             ))
 
         # Views must declare a return type. Entries and internals may not.
         if fn.kind == "view" and not fn.return_type:
-            self.errors.append(TypeError(
+            self._report(TypeError(
                 where=f"view {fn.name}",
                 detail="view function must declare a return type",
             ))
@@ -382,12 +431,12 @@ class TypeChecker:
             if not has_return:
                 if last_expr_type is None:
                     if fn.kind == "view":
-                        self.errors.append(TypeError(
+                        self._report(TypeError(
                             where=f"view {fn.name}",
                             detail="view body must end with an expression",
                         ))
                 elif last_expr_type != fn.return_type:
-                    self.errors.append(TypeError(
+                    self._report(TypeError(
                         where=f"{fn.kind} {fn.name}",
                         detail=f"return type {fn.return_type} but body yields {last_expr_type}",
                     ))
@@ -406,13 +455,13 @@ class TypeChecker:
             name, expr = stmt[1], stmt[2]
             target_type = locals_.get(name) or self.storage_types.get(name)
             if target_type is None:
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=where, detail=f"assignment to undeclared {name!r}",
                 ))
                 return None
             t = self._type_of_expr(expr, locals_, where)
             if t is not None and t != target_type:
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=where,
                     detail=f"cannot assign {t} to {name} of type {target_type}",
                 ))
@@ -423,7 +472,7 @@ class TypeChecker:
                 self.assigns.setdefault(fn.name, name)
                 # Disallow mutating storage from a `view`.
                 if fn.kind == "view":
-                    self.errors.append(TypeError(
+                    self._report(TypeError(
                         where=where,
                         detail=f"view function cannot mutate storage field {name!r}",
                     ))
@@ -432,16 +481,16 @@ class TypeChecker:
         if tag == "let":
             name, type_, expr = stmt[1], stmt[2], stmt[3]
             if name in locals_ or name in self.storage_types:
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=where, detail=f"let {name!r} shadows existing binding",
                 ))
             if type_ not in PRIMITIVES:
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=where, detail=f"unknown type {type_!r} in let",
                 ))
             t = self._type_of_expr(expr, locals_, where)
             if t is not None and t != type_:
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=where,
                     detail=f"let {name}: {type_} initialized with {t}",
                 ))
@@ -452,13 +501,13 @@ class TypeChecker:
             cond, msg = stmt[1], stmt[2]
             tc = self._type_of_expr(cond, locals_, where)
             if tc is not None and tc != "bool":
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=where, detail=f"require condition must be bool, got {tc}",
                 ))
             if msg is not None:
                 tm = self._type_of_expr(msg, locals_, where)
                 if tm is not None and tm != "string":
-                    self.errors.append(TypeError(
+                    self._report(TypeError(
                         where=where, detail=f"require message must be string, got {tm}",
                     ))
             return None
@@ -467,7 +516,7 @@ class TypeChecker:
             cond, then_s, else_s = stmt[1], stmt[2], stmt[3]
             tc = self._type_of_expr(cond, locals_, where)
             if tc is not None and tc != "bool":
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=where, detail=f"if condition must be bool, got {tc}",
                 ))
             # Each branch gets its own local scope (lets don't leak).
@@ -480,7 +529,7 @@ class TypeChecker:
         if tag == "return":
             t = self._type_of_expr(stmt[1], locals_, where)
             if fn.return_type and t is not None and t != fn.return_type:
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=where,
                     detail=f"return {t} but function returns {fn.return_type}",
                 ))
@@ -489,7 +538,7 @@ class TypeChecker:
         if tag == "expr":
             return self._type_of_expr(stmt[1], locals_, where)
 
-        self.errors.append(TypeError(where=where, detail=f"unknown statement {tag!r}"))
+        self._report(TypeError(where=where, detail=f"unknown statement {tag!r}"))
         return None
 
     # ----------------------------------------------------------- expressions
@@ -513,7 +562,7 @@ class TypeChecker:
                     "self": "address",
                     "balance": "int",
                 }[name]
-            self.errors.append(TypeError(
+            self._report(TypeError(
                 where=where, detail=f"undefined identifier {name!r}",
             ))
             return None
@@ -526,7 +575,7 @@ class TypeChecker:
             for in_t, out_t in _UNARY_RULES.get(op, []):
                 if in_t == ts:
                     return out_t
-            self.errors.append(TypeError(
+            self._report(TypeError(
                 where=where, detail=f"unary {op} not defined on {ts}",
             ))
             return None
@@ -540,7 +589,7 @@ class TypeChecker:
             for in_l, in_r, out_t in _BINOP_RULES.get(op, []):
                 if in_l == tl and in_r == tr:
                     return out_t
-            self.errors.append(TypeError(
+            self._report(TypeError(
                 where=where,
                 detail=f"{op} not defined on ({tl}, {tr})",
             ))
@@ -550,18 +599,18 @@ class TypeChecker:
             name, args = expr[1], expr[2]
             fn = self.contract.functions.get(name)
             if fn is None:
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=where, detail=f"call to unknown function {name!r}",
                 ))
                 return None
             if fn.kind not in ("view", "internal"):
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=where,
                     detail=f"cannot call {fn.kind} {name!r} from expression",
                 ))
                 return None
             if len(args) != len(fn.params):
-                self.errors.append(TypeError(
+                self._report(TypeError(
                     where=where,
                     detail=f"{name} expects {len(fn.params)} args, got {len(args)}",
                 ))
@@ -569,13 +618,13 @@ class TypeChecker:
             for i, (arg, p) in enumerate(zip(args, fn.params)):
                 ta = self._type_of_expr(arg, locals_, where)
                 if ta is not None and ta != p.type_:
-                    self.errors.append(TypeError(
+                    self._report(TypeError(
                         where=where,
                         detail=f"{name}() arg {i} ({p.name}): expected {p.type_}, got {ta}",
                     ))
             return fn.return_type
 
-        self.errors.append(TypeError(where=where, detail=f"unknown expression tag {tag!r}"))
+        self._report(TypeError(where=where, detail=f"unknown expression tag {tag!r}"))
         return None
 
 

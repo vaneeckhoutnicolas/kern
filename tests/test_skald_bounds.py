@@ -682,7 +682,8 @@ def test_a_chain_of_2000_functions_is_checked_for_recursion(the_recursion_limit_
 def test_a_cycle_of_2000_functions_is_found(the_recursion_limit_python_starts_with):
     errors = [str(error) for error in type_check(forward_chain(2000, "return f0000();"))]
     assert len(errors) == 1 and "recursion is not allowed in Skald" in errors[0]
-    assert "call cycle: f0000 -> f0001 -> " in errors[0] and errors[0].count(" -> ") == 2000
+    assert "call cycle: f0000 -> f0001 -> " in errors[0] and errors[0].count(" -> ") == 9
+    assert " -> f0006 -> ... -> f1999 -> f0000, 2000 functions); rewrite without recursion" in errors[0]
 
 
 def test_control_cycles_are_reported_as_before():
