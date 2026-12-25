@@ -30,14 +30,23 @@ The checker walks the AST produced by `kern.skald.parse` and verifies:
     that does, at any depth of calls (see `_check_read_only`).
 13. No invariant calls a function that assigns a storage field, at any
     depth of calls (the same search).
+14. No call of a function that declares no type stands where the code
+    expects a value: an operand, an argument, what is assigned, what a
+    `let` starts with, a condition, a message, an invariant, or what a
+    function that declares a type returns (see `_valued`).
 
 The checker reports its errors in the order it finds them, which is the
 same in every process, and 64 at most (`MAX_ERRORS`): when a contract has
-more, the check stops, and one more entry says so. An error names five
-names of the code at most, and a call cycle by eight of its functions at
-most (`MAX_CYCLE_NAMES`). A name is 64 characters at most, which the
-reader holds (`kern.skald.MAX_NAME_CHARS`): what the checker says of a
-code is bounded, whatever the code holds.
+more, the check stops, and one more entry says so. Every rule reports in
+that one order, where its error stands in the code, whatever the other
+rules report of the contract. An error names five names of the code at
+most, and a call cycle by eight of its functions at most
+(`MAX_CYCLE_NAMES`). A name is 64 characters at most, which the reader
+holds (`kern.skald.MAX_NAME_CHARS`): what the checker says of a code is
+bounded, whatever the code holds.
+
+The interpreter holds rule 4 again on the values of an execution, with a
+table of its own (`kern.skald._OPERANDS`): neither leans on the other.
 
 Public API:
 
@@ -55,10 +64,16 @@ from . import BUILTINS, Contract, Func, Invariant, Param, SkaldError, parse
 
 
 # Types are represented as strings: "int", "bool", "string", "address",
-# plus the special "unit" for statements with no value.
+# plus UNIT for what has no value.
 Type = str
 
 PRIMITIVES = {"int", "bool", "string", "address"}
+
+# The type of the call of a function that declares none: the call has no
+# value. It is not `None`, which says that an error is already reported
+# and that the rule that asked has nothing to add. And no code spells it:
+# a type that a code names `unit` is a type that does not exist.
+UNIT: Type = "<unit>"
 
 # What a check says is bounded, with the length of a name, which the reader
 # bounds. The two numbers below bound a text and nothing else: a contract
@@ -429,12 +444,16 @@ class TypeChecker:
             # If no explicit return, the final expression statement is the value.
             has_return = any(s[0] == "return" for s in fn.body)
             if not has_return:
-                if last_expr_type is None:
+                if last_expr_type is None or last_expr_type == UNIT:
                     if fn.kind == "view":
                         self._report(TypeError(
                             where=f"view {fn.name}",
                             detail="view body must end with an expression",
                         ))
+                    elif last_expr_type == UNIT:
+                        # The value of the function is the value of its
+                        # last statement, a call that has none.
+                        self._valued(fn.body[-1][1], UNIT, f"{fn.kind} {fn.name}")
                 elif last_expr_type != fn.return_type:
                     self._report(TypeError(
                         where=f"{fn.kind} {fn.name}",
@@ -527,7 +546,9 @@ class TypeChecker:
             return None
 
         if tag == "return":
-            t = self._type_of_expr(stmt[1], locals_, where)
+            # What a function that declares no type returns goes nowhere.
+            typed = self._type_of_expr if fn.return_type else self._type_of
+            t = typed(stmt[1], locals_, where)
             if fn.return_type and t is not None and t != fn.return_type:
                 self._report(TypeError(
                     where=where,
@@ -536,7 +557,8 @@ class TypeChecker:
             return t
 
         if tag == "expr":
-            return self._type_of_expr(stmt[1], locals_, where)
+            # A statement of its own: no value is expected of it.
+            return self._type_of(stmt[1], locals_, where)
 
         self._report(TypeError(where=where, detail=f"unknown statement {tag!r}"))
         return None
@@ -544,6 +566,36 @@ class TypeChecker:
     # ----------------------------------------------------------- expressions
 
     def _type_of_expr(self, expr, locals_: Dict[str, Type], where: str) -> Optional[Type]:
+        """The type of an expression whose value the code uses: an operand,
+        an argument, what is assigned, what a `let` starts with, a
+        condition, a message, an invariant, what a function that declares
+        a type returns. `None` when an error is reported for it: the rule
+        that asked adds nothing. That is the case of a call that has no
+        value."""
+        return self._valued(expr, self._type_of(expr, locals_, where), where)
+
+    def _valued(self, expr, type_: Optional[Type], where: str) -> Optional[Type]:
+        """`type_`, the type of `expr`, where the code expects a value.
+
+        A function that declares no type has no value for the code that
+        calls it: its call stands as a statement of its own, or as what
+        another function that declares no type returns. Anywhere else the
+        code expects a value, of a type that no declaration gives it: the
+        call is an error, reported where it stands like the error of any
+        rule, and the rule that asked for the type adds nothing to it.
+        """
+        if type_ != UNIT:
+            return type_
+        self._report(TypeError(
+            where=where,
+            detail=f"call to {expr[1]!r} has no value: the function declares no type",
+        ))
+        return None
+
+    def _type_of(self, expr, locals_: Dict[str, Type], where: str) -> Optional[Type]:
+        """The type of an expression, wherever it stands: one of the four,
+        `UNIT` for a call that has no value, or `None` when an error is
+        reported for it."""
         tag = expr[0]
         if tag == "num":     return "int"
         if tag == "str":     return "string"
@@ -614,7 +666,7 @@ class TypeChecker:
                     where=where,
                     detail=f"{name} expects {len(fn.params)} args, got {len(args)}",
                 ))
-                return fn.return_type
+                return fn.return_type or UNIT
             for i, (arg, p) in enumerate(zip(args, fn.params)):
                 ta = self._type_of_expr(arg, locals_, where)
                 if ta is not None and ta != p.type_:
@@ -622,7 +674,7 @@ class TypeChecker:
                         where=where,
                         detail=f"{name}() arg {i} ({p.name}): expected {p.type_}, got {ta}",
                     ))
-            return fn.return_type
+            return fn.return_type or UNIT
 
         self._report(TypeError(where=where, detail=f"unknown expression tag {tag!r}"))
         return None

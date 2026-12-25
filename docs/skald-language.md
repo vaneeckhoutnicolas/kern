@@ -157,7 +157,31 @@ A minus sign that stands right before a number, where a value is expected, is th
 |         6  | `*` `/` `%`             | left          |
 |       (u)  | unary `-` unary `!`     | right         |
 
-Integer division (`/`) rounds down, toward minus infinity: `-7 / 2` is `-4`, and so is `7 / -2`. The remainder (`%`) takes the sign of its divisor: `-7 % 2` is `1`, and `7 % -2` is `-1`. Boolean operators short-circuit.
+Integer division (`/`) rounds down, toward minus infinity: `-7 / 2` is `-4`, and so is `7 / -2`. The remainder (`%`) takes the sign of its divisor: `-7 % 2` is `1`, and `7 % -2` is `-1`. Boolean operators short-circuit. An expression evaluates its operands from left to right, and a call evaluates its arguments in the order they are written. Two texts are equal when they hold the same characters, one by one, with nothing normalized.
+
+An operator takes operands of its type, and nothing else:
+
+| Operators | Operands | Result |
+|---|---|---|
+| `+` | two `int`, or two `string` | `int`, or `string`: the two texts joined |
+| `-` `*` `/` `%` | two `int` | `int` |
+| `<` `>` `<=` `>=` | two `int` | `bool` |
+| `==` `!=` | two operands of one type, any of the four | `bool` |
+| `&&` `\|\|` | two `bool` | `bool` |
+| unary `-` | one `int` | `int` |
+| unary `!` | one `bool` | `bool` |
+
+Nothing is converted: `true` and `false` are not integers, `1` is not a boolean, and a text is neither. The rule is held twice. The type checker holds it on the types a code declares, before a contract is created ([typecheck.md](typecheck.md)). An execution holds it again on the values, whatever the type checker saw of the code: an operator looks at its operands before it computes, and an operand that is not of its type fails the execution like a `require` that refuses, with a text such as `% not defined on (text, int)`. The error names each operand by what it is: `int`, `bool`, `text`, or `no value` for what is none of them, such as what a function that has no value gives. An execution tells an integer, a boolean and a text apart: under an operator, a `string` and an `address` are both texts for it, and the type checker alone tells one from the other.
+
+`&&` and `||` look at their left operand first. When it is not a boolean, the right one is not evaluated, and the error says so: `&& not defined on (int, not evaluated)`.
+
+A division or a remainder by zero fails the execution the same way, with `division by zero` or `remainder by zero`.
+
+## Conditions and messages
+
+A condition is a boolean: the condition of an `if`, the condition of a `require`, and what an invariant gives. Nothing else is true or false: an integer is not true for being other than zero, nor a text for holding a character. The rule is held twice, like the rule of the operators. The type checker holds it on the types a code declares ([typecheck.md](typecheck.md)). An execution holds it again on the values, whatever the type checker saw of the code: a condition that is not a boolean fails the execution like a `require` that refuses, with `if condition must be bool, got int`, `require condition must be bool, got text` or `invariant 'kept' must be bool, got no value`. The error says what the value is, in the words of the operators, and does not write it.
+
+The message of a `require` is a text: what the contract says to who calls it. When the requirement refuses, the execution fails with `require: ` and the message, written as it is, or with `require: requirement failed` when the code gives none. A message that is not a text fails the execution with `require message must be string, got int`: the error says what the value is and does not write it. The message is evaluated when the requirement refuses, and only then.
 
 ## Built-in identifiers
 
@@ -183,6 +207,8 @@ A view is not part of a transaction: nobody signs it and nothing is paid to it. 
 A view writes nothing to storage, itself or through the functions it calls. The type checker refuses a view that assigns a storage field, and a view that calls a function that does, at any depth of calls ([typecheck.md](typecheck.md)): an internal function that assigns a storage field is called from entry points and from other internal functions, from no view and from no invariant. An execution holds the rule again, whatever the type checker saw of the code: while a view runs, an execution that reaches an assignment to a storage field fails like one whose `require` refuses, in whatever function the assignment stands and wherever the view was called from, alone, from an entry point or from an invariant. A view assigns its own parameters and locals, and so do the functions it calls.
 
 The value of a function is the value of the `return` it reaches, or of its last statement when that statement is an expression, with or without its semicolon. A function that reaches no `return` and ends with another statement has no value.
+
+A function that declares no type is called for what it does, not for a value. Its call stands as a statement of its own, `log();`, or as what another function that declares no type returns. Wherever a code expects a value, the type checker refuses the call ([typecheck.md](typecheck.md)): as an operand, as an argument, in an assignment, in a `let`, in a condition, in the message of a `require`, in an invariant, or as what a function that declares a type returns: the expression of a `return`, or the last expression of a view or of an internal function. Such a contract is not created.
 
 What a view or an internal function returns is of the type it declares. The type checker refuses a `return` of another type, and a last expression of another type ([typecheck.md](typecheck.md)). An execution checks the value again: a function that returns a value of another type, or no value where it declares a type, fails like one whose `require` refuses. What an entry point returns goes nowhere, and is not checked when it runs.
 
@@ -225,6 +251,8 @@ A value that leaves its bound, a step or a level too many, and the execution fai
 A code nested deeper than 64 levels is not read: its origination is refused. Neither is a code that writes a name of more than 64 characters. A number written with more digits than 64 bits hold is read, and fails where it is evaluated.
 
 The bound on names bounds what the language says of a code that it refuses: an error names a few of these names, and the type checker reports 64 errors at most, with one more entry that says so when a contract has more ([typecheck.md](typecheck.md)).
+
+A text and a number are as long as the code that writes them. The reader names a word that it does not expect by its first 64 characters, and by how many it has when it has more. An execution names the same way a text that it is given where an address is expected, and the name of an entry point or of a view that the contract does not have. Both write these characters in ASCII, a character outside it by its code: how Python prints a character depends on its version, and what the language says of a word or of such a text does not. Where an address is expected and the value is not a text, the error says what the value is, as it does for the three other types, and does not write it.
 
 The parser, the type checker and the interpreter walk the code recursively. Without a bound on its nesting, a code nested deeply enough was read or refused according to the Python stack of the node that applied it, and a proposer could build a block that the nodes validating it refused. At the bound, reading, checking and running a code takes fewer than 250 frames of that stack, where Python allows 1,000 by default.
 
@@ -317,5 +345,7 @@ interpret_view(code, storage, view, params, *, self_addr=..., balance=0) -> Any
 The chain gives an origination its `sender`, the address of the contract and what that address holds, and gives a call what the contract holds. A caller outside a chain that leaves them out gets the zero address and a balance of 0. A view takes its `balance` from its caller in the same way.
 
 What an execution is given is of its type: `sender` and `self_addr` are texts that start with `kn1`, which is what the type `address` asks of a value, and `amount` and `balance` are integers, which `true` and `false` are not. A caller that gives anything else is refused before the code is read, whether the code reads the value or not. The bounds are checked as before, where an expression reads the value.
+
+`entry` and `view` name a function that the contract has, of that class, and `params` gives its parameters: a value for each one under its name, a list of the values, one value alone, or nothing. A name that the function does not declare is not read. A name that the contract does not have fails with `no such entry: 'name'` or `no such view: 'name'`, and a parameter that is not named with `add(by): parameter not given`, for the first that is missing. Both are errors of the language (`SkaldError`).
 
 Each call parses the source from scratch (no caching yet); a production node will store compiled KVM bytecode in the contract's state and skip re-parsing.

@@ -33,11 +33,16 @@ The motivation: a contract that contains type errors must never be deployed. Cat
 | Calls have the right arity | `add expects 2 args, got 1` |
 | Call argument types match parameters | `add() arg 0 (n): expected int, got string` |
 | Only `view` and `internal` functions can be called from expressions | `cannot call entry 'mutate' from expression` |
+| The call of a function that declares no type stands where no value is expected | `call to 'log' has no value: the function declares no type` |
 | No function calls itself, directly or through other functions | `recursion is not allowed in Skald (call cycle: a -> b -> a); rewrite without recursion so execution depth is statically bounded and deterministic across all nodes` |
+
+An execution holds again, on the values, what the checker holds on the types for the operands of an operator, for a condition and for the message of a `require` ([`skald-language.md`](skald-language.md), "Operators" and "Conditions and messages"): a call runs a code whose types it does not check.
 
 ## What the checker reports
 
 The checker reports its errors in the order it finds them: the storage, the invariants, each function in the order the code declares it, then the call cycles, then what the invariants and the views reach. The order is the same in every process.
+
+Every rule reports in that one order, where its error stands in the code, whatever the other rules report of the contract. A call that has no value is reported like any other error of an expression: once, where it stands, and the rule that asked for its type adds nothing.
 
 It reports 64 errors at most. When a contract has more, the check stops there, and one more entry says so: `[contract] too many errors: the checker reports the first 64 and stops`. A contract is refused for its first error: the errors that are not reported change nothing to that.
 
@@ -73,6 +78,8 @@ A separate `unit` type exists internally for statements that have no value (assi
 
 Notably absent: implicit type coercions. `1 + "x"` is a type error, not an attempt to convert.
 
+An execution holds the same table on the values, before it computes ([`skald-language.md`](skald-language.md), "Operators"). The interpreter does not lean on this check: a call runs a code whose types it does not check.
+
 ### Function call typing
 
 For a function `f(p_1: T_1, ..., p_n: T_n) -> R`:
@@ -80,6 +87,8 @@ For a function `f(p_1: T_1, ..., p_n: T_n) -> R`:
 - Call `f(a_1, ..., a_n)` requires exactly `n` arguments.
 - Argument `a_i` must have type `T_i`.
 - The call's result type is `R` (or `unit` if `R` is absent).
+
+A call of type `unit` has no value. It stands as a statement of its own, or as what another function that declares no type returns. Wherever a code expects a value, the checker refuses it: as an operand, as an argument, in an assignment, in a `let`, in a condition, in the message of a `require`, in an invariant, or as what a function that declares a type returns: the expression of a `return`, or the last expression of a view or of an internal function. No code names the type `unit`: a type that a code calls `unit` is a type that does not exist.
 
 Only `view` and `internal` functions can be invoked from inside an expression context. `entry` functions are entry points for external transactions; they are not internally callable as values.
 
