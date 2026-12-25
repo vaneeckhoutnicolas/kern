@@ -282,7 +282,7 @@ CONSTANTS_OF_THE_VECTORS = {
     "protocol_adoption_blocks": 100, "treasury_proposal_blocks": 200, "treasury_vote_blocks": 100,
     "guardian_delay_blocks": 50, "treasury_release_blocks": 150,
     "protocol_bond": 100_000_000, "treasury_bond": 10_000_000,
-    "backup_key_delay_blocks": 400,
+    "backup_key_delay_blocks": 400, "min_block_seconds": 1,
 }
 
 
@@ -431,6 +431,18 @@ DESCRIPTION = (
     "it fails. A program builds what an execution receives and finds it equal to `receives`; a position says nothing "
     "that is not asked, and a transaction of which nothing is asked has no position. A transition that creates or "
     "calls a contract has its `language` too. "
+    "`rotations` holds the rotations of one block as the key registry sees them: `before` gives the level of the "
+    "block and `keys`, the transactions are whole `rotate_key` transactions, and `then` gives what each one did "
+    "(`did`: `rotated`, or the rule that makes it fail, by a key of `rotating_rules`: the first one broken, in the "
+    "order of that table) and the registry afterwards. A rotation that fails stays in its block: no rule of that "
+    "table makes a block invalid. "
+    "`cadences` holds blocks with their parents, as headers: `constants` gives `min_block_seconds`, `parent` is the "
+    "header of the block of the level before and `header` that of the block, whose `parent_hash` is the hash of the "
+    "first; or `genesis` names an accepted genesis, whose block of level 0 is the parent and whose first state "
+    "gives the constant, and `header` is that of a block of level 1. `rule` names what makes the block invalid, by "
+    "a key of `cadence_rules`; a record without it keeps the rule. `clocks` holds blocks as a node sees them when "
+    "its clock says `clock`, in seconds since 1 January 1970: `ahead` says whether the block is dated more than 10 "
+    "seconds ahead of that clock, in which case the node does not apply it and a validator does not vote for it. "
     "`exchanges` holds what happens on a connection as the node that asks for blocks "
     "sees it: a step is a request it would send (`ask`: the first and the last level), a `blocks` frame it receives "
     "(`blocks`: the levels of its blocks) or four bytes it reads before a frame (`prefix`); `verdicts` gives "
@@ -512,6 +524,9 @@ class Builder(Vectors):
         self.governed: list[dict] = []
         self.attested: list[dict] = []
         self.contracted: list[dict] = []
+        self.rotated: list[dict] = []
+        self.paced: list[dict] = []
+        self.clocked: list[dict] = []
         self.exchanged: list[dict] = []
         self.served: list[dict] = []
 
@@ -966,6 +981,10 @@ class Builder(Vectors):
            set={"constants.backup_key_delay_blocks": 0})
         no("out_of_range", "a wait of 2^32 levels for a new backup key",
            set={"constants.backup_key_delay_blocks": ROUND_MAX + 1})
+        no("out_of_range", "a network on which two blocks could be dated at the same second: `min_block_seconds` is "
+           "1 at least", set={"constants.min_block_seconds": 0})
+        no("out_of_range", "a time of 2^32 seconds between two blocks",
+           set={"constants.min_block_seconds": ROUND_MAX + 1})
         no("out_of_range", "a parameter beyond its range, as in a proposal", set={"parameters.i_max_ppm": 1_000_001})
         no("out_of_range", "a block size under the largest transaction", set={"parameters.max_block_bytes": 131_071})
         no("bad_text", "a function that is neither json nor trie", set={"state_root_function": "merkle"})
@@ -2363,6 +2382,10 @@ class Builder(Vectors):
 
         # -- the kinds whose operation section 9.16 states, and the first transactions of accounts
         self.operations_in_blocks(whole)
+        # -- rotations: with them the whole blocks hold every kind of transaction
+        self.rotations_in_blocks(whole)
+        # -- the lowest constants: what is due a period later is due in the same block, or in the next one
+        self.shortest_in_blocks(whole)
 
     def quick_state(self) -> dict:
         """A first state whose periods are a few blocks long, so that a
@@ -2392,9 +2415,10 @@ class Builder(Vectors):
         section 9.16 states: a chain of eight blocks from a first state, in
         which accounts send their first transaction, and blocks that a key
         makes invalid. With the blocks above, the whole blocks hold every
-        kind of transaction but a `rotate_key`. The accounts 300, 338, 356,
-        359 and 422 have a key whose ECDSA part passes the check of the
-        note, as every key of a number from 0 has."""
+        kind of transaction but a `rotate_key`, which the blocks that come
+        after these hold. The accounts 300, 338, 356, 359 and 422 have a key
+        whose ECDSA part passes the check of the note, as every key of a
+        number from 0 has."""
         a, b, c = (self.account(100 + i) for i in range(3))
         d, e, f, g = (self.account(n) for n in (300, 338, 356, 359))
         treasury = self.address(9)
@@ -2600,6 +2624,230 @@ class Builder(Vectors):
         whole("the same transaction on `state_quick`, which does not hold that key: the block is valid",
               "state_quick", a, [transfer(422, 0, 32, key=422, fee=0)])
 
+    def rotation(self, sender: Any, nonce: Any, sig: int, key: Any, backup: Any = None, fee: int = 1000,
+                 **carried: Any) -> dict:
+        """A `rotate_key`, as directives. The new public key is the key of
+        a number, or a directive; the new backup key has the number of the
+        public key unless one is given."""
+        params = {"new_public_key": key if isinstance(key, dict) else {"$key": key},
+                  "new_backup_key": {"$backup": key if backup is None else backup}}
+        return {**self.tx("rotate_key", nonce=nonce, sig=sig, sender=sender, params=params,
+                          second_signature={"$sig": sig + 100}, **carried), "fee": fee}
+
+    def rotations_in_blocks(self, whole: Callable[..., dict]) -> None:
+        """Whole blocks that hold a `rotate_key`: seven rotations in one
+        block and the block after it, a rotation that is the first
+        transaction of its account, and a key that a rotation gives to one
+        address while the account it hashes to sends for the first time."""
+        a, b, c = (self.account(100 + i) for i in range(3))
+        d, e, f, g = (self.account(n) for n in (110, 120, 130, 135))
+        rot = self.rotation
+        full = self.objects["state_full"]
+        assert [entry["from"] for entry in full["keys"][e]] == [50, 1001] and full["level"] == 1000
+        after = whole(
+            "the block of level 1,001 on `state_full`, in which seven transactions change keys. An account that has "
+            "rotated before rotates again: its two new keys are recorded with level 1,002, and the key that signs "
+            "for it in this block is still the one it had. An account whose key became current at this very level "
+            "rotates in it. A third account sends three rotations: the first takes the ML-DSA part of the key it "
+            "replaces, fails and has paid; the second is applied, since one that failed does not count; the third "
+            "fails, since a key of its sender is already due at the next level. A fourth account asks for the "
+            "public key that the first transaction of the block recorded: that key is the key of an address, and "
+            "its rotation fails. A validator rotates like any account. Nothing else of the state names a key: "
+            "stakes, weights and guardians do not move",
+            "state_full", a,
+            [rot(d, 3, 1, 112), rot(e, 5, 2, 122, fee=0),
+             rot(f, 2, 3, {"$key_of_parts": [130, 131]}, 131), rot(f, 3, 4, 131), rot(f, 4, 5, 132),
+             rot(g, 2, 6, 112, 136, fee=0), rot(c, 1, 7, 104, fee=0)],
+            name="after_rotations", failed=(2, 4, 5))
+        assert [[entry["from"] for entry in after["keys"][address]] for address in (d, e, f, g, c)] == \
+            [[12, 400, 1002], [50, 1001, 1002], [90, 1002], [95], [0, 1002]]
+        assert after["keys"][f][1] == self.expand(self.key_entry(1002, 131))
+        after = whole(
+            "the block of level 1,002, on the state those rotations left: the account that rotated at level 1,001 "
+            "rotates again, now that no key of it is due at the next level, and the account whose rotation failed "
+            "sends another one, with a key no address has had",
+            "after_rotations", b, [rot(d, 4, 8, 113), rot(g, 3, 9, 136, fee=0)])
+        assert [entry["from"] for entry in after["keys"][d]] == [12, 400, 1002, 1003]
+        opening = rot({"$account": 300}, 0, 40, 301, **self.key_pair(300))
+        after = whole(
+            "a block of level 1 on `state_quick` in which the first transaction of an account is a `rotate_key`: it "
+            "carries the two keys whose hash is its sender, which are recorded from level 1, and its two new keys "
+            "are recorded with level 2. Its next transaction, a transfer, carries no key. A validator rotates in "
+            "the same block",
+            "state_quick", a,
+            [opening, self.tx("transfer", nonce=1, sig=41, sender={"$account": 300}, recipient={"$address": 2},
+                              amount=5), rot({"$account": 100}, 0, 42, 190)])
+        assert after["keys"][self.account(300)] == self.expand([self.key_entry(1, 300), self.key_entry(2, 301)])
+        gift = rot({"$account": 101}, 0, 43, 338)
+        first = self.tx("transfer", nonce=0, sig=44, sender={"$account": 338}, recipient={"$address": 2}, amount=0,
+                        **self.key_pair(338))
+        whole("a rotation gives a validator the public key whose hash, with its backup key, is the address of an "
+              "account that has sent nothing, and that account then sends its first transaction with that key, in "
+              "the same block: the key was recorded before, for another address, and the block is invalid",
+              "state_quick", a, [gift, first], rule="key_known", at=1)
+        after = whole("the same two transactions in the other order: the account sends first, its key is recorded "
+                      "for its address, and the rotation to that key fails and has paid. The block is valid",
+                      "state_quick", a, [first, gift], failed=(1,))
+        assert after["keys"][b] == self.objects["state_quick"]["keys"][b] and after["nonces"][b] == 1
+
+    def shortest_in_blocks(self, whole: Callable[..., dict]) -> None:
+        """Whole blocks on a state whose constants are all the lowest of
+        their ranges: a chain of six blocks from `state_quick` with the
+        constants of `state_lowest`. Every period is one block long, the
+        bond of an attestation is held no block at all, a proposal has no
+        bond, and the snapshot is taken again at every level. What is due
+        a period later is then due in the same block, or in the next one."""
+        a, b, c = (self.account(100 + i) for i in range(3))
+        d, e, f = (self.account(n) for n in (300, 338, 356))
+        second, third = (self.account(n) for n in (371, 386))
+        treasury = self.address(9)
+        million = 1_000_000
+        held = lambda state, address: state["balances"].get(address, 0)                     # noqa: E731
+        ours = lambda state: state["governance"]["protocol"][0]                              # noqa: E731
+        theirs = lambda state: state["governance"]["treasury"][0]                            # noqa: E731
+        weights = lambda state: [entry["stake"] for entry in state["consensus_set"]]         # noqa: E731
+
+        def sent(kind: str, account: int, nonce: int, sig: int, key: bool = False, fee: int = 1000,
+                 **fields: Any) -> dict:
+            if key:
+                fields.update(self.key_pair(account))
+            return {**self.tx(kind, nonce=nonce, sig=sig, sender={"$account": account}, **fields), "fee": fee}
+
+        def ballot(account: int, nonce: int, sig: int, proposal: str, track: str = "protocol") -> dict:
+            return sent("governance_vote", account, nonce, sig,
+                        params={"track": track, "proposal_id": proposal, "vote": "yes"})
+
+        shortest = self.quick_state()
+        shortest["constants"] = dict(self.objects["state_lowest"]["constants"])
+        start = self.yes("state_shortest", "state", "`state_quick` with the constants of `state_lowest`, each the "
+                         "lowest of its range: an epoch of one block, phases and periods of one block, a bond of an "
+                         "attestation that is held no block at all, and no bond for a proposal",
+                         shortest)
+        constants = start["constants"]
+        assert constants != self.objects["state_quick"]["constants"] and set(constants.values()) == {0, 1}
+        assert [name for name, value in constants.items() if value == 0] == \
+            ["attestation_unbonding_blocks", "protocol_bond", "treasury_bond"]
+        assert {name: value for name, value in start.items() if name != "constants"} == \
+            {name: value for name, value in self.objects["state_quick"].items() if name != "constants"}
+
+        # -- level 1: a bond that returns in the block of its revocation, a delegation that weighs at once
+        statement = sent("attest", 300, 0, 50, key=True, amount=1_000, params={
+            "schema_id": "kyc.basic", "subject": "subject-1", "claim": {"country": "BE", "level": 2}})
+        aid = sch.attestation_id(self.network_id, self.expand(statement)).hex()
+        proposal = sent("governance_propose", 100, 0, 53, params={
+            "track": "protocol", "payload": {"params": {"treasury_share_ppm": 100_000}}, "salt": 0})
+        grant = sent("governance_propose", 356, 0, 54, key=True, params={
+            "track": "treasury", "payload": {"recipients": [{"address": f, "amount": 5 * million}], "memo": "a grant"},
+            "salt": 0})
+        pid = sch.proposal_id(self.network_id, self.expand(proposal)).hex()
+        tid = sch.proposal_id(self.network_id, self.expand(grant)).hex()
+        one = whole(
+            "the block of level 1 on that state. An account attests with a bond and revokes its attestation in the "
+            "same block: `attestation_unbonding_blocks` is 0, and step 4 of this very block returns the bond. "
+            "Another account delegates: the epoch is one block long, the snapshot is taken again at this level, "
+            "and the delegation weighs at once. A validator submits a protocol proposal and an account a treasury "
+            "proposal: the bond of each is 0, and nothing leaves their balances but their fees",
+            "state_shortest", a,
+            [statement, sent("revoke_attestation", 300, 1, 51, params={"attestation_id": aid}),
+             sent("delegate_stake", 338, 0, 52, key=True, amount=20 * million, params={"validator": b}),
+             proposal, grant],
+            name="after_shortest_1")
+        assert one["attestations"][aid] == {**one["attestations"][aid], "bond": 0, "issued_at": 1, "revoked_at": 1,
+                                            "slashed": False}
+        assert held(one, d) == held(start, d) - 2_000
+        assert weights(start) == [300 * million, 100 * million, 200 * million]
+        assert weights(one) == [300 * million, 120 * million, 200 * million]
+        assert (ours(one)["phase"], ours(one)["bond"], theirs(one)["phase"], theirs(one)["bond"]) == \
+            ("submitted", 0, "submitted", 0)
+        assert held(one, f) == held(start, f) - 1_000
+
+        # -- level 2: a vote that is not open yet, the end of the delegation
+        two = whole(
+            "the block of level 2. A validator votes on the protocol proposal, whose phase `submitted` ends at this "
+            "level: the vote is not open for the transactions of this block, and this one fails and has paid. The "
+            "delegation ends: it unbonds from this level and is released at the next one. After the transactions "
+            "both proposals enter their vote, and the snapshot of this level no longer counts the delegation",
+            "after_shortest_1", b, [ballot(100, 1, 55, pid), sent("undelegate_stake", 338, 1, 56)],
+            name="after_shortest_2", failed=(0,))
+        assert two["delegations"] == {} and two["delegation_unbonding"] == [
+            {"delegator": e, "validator": b, "amount": 20 * million, "tranches": [{"level": 1, "amount": 20 * million}],
+             "unbonding_from": 2, "release_at": 3}]
+        assert weights(two) == weights(start) and held(two, a) == held(one, a) - 1_000
+        assert (ours(two)["phase"], ours(two)["exploration_votes"]) == ("exploration", {})
+        assert theirs(two)["phase"] == "voting"
+
+        # -- level 3: the one level of each vote, a delegation that returns
+        three = whole(
+            "the block of level 3, the one level at which each vote is open. Two validators vote yes on both "
+            "proposals. The delegation that ended at the level before is released. After the transactions both "
+            "votes are counted and pass: the protocol proposal rests, and the payment waits for a guardian",
+            "after_shortest_2", c,
+            [ballot(100, 2, 57, pid), ballot(102, 0, 58, pid), ballot(100, 3, 59, tid, "treasury"),
+             ballot(102, 1, 60, tid, "treasury")],
+            name="after_shortest_3")
+        assert three["delegation_unbonding"] == [] and held(three, e) == held(two, e) + 20 * million
+        assert (ours(three)["phase"], theirs(three)["phase"]) == ("cooldown", "passed")
+        assert ours(three)["exploration_votes"] == theirs(three)["votes"] == {a: "yes", c: "yes"}
+
+        # -- level 4: the one level at which the payment can be released, a vote that is kept no block at all
+        vote = lambda block_hash, sig: {"kind": "endorse", "level": 3, "round": 0,           # noqa: E731
+                                        "block_hash": {"$text": [48, block_hash]}, "validator": b,
+                                        "signature": {"$sig": sig}}
+        report = lambda nonce, sig: sent("slash_consensus_equivocation", 300, nonce, sig,   # noqa: E731
+                                         params={"msg_a": vote("11", 811), "msg_b": vote("22", 812)})
+        four = whole(
+            "the block of level 4. The vote of the payment ended at level 3, the two other guardians wait "
+            "`guardian_delay_blocks`, which is 1, and the payment waits `treasury_release_blocks`, which is 1 too: "
+            "this level is the one level at which they can release it. Each sends its first transaction, for a fee "
+            "of 0 since it holds nothing: the release of the first is recorded, and the second makes the payment. "
+            "Two endorsements of level 3 by one validator are reported: it loses 30,000,000 of its stake, and the "
+            "vote is kept. The same report again, in the same block, finds that vote and fails. Step 7 then "
+            "forgets the vote, which is `delegation_unbonding_blocks` old, one level: this block records it and "
+            "forgets it. The protocol proposal, which rested one level, enters its second vote, and the snapshot "
+            "takes the stake the slash left",
+            "after_shortest_3", a,
+            [sent("release_payment", 371, 0, 61, key=True, fee=0, params={"proposal_id": tid}),
+             sent("release_payment", 386, 0, 62, key=True, fee=0, params={"proposal_id": tid}),
+             report(2, 63), report(3, 64)],
+            name="after_shortest_4", failed=(3,))
+        assert (theirs(four)["phase"], theirs(four)["ended_at"], "bond" in theirs(four)) == ("executed", 4, False)
+        assert "released_by" not in theirs(four) and held(four, f) == held(three, f) + 5 * million
+        assert four["nonces"][second] == four["nonces"][third] == 1 and not {second, third} & set(four["balances"])
+        assert [entry["from"] for address in (second, third) for entry in four["keys"][address]] == [4, 4]
+        assert [entry["stake"] for entry in four["validators"]] == [300 * million, 70 * million, 200 * million]
+        assert weights(four) == [300 * million, 70 * million, 200 * million] and four["consensus_slashes"] == []
+        assert held(four, d) == held(three, d) - 2_000 + 3 * million and ours(four)["phase"] == "adoption"
+        minted = four["total_supply"] - three["total_supply"] + 27 * million
+        assert 0 < minted < 30_000 and held(four, treasury) - held(three, treasury) == \
+            minted * 50_000 // million - 5 * million
+
+        # -- level 5: the second vote, a payment that leaves the state, an offence that is too old
+        five = whole(
+            "the block of level 5, the one level of the second vote. Two validators vote yes. The report of level "
+            "4 is sent a third time: the vote it would record was forgotten, and the offence, two levels old, is "
+            "too old to be punished; it fails and has paid. After the transactions the vote passes: the proposal "
+            "is activated and `treasury_share_ppm` takes the value it proposed. The payment made at level 4 "
+            "leaves the state",
+            "after_shortest_4", b, [ballot(100, 4, 65, pid), ballot(102, 2, 66, pid), report(4, 67)],
+            name="after_shortest_5", failed=(2,))
+        assert (ours(five)["phase"], ours(five)["ended_at"], "bond" in ours(five)) == ("activated", 5, False)
+        assert five["governance"]["treasury"] == [] and held(five, d) == held(four, d) - 1_000
+        assert four["parameters"] == start["parameters"]
+        assert five["parameters"] == {**start["parameters"], "treasury_share_ppm": 100_000}
+        # The reward of this block was shared before the vote was counted, by the share the state had then.
+        minted = five["total_supply"] - four["total_supply"]
+        assert held(five, treasury) - held(four, treasury) == minted * 50_000 // million
+
+        # -- level 6: the new share of the treasury, a proposal that leaves the state
+        six = whole("the block of level 6, an empty one. The reward is shared by the `treasury_share_ppm` that the "
+                    "block before activated, and the proposal that ended at level 5 leaves the state: both tracks "
+                    "are empty again", "after_shortest_5", c, [], name="after_shortest_6")
+        assert six["governance"] == {"protocol": [], "treasury": []}
+        assert (six["delegations"], six["delegation_unbonding"], six["consensus_slashes"]) == ({}, [], [])
+        minted = six["total_supply"] - five["total_supply"]
+        assert held(six, treasury) - held(five, treasury) == minted * 100_000 // million == 2_661
+        assert held(six, c) - held(five, c) == minted - 2_661
+
     # -- chapter 2: what each kind of transaction does (section 9.16) -----------
 
     def first_transactions(self) -> None:
@@ -2692,6 +2940,181 @@ class Builder(Vectors):
         unchecked = {validator: [self.key_entry(0, 100), self.key_entry(5, -305)]}
         carried("a key that passes no check and that the registry holds for another address: the check comes "
                 "first", [sent(-305, -305)], rule="not_a_key", at=0, keys=unchecked)
+
+    def rotations(self) -> None:
+        """Rotations in one block: what each one does to the key registry,
+        or the rule that makes it fail. Every new key here has an ECDSA
+        part that passes the check of the note: a block holds no rotation
+        to another kind of key."""
+        v, a, b, c = (self.account(n) for n in (100, 300, 338, 356))
+        registry = {v: [self.key_entry(0, 100)], a: [self.key_entry(5, 300)],
+                    b: [self.key_entry(3, 338), self.key_entry(6, 339)],
+                    c: [self.key_entry(2, 356), self.key_entry(7, 357)]}
+        rot = lambda account, key, backup=None, nonce=1, sig=1: self.rotation(                 # noqa: E731
+            {"$account": account}, nonce, sig, key, backup)
+        parts = lambda first, second: {"$key_of_parts": [first, second]}                      # noqa: E731
+
+        def due(key: Any, backup: Any = None, level: int = 8) -> list:
+            """The entry a rotation adds: its two keys, with the level after the one of the block."""
+            return [{"from": level, "public_key": key if isinstance(key, dict) else {"$key": key},
+                     "backup_key": {"$backup": key if backup is None else backup}}]
+
+        def rotated(why: str, transactions: list, did: list, added: dict | None = None, level: int = 7) -> None:
+            before = {"level": level, "keys": copy(registry)}
+            for tx in self.expand(transactions):
+                sch.check("transaction", tx, self.network_id)
+            then = {"did": did, "keys": {address: entries + (added or {}).get(address, [])
+                                         for address, entries in copy(registry).items()}}
+            result = sch.rotate(self.network_id, self.expand(before), self.expand(transactions))
+            assert result == self.expand(then), (why, result["did"])
+            self.rotated.append({"why": why, "before": before, "transactions": transactions, "then": then})
+
+        rotated("a rotation: the two new keys are recorded for the sender with the level after the one of the block, "
+                "and the keys it had stay in the registry", [rot(300, 400)], ["rotated"], {a: due(400)})
+        rotated("two addresses rotate in one block, a validator among them: a validator rotates like any account",
+                [rot(100, 401), rot(300, 400, sig=2)], ["rotated", "rotated"], {v: due(401), a: due(400)})
+        rotated("an address that has rotated before rotates again: the registry keeps every key it has had",
+                [rot(338, 402)], ["rotated"], {b: due(402)})
+        rotated("an address whose key became current at the level of the block rotates in that block: no key of it "
+                "is due at the next level", [rot(356, 403)], ["rotated"], {c: due(403)})
+        rotated("the second rotation of an address in one block fails, whatever its keys: the first one that "
+                "succeeded is the one that is applied",
+                [rot(300, 400), rot(300, 404, nonce=2, sig=2)], ["rotated", "rotated_already"], {a: due(400)})
+        rotated("a rotation that fails does not count: its sender sends another one after it, in the same block, "
+                "and that one is applied. The first asked for the public key another address has now",
+                [rot(300, 339, 400), rot(300, 400, nonce=2, sig=2)], ["key_recorded", "rotated"], {a: due(400)})
+        # -- each rule, broken alone
+        rotated("a new public key that another address had before, and has replaced since: a public key is recorded "
+                "once in the life of a network", [rot(300, 338, 400)], ["key_recorded"])
+        rotated("a new public key that is the key of a validator, recorded by the genesis",
+                [rot(300, 100, 400)], ["key_recorded"])
+        rotated("a new public key that another rotation of this block recorded for its sender, and that is due at "
+                "the next level", [rot(338, 402), rot(300, 402, 400, sig=2)], ["rotated", "key_recorded"],
+                {b: due(402)})
+        rotated("a new key that keeps the ML-DSA part of the key it replaces",
+                [rot(300, parts(300, 400), 400)], ["earlier_part"])
+        rotated("a new key that keeps the ECDSA part of the key it replaces",
+                [rot(300, parts(400, 300), 400)], ["earlier_part"])
+        rotated("a new key that takes the ML-DSA part of a key its sender had before, and not of the one it has now",
+                [rot(338, parts(338, 402), 402)], ["earlier_part"])
+        rotated("a new key made of the ML-DSA part of one earlier key of its sender and of the ECDSA part of "
+                "another: no address has had it as a whole",
+                [rot(338, parts(338, 339), 402)], ["earlier_part"])
+        rotated("a new key that has a part of the key of another address: it is not refused (note, section 6.4). "
+                "One takes the ML-DSA part of the key of a validator, and that validator the ECDSA part of the key "
+                "of the first",
+                [rot(300, parts(100, 400), 400), rot(100, parts(405, 300), 405, sig=2)], ["rotated", "rotated"],
+                {a: due(parts(100, 400), 400), v: due(parts(405, 300), 405)})
+        rotated("a new backup key that is the one its sender has now", [rot(300, 400, 300)], ["earlier_backup_key"])
+        rotated("a new backup key its sender had before, with its first key",
+                [rot(338, 402, 338)], ["earlier_backup_key"])
+        rotated("a new backup key that another address has: it is not refused (note, section 6.5). Two addresses "
+                "take the backup key of a third in one block",
+                [rot(300, 400, 100), rot(338, 402, 100, sig=2)], ["rotated", "rotated"],
+                {a: due(400, 100), b: due(402, 100)})
+        # -- several rules broken: the first one, in the order of the list
+        rotated("a rotation to the two keys its sender has now: the public key is the key of an address, which is "
+                "named first", [rot(300, 300)], ["key_recorded"])
+        rotated("a part of the key it replaces and the backup key it replaces: the part is named first",
+                [rot(300, parts(300, 400), 300)], ["earlier_part"])
+        rotated("a second rotation of an address in a block, to the keys its first one recorded: the public key is "
+                "named first", [rot(300, 400), rot(300, 400, nonce=2, sig=2)], ["rotated", "key_recorded"],
+                {a: due(400)})
+        rotated("a second rotation of an address in a block, with a backup key it had: the backup key is named "
+                "before the rotation that is due",
+                [rot(300, 400), rot(300, 404, 300, nonce=2, sig=2)], ["rotated", "earlier_backup_key"], {a: due(400)})
+        # -- the last levels
+        rotated("a rotation in the block of the level before the last: its keys are current from the last level "
+                "there is", [rot(300, 400)], ["rotated"], {a: due(400, level=INT_MAX)}, level=INT_MAX - 1)
+        rotated("a rotation in the block of the last level: no level follows it, and it fails",
+                [rot(300, 400)], ["level_out_of_range"], level=INT_MAX)
+
+    def moments(self) -> None:
+        """The moment of a block: headers two by two, a block and its
+        parent, with the constant that sets the least time between them;
+        blocks of level 1 on a genesis; and blocks as a node sees them when
+        its clock says a given second."""
+        top, moment, longest = INT_MAX, 1794000000, ROUND_MAX
+
+        def header(level: int, timestamp: int, parent_hash: Any, sig: int, payload_round: int = 0) -> dict:
+            return {"version": 1, "level": level, "payload_round": payload_round, "timestamp": timestamp,
+                    "parent_hash": parent_hash, "state_root": {"$text": [48, "5a"]}, **self.roots([]),
+                    "proposer": {"$address": 1}, "signature": {"$sig": sig}}
+
+        def record(why: str, fixed: dict, before: dict, child: dict, rule: str | None, **named: Any) -> None:
+            """One block and its parent: `fixed` holds the constant, and `before` is the header of the parent."""
+            sch.check("header", self.expand(child), self.network_id)
+            answer = sch.cadence(fixed, before, self.expand(child))
+            assert answer == rule, (why, answer)
+            self.paced.append({"why": why, **named, "header": child, **({"rule": rule} if rule else {})})
+
+        def pair(why: str, seconds: int, earlier: int, later: int, rule: str | None = None, level: int = 8,
+                 payload_round: int = 0) -> None:
+            parent = header(level - 1, earlier, {"$text": [48, "ab"]}, 50)
+            sch.check("header", self.expand(parent), self.network_id)
+            child = header(level, later, sch.block_hash(self.network_id, self.expand(parent)).hex(), 51, payload_round)
+            constants = {"min_block_seconds": seconds}
+            record(why, constants, self.expand(parent), child, rule, constants=constants, parent=parent)
+
+        def first(why: str, genesis: str, later: int, rule: str | None = None) -> None:
+            value = self.objects[genesis]
+            child = header(1, later, sch.first_block_hash(value).hex(), 52)
+            record(why, value["state"]["constants"], sch.first_header(value), child, rule, genesis=genesis)
+
+        pair("a block one second after its parent, on a network whose `min_block_seconds` is 1: the least there is",
+             1, moment, moment + 1)
+        pair("a block dated at the very second of its parent", 1, moment, moment, "too_soon")
+        pair("a block dated one second before its parent", 1, moment, moment - 1, "too_soon")
+        pair("a block dated an hour after its parent: the rule sets no longest time", 1, moment, moment + 3600)
+        pair("a block first proposed at round 3 and dated at the second of its parent: the round is not read, and "
+             "the block is invalid", 1, moment, moment, "too_soon", payload_round=3)
+        pair("a network whose `min_block_seconds` is 5: a block 5 seconds after its parent", 5, moment, moment + 5)
+        pair("on that network, a block 6 seconds after its parent", 5, moment, moment + 6)
+        pair("on that network, a block 4 seconds after its parent", 5, moment, moment + 4, "too_soon")
+        pair("on that network, a block one second after its parent, which a network whose constant is 1 would keep",
+             5, moment, moment + 1, "too_soon")
+        pair("the highest `min_block_seconds` there is: a block 2^32 - 1 seconds after its parent",
+             longest, moment, moment + longest)
+        pair("on that network, a block one second earlier", longest, moment, moment + longest - 1, "too_soon")
+        pair("a parent dated at the first second there is, and its block one second later", 1, 0, 1)
+        pair("a block dated at the last second there is, one second after its parent", 1, top - 1, top)
+        pair("a parent dated at the last second there is: no block follows it, and the sum that says so is beyond "
+             "64 bits with a sign", 1, top, top, "too_soon")
+        pair("a parent so late that no block can follow it by `min_block_seconds`: 10 seconds are left before the "
+             "last one, and the constant is 2^32 - 1", longest, top - 10, top, "too_soon")
+        pair("the block of the last level there is, one second after its parent", 1, moment, moment + 1, level=top)
+        start = self.objects["genesis"]["timestamp"]
+        assert start == moment and self.objects["genesis"]["state"]["constants"]["min_block_seconds"] == 1
+        first("the block of level 1, one second after the moment of its genesis: its parent is the block of level 0, "
+              "which a node computes from the genesis, and the constant is that of the first state",
+              "genesis", start + 1)
+        first("the block of level 1 dated at the moment of its genesis", "genesis", start, "too_soon")
+        first("the block of level 1 dated one second before its genesis", "genesis", start - 1, "too_soon")
+        first("a genesis at the first second there is, whose first state has the lowest value of every constant: "
+              "the block of level 1 is dated one second later", "genesis_earliest", 1)
+        first("a genesis at the last second there is: no block of level 1 can be dated after it",
+              "genesis_1024_validators", top, "too_soon")
+
+        def clock(why: str, name: str, at: int, is_ahead: bool) -> None:
+            dated = self.objects[name]["timestamp"]
+            assert sch.ahead(self.objects[name], at) is is_ahead is (dated - at > sch.CLOCK_SECONDS), why
+            self.clocked.append({"why": why, "header": {"$ref": name}, "clock": at, "ahead": is_ahead})
+
+        assert self.objects["header"]["timestamp"] == moment
+        clock("a block dated at the second the clock of the node says", "header", moment, False)
+        clock("a block dated 10 seconds ahead of the clock: the node applies it", "header", moment - 10, False)
+        clock("a block dated 11 seconds ahead of the clock: the node does not apply it, and a validator does not "
+              "vote for it", "header", moment - 11, True)
+        clock("a block dated an hour ahead of the clock", "header", moment - 3600, True)
+        clock("a block dated one second behind the clock", "header", moment + 1, False)
+        clock("a block of an hour ago, as a node that catches up sees it", "header", moment + 3600, False)
+        clock("a clock that was never set, and says the first second there is", "header", 0, True)
+        clock("a block dated at the first second there is, on a clock that says the same", "header_lowest", 0, False)
+        clock("the same block on a clock that says the last second there is: that second plus 10 is beyond 64 bits "
+              "with a sign, and the block is far behind", "header_lowest", top, False)
+        clock("a block dated at the last second there is, on a clock that says the same", "header_highest", top, False)
+        clock("the same block, 10 seconds ahead of the clock", "header_highest", top - 10, False)
+        clock("the same block, 11 seconds ahead of the clock", "header_highest", top - 11, True)
 
     def delegations(self) -> None:
         """Delegations and their ends in one block. Addresses are short
@@ -3463,11 +3886,13 @@ class Builder(Vectors):
         self.tallies()
         self.slashes()
         self.first_transactions()
+        self.rotations()
         self.delegations()
         self.proposals()
         self.attestations()
         self.contracts()
         self.transitions()
+        self.moments()
         self.exchanges()
         self.outside()
         return {"description": DESCRIPTION, "network_id": self.network_id.hex(), "limits": LIMITS,
@@ -3475,7 +3900,8 @@ class Builder(Vectors):
                 "slash_rules": sch.SLASH_RULES, "whole_block_rules": sch.WHOLE_BLOCK_RULES,
                 "key_rules": sch.KEY_RULES, "delegating_rules": sch.DELEGATING_RULES,
                 "proposing_rules": sch.PROPOSING_RULES, "attesting_rules": sch.ATTESTING_RULES,
-                "contract_rules": sch.CONTRACT_RULES,
+                "contract_rules": sch.CONTRACT_RULES, "rotating_rules": sch.ROTATING_RULES,
+                "cadence_rules": sch.CADENCE_RULES,
                 "directives": DIRECTIVES,
                 "accepted": self.accepted, "refused": self.refused,
                 "accepted_texts": self.accepted_texts, "refused_texts": self.refused_texts,
@@ -3483,8 +3909,8 @@ class Builder(Vectors):
                 "charges": self.charged, "decisions": self.decided, "payments": self.guarded,
                 "rewards": self.rewarded, "tallies": self.tallied, "slashes": self.slashed,
                 "first_transactions": self.keyed, "delegations": self.staked, "proposals": self.governed,
-                "attestations": self.attested, "contracts": self.contracted,
-                "transitions": self.applied,
+                "attestations": self.attested, "contracts": self.contracted, "rotations": self.rotated,
+                "transitions": self.applied, "cadences": self.paced, "clocks": self.clocked,
                 "exchanges": self.exchanged, "served": self.served}
 
     def transactions(self) -> None:

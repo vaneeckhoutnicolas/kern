@@ -27,6 +27,11 @@ the same files.
 - `tests/test_state.py` runs its states, its accounts and its genesis, and
   the state roots and the state trie of `kern/profile.json`, through
   `kern.state`, and compares that module with the reference the same way.
+- `tests/test_transition.py` runs every family of that file that a block
+  reads, its whole blocks, its rotations and the moments of its blocks
+  included, through `kern.transition`, and compares that module with the
+  reference on blocks drawn at random. `tests/test_protected_parameters.py`
+  applies the whole blocks again, to hold what no proposal changes.
 - `tests/test_slhdsa.py` runs the three extracts of `nist-acvp/` through
   `kern.slhdsa`: every key, every signature and every verdict of the test
   groups they keep. The Go program runs their twenty keys, with a key

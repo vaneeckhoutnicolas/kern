@@ -819,7 +819,7 @@ def test_the_pages_say_that_the_module_is_written_and_that_the_node_does_not_use
     assert " keys.py " in lines[position - 1] and " state.py " in lines[position + 1]
     inventory = (ROOT / "docs" / "cryptographic-inventory.md").read_text(encoding="utf-8")
     section = inventory[inventory.index("\n### 1.7 "):inventory.index("\n## 2. ")]
-    assert "Four modules of the release in preparation are in the repository." in section
+    assert "Five modules of the release in preparation are in the repository." in section
     assert "- [`kern/schemas.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/schemas.py)" in section
     document = (ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8")
     status = next(line for line in document.splitlines() if line.startswith("> **Status.** Draft for review, in three"))

@@ -1,0 +1,1205 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
+"""
+kern.transition
+---------------
+
+What a block does to the state of structure version 1 (docs/api-stability.md,
+sections 9.16 to 9.18), and the rule on the moment of a block (section 9.7).
+
+A state is a value of canonical JSON, as kern.state describes it, and a
+block is one of kern.schemas. This module takes a state and a block and
+gives the state the block leads to, or the name of the rule that makes the
+block invalid. Every function is pure: it changes nothing of what it is
+given, keeps nothing between two calls, and reads no clock.
+
+    apply(network_id, state, block)        the state a block leads to, when its header commits to it
+    transition(network_id, state, block)   the same without the root of the header: the eight steps
+    charge, first_keys, rotate             what a block charges, and the keys it records
+    decide, guard, delegate, govern, attest, contract
+                                           one part of a block each, on the tables it reads
+    reward, tally, slash                   the arithmetic of a block
+    cadence(constants, parent, header)     the rule that ties the moment of a block to that of its parent
+    ahead(header, clock)                   whether a block is dated too far ahead of a clock
+
+A rule that is broken is answered by its name, the one the vectors give
+it. `apply` and `transition` answer `{"valid": False, "rule": ...}`, with
+the position of the transaction that breaks the rule where there is one.
+An operation that fails is another matter: its transaction stays in the
+block, has paid its fee, and its position is in `failed`.
+
+Signatures. `apply` and `transition` verify every signature of a block,
+each with the key the registry holds for its level (kern.state): the
+signature of each transaction, the second one of a `rotate_key`, and those
+of the two votes a report quotes. `signatures=False` leaves all of them
+out, which is how the vectors are read: their signatures are fillers.
+
+Contracts. What the language says of a code is asked of the interpreter of
+the node, kern.skald, through `Interpreter`. Another answerer can be
+given, with the same two methods, as the vectors give theirs.
+
+What it does not do. It checks no form: a block is checked against its
+schema when it is received (kern.schemas), and a state is a genesis or
+what the block before left (kern.state). And it does not check what the
+consensus checks of a block: its parent, the signature of its header, its
+certificate, and that its proposer is the one the draw names. Nor does
+`apply` read the moment of a block: the `timestamp` of a header is no
+part of what a block does to a state. The rule of validity that ties
+that moment to the one of its parent is held by `cadence`: a caller that
+judges a block asks `cadence` as well as `apply`.
+
+Every rule here is held by the vectors of tests/vectors/kern/schemas.json
+and compared, on blocks drawn at random, with the section as executable
+text, a reference that is kept with the tests and that this module does
+not read.
+
+Nothing in the node uses this module yet: it still applies the blocks of
+sections 2.1 to 2.7 of that document.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from typing import Any, Callable, Mapping, Optional, Sequence
+
+from . import keys, schemas, skald
+from . import state as kern_state
+from .skald.typecheck import type_check
+
+INT_MAX = schemas.INT_MAX
+
+# The rules, under the names the vectors give them and in the order of the
+# document. A rule of the first three lists makes a block invalid; a rule
+# of the others makes one operation fail.
+WHOLE_BLOCK_RULES = ("wrong_level", "wrong_state_root")
+BLOCK_RULES = ("block_too_large", "fee_under_floor", "wrong_chain", "wrong_nonce", "unpaid_fee", "sent_by_treasury")
+KEY_RULES = ("key_missing", "key_carried_again", "key_of_another", "not_a_key", "key_known")
+ROTATING_RULES = ("key_recorded", "earlier_part", "earlier_backup_key", "rotated_already", "level_out_of_range")
+GUARDIAN_RULES = ("not_a_guardian", "not_waiting", "not_the_first", "too_early", "released_twice", "unfunded")
+DELEGATING_RULES = ("no_such_validator", "own_validator", "other_validator", "stake_not_held", "no_delegation",
+                    "release_out_of_range")
+PROPOSING_RULES = ("not_by_a_validator", "known_proposal", "crossed_rates", "bond_not_held", "voter_not_a_validator",
+                   "unknown_proposal", "vote_not_open")
+ATTESTING_RULES = ("amount_not_held", "unknown_attestation", "not_the_issuer", "revoked_already",
+                   "slashed_attestation")
+CONTRACT_RULES = ("code_refused", "fields_out_of_bounds", "undeclared_field", "wrong_value", "address_not_named",
+                  "invariant_refused", "not_a_contract", "payment_not_held", "wrong_parameters", "execution_refused")
+SLASH_RULES = ("no_double_vote", "not_an_offence", "not_a_validator", "not_yet", "too_old", "slashed_already",
+               "not_two", "no_contradiction", "slashed_before", "not_at_once", "nothing_to_take")
+CADENCE_RULES = ("too_soon",)
+
+# Two rules that no vector names, since a schema verifies no signature. The
+# eighth rule of what a block charges: every signature verifies, or the
+# block is invalid. And the rule of the votes a report quotes: each is
+# signed with the key of its level, or the report fails.
+SIGNATURE_RULE = "wrong_signature"
+EVIDENCE_RULE = "votes_not_signed"
+
+Says = Callable[[dict], Any]                         # one question about the language, and its answer
+
+
+def _move(table: dict, holder: str, by: int) -> None:
+    """Adds `by` to what an address holds in a table of amounts. A balance
+    of zero is not written: the address leaves the table."""
+    now = table.get(holder, 0) + by
+    if now:
+        table[holder] = now
+    else:
+        table.pop(holder, None)
+
+
+def _validating(tables: Mapping[str, Any], holder: str) -> Optional[dict]:
+    """The entry of a validator in `validators`, or nothing when the address is not one."""
+    return next((entry for entry in tables["validators"] if entry["address"] == holder), None)
+
+
+def _backing(tables: Mapping[str, Any], validator: str) -> int:
+    """What backs a validator: its stake, and the delegations to it that
+    stand. Those that unbond are left out."""
+    stake = next(entry["stake"] for entry in tables["validators"] if entry["address"] == validator)
+    return stake + sum(delegation["amount"] for delegation in tables["delegations"].values()
+                       if delegation["validator"] == validator)
+
+
+def _backed(tables: dict, validator: str) -> None:
+    """The weight of a validator comes down to what backs it, at once.
+    Nothing raises a weight before the next snapshot."""
+    weight = next(entry for entry in tables["consensus_set"] if entry["address"] == validator)
+    weight["stake"] = min(weight["stake"], _backing(tables, validator))
+
+
+# ---------------------------------------------------------------------------
+# Section 9.16: what a block charges
+# ---------------------------------------------------------------------------
+
+
+def _too_large(parameters: Mapping[str, Any], transactions: Sequence[Mapping[str, Any]]) -> bool:
+    return sum(schemas.transaction_size(tx) for tx in transactions) > parameters["max_block_bytes"]
+
+
+def _charge(state: Mapping[str, Any], balances: dict, nonces: dict, proposer: str,
+            tx: Mapping[str, Any]) -> Optional[str]:
+    """Charges one transaction when its turn comes: the rule it breaks,
+    which makes its block invalid, or nothing once its fee has moved to
+    the proposer and its sender has taken its next nonce.
+
+    A transaction that breaks several of these rules makes its block
+    invalid by each of them, and the document sets no order among them.
+    The one named here is the first of this order: the floor, the
+    treasury, the chain, the nonce, the fee."""
+    parameters, sender, fee = state["parameters"], tx["sender"], tx["fee"]
+    if parameters["fee_floor_enabled"]:
+        if fee < parameters["fee_floor_base"] + parameters["fee_floor_per_byte"] * schemas.transaction_size(tx):
+            return "fee_under_floor"
+    if sender == state["treasury_address"]:
+        return "sent_by_treasury"
+    if tx["chain_id"] != state["chain_id"]:
+        return "wrong_chain"
+    # The nonce is the number of transactions of the sender applied so far. The last one a state can hold is
+    # 2^63 - 1: a sender that has reached it sends nothing more.
+    if tx["nonce"] != nonces.get(sender, 0) or tx["nonce"] == INT_MAX:
+        return "wrong_nonce"
+    if balances.get(sender, 0) < fee:
+        return "unpaid_fee"
+    _move(balances, sender, -fee)
+    _move(balances, proposer, fee)
+    nonces[sender] = tx["nonce"] + 1
+    return None
+
+
+def _transfer(balances: dict, tx: Mapping[str, Any]) -> bool:
+    """A transfer that has paid: whether its sender held the amount, which then moved."""
+    if balances.get(tx["sender"], 0) < tx["amount"]:
+        return False
+    _move(balances, tx["sender"], -tx["amount"])
+    _move(balances, tx["recipient"], tx["amount"])
+    return True
+
+
+def charge(state: Mapping[str, Any], proposer: str, transactions: Sequence[Mapping[str, Any]]) -> dict:
+    """What a block of transfers does to the balances and the nonces of a
+    state, or the rule that makes it invalid. `state` holds `chain_id`,
+    `treasury_address`, `parameters`, `balances` and `nonces`.
+
+    The whole block is weighed first. Then each transaction pays its fee
+    to the proposer and takes the next nonce of its sender, whatever its
+    operation does next: a transfer whose sender does not hold the amount
+    fails, stays in the block, and has paid."""
+    if _too_large(state["parameters"], transactions):
+        return {"valid": False, "rule": "block_too_large"}
+    balances, nonces = dict(state["balances"]), dict(state["nonces"])
+    failed = []
+    for position, tx in enumerate(transactions):
+        rule = _charge(state, balances, nonces, proposer, tx)
+        if rule is not None:
+            return {"valid": False, "rule": rule, "at": position}
+        if not _transfer(balances, tx):
+            failed.append(position)
+    return {"valid": True, "balances": balances, "nonces": nonces, "failed": failed}
+
+
+# ---------------------------------------------------------------------------
+# Section 9.16: the key a first transaction carries
+# ---------------------------------------------------------------------------
+
+
+def _key(network_id: bytes, registry: dict, level: int, tx: Mapping[str, Any]) -> Optional[str]:
+    """Looks at the two keys a transaction carries, on the registry as the
+    transactions before it left it: the rule it breaks, the first one in
+    the order of the document, which makes its block invalid, or nothing
+    once the keys it carries are recorded from the level of the block.
+
+    A text form is the one spelling of its key (note, section 5), so two
+    keys of a registry are the same key exactly when their texts are."""
+    sender = tx["sender"]
+    if "public_key" not in tx:
+        return None if sender in registry else "key_missing"
+    if sender in registry:
+        return "key_carried_again"
+    public_key = keys.public_key_from_text(tx["public_key"])
+    if keys.account_address(network_id, public_key, keys.backup_key_from_text(tx["backup_key"])) != sender:
+        return "key_of_another"
+    if not keys.public_key_is_valid(public_key):
+        return "not_a_key"
+    # The public key alone: two addresses may have the same backup key.
+    if any(entry["public_key"] == tx["public_key"] for entries in registry.values() for entry in entries):
+        return "key_known"
+    registry[sender] = [{"from": level, "public_key": tx["public_key"], "backup_key": tx["backup_key"]}]
+    return None
+
+
+def first_keys(network_id: bytes, before: Mapping[str, Any], transactions: Sequence[Mapping[str, Any]]) -> dict:
+    """What the transactions of a block do to the key registry, or the rule
+    that makes the block invalid. `before` holds the level of the block
+    (`level`) and `keys`. The second transaction of a new account finds
+    the keys its first one recorded."""
+    registry = copy.deepcopy(before["keys"])
+    for position, tx in enumerate(transactions):
+        rule = _key(network_id, registry, before["level"], tx)
+        if rule is not None:
+            return {"valid": False, "rule": rule, "at": position}
+    return {"valid": True, "keys": registry}
+
+
+def _signed(network_id: bytes, state: Mapping[str, Any], level: int, tx: Mapping[str, Any]) -> bool:
+    """The eighth rule of what a block charges: the signature of a
+    transaction verifies with the key of its sender at the level of the
+    block, and in a `rotate_key` the second signature verifies with the new
+    key, in the context `kern.rotate` (note, sections 6.3 and 6.4).
+
+    The key of the level is the one the registry holds, or the one the
+    transaction has just recorded. A key that a rotation of this block
+    recorded is current from the next level: it signs nothing here."""
+    current = kern_state.current_key(state, tx["sender"], level)
+    if current is None or not schemas.verify_transaction(network_id, tx, current):
+        return False
+    return tx["kind"] != "rotate_key" or schemas.verify_rotation(network_id, tx)
+
+
+# ---------------------------------------------------------------------------
+# Section 9.16: what a rotation does
+# ---------------------------------------------------------------------------
+
+
+def _rotate(registry: dict, level: int, tx: Mapping[str, Any]) -> str:
+    """A `rotate_key` on the key registry, in the block of a level:
+    `rotated`, or the rule that makes it fail, the first one broken in the
+    order of the document, in which case nothing has changed.
+
+    Raises ValueError on what no block holds: a sender that has no key,
+    and a new key that does not pass the check made of a key before it is
+    recorded. No signature verifies with such a key, so the block that
+    holds a rotation to it is invalid by its second signature."""
+    sender, params = tx["sender"], tx["params"]
+    mine = registry.get(sender)
+    if not mine:
+        raise ValueError("a sender without a key: no block applies its rotation")
+    new_key = keys.public_key_from_text(params["new_public_key"])
+    if not keys.public_key_is_valid(new_key):
+        raise ValueError("a new key that passes no check: its second signature verifies nothing, and no block holds it")
+    if any(entry["public_key"] == params["new_public_key"] for entries in registry.values() for entry in entries):
+        return "key_recorded"
+    new_parts = kern_state.key_parts(new_key)
+    for entry in mine:
+        had = kern_state.key_parts(keys.public_key_from_text(entry["public_key"]))
+        if new_parts[0] == had[0] or new_parts[1] == had[1]:
+            return "earlier_part"
+    if any(entry["backup_key"] == params["new_backup_key"] for entry in mine):
+        return "earlier_backup_key"
+    if mine[-1]["from"] > level:
+        return "rotated_already"
+    if level + 1 > INT_MAX:
+        return "level_out_of_range"
+    mine.append({"from": level + 1, "public_key": params["new_public_key"], "backup_key": params["new_backup_key"]})
+    return "rotated"
+
+
+def rotate(network_id: bytes, before: Mapping[str, Any], transactions: Sequence[Mapping[str, Any]]) -> dict:
+    """What the rotations of a block do to the key registry. `before` holds
+    the level of the block (`level`) and `keys`; the transactions are whole
+    `rotate_key` transactions. Each one is looked at on the registry as
+    those before it left it.
+
+    Returns what each one did, `rotated` or the rule that makes it fail,
+    then the registry as they leave it. A rotation that fails stays in its
+    block. No signature is verified here."""
+    registry = copy.deepcopy(before["keys"])
+    did = [_rotate(registry, before["level"], tx) for tx in transactions]
+    return {"did": did, "keys": registry}
+
+
+# ---------------------------------------------------------------------------
+# Section 9.16: deciding proposals
+# ---------------------------------------------------------------------------
+
+
+def decide(before: Mapping[str, Any], protocol: Sequence[Mapping[str, Any]],
+           treasury: Sequence[Mapping[str, Any]]) -> dict:
+    """What the proposals that are decided at a level do, each one settled
+    before the next is looked at: the protocol track first, then the
+    treasury track, each list in its order. `before` holds `parameters`,
+    `state_root_function`, what the treasury holds (`treasury`) and the two
+    bonds. A protocol proposal is its `payload` and whether its vote
+    passes; a treasury proposal is the phase that ends, `voting` or
+    `passed`, and when its vote ends whether it passes.
+
+    Returns the phase each one is in afterwards and what `before` has
+    become, with what was burned. Nothing is paid here: a treasury
+    proposal whose vote passes waits for a guardian (`guard`)."""
+    parameters = dict(before["parameters"])
+    function, held, burned = before["state_root_function"], before["treasury"], 0
+    protocol_phases, treasury_phases = [], []
+    for proposal in protocol:
+        changed = {**parameters, **proposal["payload"].get("params", {})}
+        if proposal["passes"] and changed["i_min_ppm"] <= changed["i_max_ppm"]:
+            parameters, function = changed, proposal["payload"].get("to", function)
+            protocol_phases.append("activated")
+            continue
+        bond = before["protocol_bond"]                  # half of a lost bond is burned, rounded down
+        burned += bond // 2
+        held += bond - bond // 2
+        protocol_phases.append("rejected")
+    for proposal in treasury:
+        if proposal["phase"] == "voting" and proposal["passes"]:
+            treasury_phases.append("passed")
+            continue
+        bond = before["treasury_bond"]
+        burned += bond // 2
+        held += bond - bond // 2
+        treasury_phases.append("rejected")
+    return {"protocol": protocol_phases, "treasury": treasury_phases, "parameters": parameters,
+            "state_root_function": function, "treasury_holds": held, "burned": burned}
+
+
+# ---------------------------------------------------------------------------
+# Section 9.16: what a guardian does
+# ---------------------------------------------------------------------------
+
+
+def guard(before: Mapping[str, Any], operations: Sequence[Mapping[str, Any]]) -> dict:
+    """What the transactions of guardians in a block do to the payments
+    that wait. `before` holds the level of the block (`level`), the
+    `guardians`, what the treasury holds (`treasury`), `treasury_bond`,
+    `guardian_delay_blocks` and the treasury proposals by identifier
+    (`payments`): each one its `phase`, the level at which its vote ended
+    (`voted`), the sum of its amounts (`total`), the part of that sum
+    whose recipient is the treasury itself (`to_itself`) and `released_by`
+    where there is one. An operation is its `sender`, its `kind` and the
+    `proposal_id` it names.
+
+    Returns what each operation did, `paid`, `recorded` or `cancelled`, or
+    the rule that makes it fail; then what the treasury holds, what was
+    burned, and each payment as the operations leave it."""
+    guardians, bond = before["guardians"], before["treasury_bond"]
+    held, burned = before["treasury"], 0
+    payments = {identifier: dict(payment) for identifier, payment in before["payments"].items()}
+    did = []
+    for operation in operations:
+        sender, payment = operation["sender"], payments.get(operation["proposal_id"])
+        if sender not in guardians:
+            did.append("not_a_guardian")
+        elif payment is None or payment["phase"] != "passed":
+            did.append("not_waiting")
+        elif operation["kind"] == "cancel_payment":
+            if sender != guardians[0]:
+                did.append("not_the_first")
+                continue
+            burned += bond // 2
+            held += bond - bond // 2
+            payment["phase"] = "rejected"
+            payment.pop("released_by", None)
+            did.append("cancelled")
+        elif sender != guardians[0] and before["level"] < payment["voted"] + before["guardian_delay_blocks"]:
+            did.append("too_early")
+        elif sender != guardians[0] and payment.get("released_by") == sender:
+            did.append("released_twice")
+        elif sender != guardians[0] and "released_by" not in payment:
+            payment["released_by"] = sender             # the first of two: a second guardian makes the payment
+            did.append("recorded")
+        elif payment["total"] > held:
+            did.append("unfunded")
+        else:
+            held -= payment["total"] - payment["to_itself"]
+            payment["phase"] = "executed"
+            payment.pop("released_by", None)
+            did.append("paid")
+    return {"did": did, "treasury_holds": held, "burned": burned,
+            "payments": {identifier: {name: payment[name] for name in ("phase", "released_by") if name in payment}
+                         for identifier, payment in payments.items()}}
+
+
+# ---------------------------------------------------------------------------
+# Section 9.16: what a delegation does
+# ---------------------------------------------------------------------------
+
+DELEGATING_TABLES = ("balances", "validators", "consensus_set", "delegations", "delegation_unbonding")
+
+
+def _stake(tables: dict, level: int, period: int, tx: Mapping[str, Any]) -> str:
+    """A `delegate_stake` or an `undelegate_stake` on the tables of a
+    state, in the block of a level: `delegated`, `ended`, or the rule that
+    makes it fail, in which case nothing has changed."""
+    sender, balances = tx["sender"], tables["balances"]
+    mine = tables["delegations"].get(sender)
+    if tx["kind"] == "delegate_stake":
+        validator, amount = tx["params"]["validator"], tx["amount"]
+        if _validating(tables, validator) is None:
+            return "no_such_validator"
+        if validator == sender:
+            return "own_validator"
+        if mine is not None and mine["validator"] != validator:
+            return "other_validator"
+        if balances.get(sender, 0) < amount:
+            return "stake_not_held"
+        _move(balances, sender, -amount)
+        if mine is None:
+            mine = tables["delegations"][sender] = {"validator": validator, "amount": 0, "tranches": []}
+        mine["amount"] += amount
+        if mine["tranches"] and mine["tranches"][-1]["level"] == level:
+            mine["tranches"][-1]["amount"] += amount    # one tranche for each level at which the sender delegated
+        else:
+            mine["tranches"].append({"level": level, "amount": amount})
+        return "delegated"
+    if mine is None:
+        return "no_delegation"
+    if level + period > INT_MAX:
+        return "release_out_of_range"
+    del tables["delegations"][sender]
+    tables["delegation_unbonding"].append({"delegator": sender, **mine, "unbonding_from": level,
+                                           "release_at": level + period})
+    _backed(tables, mine["validator"])
+    return "ended"
+
+
+def delegate(before: Mapping[str, Any], operations: Sequence[Mapping[str, Any]]) -> dict:
+    """What the delegations of a block do, and the ends of delegations.
+    `before` holds the level of the block (`level`),
+    `delegation_unbonding_blocks`, and the tables they read and write:
+    `balances`, `validators`, `consensus_set`, `delegations` and
+    `delegation_unbonding`. An operation is its `sender`, its `kind` and,
+    for a `delegate_stake`, its `amount` and its `params`.
+
+    Returns what each operation did, `delegated` or `ended`, or the rule
+    that makes it fail; then the tables as the operations leave them."""
+    tables = copy.deepcopy({name: before[name] for name in DELEGATING_TABLES})
+    did = [_stake(tables, before["level"], before["delegation_unbonding_blocks"], operation)
+           for operation in operations]
+    return {"did": did, **tables}
+
+
+# ---------------------------------------------------------------------------
+# Section 9.16: proposals and votes
+# ---------------------------------------------------------------------------
+
+OPEN_VOTES = {"protocol": ("exploration", "adoption"), "treasury": ("voting",)}
+
+
+def _govern(network_id: bytes, tables: dict, bonds: Mapping[str, Any], level: int, tx: Mapping[str, Any]) -> str:
+    """A `governance_propose` or a `governance_vote` on the tables of a
+    state, in the block of a level: `submitted`, `voted`, or the rule that
+    makes it fail, in which case nothing has changed. `bonds` holds
+    `protocol_bond` and `treasury_bond`."""
+    sender, params, balances = tx["sender"], tx["params"], tables["balances"]
+    track = params["track"]
+    proposals = tables["governance"][track]
+    validates = _validating(tables, sender) is not None
+    if tx["kind"] == "governance_propose":
+        payload, bond = params["payload"], bonds[track + "_bond"]
+        identifier = schemas.proposal_id(network_id, tx).hex()
+        if track == "protocol" and not validates:
+            return "not_by_a_validator"
+        if any(proposal["proposal_id"] == identifier for proposal in proposals):
+            return "known_proposal"
+        rates = payload.get("params", {})
+        if "i_min_ppm" in rates and "i_max_ppm" in rates and rates["i_min_ppm"] > rates["i_max_ppm"]:
+            return "crossed_rates"
+        if balances.get(sender, 0) < bond:
+            return "bond_not_held"
+        _move(balances, sender, -bond)
+        proposal = {"proposal_id": identifier, "submitter": sender, "payload": copy.deepcopy(payload),
+                    "submitted_at": level, "phase": "submitted"}
+        if track == "protocol":
+            proposal.update(exploration_votes={}, adoption_votes={}, double_votes=[])
+        else:
+            proposal["votes"] = {}
+        proposals.append({**proposal, "bond": bond})
+        return "submitted"
+    if not validates:
+        return "voter_not_a_validator"
+    named = next((proposal for proposal in proposals if proposal["proposal_id"] == params["proposal_id"]), None)
+    if named is None:
+        return "unknown_proposal"
+    phase = named["phase"]
+    if phase not in OPEN_VOTES[track]:
+        return "vote_not_open"
+    if track == "treasury":
+        named["votes"][sender] = params["vote"]         # the last vote of a validator replaces its first
+        return "voted"
+    votes = named[phase + "_votes"]
+    if sender not in votes:
+        votes[sender] = params["vote"]                  # the first vote of a phase stands
+    elif votes[sender] != params["vote"] and not any(double["voter"] == sender and double["phase"] == phase
+                                                     for double in named["double_votes"]):
+        # A vote that contradicts the first one does not replace it: it is recorded, once, and can be reported.
+        named["double_votes"].append({"voter": sender, "phase": phase, "level": level, "punished": False})
+    return "voted"
+
+
+def govern(network_id: bytes, before: Mapping[str, Any], operations: Sequence[Mapping[str, Any]]) -> dict:
+    """What the proposals and the votes of a block do. `before` holds the
+    level of the block (`level`), `protocol_bond`, `treasury_bond`, and the
+    tables they read and write: `balances`, `validators` and `governance`.
+    An operation is its `sender`, its `kind` and its `params`.
+
+    Returns what each operation did, `submitted` or `voted`, or the rule
+    that makes it fail; then `balances` and `governance` as the operations
+    leave them."""
+    tables = copy.deepcopy({name: before[name] for name in ("balances", "validators", "governance")})
+    did = [_govern(network_id, tables, before, before["level"], operation) for operation in operations]
+    return {"did": did, "balances": tables["balances"], "governance": tables["governance"]}
+
+
+# ---------------------------------------------------------------------------
+# Section 9.16: what an attestation does
+# ---------------------------------------------------------------------------
+
+
+def _attest(network_id: bytes, tables: dict, level: int, tx: Mapping[str, Any]) -> str:
+    """An `attest` or a `revoke_attestation` on the tables of a state, in
+    the block of a level: `attested`, `revoked`, or the rule that makes it
+    fail, in which case nothing has changed."""
+    sender, params, attestations = tx["sender"], tx["params"], tables["attestations"]
+    if tx["kind"] == "attest":
+        if tables["balances"].get(sender, 0) < tx["amount"]:
+            return "amount_not_held"
+        identifier = schemas.attestation_id(network_id, tx).hex()
+        if identifier in attestations:
+            # The identifier holds the nonce of the transaction: a sender has one transaction under a nonce.
+            raise ValueError("two attestations of one sender under one nonce: no block holds them")
+        _move(tables["balances"], sender, -tx["amount"])
+        attestations[identifier] = {"issuer": sender, "schema_id": params["schema_id"], "subject": params["subject"],
+                                    "claim": copy.deepcopy(params["claim"]), "bond": tx["amount"],
+                                    "issued_at": level, "slashed": False}
+        return "attested"
+    named = attestations.get(params["attestation_id"])
+    if named is None:
+        return "unknown_attestation"
+    if named["issuer"] != sender:
+        return "not_the_issuer"
+    if "revoked_at" in named:
+        return "revoked_already"
+    if named["slashed"]:
+        return "slashed_attestation"
+    named["revoked_at"] = level                         # the bond returns later, at step 4 of a block
+    return "revoked"
+
+
+def attest(network_id: bytes, before: Mapping[str, Any], operations: Sequence[Mapping[str, Any]]) -> dict:
+    """What the attestations of a block do, and their revocations. `before`
+    holds the level of the block (`level`), `balances` and `attestations`.
+    An operation is its `sender`, its `kind`, its `params` and, for an
+    `attest`, its `nonce` and its `amount`.
+
+    Returns what each operation did, `attested` or `revoked`, or the rule
+    that makes it fail; then the two tables as the operations leave them."""
+    tables = copy.deepcopy({name: before[name] for name in ("balances", "attestations")})
+    did = [_attest(network_id, tables, before["level"], operation) for operation in operations]
+    return {"did": did, **tables}
+
+
+# ---------------------------------------------------------------------------
+# Section 9.16: what a contract does. Everything around the language is
+# written here; what the language says is asked of its interpreter.
+# ---------------------------------------------------------------------------
+
+DEFAULTS = {"int": 0, "bool": False, "string": ""}       # a field of the type `address` has none
+
+
+def _declares(question: Mapping[str, Any]) -> Optional[dict]:
+    """The fields a code declares, each with its type, or nothing when the language refuses the code."""
+    if type_check(question["code"]):
+        return None
+    return {field.name: field.type_ for field in skald.parse(question["code"]).storage_schema}
+
+
+def _takes(question: Mapping[str, Any]) -> Optional[dict]:
+    """The parameters of an entry point, each with its type, or nothing
+    when the contract has no entry point of that name. A view is not one."""
+    entry = skald.parse(question["code"]).functions.get(question["entry"])
+    if entry is None or entry.kind != "entry":
+        return None
+    return {parameter.name: parameter.type_ for parameter in entry.params}
+
+
+def _holds(question: Mapping[str, Any]) -> bool:
+    """Whether the invariants of a contract hold on its first storage."""
+    given = question["receives"]
+    kept = skald.interpret_origination(question["code"], copy.deepcopy(given["storage"]), sender=given["sender"],
+                                       self_addr=given["self"], balance=given["balance"])
+    return kept == given["storage"] and given["amount"] == 0
+
+
+def _leaves(question: Mapping[str, Any]) -> dict:
+    """The storage an execution leaves."""
+    given = question["receives"]
+    return skald.interpret_call(question["code"], copy.deepcopy(given["storage"]), question["entry"],
+                                copy.deepcopy(question["params"]), sender=given["sender"], amount=given["amount"],
+                                self_addr=given["self"], balance=given["balance"])
+
+
+_ASKED = {"declares": _declares, "takes": _takes, "holds": _holds, "leaves": _leaves}
+
+
+class Interpreter:
+    """What the language says of the transactions of a block, asked of the
+    interpreter of the node (kern.skald), question by question.
+
+    A question is what an origination or a call asks: `declares`, the
+    fields of a code; `holds`, whether its invariants hold on what the
+    check is given (`receives`); `takes`, the parameters of an entry
+    point; `leaves`, the storage an execution leaves, given what it
+    receives. The interpreter answers by a refusal, never by an exception:
+    whatever it raises, the operation fails, as it does in the node.
+
+    `language` keeps the answers under the position of each transaction,
+    in the form the vectors carry them in, so that the two can be put side
+    by side. An object of another class can answer in its place: it has
+    the same two methods."""
+
+    def __init__(self) -> None:
+        self.language: dict[str, dict] = {}
+
+    def says(self, position: int, question: Mapping[str, Any]) -> Any:
+        said, asks = self.language.setdefault(str(position), {}), question["asks"]
+        if "receives" in question:
+            said["receives"] = copy.deepcopy(question["receives"])
+        try:
+            answer = _ASKED[asks](question)
+        except Exception:                               # whatever the interpreter raises, the operation fails
+            answer = None
+        if asks == "holds":
+            answer = said[asks] = answer is True
+        elif answer is not None:
+            said[asks] = copy.deepcopy(answer)
+        return answer
+
+    def done(self) -> None:
+        """Called once every transaction of a block has been looked at."""
+
+
+def _asking(language: Any, position: int) -> Says:
+    """The questions of the transaction at a position, put to what answers for the language."""
+    def says(question: dict) -> Any:
+        return language.says(position, question)
+    return says
+
+
+def _of_type(network_id: bytes, value: Any, type_: str) -> bool:
+    """Whether a value is of a type of the language: an integer for `int`,
+    `true` or `false` for `bool`, a text for `string`, an address of the
+    network for `address`."""
+    if type_ == "int":
+        return type(value) is int
+    if type_ == "bool":
+        return type(value) is bool
+    if type_ == "string":
+        return isinstance(value, str)
+    try:
+        keys.hash_from_address(network_id, value)
+    except ValueError:
+        return False
+    return type_ == "address"
+
+
+def _is_a_name(text: Any) -> bool:
+    try:
+        schemas.NAME(text, b"")
+    except schemas.Refused:
+        return False
+    return True
+
+
+def _contract(network_id: bytes, tables: dict, tx: Mapping[str, Any], says: Says) -> str:
+    """An `originate` or a `call` on the tables of a state: `originated`,
+    `called`, or the rule that makes it fail, in which case nothing has
+    changed. `says` answers for the language."""
+    sender, balances, contracts = tx["sender"], tables["balances"], tables["contracts"]
+    if tx["kind"] == "originate":
+        code, named = tx["code"], tx["initial_storage"]
+        declared = says({"asks": "declares", "code": code})
+        if declared is None:
+            return "code_refused"
+        if len(declared) > schemas.LIMITS["contract_fields"] or not all(_is_a_name(name) for name in declared):
+            return "fields_out_of_bounds"
+        if any(name not in declared for name in named):
+            return "undeclared_field"
+        if any(not _of_type(network_id, value, declared[name]) for name, value in named.items()):
+            return "wrong_value"
+        if any(type_ == "address" and name not in named for name, type_ in declared.items()):
+            return "address_not_named"
+        # The address of a contract is made from the identifier of the transaction that originates it.
+        address = keys.contract_address(network_id, schemas.transaction_id(network_id, tx))
+        storage = {name: named[name] if name in named else DEFAULTS[type_] for name, type_ in declared.items()}
+        receives = {"sender": sender, "amount": 0, "self": address, "balance": balances.get(address, 0),
+                    "storage": storage}
+        if not says({"asks": "holds", "code": code, "receives": receives}):
+            return "invariant_refused"
+        contracts[address] = {"code": code, "storage": copy.deepcopy(storage)}
+        return "originated"
+    recipient, amount = tx["recipient"], tx["amount"]
+    called = contracts.get(recipient)
+    if called is None:
+        return "not_a_contract"
+    if balances.get(sender, 0) < amount:
+        return "payment_not_held"
+    takes = says({"asks": "takes", "code": called["code"], "entry": tx["entry"]})
+    if takes is None or set(tx["params"]) != set(takes) or \
+            any(not _of_type(network_id, value, takes[name]) for name, value in tx["params"].items()):
+        return "wrong_parameters"
+    # The amount of the call is in the balance the execution is given, and has not moved yet.
+    receives = {"sender": sender, "amount": amount, "self": recipient, "balance": balances.get(recipient, 0) + amount,
+                "storage": copy.deepcopy(called["storage"])}
+    left = says({"asks": "leaves", "code": called["code"], "entry": tx["entry"], "params": tx["params"],
+                 "receives": receives})
+    if left is None:
+        return "execution_refused"
+    _move(balances, sender, -amount)
+    _move(balances, recipient, amount)
+    called["storage"] = copy.deepcopy(left)
+    return "called"
+
+
+def contract(network_id: bytes, before: Mapping[str, Any], transactions: Sequence[Mapping[str, Any]],
+             language: Any = None) -> dict:
+    """What the originations and the calls of a block do. `before` holds
+    `balances` and `contracts`. These are whole transactions: the address
+    of a contract comes from the identifier of the transaction that
+    originates it. `language` answers for the language, question by
+    question (`says`), and is told when everything is asked (`done`): by
+    default an `Interpreter`, which asks the interpreter of the node.
+
+    Returns what each transaction did, `originated` or `called`, or the
+    rule that makes it fail; then the two tables as they leave them."""
+    language = Interpreter() if language is None else language
+    tables = copy.deepcopy({name: before[name] for name in ("balances", "contracts")})
+    did = [_contract(network_id, tables, tx, _asking(language, position)) for position, tx in enumerate(transactions)]
+    language.done()
+    return {"did": did, **tables}
+
+
+# ---------------------------------------------------------------------------
+# Section 9.17: the arithmetic of a block. Every number is an integer, and
+# no result on the way is cut to 64 bits.
+# ---------------------------------------------------------------------------
+
+MILLION = 1_000_000
+YEAR_MS = 31_557_600_000                            # the milliseconds of a year of 365.25 days
+
+
+def reward(before: Mapping[str, Any], proposer: str) -> dict:
+    """The reward of a block and who receives it. `before` holds
+    `total_supply`, `treasury_address`, `parameters`, `validators` and
+    `delegations` as the transactions of the block left them.
+
+    Returns what is staked, the rate, the reward, what each address
+    receives (`credits`) and `total_supply` afterwards. The reward stops at
+    the bound of the supply, and what is shared is what is minted."""
+    parameters, supply = before["parameters"], before["total_supply"]
+    staked = sum(validator["stake"] for validator in before["validators"]) \
+        + sum(delegation["amount"] for delegation in before["delegations"].values())
+    ratio, target = staked * MILLION // supply, parameters["target_staking_ratio_ppm"]
+    rate = parameters["i_min_ppm"]
+    if ratio < target:
+        d = MILLION - ratio * MILLION // target
+        c = d * d * (3 * MILLION - 2 * d) // (MILLION * MILLION)
+        rate += (parameters["i_max_ppm"] - parameters["i_min_ppm"]) * c // MILLION
+    blocks_a_year = YEAR_MS // parameters["target_block_time_ms"]
+    minted = min(supply * rate // (MILLION * blocks_a_year), INT_MAX - supply)
+    to_treasury = minted * parameters["treasury_share_ppm"] // MILLION
+    received = minted - to_treasury
+    credits: dict[str, int] = {}
+    _move(credits, before["treasury_address"], to_treasury)
+    # The proposer keeps a tenth of what it receives, shares the rest with those who delegate to it by what
+    # each has bonded, and keeps what they do not receive.
+    backing = _backing(before, proposer)
+    shared, kept = received - received // 10, received
+    for delegator, delegation in before["delegations"].items():
+        if delegation["validator"] == proposer:
+            share = shared * delegation["amount"] // backing
+            _move(credits, delegator, share)
+            kept -= share
+    _move(credits, proposer, kept)
+    return {"staked": staked, "rate": rate, "reward": minted, "credits": credits, "total_supply": supply + minted}
+
+
+def tally(consensus_set: Sequence[Mapping[str, Any]], ballots: Mapping[str, str], track: str) -> dict:
+    """Whether a vote passes: the weights of its `yes` and of its `no`,
+    that of all the validators, whether it reaches its quorum and whether
+    it passes. `ballots` gives the vote of each validator that voted. The
+    weight of a validator is its weight in the snapshot on the protocol
+    track, and the square root of it, rounded down, on the treasury track."""
+    weights = {entry["address"]: entry["stake"] if track == "protocol" else math.isqrt(entry["stake"])
+               for entry in consensus_set}
+    yes = sum(weights[voter] for voter, ballot in ballots.items() if ballot == "yes")
+    no = sum(weights[voter] for voter, ballot in ballots.items() if ballot == "no")
+    total = sum(weights.values())
+    quorum = 4 * (yes + no) >= total
+    majority = 5 * yes >= 4 * (yes + no) if track == "protocol" else 2 * yes > yes + no
+    return {"yes": yes, "no": no, "total": total, "quorum": quorum, "passes": quorum and majority}
+
+
+SLASHED_TABLES = ("validators", "consensus_set", "delegations", "delegation_unbonding", "attestations",
+                  "consensus_slashes", "protocol")
+
+
+def _slash(tables: dict, offender: str, offence: int) -> Optional[tuple[int, int]]:
+    """Slashes a validator for an offence of a level: what goes to the
+    sender of the report and what is burned, or nothing when the slash
+    would take nothing, in which case nothing has changed. A tranche
+    answers when it was bonded at the level of the offence or before, in a
+    delegation that stands or in one that ended at that level or after."""
+    validator = next(entry for entry in tables["validators"] if entry["address"] == offender)
+    taken = validator["stake"] * 30 // 100
+    exposed = [holding for holding in tables["delegations"].values() if holding["validator"] == offender]
+    exposed += [holding for holding in tables["delegation_unbonding"]
+                if holding["validator"] == offender and holding["unbonding_from"] >= offence]
+    cuts = [(holding, tranche, tranche["amount"] * 30 // 100)
+            for holding in exposed for tranche in holding["tranches"] if tranche["level"] <= offence]
+    if taken == 0 and not any(cut for _, _, cut in cuts):
+        return None
+    validator["stake"] -= taken
+    burned = taken - taken // 10
+    for holding, tranche, cut in cuts:
+        tranche["amount"] -= cut
+        holding["amount"] -= cut
+        burned += cut
+    _backed(tables, offender)
+    return taken // 10, burned
+
+
+def _report(tables: dict, protocol: Sequence[dict], level: int, period: int, operation: Mapping[str, Any],
+            signed: Optional[Callable[[Mapping[str, Any]], bool]] = None) -> Any:
+    """What the report of an offence does to the tables of a state, in the
+    block of a level: the rule that makes it fail, the first one broken in
+    the order of the document, or what each address receives and what is
+    burned. An operation is its `sender`, its `kind` and its `params`.
+
+    `signed` says of a vote whether its validator signed it with the key
+    of its level. When it is given, the two votes of a
+    `slash_consensus_equivocation` are asked for it once the rules that
+    read them hold, and before anything is taken."""
+    sender, kind, params = operation["sender"], operation["kind"], operation["params"]
+    credits: dict[str, int] = {}
+    if kind == "slash_attestation_equivocation":
+        named = (params["attestation_id_1"], params["attestation_id_2"])
+        if named[0] == named[1] or not all(identifier in tables["attestations"] for identifier in named):
+            return "not_two"
+        one, two = (tables["attestations"][identifier] for identifier in named)
+        if any(one[name] != two[name] for name in ("issuer", "schema_id", "subject")) \
+                or keys.canonical_json(one["claim"]) == keys.canonical_json(two["claim"]):
+            return "no_contradiction"
+        if one["slashed"] or two["slashed"]:
+            return "slashed_before"
+        if any("revoked_at" in first and first["revoked_at"] < second["issued_at"]
+               for first, second in ((one, two), (two, one))):
+            return "not_at_once"
+        taken = max(one["bond"], two["bond"]) * 30 // 100
+        if taken == 0:
+            return "nothing_to_take"
+        _move(credits, one["issuer"], one["bond"] + two["bond"] - taken)        # what is left returns to the issuer
+        _move(credits, sender, taken // 10)
+        for attestation in (one, two):
+            attestation.update(bond=0, slashed=True)
+        return credits, taken - taken // 10
+    if kind == "slash_equivocation":
+        doubles = [double for proposal in protocol if proposal["proposal_id"] == params["proposal_id"]
+                   for double in proposal["double_votes"]
+                   if double["voter"] == params["equivocator"] and not double["punished"]]
+        if not doubles:
+            return "no_double_vote"
+        offender, offence = params["equivocator"], doubles[0]["level"]
+    else:
+        one, two = params["msg_a"], params["msg_b"]
+        if any(one[name] != two[name] for name in ("validator", "kind", "level", "round")) \
+                or one["block_hash"] == two["block_hash"]:
+            return "not_an_offence"
+        offender, offence = one["validator"], one["level"]
+        vote = {"validator": offender, "kind": one["kind"], "level": offence, "round": one["round"]}
+        if _validating(tables, offender) is None:
+            return "not_a_validator"
+        if offence > level:
+            return "not_yet"
+        if offence + period < level:
+            return "too_old"
+        if vote in tables["consensus_slashes"]:
+            return "slashed_already"
+        if signed is not None and not (signed(one) and signed(two)):
+            return EVIDENCE_RULE
+    outcome = _slash(tables, offender, offence)
+    if outcome is None:
+        return "nothing_to_take"
+    if kind == "slash_equivocation":
+        doubles[0]["punished"] = True
+    else:
+        tables["consensus_slashes"].append(vote)
+    _move(credits, sender, outcome[0])
+    return credits, outcome[1]
+
+
+def slash(before: Mapping[str, Any], operations: Sequence[Mapping[str, Any]]) -> dict:
+    """What the reports of offences in a block do. `before` holds the level
+    of the block (`level`), `delegation_unbonding_blocks`, and the tables a
+    slash reads and writes: `validators`, `consensus_set`, `delegations`,
+    `delegation_unbonding`, `attestations`, `consensus_slashes` and, under
+    `protocol`, the proposals of the protocol track, each with its
+    `proposal_id` and its `double_votes`. An operation is its `sender`, its
+    `kind` and its `params`.
+
+    Returns what each operation did, `slashed` or the rule that makes it
+    fail; then what each address receives (`credits`), what was burned,
+    and the tables as the operations leave them. No signature is verified
+    here: the votes of these tables carry none."""
+    tables = copy.deepcopy({name: before[name] for name in SLASHED_TABLES})
+    credits: dict[str, int] = {}
+    burned, did = 0, []
+    for operation in operations:
+        outcome = _report(tables, tables["protocol"], before["level"], before["delegation_unbonding_blocks"], operation)
+        if isinstance(outcome, str):
+            did.append(outcome)
+            continue
+        for holder, amount in outcome[0].items():
+            _move(credits, holder, amount)
+        burned += outcome[1]
+        did.append("slashed")
+    return {"did": did, "credits": credits, "burned": burned, **tables}
+
+
+# ---------------------------------------------------------------------------
+# Section 9.18: a whole block. The eight steps of section 9.16 on one
+# state: the functions above do the work, and this part puts them in order.
+# ---------------------------------------------------------------------------
+
+
+def _lose(state: dict, bond: int) -> None:
+    """A bond that is lost: half of it is burned, rounded down, and the rest goes to the treasury."""
+    state["total_supply"] -= bond // 2
+    _move(state["balances"], state["treasury_address"], bond - bond // 2)
+
+
+def _guard(state: dict, tx: Mapping[str, Any]) -> bool:
+    """The transaction of a guardian on a whole state: what `guard` says
+    of it, done. Whether the operation succeeded."""
+    constants, balances, treasury = state["constants"], state["balances"], state["treasury_address"]
+    named = [proposal for proposal in state["governance"]["treasury"]
+             if proposal["proposal_id"] == tx["params"]["proposal_id"]]
+    payments = {}
+    for proposal in named:
+        recipients = proposal["payload"]["recipients"]
+        waiting = {"phase": proposal["phase"],
+                   "voted": kern_state.phase_ends("treasury", proposal, constants)["voting"],
+                   "total": sum(recipient["amount"] for recipient in recipients),
+                   "to_itself": sum(recipient["amount"] for recipient in recipients
+                                    if recipient["address"] == treasury)}
+        if "released_by" in proposal:
+            waiting["released_by"] = proposal["released_by"]
+        payments[proposal["proposal_id"]] = waiting
+    did = guard({"level": state["level"], "guardians": state["guardians"], "treasury": balances.get(treasury, 0),
+                 "treasury_bond": constants["treasury_bond"],
+                 "guardian_delay_blocks": constants["guardian_delay_blocks"], "payments": payments},
+                [{"sender": tx["sender"], "kind": tx["kind"], "proposal_id": tx["params"]["proposal_id"]}])["did"][0]
+    if did == "recorded":
+        named[0]["released_by"] = tx["sender"]
+        return True
+    if did not in ("paid", "cancelled"):
+        return False
+    proposal = named[0]
+    bond = proposal.pop("bond")
+    proposal.pop("released_by", None)
+    proposal["ended_at"] = state["level"]
+    if did == "cancelled":
+        proposal["phase"] = "rejected"
+        _lose(state, bond)
+        return True
+    proposal["phase"] = "executed"
+    for recipient in proposal["payload"]["recipients"]:
+        _move(balances, treasury, -recipient["amount"])
+        _move(balances, recipient["address"], recipient["amount"])
+    _move(balances, proposal["submitter"], bond)        # the bond of a payment that is made returns
+    return True
+
+
+def _operate(network_id: bytes, state: dict, tx: Mapping[str, Any], says: Says, signatures: bool) -> bool:
+    """The operation of a transaction that has paid, on a whole state:
+    whether it succeeded. One that fails changes nothing else."""
+    kind, level, constants = tx["kind"], state["level"], state["constants"]
+    period = constants["delegation_unbonding_blocks"]
+    if kind == "transfer":
+        return _transfer(state["balances"], tx)
+    if kind in ("release_payment", "cancel_payment"):
+        return _guard(state, tx)
+    if kind in ("delegate_stake", "undelegate_stake"):
+        return _stake(state, level, period, tx) not in DELEGATING_RULES
+    if kind in ("governance_propose", "governance_vote"):
+        return _govern(network_id, state, constants, level, tx) not in PROPOSING_RULES
+    if kind in ("attest", "revoke_attestation"):
+        return _attest(network_id, state, level, tx) not in ATTESTING_RULES
+    if kind in ("originate", "call"):
+        return _contract(network_id, state, tx, says) not in CONTRACT_RULES
+    if kind == "rotate_key":
+        return _rotate(state["keys"], level, tx) not in ROTATING_RULES
+    signed = None
+    if signatures:
+        def signed(vote: Mapping[str, Any]) -> bool:
+            """A vote quoted as evidence is verified with the key the registry held at its level."""
+            key = kern_state.current_key(state, vote["validator"], vote["level"])
+            return key is not None and schemas.verify_message(network_id, vote, key)
+    outcome = _report(state, state["governance"]["protocol"], level, period, tx, signed)
+    if isinstance(outcome, str):
+        return False
+    for holder, amount in outcome[0].items():
+        _move(state["balances"], holder, amount)
+    state["total_supply"] -= outcome[1]
+    return True
+
+
+_NEXT = {("protocol", "submitted"): "exploration", ("protocol", "cooldown"): "adoption",
+         ("treasury", "submitted"): "voting"}
+
+
+def _move_on(state: dict) -> None:
+    """Step 6: every proposal whose phase ends at the level of the state
+    moves on. A vote is counted with the weights the state holds then, and
+    the proposals it decides are settled by `decide`, in their order."""
+    level, constants, balances = state["level"], state["constants"], state["balances"]
+    decided: dict[str, list[tuple[dict, dict]]] = {track: [] for track in kern_state.TRACKS}
+    for track in kern_state.TRACKS:
+        for proposal in state["governance"][track]:
+            phase = proposal["phase"]
+            if phase in kern_state.OVER[track] or kern_state.phase_window(track, proposal, constants)[1] != level:
+                continue
+            if (track, phase) in _NEXT:
+                proposal["phase"] = _NEXT[track, phase]
+            elif phase == "passed":
+                decided[track].append((proposal, {"phase": "passed"}))      # a payment nobody released
+            else:
+                ballots = proposal["votes"] if track == "treasury" else proposal[phase + "_votes"]
+                passes = tally(state["consensus_set"], ballots, track)["passes"]
+                if phase == "exploration" and passes:
+                    proposal["phase"] = "cooldown"                          # it rests, and its bond stays held
+                else:
+                    decided[track].append((proposal, {"phase": phase, "payload": proposal["payload"],
+                                                      "passes": passes}))
+    treasury = state["treasury_address"]
+    held = balances.get(treasury, 0)
+    settled = decide({"parameters": state["parameters"], "state_root_function": state["state_root_function"],
+                      "treasury": held, "protocol_bond": constants["protocol_bond"],
+                      "treasury_bond": constants["treasury_bond"]},
+                     [entry for _, entry in decided["protocol"]], [entry for _, entry in decided["treasury"]])
+    state["parameters"], state["state_root_function"] = settled["parameters"], settled["state_root_function"]
+    _move(balances, treasury, settled["treasury_holds"] - held)
+    state["total_supply"] -= settled["burned"]
+    for track in kern_state.TRACKS:
+        for (proposal, _), phase in zip(decided[track], settled[track]):
+            proposal["phase"] = phase
+            if phase == "passed":
+                continue                                                    # it waits for a guardian
+            bond = proposal.pop("bond")
+            proposal.pop("released_by", None)
+            proposal["ended_at"] = level
+            if phase == "activated":
+                _move(balances, proposal["submitter"], bond)
+
+
+def transition(network_id: bytes, state: Mapping[str, Any], block: Mapping[str, Any], language: Any = None, *,
+               signatures: bool = True) -> dict:
+    """What a block does to a whole state, by the eight steps of section
+    9.16: the state it leads to and the positions of the transactions
+    whose operation failed, or the rule that makes the block invalid and
+    the position of the transaction that breaks it. The root of that state
+    is not looked at here: `apply` does.
+
+    The signatures of the block are verified, each with the key of its
+    level, unless `signatures` is false. `language` answers for the
+    language where the block creates or calls a contract: by default an
+    `Interpreter`.
+
+    Raises ValueError on what no block holds: a proposer that is not a
+    validator, which the consensus refuses before this is called, and, when
+    no signature is looked at, a rotation to a key that passes no check."""
+    header, transactions = block["header"], block["transactions"]
+    level, proposer = header["level"], header["proposer"]
+    if level != state["level"] + 1:
+        return {"valid": False, "rule": "wrong_level"}
+    if _too_large(state["parameters"], transactions):
+        return {"valid": False, "rule": "block_too_large"}
+    if _validating(state, proposer) is None:
+        raise ValueError("the proposer of a block is a validator: the consensus says which one")
+    language = Interpreter() if language is None else language
+    new = copy.deepcopy(dict(state))
+    balances, constants = new["balances"], new["constants"]
+    new["level"] = level                                                                 # step 1
+    failed = []
+    for position, tx in enumerate(transactions):                                         # step 2
+        rule = _charge(new, balances, new["nonces"], proposer, tx) or _key(network_id, new["keys"], level, tx)
+        if rule is None and signatures and not _signed(network_id, new, level, tx):
+            rule = SIGNATURE_RULE
+        if rule is not None:
+            return {"valid": False, "rule": rule, "at": position}
+        if not _operate(network_id, new, tx, _asking(language, position), signatures):
+            failed.append(position)
+    language.done()
+    minted = reward(new, proposer)                                                       # step 3
+    for holder, amount in minted["credits"].items():
+        _move(balances, holder, amount)
+    new["total_supply"] = minted["total_supply"]
+    held = constants["attestation_unbonding_blocks"]                                     # step 4
+    for attestation in new["attestations"].values():
+        if "revoked_at" in attestation and attestation["revoked_at"] + held == level:
+            _move(balances, attestation["issuer"], attestation["bond"])
+            attestation["bond"] = 0
+    staying = []                                                                         # step 5
+    for leaving in new["delegation_unbonding"]:
+        if leaving["release_at"] == level:
+            _move(balances, leaving["delegator"], leaving["amount"])
+        else:
+            staying.append(leaving)
+    new["delegation_unbonding"] = staying
+    _move_on(new)                                                                        # step 6
+    period = constants["delegation_unbonding_blocks"]                                    # step 7
+    for track in kern_state.TRACKS:
+        new["governance"][track] = [proposal for proposal in new["governance"][track]
+                                    if "ended_at" not in proposal or proposal["ended_at"] + period != level]
+    new["consensus_slashes"] = [vote for vote in new["consensus_slashes"] if vote["level"] + period != level]
+    if level % constants["epoch_blocks"] == 0:                                           # step 8
+        new["consensus_set"] = [{"address": validator["address"], "stake": _backing(new, validator["address"])}
+                                for validator in new["validators"]]
+    return {"valid": True, "state": new, "failed": failed}
+
+
+def apply(network_id: bytes, state: Mapping[str, Any], block: Mapping[str, Any], language: Any = None, *,
+          signatures: bool = True) -> dict:
+    """A whole block on a whole state: what `transition` gives, when the
+    header of the block commits to the state it leads to, by the function
+    that state names."""
+    result = transition(network_id, state, block, language, signatures=signatures)
+    if result["valid"] and block["header"]["state_root"] != kern_state.state_root(network_id, result["state"]).hex():
+        return {"valid": False, "rule": "wrong_state_root"}
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Section 9.7: the moment of a block
+# ---------------------------------------------------------------------------
+
+# How far ahead of its clock a node lets a block be dated, in seconds. It is
+# neither a parameter nor a constant of a state: no proposal changes it.
+CLOCK_SECONDS = 10
+
+
+def cadence(constants: Mapping[str, int], parent: Mapping[str, Any], header: Mapping[str, Any]) -> Optional[str]:
+    """The rule that ties the moment of a block to that of its parent: the
+    name of the rule the block breaks, which makes it invalid, or nothing.
+    Its `timestamp` is at least that of its parent plus `min_block_seconds`.
+
+    `constants` is the table of that name of a state, which the genesis
+    fixes: the one thing read in it is `min_block_seconds`. `parent` is the
+    header of the block of the level before, the one whose hash is the
+    `parent_hash` of `header`: for the block of level 1, the nine fields of
+    the block of level 0 (kern.state.first_header). The rule reads no
+    state, so it is checked on a whole history without applying a block."""
+    if header["timestamp"] < parent["timestamp"] + constants["min_block_seconds"]:
+        return "too_soon"
+    return None
+
+
+def ahead(header: Mapping[str, Any], clock: int) -> bool:
+    """Whether a block is dated more than CLOCK_SECONDS ahead of a clock.
+    A node does not apply such a block, and a validator does not vote for
+    it. The block is not invalid: the same node applies it once its clock
+    has caught up.
+
+    `clock` is the time of the node in whole seconds since 1 January 1970,
+    as a `timestamp` is. This module reads no clock: the caller gives its
+    own."""
+    return header["timestamp"] - clock > CLOCK_SECONDS

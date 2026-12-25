@@ -17,12 +17,13 @@ hybrid signatures is the one other page allowed to discuss the subject,
 for as long as it says at its top that nothing in it is implemented.
 
 The signature mechanism of that note, the functions of its profile, the
-schemas of what is signed and what travels and the state of structure
-version 1 are written, in kern/composite.py, kern/keys.py, kern/schemas.py
-and kern/state.py. They count here as what they are: code the node does
-not use. A test fails the day something imports them, which is the day
-the inventory and the status change. kern/slhdsa.py, the signature of
-FIPS 205 for two parameter sets, counts the same way.
+schemas of what is signed and what travels, the state of structure
+version 1 and what a block does to it are written, in kern/composite.py,
+kern/keys.py, kern/schemas.py, kern/state.py and kern/transition.py. They
+count here as what they are: code the node does not use. A test fails
+the day something imports them, which is the day the inventory and the
+status change. kern/slhdsa.py, the signature of FIPS 205 for two
+parameter sets, counts the same way.
 """
 
 from __future__ import annotations
@@ -209,7 +210,7 @@ def test_hash_algorithms_and_unkeyed_uses_are_the_documented_ones():
                                           "shake_256"}
     # SHA-512 and SHA3-384 are the functions of the release in preparation. Each is called in one
     # place, in two of the modules that the node does not use (section 1.7 of the inventory).
-    # SHAKE256 is called in one place too, in the fifth module of that section: every hash of
+    # SHAKE256 is called in one place too, in the sixth module of that section: every hash of
     # kern/slhdsa.py is that call.
     assert [(c["file"], c["function"]) for c in calls if c["algo"] == "shake_256"] == [("kern/slhdsa.py", "_shake")]
     assert {(c["file"], c["function"]) for c in calls if c["algo"] == "sha512"} == {
@@ -296,30 +297,36 @@ def test_only_the_listed_libraries_do_cryptography():
 
 
 def test_the_node_does_not_use_the_modules_of_the_release_in_preparation():
-    """kern/composite.py, kern/keys.py, kern/schemas.py and kern/state.py
-    are in the repository and the chain still signs with Ed25519 and
-    hashes with BLAKE2b: nothing imports them, apart from each one using
-    those before it. The day this fails is the day the formats change, and
-    the inventory with them. kern/slhdsa.py is in the repository the same
-    way: it imports nothing of Kern, and one module imports it, kern/keys.py,
-    which builds the backup key of an identity with it (seventh version of
-    the profile)."""
-    preparation = ("kern/composite.py", "kern/keys.py", "kern/schemas.py", "kern/state.py", "kern/slhdsa.py")
+    """kern/composite.py, kern/keys.py, kern/schemas.py, kern/state.py and
+    kern/transition.py are in the repository and the chain still signs
+    with Ed25519 and hashes with BLAKE2b: nothing imports them, apart from
+    each one using those before it. The day this fails is the day the
+    formats change, and the inventory with them. kern/slhdsa.py is in the
+    repository the same way: it imports nothing of Kern, and one module
+    imports it, kern/keys.py, which builds the backup key of an identity
+    with it (seventh version of the profile). kern/transition.py asks the
+    interpreter of the node what the language says of a contract: it
+    imports kern/skald, and nothing imports it."""
+    preparation = ("kern/composite.py", "kern/keys.py", "kern/schemas.py", "kern/state.py", "kern/transition.py",
+                   "kern/slhdsa.py")
     users: dict[str, set[str]] = {}
     sources = _sources("kern", "kern_explorer", "scripts", "networks", "kern_site")
     assert len(sources) > 40 and set(preparation) <= {_rel(path) for path in sources}
     for path in sources:
-        for module in _kern_modules(path) & {"composite", "keys", "schemas", "state", "slhdsa"}:
+        for module in _kern_modules(path) & {"composite", "keys", "schemas", "state", "transition", "slhdsa"}:
             users.setdefault(module, set()).add(_rel(path))
         if _rel(path) not in preparation:                                # nor by a name built at run time
             text = path.read_text(encoding="utf-8")
             # `kern.state` is also the key under which the chain of today hashes its state. That key is a
             # string of bytes, written once, and no name of a module.
             text = text.replace('b"kern.state"', "")
-            for name in ("kern.composite", "kern.keys", "kern.schemas", "kern.state", "kern.slhdsa"):
+            for name in ("kern.composite", "kern.keys", "kern.schemas", "kern.state", "kern.transition",
+                         "kern.slhdsa"):
                 assert name not in text, (_rel(path), name)
     assert users == {"composite": {"kern/keys.py"}, "slhdsa": {"kern/keys.py"},
-                     "keys": {"kern/schemas.py", "kern/state.py"}, "schemas": {"kern/state.py"}}
+                     "keys": {"kern/schemas.py", "kern/state.py", "kern/transition.py"},
+                     "schemas": {"kern/state.py", "kern/transition.py"}, "state": {"kern/transition.py"}}
+    assert "transition" not in users                                     # the last of the chain: nothing imports it
     assert [_rel(path) for path in sources if 'b"kern.state"' in path.read_text(encoding="utf-8")] == ["kern/chain.py"]
     # The helper sees the imports the node really makes, in each of their spellings.
     assert {"crypto", "transaction"} <= _kern_modules(ROOT / "kern" / "block.py")           # from .crypto import
@@ -328,11 +335,14 @@ def test_the_node_does_not_use_the_modules_of_the_release_in_preparation():
     assert _kern_modules(ROOT / "kern" / "keys.py") == {"composite", "nesting", "slhdsa"}     # and a helper of the node
     assert _kern_modules(ROOT / "kern" / "schemas.py") == {"keys", "nesting"}
     assert _kern_modules(ROOT / "kern" / "state.py") == {"keys", "nesting", "schemas"}
+    assert _kern_modules(ROOT / "kern" / "transition.py") == {"keys", "schemas", "skald", "state"}
     assert _kern_modules(ROOT / "kern" / "slhdsa.py") == set()
     section = _section(_inventory(), "### 1.7 ")
     assert all(name in section for name in preparation)
-    assert "Four modules of the release in preparation are in the repository." in section
-    assert ("A fifth module is written as well, and the node does not use it either: `kern/keys.py` alone imports "
+    assert "Five modules of the release in preparation are in the repository." in section
+    link = "- [`kern/transition.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/transition.py)"
+    assert link in section
+    assert ("A sixth module is written as well, and the node does not use it either: `kern/keys.py` alone imports "
             "it, to build the backup key of an identity.") in section
     assert "Nothing in the node, the wallet, the explorer or the scripts imports them" in section
     assert "Nothing of the plan is in the node." in _inventory().split("\n## ", 1)[0]

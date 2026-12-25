@@ -568,7 +568,7 @@ def test_the_pages_say_that_the_module_is_written_and_that_the_node_does_not_use
     assert " composite.py " in lines[position - 1] and " keys.py " in lines[position + 1]
     inventory = (ROOT / "docs" / "cryptographic-inventory.md").read_text(encoding="utf-8")
     section = inventory[inventory.index("\n### 1.7 "):inventory.index("\n## 2. ")]
-    assert ("A fifth module is written as well, and the node does not use it either: `kern/keys.py` alone imports "
+    assert ("A sixth module is written as well, and the node does not use it either: `kern/keys.py` alone imports "
             "it, to build the backup key of an identity.") in section
     assert "[`kern/slhdsa.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/slhdsa.py)" in section
     for said in ("SLH-DSA-SHAKE-192s and SLH-DSA-SHAKE-192f", "not the pre-hash mode", "SHAKE256",
