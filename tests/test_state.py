@@ -171,7 +171,7 @@ def test_its_tables_are_the_tables_of_the_reference_field_by_field():
         assert len(_rules(mine)) == len(theirs.rules), theirs.name
         rules[theirs.name] = len(theirs.rules)
     assert (rules["state"], rules["genesis"], rules["account"], sum(rules.values())) == (25, 4, 1, 41)
-    assert (len(state.STATE.fields), len(state.CONSTANTS.fields), len(state.STATE_PARAMETERS.fields)) == (19, 14, 9)
+    assert (len(state.STATE.fields), len(state.CONSTANTS.fields), len(state.STATE_PARAMETERS.fields)) == (19, 15, 9)
     assert all(required for _, _, required in state.STATE.fields + state.STATE_PARAMETERS.fields)
 
 
@@ -196,7 +196,7 @@ def test_the_module_reads_neither_the_reference_nor_a_file():
 # ---------------------------------------------------------------------------
 
 def test_every_accepted_object_is_accepted_with_what_the_profile_computes_from_it(read):
-    assert Counter(record["schema"] for record, _ in read["accepted"]) == {"state": 24, "account": 3, "genesis": 5}
+    assert Counter(record["schema"] for record, _ in read["accepted"]) == {"state": 25, "account": 3, "genesis": 5}
     for record, value in read["accepted"]:
         schema, name = record["schema"], record["name"]
         assert said(schema, value) == ("accepted", ""), name
@@ -215,7 +215,7 @@ def test_every_accepted_object_is_accepted_with_what_the_profile_computes_from_i
 
 
 def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
-    assert Counter(schema for _, schema, _ in read["refused"]) == {"state": 125, "account": 5, "genesis": 26}
+    assert Counter(schema for _, schema, _ in read["refused"]) == {"state": 127, "account": 5, "genesis": 26}
     rules: Counter = Counter()
     for record, schema, value in read["refused"]:
         rule, where = said(schema, value)
@@ -243,7 +243,7 @@ def test_every_mutation_the_file_asks_for_gets_the_verdict_and_the_rule_of_the_r
             assert (rule == "accepted") == expected, (record["name"], change, path, rule)
             assert (rule, where) == reference(record["schema"], changed), (record["name"], change, path)
             counts[record["name"]] += 1
-    assert counts == {"state_first": 200, "state_full": 747, "account": 8, "account_contract": 12, "genesis": 214}
+    assert counts == {"state_first": 203, "state_full": 750, "account": 8, "account_contract": 12, "genesis": 217}
 
 
 def _rules_seen(read, small: int = 200_000) -> dict[tuple[str, str], int]:
@@ -938,7 +938,7 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
     apart, name the same rule at the same place, or both accept."""
     rng = random.Random(20261203)
     small = [(record, value) for record, value in read["accepted"] if record["bytes"] <= 200_000]
-    assert len(small) == 30                     # all but the two that hold 1,024 validators
+    assert len(small) == 31                     # all but the two that hold 1,024 validators
     answers: Counter = Counter()
     places = set()
     for _ in range(5000):
@@ -954,7 +954,7 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
     # others, and the rules that tie members together refuse at many places. Five thousand objects since the
     # registry holds a backup key beside each public key: a change falls on the text of a key more often, and
     # reaches those rules less often.
-    assert sum(answers.values()) == 5000 and answers["accepted"] == 397
+    assert sum(answers.values()) == 5000 and answers["accepted"] == 399
     assert set(answers) == {"accepted"} | (set(schemas.RULES) - {"not_canonical", "too_deep", "too_long",
                                                                   "bad_signature"})
     assert answers["inconsistent"] >= 200 and len(places) >= 12
@@ -1130,7 +1130,7 @@ def test_two_things_wrong_at_once_get_the_answer_of_the_reference(read):
                 assert said("state", value) == theirs, (one["why"], other["why"])
                 compared += 1
                 answers[theirs[0]] += 1
-    assert compared == 1331 and answers["inconsistent"] > compared // 2, answers
+    assert compared == 1355 and answers["inconsistent"] > compared // 2, answers
 
 
 def test_a_state_is_a_state_of_one_network(read):
@@ -1174,16 +1174,16 @@ def test_the_pages_say_that_the_module_is_written_and_that_the_node_does_not_use
     lines = readme.splitlines()
     position = next(i for i, line in enumerate(lines) if " state.py " in line)
     assert lines[position].endswith("not used by the node yet") and "structure version 1" in lines[position]
-    assert " schemas.py " in lines[position - 1] and " transaction.py " in lines[position + 1]
+    assert " schemas.py " in lines[position - 1] and " transition.py " in lines[position + 1]
     inventory = (ROOT / "docs" / "cryptographic-inventory.md").read_text(encoding="utf-8")
     section = inventory[inventory.index("\n### 1.7 "):inventory.index("\n## 2. ")]
-    assert "Four modules of the release in preparation are in the repository." in section
+    assert "Five modules of the release in preparation are in the repository." in section
     assert "- [`kern/state.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/state.py)" in section
     assert "the tests compare `kern/schemas.py` and `kern/state.py` with both" in section
     document = (ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8")
     status = next(line for line in document.splitlines() if line.startswith("> **Status.** Draft for review, in three"))
     assert "`kern/state.py`" in status and "sections 9.12 to 9.15" in status
-    assert "two modules that nothing in the node imports" in status
+    assert "three modules that nothing in the node imports" in status
     assert "Nothing in this section is used by the node" in status
     vectors = (ROOT / "tests" / "vectors" / "README.md").read_text(encoding="utf-8")
     assert "`tests/test_state.py`" in vectors and "`kern.state`" in vectors

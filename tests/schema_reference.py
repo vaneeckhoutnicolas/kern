@@ -15,10 +15,11 @@ frames peers exchange and the body of an injection request. Chapter 2:
 what is kept. The state and the rules that tie its tables together, the
 account of the state trie, the key registry, the genesis and the block of
 level 0, and the rules that are not forms: what a block charges, which key
-a first transaction carries, in what order proposals are decided, what
-each kind of transaction does, and how a request for blocks finds its
-answer. Chapter 3: what is hashed outside blocks. Rollup batches, forced
-inclusion requests, states of the Mini-EVM and verifier keys.
+a first transaction carries, what a rotation does, in what order proposals
+are decided, what each kind of transaction does, when a block may be dated,
+and how a request for blocks finds its answer. Chapter 3: what is hashed
+outside blocks. Rollup batches, forced inclusion requests, states of the
+Mini-EVM and verifier keys.
 
 Nothing here is used by the node, which still writes the formats of
 sections 2.1 to 2.7 of that document. The byte rules all schemas share
@@ -1247,6 +1248,7 @@ def check_answer(request: dict, reply: dict, network_id: bytes) -> None:
 BALLOT = Choice(("yes", "no", "abstain"))
 BALLOTS = Map(ADDRESS, BALLOT, 0, LIMITS["validators"])
 STILL_HELD = Int(0, ROUND_MAX, "in blocks")       # a period that can be none at all
+SPACING = Int(1, ROUND_MAX, "in seconds")         # the least time between two blocks: never none at all
 
 
 def _tranches_add_up(holding, cx, where):
@@ -1445,6 +1447,7 @@ CONSTANTS = Obj("constants", [
     ("protocol_bond", AMOUNT, "required"),
     ("treasury_bond", AMOUNT, "required"),
     ("backup_key_delay_blocks", PERIOD, "required"),
+    ("min_block_seconds", SPACING, "required"),
 ], [
     ("`delegation_unbonding_blocks` is not lower than `epoch_blocks`.", _unbonding_covers_an_epoch),
     ("`guardian_delay_blocks` is not above `treasury_release_blocks`.", _others_can_release),
@@ -2106,6 +2109,67 @@ def first_keys(network_id: bytes, before: dict, transactions: list[dict]) -> dic
         if rule is not None:
             return {"valid": False, "rule": rule, "at": i}
     return {"valid": True, "keys": keys}
+
+
+# -- what a rotation does (section 9.16) ---------------------------------------
+# A `rotate_key` replaces the two keys of its sender from the level after the
+# one of its block. One that breaks a rule of this list fails: it stays in
+# its block, has paid its fee, and records nothing. Its two signatures are
+# another matter: a schema verifies none, and the one of the new key is what
+# shows that the new key is a key.
+
+ROTATING_RULES = {
+    "key_recorded": "No address has had its `new_public_key`.",
+    "earlier_part": "That key has neither the ML-DSA part nor the ECDSA part of a key its sender has had.",
+    "earlier_backup_key": "Its sender has not had its `new_backup_key`.",
+    "rotated_already": "No key of its sender is due at the next level.",
+    "level_out_of_range": "The level from which the new keys are current, the level of the block plus 1, is not "
+                          "above 2^63 - 1.",
+}
+
+
+def _rotated(keys: dict, level: int, tx: dict) -> str:
+    """A `rotate_key` on the key registry, in the block of a level:
+    `rotated`, or the rule that makes it fail, the first one broken in the
+    order of the document, in which case nothing has changed. The registry
+    is the one the transactions before it left: it holds the keys that a
+    first transaction or another rotation recorded earlier in the block."""
+    sender, params = tx["sender"], tx["params"]
+    if sender not in keys:
+        raise ValueError("a sender without a key: no block applies its rotation")
+    new_key = ref.key_from_text(params["new_public_key"])
+    new_backup = ref.backup_key_from_text(params["new_backup_key"])
+    if p384.decode_public_key(key_parts(new_key)[1]) is None:
+        raise ValueError("a new key that passes no check: its second signature verifies nothing, and no block holds it")
+    mine = keys[sender]
+    if any(ref.key_from_text(entry["public_key"]) == new_key for entries in keys.values() for entry in entries):
+        return "key_recorded"
+    had = [key_parts(ref.key_from_text(entry["public_key"])) for entry in mine]
+    if any(part == earlier for parts in had for part, earlier in zip(key_parts(new_key), parts)):
+        return "earlier_part"
+    if any(ref.backup_key_from_text(entry["backup_key"]) == new_backup for entry in mine):
+        return "earlier_backup_key"
+    if mine[-1]["from"] > level:
+        return "rotated_already"
+    if level + 1 > INT_MAX:
+        return "level_out_of_range"
+    mine.append({"from": level + 1, "public_key": params["new_public_key"], "backup_key": params["new_backup_key"]})
+    return "rotated"
+
+
+def rotate(network_id: bytes, before: dict, transactions: list[dict]) -> dict:
+    """What the rotations of a block do to the key registry. `before` holds
+    the level of the block (`level`) and `keys`; the transactions are whole
+    `rotate_key` transactions, of which the sender and the two new keys are
+    read. Each one is looked at on the registry as those before it left it.
+
+    Returns what each one did, `rotated` or the rule that makes it fail;
+    then the registry as they leave it. No signature is verified here: a
+    new key that passes no check of the note is refused loudly, since the
+    block that holds a rotation to it is invalid."""
+    keys = copy.deepcopy(before["keys"])
+    did = [_rotated(keys, before["level"], tx) for tx in transactions]
+    return {"did": did, "keys": keys}
 
 
 # -- deciding proposals (section 9.16) ----------------------------------------
@@ -2856,7 +2920,6 @@ WHOLE_BLOCK_RULES = {
     "wrong_state_root": "The `state_root` of its header is the root of the state the block leads to, computed by "
                         "the function that state names.",
 }
-WHOLE_BLOCK_KINDS = tuple(kind for kind in KINDS if kind != "rotate_key")      # a rotation comes with its own vectors
 
 
 def _lost(state: dict, bond: int) -> None:
@@ -2927,6 +2990,8 @@ def _operated(network_id: bytes, state: dict, tx: dict, says: Callable[[dict], A
         return _attested(network_id, state, level, tx) not in ATTESTING_RULES
     if kind in ("originate", "call"):
         return _contracted(network_id, state, tx, says) not in CONTRACT_RULES
+    if kind == "rotate_key":
+        return _rotated(state["keys"], level, tx) not in ROTATING_RULES
     outcome = _reported(state, state["governance"]["protocol"], state["level"],
                         state["constants"]["delegation_unbonding_blocks"], tx)
     if isinstance(outcome, str):
@@ -2987,11 +3052,12 @@ def transition(network_id: bytes, state: dict, block: dict, language: Any = None
     operation failed, or the rule that makes the block invalid. The root of
     that state is not looked at here: `apply` does.
 
-    The blocks of these vectors hold every kind of transaction but a
-    `rotate_key`, among them the first transaction of an account, which
-    carries its key. Their proposer is a validator: no signature is
-    verified, and neither is the draw of the proposer. `language` answers
-    for the language where a block creates or calls a contract (`Said`)."""
+    The blocks of these vectors hold every kind of transaction, among them
+    the first transaction of an account, which carries its key, and a
+    `rotate_key`. Their proposer is a validator: no signature is verified,
+    and neither is the draw of the proposer, nor the moment of the block,
+    which is a rule of two headers (`cadence`). `language` answers for the
+    language where a block creates or calls a contract (`Said`)."""
     header, transactions = block["header"], block["transactions"]
     level, proposer = header["level"], header["proposer"]
     if level != state["level"] + 1:
@@ -3006,8 +3072,6 @@ def transition(network_id: bytes, state: dict, block: dict, language: Any = None
     new["level"] = level                                                                 # step 1
     failed = []
     for i, tx in enumerate(transactions):                                                # step 2
-        if tx["kind"] not in WHOLE_BLOCK_KINDS:
-            raise ValueError("a transaction that the whole blocks of these vectors do not hold")
         rule = _charged(new, balances, new["nonces"], proposer, tx) or _keyed(network_id, new["keys"], level, tx)
         if rule is not None:
             return {"valid": False, "rule": rule, "at": i}
@@ -3047,6 +3111,44 @@ def apply(network_id: bytes, state: dict, block: dict, language: Any = None) -> 
     if result["valid"] and block["header"]["state_root"] != state_root(network_id, result["state"]).hex():
         return {"valid": False, "rule": "wrong_state_root"}
     return result
+
+
+# -- the moment of a block (section 9.7) ---------------------------------------
+# One rule of a block and one thing a node does. The rule reads two headers
+# and a constant of the network, and no state: any client checks it on a
+# whole history. What a node does reads its own clock, so it says nothing of
+# the block itself.
+
+CADENCE_RULES = {
+    "too_soon": "The `timestamp` of a block is at least the `timestamp` of its parent plus `min_block_seconds`.",
+}
+CLOCK_SECONDS = 10                                 # how far ahead of its clock a node lets a block be dated
+CLOCK_RULES = [
+    f"A node does not apply a block whose `timestamp` is more than {CLOCK_SECONDS} seconds ahead of its clock, "
+    "and a validator does not vote for one.",
+]
+
+
+def cadence(constants: Mapping[str, int], parent: dict, header: dict) -> str | None:
+    """The rule that ties the moment of a block to that of its parent: the
+    code of the rule the block breaks, which makes it invalid, or nothing.
+    `constants` holds `min_block_seconds`, which the genesis fixes;
+    `parent` is the header of the block of the level before, the one whose
+    hash is the `parent_hash` of `header`: for the block of level 1, the
+    nine fields of the block of level 0 (`first_header`). Nothing else of
+    the two headers is read, and no integer is cut to 64 bits."""
+    if header["timestamp"] < parent["timestamp"] + constants["min_block_seconds"]:
+        return "too_soon"
+    return None
+
+
+def ahead(header: dict, clock: int) -> bool:
+    """Whether a block is dated too far ahead of a clock, in which case a
+    node does not apply it and a validator does not vote for it. `clock`
+    is the time of that node in whole seconds since 1 January 1970, as a
+    `timestamp` is. The block is not invalid: the same node applies it
+    once its clock has caught up."""
+    return header["timestamp"] - clock > CLOCK_SECONDS
 
 
 # -- one request for blocks at a time (section 9.8) ---------------------------
@@ -3368,6 +3470,7 @@ def rules() -> dict[str, list[str]]:
             out[heading(obj)] = [sentence for sentence, _ in obj.rules]
     out["What a block charges"] = list(BLOCK_RULES.values()) + SIGNATURE_RULES
     out["The key a first transaction carries"] = list(KEY_RULES.values())
+    out["What a rotation does"] = list(ROTATING_RULES.values())
     out["Deciding proposals"] = list(DECIDING_RULES)
     out["What a guardian does"] = list(GUARDIAN_RULES.values())
     out["What a delegation does"] = list(DELEGATING_RULES.values())
@@ -3381,6 +3484,7 @@ def rules() -> dict[str, list[str]]:
     out["What a slash takes"] = list(SLASHING_RULES)
     out["Reporting an offence"] = list(SLASH_RULES.values())
     out["9.18 A whole block"] = list(WHOLE_BLOCK_RULES.values())
+    out["The moment of a block"] = list(CADENCE_RULES.values()) + CLOCK_RULES
     for obj in CHAPTER_3:
         if obj.rules:
             out[heading(obj)] = [sentence for sentence, _ in obj.rules]

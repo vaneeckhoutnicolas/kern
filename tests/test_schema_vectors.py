@@ -95,7 +95,7 @@ def test_the_file_is_what_its_builder_writes():
 
 
 def test_every_accepted_object_is_accepted_and_is_the_object_the_file_pins(read):
-    assert len(read["accepted"]) == 126
+    assert len(read["accepted"]) == 127
     for record, value in read["accepted"]:
         assert sch.verdict(record["schema"], value, NETWORK) == "accepted", record["name"]
         encoding = ref.canonical_json(value)
@@ -106,7 +106,7 @@ def test_every_accepted_object_is_accepted_and_is_the_object_the_file_pins(read)
 
 
 def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
-    assert len(read["refused"]) == 414
+    assert len(read["refused"]) == 416
     for record, schema, value in read["refused"]:
         assert sch.verdict(schema, value, NETWORK) == record["rule"], record["why"]
         assert sv.pin(ref.canonical_json(value)) == {"bytes": record["bytes"], "pin": record["pin"]}, record["why"]
@@ -116,7 +116,7 @@ def test_a_refused_object_is_a_change_or_two_away_from_an_accepted_one(read):
     """So that it is refused for the reason it gives: what it is made
     from is accepted, and it differs by what its vector says."""
     edited = [record for record in FILE["refused"] if "from" in record]
-    assert len(edited) == 413
+    assert len(edited) == 415
     for record in edited:
         assert 1 <= len(record.get("remove", [])) + len(record.get("set", {})) <= 3, record["why"]
     alone = [record for record in FILE["refused"] if "from" not in record]
@@ -307,7 +307,7 @@ def test_the_document_ties_an_answer_to_its_request():
 
 
 def test_one_change_away_from_an_accepted_object_is_refused(read):
-    """The mutations the file asks for: 2,963 objects, each one change
+    """The mutations the file asks for: 2,972 objects, each one change
     away from an accepted one. All are refused but an accepted object
     without one of its optional members."""
     count = 0
@@ -320,7 +320,7 @@ def test_one_change_away_from_an_accepted_object_is_refused(read):
             answer = sch.verdict(record["schema"], changed, NETWORK)
             assert (answer == "accepted") == (expected == "accepted"), (record["name"], change, path, answer)
             count += 1
-    assert count == 2963
+    assert count == 2972
     assert f"{count:,} objects" in (test_one_change_away_from_an_accepted_object_is_refused.__doc__ or "")
     optional = {(record["name"], path) for record, _ in read["accepted"] if "mutations" in record
                 for path in record["mutations"]["optional"]}
@@ -735,12 +735,15 @@ def test_the_section_says_what_it_is():
         "and what is hashed outside blocks." in opening
     assert "Structure version 1 migrates nothing." in opening
     # What is written is said, and no more: one module holds the schemas of the first chapter, another one
-    # the state, and the node uses neither (tests/test_crypto_inventory.py keeps it so).
+    # the state, a third one what a block does to it, and the node uses none of them
+    # (tests/test_crypto_inventory.py keeps it so).
     assert "Nothing in this section is used by the node, which writes the formats of sections 2.1 to 2.7, and no "\
         "network uses the schemas below." in opening
-    assert "The schemas of the first chapter are written in `kern/schemas.py`, and the state, its accounts, the "\
-        "key registry and the genesis (sections 9.12 to 9.15) in `kern/state.py`: two modules that nothing in the "\
-        "node imports ([cryptographic inventory](cryptographic-inventory.md), section 1.7)." in opening
+    assert "The schemas of the first chapter are written in `kern/schemas.py`, the state, its accounts, the key "\
+        "registry and the genesis (sections 9.12 to 9.15) in `kern/state.py`, and what a block does to the state "\
+        "(sections 9.16 to 9.18), with the rule on the moment of a block (section 9.7), in `kern/transition.py`: "\
+        "three modules that nothing in the node imports ([cryptographic inventory](cryptographic-inventory.md), "\
+        "section 1.7)." in opening
     assert "Nothing in this section is implemented." not in opening
     assert "Structure version 1 is not version 1.0 of the software." in opening
     assert "hybrid-signatures.md" in opening
@@ -773,7 +776,7 @@ def test_every_table_of_the_document_is_the_table_of_the_reference():
 
 def test_every_rule_of_the_reference_is_a_sentence_of_the_document():
     rules = sch.rules()
-    assert sum(len(sentences) for sentences in rules.values()) == 163
+    assert sum(len(sentences) for sentences in rules.values()) == 170
     for name, sentences in rules.items():
         listed = [line[2:] for line in PARTS[name].splitlines() if line.startswith("- ")]
         assert listed[:len(sentences)] == sentences, name
@@ -803,7 +806,7 @@ def test_the_document_names_every_kind_every_frame_and_every_limit():
         assert f"| `{name}` | {value:,} |" in PARTS["Limits"]
     # What the node writes today is named where it changes, so that a reader of sections 2.1 to 2.7 finds it.
     differences = PARTS["9.9 What changes from the formats of the devnet"]
-    assert len(_table(differences)) == 70
+    assert len(_table(differences)) == 71
     assert "`release_payment` and `cancel_payment`, two of the fifteen kinds of transactions" in differences
     for gone in ("`commits`", "`endorsements`", "`cert_round`", "`null`", "`valid_round`", "`_current_level`",
                  "`issuance_params`", "`fee_params`", "`withdrawn`", "`equivocations`"):
@@ -848,7 +851,7 @@ def test_the_root_of_a_state_is_the_one_of_the_note(read):
     the state is hashed as it is; with `trie` the three tables keyed by
     address leave the object, and one hash stands for them."""
     states = _kept(read, "state")
-    assert len(states) == 24
+    assert len(states) == 25
     for name, state in states.items():
         record = by_name(name)
         assert record["accounts_root"] == ref.accounts_root(NETWORK, state).hex(), name
@@ -936,7 +939,7 @@ def test_every_rule_of_chapter_2_is_broken_alone_by_a_refused_object(read):
 
 def test_a_state_is_refused_for_its_form_before_its_rules(read):
     refused = collections.Counter(record["rule"] for record, schema, _ in read["refused"] if schema in KEPT)
-    assert refused == {"inconsistent": 106, "out_of_range": 20, "unknown_field": 9, "bad_text": 7, "missing_field": 7,
+    assert refused == {"inconsistent": 106, "out_of_range": 22, "unknown_field": 9, "bad_text": 7, "missing_field": 7,
                        "bad_address": 5, "wrong_type": 1, "bad_key": 1}
     # The names of today are not names of structure version 1.
     for why in ("the level under its name of today", "the parameters of the issuance under their name of today",
@@ -951,7 +954,7 @@ def test_a_state_is_refused_for_its_form_before_its_rules(read):
         assert presence == "required", name
     assert [name for name, _, _ in sch.STATE_PARAMETERS.fields] == [name for name, _, _ in sch.PARAMETERS.fields]
     assert [type_ for _, type_, _ in sch.STATE_PARAMETERS.fields] == [type_ for _, type_, _ in sch.PARAMETERS.fields]
-    assert len(sch.STATE.fields) == 19 and len(sch.CONSTANTS.fields) == 14
+    assert len(sch.STATE.fields) == 19 and len(sch.CONSTANTS.fields) == 15
 
 
 def test_a_state_reaches_the_ends_of_its_ranges(read):
@@ -1222,7 +1225,8 @@ def test_what_a_block_charges(read):
     for sentence in ("A block that breaks one of them is invalid: this is the rule that section 9.1 announced.",
                      "`max_block_bytes` bounds every block, whether the fee floor is on or not.",
                      "the next part cuts it in five rules, each with its vectors",
-                     "a schema verifies no signature, and its tests come with the implementation"):
+                     "a schema verifies no signature, and no signature of these vectors verifies",
+                     "Its tests are those of `kern/transition.py`, on real keys."):
         assert sentence in part, sentence
 
 
@@ -1771,7 +1775,11 @@ def test_what_a_slash_takes_and_when_a_report_fails():
                      "Each tranche is rounded on its own."):
         assert sentence in PARTS["What a slash takes"], sentence
     for sentence in ("the vectors name the first one, in the order of the list",
-                     "the test of that rule comes with the implementation",
+                     "the key of that level, and not the one a rotation has recorded since",
+                     "A report whose votes are not signed that way fails, like one that breaks a rule of the list.",
+                     "`kern/transition.py` names that rule `votes_not_signed`, and looks at it after the five rules "
+                     "of a `slash_consensus_equivocation` and before the last rule of the list",
+                     "the tests of that rule are those of `kern/transition.py`, on real keys",
                      "nothing is marked, and the offence can be reported again"):
         assert sentence in PARTS["Reporting an offence"], sentence
 
@@ -1870,6 +1878,125 @@ def test_the_key_a_first_transaction_carries():
         assert sentence in part_, sentence
     charges = PARTS["What a block charges"]
     assert "the next part cuts it in five rules, each with its vectors" in charges
+
+
+def test_what_a_rotation_does():
+    """The rotations of one block, read a second time from the five
+    sentences of the document: which keys an address may take, and what
+    the registry holds afterwards."""
+    import p384_reference as p384
+    assert len(FILE["rotations"]) == 23 and FILE["rotating_rules"] == sch.ROTATING_RULES
+    assert list(sch.ROTATING_RULES) == ["key_recorded", "earlier_part", "earlier_backup_key", "rotated_already",
+                                        "level_out_of_range"]
+    vectors, alone, done = sv.Vectors(NETWORK), {}, collections.Counter()
+    cut = ref.MLDSA_PUBLIC_KEY_BYTES
+    parts = lambda text: (ref.key_from_text(text)[:cut], ref.key_from_text(text)[cut:])    # noqa: E731
+    for record in FILE["rotations"]:
+        before, sent = vectors.expand(record["before"]), vectors.expand(record["transactions"])
+        then = vectors.expand(record["then"])
+        assert set(before) == {"level", "keys"} and set(then) == {"did", "keys"}, record["why"]
+        assert all(sch.verdict("transaction", tx, NETWORK) == "accepted" and tx["kind"] == "rotate_key"
+                   for tx in sent), record["why"]
+        assert sch.rotate(NETWORK, before, sent) == then, record["why"]
+        level = before["level"]
+        registry = {address: list(entries) for address, entries in before["keys"].items()}
+        for tx, did in zip(sent, then["did"]):
+            sender, new, backup = tx["sender"], tx["params"]["new_public_key"], tx["params"]["new_backup_key"]
+            mine = registry[sender]
+            # A signature can be verified with the new key: its ECDSA part is a point of the curve. A block holds
+            # no rotation to another kind of key, since the second signature of one verifies nothing.
+            assert p384.decode_public_key(parts(new)[1]) is not None, record["why"]
+            breaks = [rule for rule, broken in (
+                ("key_recorded", any(entry["public_key"] == new for entries in registry.values() for entry in entries)),
+                ("earlier_part", any(part == had for entry in mine
+                                     for part, had in zip(parts(new), parts(entry["public_key"])))),
+                ("earlier_backup_key", any(entry["backup_key"] == backup for entry in mine)),
+                ("rotated_already", mine[-1]["from"] > level),
+                ("level_out_of_range", level + 1 > sch.INT_MAX)) if broken]
+            _alone(alone, breaks)
+            assert did == (_first_broken(breaks, sch.ROTATING_RULES) or "rotated"), record["why"]
+            done[did] += 1
+            if did == "rotated":
+                registry[sender] = mine + [{"from": level + 1, "public_key": new, "backup_key": backup}]
+        assert registry == then["keys"], record["why"]
+        # Nothing leaves the registry. A rotation writes one entry, for its sender, and one address gets one
+        # entry in a block at most: the key that is current from the next level is never in doubt.
+        assert set(then["keys"]) == set(before["keys"])
+        senders = {tx["sender"] for tx in sent}
+        for address, entries in then["keys"].items():
+            was = before["keys"][address]
+            assert entries[:len(was)] == was and len(entries) - len(was) in (0, 1), record["why"]
+            assert len(entries) == len(was) or address in senders, record["why"]
+            assert [entry["from"] for entry in entries] == sorted({entry["from"] for entry in entries})
+            assert entries[-1]["from"] <= min(level + 1, sch.INT_MAX)
+        # What section 9.12 asks of a registry still holds: a public key stands once, an address takes no part
+        # of one of its earlier keys, and has no backup key twice.
+        every = [entry["public_key"] for entries in then["keys"].values() for entry in entries]
+        assert len(every) == len(set(every)), record["why"]
+        for entries in then["keys"].values():
+            for half in (0, 1):
+                halves = [parts(entry["public_key"])[half] for entry in entries]
+                assert len(halves) == len(set(halves)), record["why"]
+            assert len({entry["backup_key"] for entry in entries}) == len(entries), record["why"]
+    assert set(alone) == set(sch.ROTATING_RULES) and set(done) == {"rotated"} | set(sch.ROTATING_RULES)
+    assert (done["rotated"], done["key_recorded"], done["earlier_part"], done["earlier_backup_key"],
+            done["rotated_already"], done["level_out_of_range"]) == (15, 6, 5, 3, 1, 1)
+    # One rotation of an address in a block: the first one that succeeds. One that failed does not count.
+    twice = _why("rotations", "the second rotation of an address in one block fails")
+    assert twice["then"]["did"] == ["rotated", "rotated_already"]
+    senders = [tx["sender"] for tx in vectors.expand(twice["transactions"])]
+    assert senders[0] == senders[1]
+    again = _why("rotations", "a rotation that fails does not count")
+    assert again["then"]["did"] == ["key_recorded", "rotated"]
+    # What the chain does not refuse: a part of the key of another address, the backup key of another address.
+    shared = _why("rotations", "a new key that has a part of the key of another address")
+    assert shared["then"]["did"] == ["rotated", "rotated"]
+    registry = vectors.expand(shared["then"])["keys"]
+    halves = collections.Counter(half for entries in registry.values() for entry in entries
+                                 for half in parts(entry["public_key"]))
+    assert sorted(halves.values())[-2:] == [2, 2]                        # one ML-DSA part twice, one ECDSA part twice
+    lent = _why("rotations", "a new backup key that another address has")
+    assert lent["then"]["did"] == ["rotated", "rotated"]
+    backups = collections.Counter(entry["backup_key"] for entries in vectors.expand(lent["then"])["keys"].values()
+                                  for entry in entries)
+    assert max(backups.values()) == 3
+    # The last levels: a rotation in the block before the last one is current from the last level there is, and
+    # the block of the last level records nothing for a level that does not exist.
+    last, beyond = _why("rotations", "a rotation in the block of the level before the last"), \
+        _why("rotations", "a rotation in the block of the last level")
+    assert (last["before"]["level"], beyond["before"]["level"]) == (sch.INT_MAX - 1, sch.INT_MAX)
+    assert last["transactions"] == beyond["transactions"]
+    assert (last["then"]["did"], beyond["then"]["did"]) == (["rotated"], ["level_out_of_range"])
+    newest = [entries[-1]["from"] for entries in last["then"]["keys"].values()]
+    assert max(newest) == sch.INT_MAX
+    # What no block holds is refused loudly: a sender that has no key at all, and a new key that passes no
+    # check, whose second signature verifies nothing.
+    start = vectors.expand(_why("rotations", "a rotation: the two new keys are recorded")["before"])
+    sent = vectors.expand(_why("rotations", "a rotation: the two new keys are recorded")["transactions"])
+    with pytest.raises(ValueError, match="a sender without a key"):
+        sch.rotate(NETWORK, {**start, "keys": {}}, sent)
+    not_a_key = vectors.expand({"$key": -301})
+    with pytest.raises(ValueError, match="passes no check"):
+        sch.rotate(NETWORK, start, [{**sent[0], "params": {**sent[0]["params"], "new_public_key": not_a_key}}])
+    assert sch.rotate(NETWORK, start, sent)["did"] == ["rotated"]         # and the engine changed nothing it read
+    assert start == vectors.expand(_why("rotations", "a rotation: the two new keys are recorded")["before"])
+    # The document.
+    assert _bullets("What a rotation does") == list(sch.ROTATING_RULES.values()) == \
+        sch.rules()["What a rotation does"]
+    part = PARTS["What a rotation does"]
+    for sentence in ("`from` is `H` + 1", "the new key signs from level `H` + 1",
+                     "a part of the key of another address is not refused",
+                     "A rotation that failed does not count",
+                     "A new public key that does not pass the check the note makes of a key before it is recorded",
+                     "a block holds no rotation to such a key",
+                     "A `rotate_key` can be the first transaction of its account",
+                     "A validator and a guardian rotate like any account",
+                     "the vectors name the first one, in the order of the list"):
+        assert sentence in part, sentence
+    titles = list(PARTS)
+    assert titles[titles.index("The key a first transaction carries") + 1] == "What a rotation does"
+    registry_text = PARTS["9.14 The key registry"] + PARTS["Key entry"]
+    assert "Section 9.16 states these rules, and one more for the last level there is." in registry_text
 
 
 def _prefixes(engine, before: dict, operations: list) -> list[dict]:
@@ -2252,16 +2379,16 @@ def test_a_chain_of_eight_blocks_holds_the_kinds_the_document_names(read):
                 carried[tx["sender"]] = (block["header"]["level"], tx["public_key"], tx["backup_key"])
         state = result["state"]
         states.append(state)
-    # Ten kinds: the eight of the last four parts of section 9.16, and two more. The other four kinds of the
-    # whole blocks are in the blocks that are not of this chain.
+    # Ten kinds: the eight of the last four parts of section 9.16, and two more. The other five kinds are in
+    # the whole blocks that are not of this chain, a `rotate_key` among them.
     stated = {"delegate_stake", "undelegate_stake", "governance_propose", "governance_vote", "attest",
               "revoke_attestation", "originate", "call"}
     assert kinds == stated | {"release_payment", "slash_equivocation"} and len(kinds) == 10
-    assert set(sch.WHOLE_BLOCK_KINDS) - kinds == {"transfer", "cancel_payment", "slash_consensus_equivocation",
-                                                  "slash_attestation_equivocation"}
+    assert set(sch.KINDS) - kinds == {"transfer", "cancel_payment", "slash_consensus_equivocation",
+                                      "slash_attestation_equivocation", "rotate_key"}
     others = [record for record in FILE["transitions"] if record not in chain]
-    assert set(sch.WHOLE_BLOCK_KINDS) - kinds <= {tx["kind"] for record in others
-                                                  for tx in vectors.expand(record["block"])["transactions"]}
+    assert set(sch.KINDS) - kinds <= {tx["kind"] for record in others
+                                      for tx in vectors.expand(record["block"])["transactions"]}
     titles = list(PARTS)
     parts_of_916 = titles[titles.index("9.16 What a block does to the state") + 1:
                           titles.index("9.17 The arithmetic of a block")]
@@ -2312,10 +2439,143 @@ def test_a_chain_of_eight_blocks_holds_the_kinds_the_document_names(read):
                      "transaction carries (section 9.16), and then the last of them on a state that makes it valid."):
         assert sentence in PARTS["9.18 A whole block"], sentence
     assert "which holds every kind of transaction" not in PARTS["9.18 A whole block"]
-    # The six blocks that follow the chain: one for each rule of a key, and the twin of the last one.
+    # The six blocks that follow the chain: one for each rule of a key, and the twin of the last one. The five
+    # that hold a `rotate_key` come after them, and then the six blocks on the lowest constants, the last of
+    # the file.
     after = FILE["transitions"][FILE["transitions"].index(chain[-1]) + 1:]
-    assert [record.get("rule") for record in after] == list(sch.KEY_RULES) + [None]
-    assert after[-1]["block"]["transactions"] == after[-2]["block"]["transactions"]
+    assert [record.get("rule") for record in after[:6]] == list(sch.KEY_RULES) + [None]
+    assert after[5]["block"]["transactions"] == after[4]["block"]["transactions"]
+    assert len(after) == 17 and all(any(tx["kind"] == "rotate_key" for tx in record["block"]["transactions"])
+                                    for record in after[6:11])
+    assert [record["from"] for record in after[11:]] == \
+        ["state_shortest"] + [f"after_shortest_{n}" for n in range(1, 6)]
+
+
+def test_a_chain_of_six_blocks_on_the_lowest_value_of_every_constant(read):
+    """Six blocks from the first state of the chain of eight, with every
+    constant at the lowest value of its range. What is due a period later
+    is due in the same block, or in the next one: the bond of an
+    attestation returns in the block of its revocation, the snapshot is
+    taken again at every level, each vote is open at one level, and a
+    slashed vote is recorded and forgotten by one block."""
+    vectors, objects = sv.Vectors(NETWORK), dict(read["objects"])
+    chain = FILE["transitions"][-6:]
+    assert [record["from"] for record in chain] == ["state_shortest"] + [f"after_shortest_{n}" for n in range(1, 6)]
+    assert [record["name"] for record in chain] == [f"after_shortest_{n}" for n in range(1, 7)]
+    assert not any(record["from"].endswith(tuple(record["name"] for record in chain)) or
+                   record["from"] == "state_shortest" for record in FILE["transitions"][:-6])
+    start, quick = objects["state_shortest"], objects["state_quick"]
+    constants = start["constants"]
+    # The state of the chain of eight, and the lowest value of the range of every constant: one less is refused.
+    assert {name: value for name, value in start.items() if name != "constants"} == \
+        {name: value for name, value in quick.items() if name != "constants"}
+    assert constants == objects["state_lowest"]["constants"] != quick["constants"]
+    for name, type_, _ in sch.CONSTANTS.fields:
+        assert sch.verdict("state", {**start, "constants": {**constants, name: constants[name] - 1}}, NETWORK) == \
+            "out_of_range", name
+    assert {name for name, value in constants.items() if value == 0} == \
+        {"attestation_unbonding_blocks", "protocol_bond", "treasury_bond"}
+    assert all(value == 1 for name, value in constants.items() if name.endswith(("_blocks", "_seconds"))
+               and name != "attestation_unbonding_blocks")
+    state, states, kinds = start, [start], set()
+    for record in chain:
+        block = vectors.expand(record["block"])
+        result = sch.apply(NETWORK, state, block, sch.Said(None))
+        assert result["valid"] and result["failed"] == record["then"]["failed"] and "language" not in record
+        kinds |= {tx["kind"] for tx in block["transactions"]}
+        assert result["state"] == vectors.edited(state, record["then"]["remove"], record["then"]["set"])
+        state = result["state"]
+        states.append(state)
+        assert state["constants"] == constants and state["level"] == len(states) - 1
+    assert kinds == {"attest", "revoke_attestation", "delegate_stake", "undelegate_stake", "governance_propose",
+                     "governance_vote", "release_payment", "slash_consensus_equivocation"}
+    assert [record["then"]["failed"] for record in chain] == [[], [0], [], [3], [2], []]
+    a, b, c = (validator["address"] for validator in start["validators"])
+    blocks = [vectors.expand(record["block"])["transactions"] for record in chain]
+    million = 1_000_000
+    stakes = lambda s: [validator["stake"] for validator in s["validators"]]              # noqa: E731
+    weights = lambda s: [entry["stake"] for entry in s["consensus_set"]]                   # noqa: E731
+    # The bond of an attestation returns in the block of its revocation: it is held 0 block.
+    (identifier,) = states[1]["attestations"]
+    statement, revocation = blocks[0][:2]
+    assert (statement["kind"], statement["amount"], revocation["kind"]) == ("attest", 1_000, "revoke_attestation")
+    assert states[1]["attestations"][identifier] == {
+        "issuer": statement["sender"], **statement["params"], "bond": 0, "issued_at": 1, "revoked_at": 1,
+        "slashed": False}
+    assert states[1]["balances"][statement["sender"]] == start["balances"][statement["sender"]] - 2 * 1000
+    # The snapshot is taken again at every level: a delegation weighs from the block that makes it, and its
+    # end from the block that ends it. It is released one level later.
+    delegator = blocks[0][2]["sender"]
+    assert weights(start) == stakes(start) == [300 * million, 100 * million, 200 * million]
+    assert weights(states[1]) == [300 * million, 120 * million, 200 * million] and stakes(states[1]) == stakes(start)
+    assert weights(states[2]) == stakes(start) and states[2]["delegations"] == {}
+    (leaving,) = states[2]["delegation_unbonding"]
+    assert (leaving["delegator"], leaving["unbonding_from"], leaving["release_at"]) == (delegator, 2, 3)
+    assert states[3]["delegation_unbonding"] == []
+    assert states[3]["balances"][delegator] == states[2]["balances"][delegator] + 20 * million
+    assert all(weights(s) == [v["stake"] + sch._delegated(s, v["address"]) for v in s["validators"]] for s in states)
+    # Each phase is one level long, and each vote is open at one level: a vote sent a level earlier fails.
+    protocol = [s["governance"]["protocol"][0] if s["governance"]["protocol"] else None for s in states]
+    treasury = [s["governance"]["treasury"][0] if s["governance"]["treasury"] else None for s in states]
+    assert [p and p["phase"] for p in protocol] == [None, "submitted", "exploration", "cooldown", "adoption",
+                                                    "activated", None]
+    assert [p and p["phase"] for p in treasury] == [None, "submitted", "voting", "passed", "executed", None, None]
+    assert (protocol[1]["bond"], treasury[1]["bond"]) == (0, 0)
+    assert blocks[1][0]["kind"] == "governance_vote" and protocol[2]["exploration_votes"] == {}
+    assert protocol[3]["exploration_votes"] == protocol[5]["adoption_votes"] == treasury[3]["votes"] == \
+        {a: "yes", c: "yes"}
+    assert protocol[4]["adoption_votes"] == {} and (protocol[5]["ended_at"], treasury[4]["ended_at"]) == (5, 4)
+    # The two other guardians release the payment at the one level at which they can: the vote ended at level
+    # 3, they wait one level, and the payment waits one level.
+    ends = sch.phase_ends("treasury", treasury[3], constants)
+    assert ends["voting"] + constants["guardian_delay_blocks"] == 4 == ends["passed"]
+    releases = blocks[3][:2]
+    assert [tx["sender"] for tx in releases] == start["guardians"][1:] and all(tx["fee"] == 0 for tx in releases)
+    payment = {"phase": "passed", "voted": ends["voting"], "total": 5 * million, "to_itself": 0}
+    waiting = {"level": 4, "guardians": start["guardians"],
+               "treasury": states[3]["balances"][start["treasury_address"]], "treasury_bond": 0,
+               "guardian_delay_blocks": 1, "payments": {treasury[3]["proposal_id"]: payment}}
+    released = [{"sender": tx["sender"], "kind": tx["kind"], "proposal_id": tx["params"]["proposal_id"]}
+                for tx in releases]
+    assert sch.guard(waiting, released)["did"] == ["recorded", "paid"]
+    assert sch.guard({**waiting, "level": 3}, released)["did"] == ["too_early", "too_early"]
+    assert not set(start["guardians"][1:]) & (set(start["keys"]) | set(states[4]["balances"]))
+    assert all(states[4]["keys"][guardian][0]["from"] == 4 for guardian in start["guardians"][1:])
+    # A slashed vote is recorded and forgotten by one block: the same report finds it later in that block, and
+    # in the next block the offence is too old.
+    reports = [tx for tx in blocks[3] if tx["kind"] == "slash_consensus_equivocation"]
+    vote = {name: reports[0]["params"]["msg_a"][name] for name in ("validator", "kind", "level", "round")}
+    assert vote == {"validator": b, "kind": "endorse", "level": 3, "round": 0} and len(reports) == 2
+    assert reports[0]["params"] == reports[1]["params"] == blocks[4][2]["params"]
+
+    def reported(found: dict, level: int, operations: list) -> dict:
+        tables = {name: found[name] for name in ("validators", "consensus_set", "delegations", "delegation_unbonding",
+                                                 "attestations", "consensus_slashes")}
+        return sch.slash({"level": level, "delegation_unbonding_blocks": constants["delegation_unbonding_blocks"],
+                          "protocol": found["governance"]["protocol"], **tables}, operations)
+
+    said = reported(states[3], 4, reports)
+    assert said["did"] == ["slashed", "slashed_already"] and said["consensus_slashes"] == [vote]
+    assert reported(states[4], 5, blocks[4][2:])["did"] == ["too_old"]
+    assert all(s["consensus_slashes"] == [] for s in states)
+    assert stakes(states[3]) == stakes(start) and stakes(states[4]) == [300 * million, 70 * million, 200 * million]
+    assert weights(states[4]) == stakes(states[4])
+    # The parameters change once the second vote is counted, after the reward of that block: the block after
+    # it shares its reward by the new `treasury_share_ppm`.
+    assert states[4]["parameters"] == start["parameters"]
+    assert states[5]["parameters"] == {**start["parameters"], "treasury_share_ppm": 100_000} == states[6]["parameters"]
+    shared = [(after["total_supply"] - before["total_supply"],
+               after["balances"][start["treasury_address"]] - before["balances"][start["treasury_address"]])
+              for before, after in zip(states[4:6], states[5:7])]
+    assert [minted * ppm // million for (minted, _), ppm in zip(shared, (50_000, 100_000))] == \
+        [share for _, share in shared] == [1_330, 2_661]
+    assert states[6]["governance"] == {"protocol": [], "treasury": []} == start["governance"]
+    for sentence in ("Six blocks follow on the first state of that chain with every constant at the lowest value of "
+                     "its range (section 9.12): periods and phases of one block, an epoch of one block, a bond of an "
+                     "attestation that is held no block at all, and no bond for a proposal.",
+                     "the bond of an attestation returns in the block of its revocation",
+                     "a slashed vote is recorded and forgotten by one block"):
+        assert sentence in PARTS["9.18 A whole block"], sentence
 
 
 def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
@@ -2323,7 +2583,7 @@ def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
     the state a block leads to is the first state with what the vector
     removes and puts in place, it keeps every rule of section 9.12, and its
     root is in the header of the block."""
-    assert len(FILE["transitions"]) == 32 and FILE["whole_block_rules"] == sch.WHOLE_BLOCK_RULES
+    assert len(FILE["transitions"]) == 43 and FILE["whole_block_rules"] == sch.WHOLE_BLOCK_RULES
     vectors, objects = sv.Vectors(NETWORK), dict(read["objects"])
     invalid: collections.Counter = collections.Counter()
     kinds: set[str] = set()
@@ -2367,9 +2627,9 @@ def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
         if "name" in record:
             assert record["name"] not in objects
             objects[record["name"]] = after
-    assert kinds == set(sch.WHOLE_BLOCK_KINDS)
+    assert kinds == set(sch.KINDS) and len(kinds) == 15                  # every kind, a `rotate_key` among them
     assert invalid == {"wrong_level": 2, "wrong_state_root": 2, "wrong_nonce": 1, "block_too_large": 1,
-                       **{rule: 1 for rule in sch.KEY_RULES}}
+                       **{rule: 1 for rule in sch.KEY_RULES}, "key_known": 2}
     assert set(sch.WHOLE_BLOCK_RULES) <= set(invalid)
     whys = {record["why"][:60]: record for record in FILE["transitions"]}
     # The change of the function: the root of the header is that of the new function, and the root of the old
@@ -2460,8 +2720,13 @@ def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
     paid = {"sender": sender, "nonce": full["nonces"][sender], "fee": 1000, "chain_id": full["chain_id"],
             "gas_limit": 10000, "signature": "s"}
     assert keyless not in full["nonces"]
-    with pytest.raises(ValueError, match="do not hold"):
-        sch.transition(NETWORK, full, {"header": header, "transactions": [{"kind": "rotate_key", **paid, "params": {}}]})
+    unusable = {"new_public_key": vectors.expand({"$key": -301}), "new_backup_key": vectors.expand({"$backup": 301})}
+    usable = {**unusable, "new_public_key": vectors.expand({"$key": 301})}
+    rotation = {"header": header, "transactions": [{"kind": "rotate_key", **paid, "params": usable}]}
+    assert sch.transition(NETWORK, full, rotation)["failed"] == []
+    rotation["transactions"][0]["params"] = unusable      # a key no signature verifies with: no block holds it
+    with pytest.raises(ValueError, match="passes no check"):
+        sch.transition(NETWORK, full, rotation)
     with pytest.raises(ValueError, match="is a validator"):
         sch.transition(NETWORK, full, {"header": {**header, "proposer": keyless}, "transactions": []})
     # The language is never guessed: a block that creates a contract comes with what the language says of it, and
@@ -2484,7 +2749,9 @@ def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
     assert _bullets("9.18 A whole block") == list(sch.WHOLE_BLOCK_RULES.values()) and len(sch.WHOLE_BLOCK_RULES) == 2
     for sentence in ("the root of its header is computed by the new function",
                      "what a block mints and what it burns is in that sum, and nowhere else",
-                     "The blocks of these vectors hold every kind of transaction but a `rotate_key`",
+                     "they do not check what the consensus checks of a block: its parent, and that its proposer "
+                     "is the one the draw names",
+                     "Nor do they read its moment, whose rule has vectors of its own (section 9.7).",
                      "Their proposer is a validator."):
         assert sentence in PARTS["9.18 A whole block"], sentence
     # The pages that describe the node of today say where the rules of structure version 1 are.
@@ -2496,6 +2763,239 @@ def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
                  "Deciding proposals"):
         assert "staking.md" not in PARTS[part] and "governance.md" not in PARTS[part], part
         assert "adaptive-issuance.md" not in PARTS[part], part
+
+
+def _current(entries: list, level: int):
+    """The public key that is current at a level, among the entries of an
+    address: that of the last one whose `from` is not above it."""
+    found = None
+    for entry in entries:
+        if entry["from"] <= level:
+            found = entry["public_key"]
+    return found
+
+
+def test_a_rotation_in_a_whole_block(read):
+    """Whole blocks that hold a `rotate_key`: the registry they leave, the
+    key that signs in the block of a rotation, and what a key that a
+    rotation recorded does to the account it hashes to."""
+    vectors, objects = sv.Vectors(NETWORK), dict(read["objects"])
+    held = []
+    for record in FILE["transitions"]:
+        state, block = objects[record["from"]], vectors.expand(record["block"])
+        after = None
+        if "then" in record:
+            after = vectors.edited(state, record["then"]["remove"], record["then"]["set"])
+            if "name" in record:
+                objects[record["name"]] = after
+        if any(tx["kind"] == "rotate_key" for tx in block["transactions"]):
+            held.append((record, state, block, after))
+    assert len(held) == 5 and [after is None for _, _, _, after in held] == [False, False, False, True, False]
+    rotated = 0
+    for record, state, block, after in held:
+        level = block["header"]["level"]
+        result = sch.apply(NETWORK, state, block)
+        if after is None:
+            assert result == {"valid": False, "rule": record["rule"], "at": record["at"]}, record["why"]
+            continue
+        assert result["valid"] and result["state"] == after and result["failed"] == record["then"]["failed"]
+        for at, tx in enumerate(block["transactions"]):
+            if tx["kind"] != "rotate_key":
+                continue
+            new = {"from": level + 1, "public_key": tx["params"]["new_public_key"],
+                   "backup_key": tx["params"]["new_backup_key"]}
+            assert (new in after["keys"][tx["sender"]]) == (at not in result["failed"]), (record["why"], at)
+            assert set(tx) >= {"second_signature"} and set(tx["params"]) == {"new_public_key", "new_backup_key"}
+            rotated += at not in result["failed"]
+        for address, entries in after["keys"].items():
+            was = state["keys"].get(address, [])
+            assert entries[:len(was)] == was and entries[-1]["from"] <= level + 1, record["why"]
+            # In the block of a rotation the key that signs for an address is the one it had: the new one is
+            # current from the next level.
+            if was:
+                assert _current(entries, level) == _current(was, level), record["why"]
+        # A rotation moves nothing else: stakes, weights and guardians hold addresses, and no key.
+        assert after["validators"] == state["validators"] and after["guardians"] == state["guardians"]
+        assert after["consensus_set"] == state["consensus_set"]
+    assert rotated == 8
+    # Seven rotations in one block, three of which fail and have paid.
+    record, state, block, after = held[0]
+    assert record["why"].startswith("the block of level 1,001 on `state_full`, in which seven transactions change")
+    assert record["from"] == "state_full" and record["name"] == "after_rotations"
+    assert record["then"]["failed"] == [2, 4, 5]
+    senders = [tx["sender"] for tx in block["transactions"]]
+    d, e, f, g, c = senders[0], senders[1], senders[2], senders[5], senders[6]
+    assert senders[2:5] == [f, f, f] and c == state["validators"][2]["address"]
+    froms = lambda address: [entry["from"] for entry in after["keys"][address]]            # noqa: E731
+    assert (froms(d), froms(e), froms(f), froms(g), froms(c)) == \
+        ([12, 400, 1002], [50, 1001, 1002], [90, 1002], [95], [0, 1002])
+    # One of them had a key that became current at the level of this very block: it is the one that signs in
+    # it, and a rotation of that block replaces it from the next level.
+    assert _current(after["keys"][e], 1000) == state["keys"][e][0]["public_key"]
+    assert _current(after["keys"][e], 1001) == state["keys"][e][1]["public_key"]
+    assert _current(after["keys"][e], 1002) == block["transactions"][1]["params"]["new_public_key"]
+    # The second rotation of an address in the block is the one that is applied, since its first one failed; its
+    # third one fails. Each has paid its fee and taken a nonce.
+    assert after["keys"][f][-1]["public_key"] == block["transactions"][3]["params"]["new_public_key"]
+    assert after["nonces"][f] - state["nonces"][f] == 3
+    assert state["balances"][f] - after["balances"][f] == sum(tx["fee"] for tx in block["transactions"][2:5]) == 3000
+    for address in (d, e, g, c):
+        assert after["nonces"][address] - state["nonces"][address] == 1
+    # A key that a rotation of this block gave to an address is the key of an address: another address cannot
+    # take it later in the block.
+    assert block["transactions"][5]["params"]["new_public_key"] == block["transactions"][0]["params"]["new_public_key"]
+    # In the next block the same address rotates again, and the one whose rotation failed succeeds.
+    record, state, block, after = held[1]
+    assert record["from"] == "after_rotations" and record["then"]["failed"] == []
+    assert [tx["sender"] for tx in block["transactions"]] == [d, g]
+    assert [entry["from"] for entry in after["keys"][d]] == [12, 400, 1002, 1003]
+    assert [entry["from"] for entry in after["keys"][g]] == [95, 1003]
+    assert len({entry["public_key"] for entry in after["keys"][d]}) == 4
+    # A `rotate_key` as the first transaction of an account: it carries the two keys whose hash is its sender,
+    # recorded from the level of the block, and records the two new ones from the next.
+    record, state, block, after = held[2]
+    first = block["transactions"][0]
+    assert record["from"] == "state_quick" and "name" not in record and record["then"]["failed"] == []
+    assert first["kind"] == "rotate_key" and first["sender"] not in state["keys"] and first["nonce"] == 0
+    assert after["keys"][first["sender"]] == [
+        {"from": 1, "public_key": first["public_key"], "backup_key": first["backup_key"]},
+        {"from": 2, "public_key": first["params"]["new_public_key"], "backup_key": first["params"]["new_backup_key"]}]
+    assert ref.account_address(NETWORK, ref.key_from_text(first["public_key"]),
+                               ref.backup_key_from_text(first["backup_key"])) == first["sender"]
+    assert "public_key" not in block["transactions"][1] and block["transactions"][1]["sender"] == first["sender"]
+    assert block["transactions"][2]["sender"] == state["validators"][0]["address"]
+    assert after["nonces"][first["sender"]] == 2
+    # The same two transactions in one order and in the other. A rotation gives an address a key, and the
+    # account that key hashes to then sends its first transaction with it: the block is invalid. The account
+    # first: its key is recorded, and the rotation to that key fails and has paid.
+    (record, state, block, _), (twin, _, turned, after) = held[3], held[4]
+    assert (record["rule"], record["at"]) == ("key_known", 1) and twin["then"]["failed"] == [1]
+    assert block["transactions"] == turned["transactions"][::-1] and record["from"] == twin["from"] == "state_quick"
+    rotation, opening = block["transactions"]
+    assert rotation["kind"] == "rotate_key" and rotation["params"]["new_public_key"] == opening["public_key"]
+    assert rotation["sender"] in state["keys"] and opening["sender"] not in state["keys"]
+    assert after["keys"][opening["sender"]] == [{"from": 1, "public_key": opening["public_key"],
+                                                 "backup_key": opening["backup_key"]}]
+    assert after["keys"][rotation["sender"]] == state["keys"][rotation["sender"]]
+    assert after["nonces"][rotation["sender"]] == 1
+    # The document.
+    whole = PARTS["9.18 A whole block"]
+    for sentence in ("The blocks of these vectors hold every kind of transaction.",
+                     "Five blocks hold a `rotate_key`",
+                     "the first transaction of an account that is a `rotate_key`"):
+        assert sentence in whole, sentence
+    assert "every kind of transaction but a `rotate_key`" not in SECTION
+
+
+def test_the_moment_of_a_block(read):
+    """The rule that ties the `timestamp` of a block to that of its parent,
+    read on two headers and one constant, and what a node does with a block
+    that is dated ahead of its clock."""
+    assert (len(FILE["cadences"]), len(FILE["clocks"])) == (21, 12)
+    assert FILE["cadence_rules"] == sch.CADENCE_RULES and list(sch.CADENCE_RULES) == ["too_soon"]
+    assert sch.CLOCK_SECONDS == 10
+    vectors, objects, top = sv.Vectors(NETWORK), read["objects"], sch.INT_MAX
+    vectors.objects = dict(objects)
+    spacing = next(type_ for name, type_, _ in sch.CONSTANTS.fields if name == "min_block_seconds")
+    assert (spacing.low, spacing.high, spacing.cell()) == (1, sch.ROUND_MAX, "integer, 1 to 2^32 - 1, in seconds")
+    seen, gaps, constants_seen = collections.Counter(), set(), set()
+    for record in FILE["cadences"]:
+        header = vectors.expand(record["header"])
+        assert sch.verdict("header", header, NETWORK) == "accepted", record["why"]
+        if "genesis" in record:
+            # The block of level 1: its parent is the block of level 0, which a node computes from its genesis,
+            # and the constant is the one of the first state.
+            assert set(record) - {"rule"} == {"why", "genesis", "header"}
+            genesis = objects[record["genesis"]]
+            parent, constants = sch.first_header(genesis), genesis["state"]["constants"]
+            assert header["level"] == 1 and header["parent_hash"] == sch.first_block_hash(genesis).hex()
+            assert parent["timestamp"] == genesis["timestamp"]
+        else:
+            assert set(record) - {"rule"} == {"why", "constants", "parent", "header"}
+            parent, constants = vectors.expand(record["parent"]), record["constants"]
+            assert sch.verdict("header", parent, NETWORK) == "accepted", record["why"]
+            assert set(constants) == {"min_block_seconds"}
+            spacing.check(constants["min_block_seconds"], sch.Context(NETWORK), "")
+            assert header["level"] == parent["level"] + 1, record["why"]
+            assert header["parent_hash"] == sch.block_hash(NETWORK, parent).hex(), record["why"]
+        gap = header["timestamp"] - parent["timestamp"]
+        expected = None if gap >= constants["min_block_seconds"] else "too_soon"
+        assert sch.cadence(constants, parent, header) == expected == record.get("rule"), record["why"]
+        seen[expected] += 1
+        gaps.add(gap - constants["min_block_seconds"])
+        constants_seen.add(constants["min_block_seconds"])
+    assert seen == {None: 10, "too_soon": 11}
+    # Both sides of the bound, to the second, for more than one value of the constant: the rule reads it.
+    assert {-1, 0} <= gaps and min(gaps) < -1 and max(gaps) > 0
+    assert constants_seen == {1, 5, sch.ROUND_MAX}
+    assert sum("genesis" in record for record in FILE["cadences"]) == 5
+    # No block follows a block dated at the last second there is, and a sum beyond 64 bits is no reason to
+    # accept one: the highest `timestamp` plus the highest constant is far above 2^63 - 1.
+    late = _why("cadences", "a parent dated at the last second there is")
+    assert vectors.expand(late["parent"])["timestamp"] == vectors.expand(late["header"])["timestamp"] == top
+    assert late["rule"] == "too_soon" and top + late["constants"]["min_block_seconds"] > top
+    far = _why("cadences", "a parent so late that no block can follow it")
+    assert vectors.expand(far["parent"])["timestamp"] + far["constants"]["min_block_seconds"] > top
+    assert vectors.expand(far["header"])["timestamp"] == top and far["rule"] == "too_soon"
+    # The round at which a block was first proposed is not read.
+    rounds = _why("cadences", "a block first proposed at round 3")
+    assert vectors.expand(rounds["header"])["payload_round"] == 3 and rounds["rule"] == "too_soon"
+    # The clock of a node: a block dated 10 seconds ahead of it is applied, and one dated 11 seconds ahead is not.
+    ahead = collections.Counter()
+    for record in FILE["clocks"]:
+        assert set(record) == {"why", "header", "clock", "ahead"}
+        header = vectors.expand(record["header"])
+        assert sch.verdict("header", header, NETWORK) == "accepted", record["why"]
+        sch.TIME.check(record["clock"], sch.Context(NETWORK), "")
+        assert sch.ahead(header, record["clock"]) is record["ahead"] is (header["timestamp"] - record["clock"] > 10)
+        ahead[record["ahead"]] += 1
+    assert ahead == {False: 8, True: 4}
+    by = {vectors.expand(record["header"])["timestamp"] - record["clock"]: record["ahead"] for record in FILE["clocks"]}
+    assert (by[10], by[11], by[0]) == (False, True, False) and min(by) < -3000
+    assert any(record["clock"] + 10 > top and not record["ahead"] for record in FILE["clocks"])
+    # The document: one rule of a block and one thing a node does, in that order.
+    part = PARTS["The moment of a block"]
+    assert _bullets("The moment of a block") == list(sch.CADENCE_RULES.values()) + sch.CLOCK_RULES == \
+        sch.rules()["The moment of a block"]
+    assert len(_bullets("The moment of a block")) == 2
+    for sentence in ("The first is a rule of a block: one that breaks it is invalid",
+                     "The second is what a node does",
+                     "It reads two headers and one constant of the network",
+                     "whose parent is the block of level 0",
+                     "a block dated 10 seconds ahead is applied, and one dated 11 seconds ahead is not",
+                     "By the second, a node applies no block dated more than 10 seconds ahead of its clock.",
+                     "A node that keeps both therefore does not apply the block of level `n` + `k` before its clock "
+                     "says the `timestamp` of the block of level `n` plus `k` times `min_block_seconds`, less 10 "
+                     "seconds",
+                     "The bound is counted from the `timestamp` of the block of level `n`: the date that block "
+                     "carries.",
+                     "it is 14 days after the date that block carries, less 10 seconds",
+                     "A node whose clock is more than 10 seconds late still applies the blocks the others apply, each "
+                     "once its own clock says the `timestamp` of that block less 10 seconds",
+                     "Its clock does not have to be set right for that: when blocks are dated on time, it follows "
+                     "them with a delay of its lateness less 10 seconds."):
+        assert sentence in part, sentence
+    # The two rules bound a date on a clock, counted from the date a block carries: the document does not turn
+    # that bound into the time a number of levels takes.
+    changes = PARTS["9.9 What changes from the formats of the devnet"]
+    for gone in ("a least duration", "levels last ", "levels lasts ", "until its clock is set right",
+                 "holds no block dated"):
+        assert gone not in part and gone not in PARTS["Constants"] and gone not in changes, gone
+    assert "| The level a node has reached is tied to its clock, from the date a block carries |" in changes
+    assert "the block of level `n` + `k` is dated `k` seconds after the block of level `n`, or later (section 9.7)" in \
+        PARTS["Constants"]
+    titles = list(PARTS)
+    assert titles[titles.index("Final block") + 1] == "The moment of a block"
+    assert "| `min_block_seconds` | integer, 1 to 2^32 - 1, in seconds | required |" in PARTS["Constants"]
+    assert "`min_block_seconds`" in PARTS["Block of level 0"]
+    assert "nothing reads the moment of a block" in PARTS["Constants"]
+    # Every state of the vectors has the constant, and the one of a first state is the one its genesis gives.
+    for name, state in _kept(read, "state").items():
+        assert state["constants"]["min_block_seconds"] >= 1, name
+    assert sv.CONSTANTS_OF_THE_VECTORS["min_block_seconds"] == 1
+    assert (objects["state_lowest"]["constants"]["min_block_seconds"],
+            objects["state_highest"]["constants"]["min_block_seconds"]) == (1, sch.ROUND_MAX)
+    assert _refused("a network on which two blocks could be dated at the same second")["rule"] == "out_of_range"
 
 
 # ---------------------------------------------------------------------------

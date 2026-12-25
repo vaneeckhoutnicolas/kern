@@ -27,7 +27,8 @@
 // from the document, and must accept and refuse the same objects, compute
 // the same roots, charge the same blocks, decide the same proposals,
 // release the same payments, mint the same rewards, count the same votes,
-// take the same slashes and lead whole blocks to the same states.
+// take the same slashes, record the same rotations, lead whole blocks to
+// the same states and say of the same blocks that they come too soon.
 //
 //	go run profile_check.go -schemas schemas.json
 //
@@ -2541,6 +2542,8 @@ var theConstants = ruled(map[string]field{
 	"guardian_delay_blocks": required(aPeriod), "treasury_release_blocks": required(aPeriod),
 	"protocol_bond": required(anAmount), "treasury_bond": required(anAmount),
 	"backup_key_delay_blocks": required(aPeriod),
+	// The least time between two blocks, in seconds: 1 at least, so that no two carry the same moment.
+	"min_block_seconds": required(integer(1, maxRound)),
 },
 	// Past the delay the other guardians can release a payment: the delay ends with the wait at the latest.
 	rule("`guardian_delay_blocks` is not above `treasury_release_blocks`.", func(o map[string]any) bool {
@@ -3617,6 +3620,8 @@ var (
 	contractRules = []string{"code_refused", "fields_out_of_bounds", "undeclared_field", "wrong_value",
 		"address_not_named", "invariant_refused", "not_a_contract", "payment_not_held", "wrong_parameters",
 		"execution_refused"}
+	rotatingRules = []string{"key_recorded", "earlier_part", "earlier_backup_key", "rotated_already",
+		"level_out_of_range"}
 )
 
 func firstOf(rules []string, breaks map[string]bool) string {
@@ -3701,6 +3706,60 @@ func keysBlock(before map[string]any, transactions []any) (map[string]any, strin
 		}
 	}
 	return keys, "", -1
+}
+
+// rotateOperation applies a rotate_key to the key registry, in the block of
+// a level: the two new keys are recorded for its sender with the level that
+// follows, or a rule is broken and nothing is recorded. The level is looked
+// at first, then the keys the sender has had, then every key of the
+// registry; what is broken is named in the order of the document. No
+// signature is verified: a new key that is no key of anything, whose second
+// signature could not verify, is not a case these vectors hold.
+func rotateOperation(keys map[string]any, level uint64, tx map[string]any) string {
+	sender, params := textAt(tx, "sender"), mapAt(tx, "params")
+	mine, _ := keys[sender].([]any)
+	if len(mine) == 0 {
+		panic("a sender without a key: no block applies its rotation")
+	}
+	fresh := bytesOf(params, "new_public_key", "kpk1.", publicKeySize)
+	backup := bytesOf(params, "new_backup_key", "kbk1.", backupKeySize)
+	if !p384PublicKeyIsValid(fresh[mldsaPublicKeySize:]) {
+		panic("a new key that passes no check: its second signature verifies nothing, and no block holds it")
+	}
+	breaks := map[string]bool{"level_out_of_range": level >= maxInt,
+		"rotated_already": levelAt(mine[len(mine)-1].(map[string]any), "from") > level}
+	for _, entry := range mine {
+		had := keyBytes(entry)
+		if bytes.Equal(had[:mldsaPublicKeySize], fresh[:mldsaPublicKeySize]) || bytes.Equal(had[mldsaPublicKeySize:], fresh[mldsaPublicKeySize:]) {
+			breaks["earlier_part"] = true
+		}
+		if bytes.Equal(backupBytes(entry), backup) {
+			breaks["earlier_backup_key"] = true
+		}
+	}
+	for _, entries := range keys {
+		for _, entry := range entries.([]any) {
+			if bytes.Equal(keyBytes(entry), fresh) {
+				breaks["key_recorded"] = true // the key of an address, this one or another, now or before
+			}
+		}
+	}
+	if rule := firstOf(rotatingRules, breaks); rule != "" {
+		return rule
+	}
+	keys[sender] = append(mine, map[string]any{"from": levelOf(level + 1), "public_key": params["new_public_key"],
+		"backup_key": params["new_backup_key"]})
+	return "rotated"
+}
+
+// rotationsBlock gives what the rotations of a block did, each on the
+// registry as those before it left it, and the registry afterwards.
+func rotationsBlock(before map[string]any, transactions []any) (map[string]any, []any) {
+	keys, did := deepCopy(before["keys"]).(map[string]any), []any{}
+	for _, tx := range objectsOf(transactions) {
+		did = append(did, rotateOperation(keys, levelAt(before, "level"), tx))
+	}
+	return keys, did
 }
 
 // stakeOperation applies a delegate_stake or an undelegate_stake.
@@ -4026,19 +4085,15 @@ func operateBlock(before map[string]any, operations []any, tables []string, lang
 
 // ------------------------------------------------- a whole block
 
-// wholeBlockKinds are the kinds of transactions the whole blocks of the
-// vectors hold: every kind but a rotate_key.
-var wholeBlockKinds = []string{"transfer", "originate", "call", "governance_propose", "governance_vote",
-	"release_payment", "cancel_payment", "slash_equivocation", "slash_consensus_equivocation", "delegate_stake",
-	"undelegate_stake", "attest", "revoke_attestation", "slash_attestation_equivocation"}
-
 // applyBlock takes a whole state through a block, by the eight steps of
 // section 9.16, and gives the state the block leads to and the positions of
 // the transactions whose operation failed; or the rule that makes the block
 // invalid and the position of the transaction that breaks it (-1 when the
 // rule is about the block as a whole). The root of the state is looked at by
-// the caller. No signature is verified, and neither is the draw of the
-// proposer.
+// the caller. The whole blocks of the vectors hold every kind of
+// transaction. No signature is verified, and neither is the draw of the
+// proposer, nor the moment of the block, which cadenceRule reads on two
+// headers.
 func applyBlock(state, block map[string]any, language *spoken) (map[string]any, []any, string, int) {
 	header, transactions := mapAt(block, "header"), listAt(block, "transactions")
 	level, proposer := levelAt(header, "level"), textAt(header, "proposer")
@@ -4098,9 +4153,6 @@ func applyBlock(state, block map[string]any, language *spoken) (map[string]any, 
 			return nil, nil, "wrong_nonce", i
 		case holds(sender).Cmp(fee) < 0:
 			return nil, nil, "unpaid_fee", i
-		}
-		if !has(wholeBlockKinds, textAt(tx, "kind")) {
-			panic("a transaction that the whole blocks of the vectors do not hold")
 		}
 		if rule := keyRule(mapAt(after, "keys"), level, tx); rule != "" {
 			return nil, nil, rule, i // the key a first transaction carries, or lacks
@@ -4162,6 +4214,8 @@ func applyBlock(state, block map[string]any, language *spoken) (map[string]any, 
 			done = !has(attestingRules, attestOperation(after, book, level, tx))
 		case "originate", "call":
 			done = !has(contractRules, contractOperation(after, book, tx, language, i))
+		case "rotate_key":
+			done = !has(rotatingRules, rotateOperation(mapAt(after, "keys"), level, tx))
 		default:
 			outcome, received, burned := reportOffence(after, listAt(governance, "protocol"), level, period, tx)
 			if outcome == "slashed" {
@@ -4291,6 +4345,35 @@ func applyBlock(state, block map[string]any, language *spoken) (map[string]any, 
 	}
 	after["balances"], after["total_supply"] = balances, asNumber(supply)
 	return after, failed, "", -1
+}
+
+// ------------------------------------------------- the moment of a block
+
+// cadenceRule gives the rule a block breaks by its moment, or the empty
+// string: its timestamp is at least that of its parent plus the constant
+// min_block_seconds. The parent is the header of the block of the level
+// before, and for the block of level 1 the nine fields of the block of level
+// 0. None of the three numbers is negative, and the sum of two of them may
+// pass 64 bits: what separates the two moments is compared with the
+// constant, and nothing is added.
+func cadenceRule(constants, parent, header map[string]any) string {
+	earlier, later := number(parent["timestamp"]), number(header["timestamp"])
+	if later < earlier || later-earlier < number(constants["min_block_seconds"]) {
+		return "too_soon"
+	}
+	return ""
+}
+
+// clockSeconds is how far ahead of its clock a node lets a block be dated.
+const clockSeconds = 10
+
+// aheadOf says whether a block is dated more than clockSeconds ahead of a
+// clock, which is read in whole seconds: a node does not apply such a
+// block, and a validator does not vote for it. The clock is taken from the
+// moment of the block: the last second there is, plus ten, would not fit.
+func aheadOf(header map[string]any, clock int64) bool {
+	dated := number(header["timestamp"])
+	return dated > clock && dated-clock > clockSeconds
 }
 
 // ------------------------------------------------- one request at a time
@@ -4967,6 +5050,28 @@ func checkSchemas(path string) {
 			Language     json.RawMessage `json:"language"`
 			Then         json.RawMessage `json:"then"`
 		} `json:"contracts"`
+		RotatingRules map[string]string `json:"rotating_rules"`
+		Rotations     []struct {
+			Why          string          `json:"why"`
+			Before       json.RawMessage `json:"before"`
+			Transactions json.RawMessage `json:"transactions"`
+			Then         json.RawMessage `json:"then"`
+		} `json:"rotations"`
+		CadenceRules map[string]string `json:"cadence_rules"`
+		Cadences     []struct {
+			Why       string          `json:"why"`
+			Constants json.RawMessage `json:"constants"`
+			Genesis   string          `json:"genesis"`
+			Parent    json.RawMessage `json:"parent"`
+			Header    json.RawMessage `json:"header"`
+			Rule      string          `json:"rule"`
+		} `json:"cadences"`
+		Clocks []struct {
+			Why    string          `json:"why"`
+			Header json.RawMessage `json:"header"`
+			Clock  *int64          `json:"clock"`
+			Ahead  *bool           `json:"ahead"`
+		} `json:"clocks"`
 		WholeBlockRules map[string]string `json:"whole_block_rules"`
 		Transitions     []struct {
 			Why      string          `json:"why"`
@@ -5275,6 +5380,19 @@ func checkSchemas(path string) {
 		wrong := language.done()
 		check("contract, "+v.Why+fmt.Sprint(wrong), bytes.Equal(mine, theirs) && len(wrong) == 0)
 	}
+	check("the rules of a rotation are those of this program", named(file.RotatingRules, rotatingRules))
+	for _, v := range file.Rotations {
+		before := vectors.expand(mustParse(v.Before), 0).(map[string]any)
+		transactions := vectors.expand(mustParse(v.Transactions), 0).([]any)
+		for _, tx := range transactions {
+			form, _ := judge("transaction", tx)
+			check("rotation, "+v.Why+": a rotate_key", form == "" && tx.(map[string]any)["kind"] == "rotate_key")
+		}
+		keys, did := rotationsBlock(before, transactions)
+		mine, _ := canonicalJSON(map[string]any{"did": did, "keys": keys})
+		theirs, _ := canonicalJSON(vectors.expand(mustParse(v.Then), 0))
+		check("rotation, "+v.Why, bytes.Equal(mine, theirs))
+	}
 	wholeBlockRules := []string{"wrong_level", "wrong_state_root"}
 	check("the rules of a whole block are those of this program", fmt.Sprint(sortedNames(asAny(file.WholeBlockRules))) == fmt.Sprint(sortedCopy(wholeBlockRules)))
 	for _, v := range file.Transitions {
@@ -5325,6 +5443,37 @@ func checkSchemas(path string) {
 			vectors.objects[v.Name] = after
 		}
 	}
+	cadenceRules := []string{"too_soon"}
+	check("the rules of the moment of a block are those of this program", named(file.CadenceRules, cadenceRules))
+	for _, v := range file.Cadences {
+		header := vectors.expand(mustParse(v.Header), 0).(map[string]any)
+		form, _ := judge("header", header)
+		check("moment, "+v.Why+": a header", form == "")
+		var parent, constants map[string]any
+		if v.Genesis != "" {
+			// The block of level 1: its parent is the block of level 0, computed from the genesis, whose
+			// first state gives the constant.
+			genesis, known := vectors.objects[v.Genesis].(map[string]any)
+			check("moment, "+v.Why+": its genesis", known && kept[v.Genesis] == "genesis" && len(v.Parent) == 0 && len(v.Constants) == 0)
+			fields, hash := firstHeader(genesis)
+			parent, constants = mustParse(fields).(map[string]any), mapAt(mapAt(genesis, "state"), "constants")
+			check("moment, "+v.Why+": the block of level 1 of that genesis", levelAt(header, "level") == 1 && header["parent_hash"] == hash)
+		} else {
+			parent = vectors.expand(mustParse(v.Parent), 0).(map[string]any)
+			constants = mustParse(v.Constants).(map[string]any)
+			form, _ := judge("header", parent)
+			check("moment, "+v.Why+": the header of its parent", form == "" && header["parent_hash"] == blockHash(parent) &&
+				levelAt(header, "level") == levelAt(parent, "level")+1)
+			check("moment, "+v.Why+": the constant", len(constants) == 1 && integer(1, maxRound)(constants["min_block_seconds"]) == "")
+		}
+		rule := cadenceRule(constants, parent, header)
+		check("moment, "+v.Why+": "+rule+", expected "+v.Rule, rule == v.Rule && (rule == "" || has(cadenceRules, rule)))
+	}
+	for _, v := range file.Clocks {
+		header := vectors.expand(mustParse(v.Header), 0).(map[string]any)
+		form, _ := judge("header", header)
+		check("clock, "+v.Why, form == "" && v.Clock != nil && v.Ahead != nil && *v.Clock >= 0 && aheadOf(header, *v.Clock) == *v.Ahead)
+	}
 	for _, v := range file.Exchanges {
 		verdicts := exchangeOn(mustParse(v.Steps).([]any))
 		check("exchange, "+v.Why+": "+fmt.Sprint(verdicts), fmt.Sprint(verdicts) == fmt.Sprint(v.Verdicts))
@@ -5345,12 +5494,14 @@ func checkSchemas(path string) {
 		fmt.Printf("schemas: %d objects accepted, %d refused, %d texts, %d objects one change away, %d prefixes, %d answers and %d replies, as the Python reference\n",
 			len(file.Accepted), len(file.Refused), len(file.AcceptedTexts)+len(file.RefusedTexts), derived,
 			len(file.Prefixes), len(file.Answers), len(file.Replies))
-		fmt.Printf("what is kept: %d sentences each broken alone, %d blocks charged, %d decisions, %d blocks of guardians, %d exchanges and %d connections served, as the Python reference\n",
-			len(sentences), len(file.Charges), len(file.Decisions), len(file.Payments), len(file.Exchanges), len(file.Served))
+		fmt.Printf("what is kept: %d sentences each broken alone, %d blocks charged, %d decisions, %d blocks of guardians, %d blocks with their parents, %d blocks on a clock, %d exchanges and %d connections served, as the Python reference\n",
+			len(sentences), len(file.Charges), len(file.Decisions), len(file.Payments), len(file.Cadences), len(file.Clocks),
+			len(file.Exchanges), len(file.Served))
 		fmt.Printf("the arithmetic of a block: %d rewards, %d votes, %d blocks of reports and %d whole blocks, as the Python reference\n",
 			len(file.Rewards), len(file.Tallies), len(file.Slashes), len(file.Transitions))
-		fmt.Printf("what each kind of transaction does: %d blocks of first transactions, %d of delegations, %d of proposals and votes, %d of attestations and %d of contracts, as the Python reference\n",
-			len(file.FirstTransactions), len(file.Delegations), len(file.Proposals), len(file.Attestations), len(file.Contracts))
+		fmt.Printf("what each kind of transaction does: %d blocks of first transactions, %d of rotations, %d of delegations, %d of proposals and votes, %d of attestations and %d of contracts, as the Python reference\n",
+			len(file.FirstTransactions), len(file.Rotations), len(file.Delegations), len(file.Proposals), len(file.Attestations),
+			len(file.Contracts))
 		fmt.Printf("what is hashed outside blocks: %d objects with their hash or their identifier, %d sentences each broken alone, as the Python reference\n",
 			outside, len(outsideSentences))
 	}

@@ -53,6 +53,7 @@ LIMITS = {
 
 PERIOD = integer(1, ROUND_MAX)                       # a number of blocks
 STILL_HELD = integer(0, ROUND_MAX)                   # a number of blocks that can be none at all
+SPACING = integer(1, ROUND_MAX)                      # a number of seconds between two blocks: never none at all
 BALLOTS = map_of(address, choice("yes", "no", "abstain"), 0, LIMITS["validators"])
 
 # ---------------------------------------------------------------------------
@@ -227,6 +228,7 @@ CONSTANTS = obj("constants", [
     ("protocol_bond", AMOUNT, True),
     ("treasury_bond", AMOUNT, True),
     ("backup_key_delay_blocks", PERIOD, True),
+    ("min_block_seconds", SPACING, True),
 ], [_unbonding_covers_an_epoch, _delay_within_the_wait])
 
 # ---------------------------------------------------------------------------
