@@ -67,3 +67,9 @@ jobs:
       - name: Check the vectors of the schemas with the Go standard library
         working-directory: tests/vectors/kern
         run: go run profile_check.go -schemas schemas.json
+      # The vectors of structure version 1 whose signatures are real (docs/api-stability.md,
+      # section 9.11): every signature verified, the same verdicts and the same roots as the
+      # module, and the half the Go program signed made again byte for byte.
+      - name: Check the vectors with real signatures with the Go standard library
+        working-directory: tests/vectors/kern
+        run: go run profile_check.go -signed signed.json

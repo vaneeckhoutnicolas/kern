@@ -349,6 +349,222 @@ def test_the_node_does_not_use_the_modules_of_the_release_in_preparation():
     assert STATUS in _inventory()
 
 
+# The three functions of kern/transition.py through which a block is read with a verifier its caller gives:
+# the vectors, whose signatures are fillers, are read that way.
+READINGS = ("apply_verified_by", "transition_verified_by", "begin_verified_by")
+# What else of that module the node does not name: the class that verifies and the class a block is built with,
+# which take a verifier, and four functions that the families of the vectors read one part of a block with, and
+# that verify no signature. Every name of the module that begins with an underscore is not named either.
+UNNAMED = ("Verifier", "Building", "charge", "first_keys", "rotate", "slash")
+# Within the module, the functions that may name a reading: those that read a block with the module's verifier.
+READ_WITHIN = ("apply", "transition", "apply_verified_by")
+# The names a source gives the module when it does not say: those the tests and the pages use.
+SPOKEN = ("transition", "kern_transition")
+
+
+def _named(node: ast.AST) -> str | None:
+    """The name a call or a reference uses: `f` in `f(...)` and in
+    `module.f(...)`, whatever the module."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _the_module(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """The names a source binds to kern.transition, and those it binds to
+    the package `kern`, through which `kern.transition` is reached."""
+    module, package = set(SPOKEN), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "kern.transition" and alias.asname:
+                    module.add(alias.asname)
+                elif alias.name == "kern" or alias.name.startswith("kern."):
+                    package.add(alias.asname or "kern")
+        elif isinstance(node, ast.ImportFrom) and node.module in ("kern", None) and (node.module or node.level):
+            module |= {alias.asname or alias.name for alias in node.names if alias.name == "transition"}
+    return module, package
+
+
+def _is_the_module(node: ast.AST, module: set[str], package: set[str]) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id in module
+    return isinstance(node, ast.Attribute) and node.attr == "transition" and isinstance(node.value, ast.Name) \
+        and node.value.id in package
+
+
+def _from_the_module(node: ast.ImportFrom) -> bool:
+    """An import of names from kern.transition, absolute or relative."""
+    return node.module in ("kern.transition", "transition") and (node.module == "kern.transition" or node.level > 0)
+
+
+def _reads_without_signatures(source: str, path: str = "kern/node.py") -> list[str]:
+    """What in a source reads a block with a verifier other than the one of
+    kern/transition.py, or could. Outside that module: a reference to one
+    of READINGS, an import of one of them under any name, a call of
+    `apply`, `transition` or `begin` that gives an argument `signatures`
+    or `verifier`, or arguments by `**`, and a block made with `Building`
+    itself; and, of the module, a name that begins with an underscore or
+    one of UNNAMED, an import of such a name or of every name, `getattr`,
+    `setattr`, `delattr` or `vars` on it, an assignment to an attribute
+    `verifier`, and the module imported by its name as a text. Within the
+    module, a reading is named only by the functions of READ_WITHIN, and
+    `Building` is made only by `begin` and `begin_verified_by`. The call
+    is what is looked for, not the word: `signatures` is also the member
+    of a certificate, which kern/bft.py gives a certificate by that name."""
+    tree = ast.parse(source)
+    owner = _enclosing_functions(tree)
+    within = path == "kern/transition.py"
+    module, package = _the_module(tree)
+    found = []
+
+    def refuse(node: ast.AST, why: str) -> None:
+        found.append(f"line {node.lineno}: {why}")
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Name, ast.Attribute)) and _named(node) in READINGS:
+            if not (within and owner[node] in READ_WITHIN):
+                refuse(node, _named(node) or "")
+        if isinstance(node, ast.Call) and _named(node.func) == "Building":
+            if not (within and owner[node] in ("begin", "begin_verified_by")):
+                refuse(node, "a block made without `begin`")
+        if within:
+            continue
+        if isinstance(node, ast.ImportFrom):
+            names = {alias.name for alias in node.names}
+            if names & set(READINGS):
+                refuse(node, "import")
+            if _from_the_module(node) and ("*" in names or names & set(UNNAMED)
+                                           or any(name.startswith("_") for name in names)):
+                refuse(node, "import of what the node does not name")
+        elif isinstance(node, ast.Attribute) and _is_the_module(node.value, module, package) and (
+                node.attr.startswith("_") or node.attr in UNNAMED):
+            refuse(node, f"the module's {node.attr}")
+        elif isinstance(node, ast.Call):
+            name = _named(node.func)
+            given = {keyword.arg for keyword in node.keywords}
+            if name in ("apply", "transition", "begin") and ({"signatures", "verifier"} & given or None in given):
+                refuse(node, f"{name} with an argument that verifies otherwise")
+            if isinstance(node.func, ast.Name) and name in ("getattr", "setattr", "delattr", "vars") and node.args \
+                    and _is_the_module(node.args[0], module, package):
+                refuse(node, f"{name} on the module")
+            if name in ("setattr", "delattr") and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) \
+                    and node.args[1].value in ("verifier", "_verifier"):
+                refuse(node, f"{name} of a verifier")
+            if name in ("import_module", "__import__") and node.args and isinstance(node.args[0], ast.Constant) \
+                    and str(node.args[0].value).endswith("transition"):
+                refuse(node, "the module imported by its name")
+        elif isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for part in (target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target]):
+                    if isinstance(part, ast.Attribute) and part.attr in ("verifier", "_verifier"):
+                        refuse(node, "a verifier given after the fact")
+    return found
+
+
+def test_nothing_in_the_node_reads_a_block_without_its_signatures():
+    """kern/transition.py verifies every signature of a block in `apply`,
+    `transition` and `begin`, which take no argument that turns a
+    verification off. The vectors of tests/vectors/kern/schemas.json,
+    whose signatures are fillers, are read through three functions apart,
+    each with a verifier that the tests define. Nothing in the node, the
+    explorer, the scripts or the networks names one of the three, gives
+    `apply`, `transition` or `begin` an argument that would verify
+    otherwise, makes a block to build without `begin`, or reaches what
+    the module keeps for itself: the syntax tree of every file is read for
+    the call, not for the word. The module holds no other way in: the
+    verifier of a block that is built is its own, given once, and every
+    function of the module that takes a verifier is private and reached
+    only from the functions named for that."""
+    import inspect
+
+    from kern import transition
+    for name in ("apply", "transition"):
+        assert tuple(inspect.signature(getattr(transition, name)).parameters) == (
+            "network_id", "state", "block", "language"), name
+        assert tuple(inspect.signature(getattr(transition, name + "_verified_by")).parameters) == (
+            "verifier", "network_id", "state", "block", "language"), name
+    assert tuple(inspect.signature(transition.begin).parameters) == ("network_id", "state", "proposer", "language")
+    assert tuple(inspect.signature(transition.begin_verified_by).parameters) == (
+        "verifier", "network_id", "state", "proposer", "language")
+    # The functions that take a verifier: the three readings, and private ones that only they and a block that
+    # is built reach. No attribute of a block that is built is a verifier a caller would set.
+    tree = ast.parse((ROOT / "kern" / "transition.py").read_text(encoding="utf-8"))
+    taking = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+              and "verifier" in [argument.arg for argument in node.args.args]}
+    assert taking - {"__init__"} == set(READINGS) | {"_charged", "_taken", "_operate"}
+    owner = _enclosing_functions(tree)
+    callers = {name: {owner[node] for node in ast.walk(tree) if isinstance(node, ast.Call)
+                      and _named(node.func) == name} for name in taking if name.startswith("_")}
+    building = {node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "Building"
+                for node in node.body if isinstance(node, ast.FunctionDef)}
+    assert all(found <= {"transition_verified_by"} | building | set(callers) for found in callers.values()), callers
+    assert not hasattr(transition, "_apply") and not hasattr(transition, "_transition")
+    sources = _sources("kern", "kern_explorer", "scripts", "networks")
+    assert len(sources) > 40 and ROOT / "kern" / "transition.py" in sources
+    for path in sources:
+        assert _reads_without_signatures(path.read_text(encoding="utf-8"), _rel(path)) == [], _rel(path)
+    # Where the certificates of today are made, `signatures` is the name of a member: the reading sees it, and
+    # it is no call of what judges a block.
+    bft = (ROOT / "kern" / "bft.py").read_text(encoding="utf-8")
+    assert [node for node in ast.walk(ast.parse(bft)) if isinstance(node, ast.keyword) and node.arg == "signatures"]
+    # The reading sees each way of giving the argument back, or of reading a block otherwise, and lets through
+    # what is not one.
+    for given in ("transition.apply_verified_by(fillers, network_id, state, block)",
+                  "from kern.transition import begin_verified_by as begin",
+                  "from kern import transition\nread = transition.transition_verified_by",
+                  "kern_transition.apply(network_id, state, block, signatures=False)",
+                  "transition(network_id, state, block, None, signatures=False)",
+                  "building = begin(network_id, state, proposer, verifier=lenient)",
+                  "building = transition.Building(network_id, state, proposer, None, lenient)",
+                  "getattr(transition, 'apply_verified_by')(fillers, n, s, b)",
+                  "getattr(transition, 'apply_' + 'verified_by')(fillers, n, s, b)",
+                  "vars(transition)['transition_verified_by'](fillers, n, s, b)",
+                  "transition._apply(lenient, n, s, b, None)",
+                  "transition._transition(lenient, n, s, b, None)",
+                  "transition._VERIFIED = lenient",
+                  "transition.Verifier.transaction = lambda *a: True",
+                  "b = transition.begin(n, s, p)\nb.verifier = lenient",
+                  "b = transition.begin(n, s, p)\nb._verifier = lenient",
+                  "setattr(b, 'verifier', lenient)",
+                  "transition.apply(n, s, b, **{'verifier': lenient})",
+                  "transition.slash(tables, reports)",
+                  "transition.rotate(n, before, txs)",
+                  "transition.charge(state, proposer, txs)",
+                  "transition.first_keys(n, before, txs)",
+                  "from kern.transition import *\napply_verified_by(f, n, s, b)",
+                  "from kern.transition import slash",
+                  "from kern.transition import _transition",
+                  "import kern.transition as kt\nkt._apply(lenient, n, s, b, None)",
+                  "import kern.transition\nkern.transition._VERIFIED = lenient",
+                  "from kern import transition as t\ngetattr(t, 'begin_verified_by')",
+                  "from . import transition as engine\nengine.slash(tables, reports)",
+                  "import importlib\nm = importlib.import_module('kern.transition')"):
+        assert _reads_without_signatures(given), given
+    for given in ("QuorumCertificate(kind=kind, level=level, round=round_, block_hash=h, signatures=signatures)",
+                  "transition.apply(network_id, state, block, language)",
+                  "building = transition.begin(network_id, state, proposer)",
+                  "signatures = certificate.signatures",
+                  "transition.header_rule(network_id, state, parent, header)",
+                  "slash(tables, reports)",
+                  "chain.rotate(keys)",
+                  "self.verifier_url = url",
+                  "getattr(config, 'apply_delay', 0)",
+                  "Verifier.verify(root, address, account_state, proof)"):
+        assert _reads_without_signatures(given) == [], given
+    assert _reads_without_signatures("def begin(n, s, p, l=None):\n    return Building(n, s, p, l, VERIFIED)",
+                                     "kern/transition.py") == []
+    assert _reads_without_signatures("def apply(n, s, b, l=None):\n    return apply_verified_by(VERIFIED, n, s, b, l)",
+                                     "kern/transition.py") == []
+    assert _reads_without_signatures("def offer(n, s, p, l=None):\n    return Building(n, s, p, l, VERIFIED)",
+                                     "kern/transition.py")
+    assert _reads_without_signatures("def read(n, s, b):\n    return apply_verified_by(LENIENT, n, s, b)",
+                                     "kern/transition.py")
+
+
 def test_api_stability_gives_the_real_prefixes_and_lengths():
     """It gave 0x0142, 0x0d0f and 0x097f, and signatures of 100+ characters."""
     section = _section(STABILITY.read_text(encoding="utf-8"), "### 2.5 Address format")

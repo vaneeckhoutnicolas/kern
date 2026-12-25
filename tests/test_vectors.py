@@ -36,6 +36,11 @@ ROOT = Path(__file__).resolve().parent.parent
 VECTORS = ROOT / "tests" / "vectors"
 OFFICIAL = ("rfc10073", "nist-acvp", "wycheproof")
 FROZEN = ("profile.json", "ed25519_edge_cases.json", "composite_signatures.json")
+# Kept as they were built, as composite_signatures.json is, with a digest written here: the vectors whose
+# signatures are real (docs/api-stability.md, section 9.11). Their program draws the signatures it makes, so the
+# test suite does not build them again; tests/test_signed_vectors.py sees that the file is what tests/signed_vectors.py
+# writes from the signatures it holds. A file built again, for another fee floor, takes changing its digest here.
+KEPT = {"signed.json": "ae64eadd92eff41a270a33ba2e5e9f132b0b453b1e3d24cbc314577dd562e694"}
 
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -239,8 +244,8 @@ def test_every_official_directory_comes_with_its_licence():
 
 def test_the_vectors_built_here_name_the_program_that_builds_them():
     built = {path: entry["generator"] for path, entry in ENTRIES.items() if "generator" in entry}
-    assert set(built) == {f"kern/{name}" for name in FROZEN} | {"kern/freeze.json", "kern/schemas.json",
-                                                                 "kern/p384_edge_cases.json"}
+    assert set(built) == {f"kern/{name}" for name in FROZEN + tuple(KEPT)} | {
+        "kern/freeze.json", "kern/schemas.json", "kern/p384_edge_cases.json"}
     for path, generator in built.items():
         for program in re.findall(r"tests/[\w/.]+\.(?:py|go)", generator):
             assert (ROOT / program).is_file(), program
@@ -249,6 +254,8 @@ def test_the_vectors_built_here_name_the_program_that_builds_them():
     assert built["kern/ed25519_edge_cases.json"] == "tests/ed25519_reference.py"
     assert built["kern/p384_edge_cases.json"] == "tests/p384_reference.py"
     assert built["kern/schemas.json"] == "tests/schema_vectors.py, with tests/schema_reference.py"
+    assert built["kern/signed.json"] == ("tests/signed_vectors.py, and tests/vectors/kern/profile_check.go for the "
+                                         "signatures made in Go")
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +393,14 @@ def test_the_record_of_the_freeze_is_itself_held():
     note = (ROOT / "docs" / "hybrid-signatures.md").read_text(encoding="utf-8")
     assert "frozen in this sixth version, on 12 November 2026" in note
     assert "Vectors can be added for a rule that exists." in note
+
+
+def test_the_vectors_kept_as_they_were_built_are_unchanged():
+    """A digest of the whole file, the same whatever its layout and its
+    line endings: changing one value takes changing it here, in plain
+    sight."""
+    assert {name: digest(_vectors(name)) for name in KEPT} == KEPT
+    assert not set(KEPT) & set(FROZEN)
 
 
 def test_the_note_names_every_kind_of_frozen_value_the_seventh_version_changes():

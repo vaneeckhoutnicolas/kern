@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
 import inspect
 import json
 import re
@@ -270,8 +271,8 @@ def test_a_table_of_constants_that_refuses_to_be_written(objects):
     # A block that is applied to such a state leads to a state that still holds the table: nothing replaced it.
     first_block = next(record for record in FILE["transitions"] if record.get("name") == "after_first")["block"]
     block = objects.expand(first_block)
-    for engine in (transition.transition, sch.transition):
-        after = engine(NETWORK, fixed, block, **({"signatures": False} if engine is transition.transition else {}))
+    for engine in (functools.partial(transition.transition_verified_by, sv.FILLERS), sch.transition):
+        after = engine(NETWORK, fixed, block)
         assert after["valid"] and type(after["state"]["constants"]) is Fixed and type(fixed["constants"]) is Fixed
 
 
@@ -282,7 +283,7 @@ def test_no_block_changes_a_constant(objects):
     for record in FILE["transitions"]:
         before, block = objects.objects[record["from"]], objects.expand(record["block"])
         fixed = _fixed(before)
-        answer = transition.apply(NETWORK, fixed, block, sch.Said(record.get("language", {})), signatures=False)
+        answer = transition.apply_verified_by(sv.FILLERS, NETWORK, fixed, block, sch.Said(record.get("language", {})))
         assert fixed["constants"] == before["constants"], record["why"]         # what it was given has not moved either
         if "rule" in record:
             assert answer == {"valid": False, **{name: record[name] for name in ("rule", "at") if name in record}}
@@ -334,7 +335,7 @@ def test_a_vote_changes_what_it_names_and_no_constant(objects):
     record = next(record for record in FILE["transitions"] if record.get("name") == "after_due")
     due, block = objects.objects[record["from"]], objects.expand(record["block"])
     language = record.get("language", {})
-    plain = transition.transition(NETWORK, due, block, sch.Said(language), signatures=False)
+    plain = transition.transition_verified_by(sv.FILLERS, NETWORK, due, block, sch.Said(language))
     activated = [proposal["proposal_id"] for proposal in plain["state"]["governance"]["protocol"]
                  if proposal["phase"] == "activated" and proposal["ended_at"] == block["header"]["level"]]
     assert plain["valid"] and len(activated) == 1 and set(ANOTHER) == set(VOTED)
@@ -350,7 +351,7 @@ def test_a_vote_changes_what_it_names_and_no_constant(objects):
         value["governance"]["protocol"][place]["payload"] = payload
         state.check("state", value, NETWORK)
         fixed = _fixed(value)
-        mine = transition.transition(NETWORK, fixed, block, sch.Said(language), signatures=False)
+        mine = transition.transition_verified_by(sv.FILLERS, NETWORK, fixed, block, sch.Said(language))
         assert mine["valid"] and mine == sch.transition(NETWORK, value, block, sch.Said(language)), payload
         after = mine["state"]
         state.check("state", after, NETWORK)

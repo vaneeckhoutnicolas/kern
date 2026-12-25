@@ -15,10 +15,17 @@ A state is a value of canonical JSON, as kern.state describes it, and a
 block is one of kern.schemas. This module takes a state and a block and
 gives the state the block leads to, or the name of the rule that makes the
 block invalid. Every function is pure: it changes nothing of what it is
-given, keeps nothing between two calls, and reads no clock.
+given, keeps nothing between two calls, and reads no clock. A block that
+a proposer builds one transaction at a time is the one object that keeps
+something: what `begin` gives keeps the block it builds, on a copy of the
+state it was given, which it does not change.
 
     apply(network_id, state, block)        the state a block leads to, when its header commits to it
     transition(network_id, state, block)   the same without the root of the header: the eight steps
+    begin(network_id, state, proposer)     the block of the next level, built one transaction at a time
+    Verifier                               what verifies the signatures of a block: the two rules apart
+    apply_verified_by, transition_verified_by, begin_verified_by
+                                           the same three, with a verifier the caller gives: the vectors
     charge, first_keys, rotate             what a block charges, and the keys it records
     decide, guard, delegate, govern, attest, contract
                                            one part of a block each, on the tables it reads
@@ -40,15 +47,21 @@ the position of the transaction that breaks the rule where there is one.
 An operation that fails is another matter: its transaction stays in the
 block, has paid its fee, and its position is in `failed`. What the
 consensus checks is answered by the name of the first rule that is
-broken, or by nothing: those names are this module's (CONSENSUS_RULES),
-since no vector holds them.
+broken, or by nothing: those names, and the order in which each function
+looks at its rules, are those of section 9.6 (CONSENSUS_RULES).
 
-Signatures. `apply` and `transition` verify every signature of a block,
-each with the key the registry holds for its level (kern.state): the
-signature of each transaction, the second one of a `rotate_key`, and those
-of the two votes a report quotes. `signatures=False` leaves all of them
-out, which is how the vectors are read: their signatures are fillers.
-What the consensus checks takes no such argument: a signature it is
+Signatures. `apply`, `transition` and `begin` verify every signature of a
+block, each with the key the registry holds for its level (kern.state):
+the signature of each transaction, the second one of a `rotate_key`, and
+those of the two votes a report quotes. No argument turns that off.
+`Verifier` is what verifies, and it holds the two rules apart: the
+signatures of the transactions, which make a block invalid, and the votes
+a report quotes, which make the report fail. The vectors of
+tests/vectors/kern/schemas.json hold fillers where signatures stand: they
+are read through `apply_verified_by`, `transition_verified_by` and
+`begin_verified_by`, which ask a verifier the caller gives, one the tests
+define, and which nothing in the node calls (tests/test_crypto_inventory.py).
+What the consensus checks takes no such argument either: a signature it is
 given to judge is verified. `smallest_certificate` judges nothing, and
 verifies no signature.
 
@@ -70,13 +83,17 @@ judges a block asks `header_rule`, `cadence` and `certificate_rule` as
 well as `apply`, and `final_block_rule` asks the first three in one go,
 once it has found that the certificate is the one of the block.
 
-Every rule of what a block does is held by the vectors of
-tests/vectors/kern/schemas.json and compared, on blocks drawn at random,
-with the section as executable text, a reference that is kept with the
-tests and that this module does not read. Of what the consensus checks,
-the vectors hold the number of the draw (tests/vectors/kern/profile.json)
-and nothing else yet: its tests are those of tests/test_consensus_rules.py,
-on real keys.
+Every rule of what a block does but the two of its signatures is held by
+the vectors of tests/vectors/kern/schemas.json and compared, on blocks
+drawn at random, with the section as executable text, a reference that is
+kept with the tests and that this module does not read. The two rules of
+the signatures are held by the vectors whose signatures are real,
+tests/vectors/kern/signed.json (section 9.11), in whole blocks; and so is
+what the consensus checks: the validator a draw names, the quorum, a
+header, a propose message, a vote, a certificate and a final block, each
+on the state before its block, and the backup key of a level. Two programs
+read that file: this module, through tests/test_signed_vectors.py, and the
+Go program kept next to it, with tables of its own.
 
 Nothing in the node uses this module yet: it still applies the blocks of
 sections 2.1 to 2.7 of that document.
@@ -114,10 +131,12 @@ SLASH_RULES = ("no_double_vote", "not_an_offence", "not_a_validator", "not_yet",
                "not_two", "no_contradiction", "slashed_before", "not_at_once", "nothing_to_take")
 CADENCE_RULES = ("too_soon",)
 
-# Two rules that no vector names, since a schema verifies no signature. The
-# eighth rule of what a block charges: every signature verifies, or the
-# block is invalid. And the rule of the votes a report quotes: each is
-# signed with the key of its level, or the report fails.
+# The two rules of the signatures, which no vector of the schemas names,
+# since a schema verifies no signature: the vectors whose signatures are
+# real name them (section 9.11). The eighth rule of what a block charges:
+# every signature verifies, or the block is invalid. And the rule of the
+# votes a report quotes: each is signed with the key of its level, or the
+# report fails.
 SIGNATURE_RULE = "wrong_signature"
 EVIDENCE_RULE = "votes_not_signed"
 
@@ -163,11 +182,11 @@ def _too_large(parameters: Mapping[str, Any], transactions: Sequence[Mapping[str
     return sum(schemas.transaction_size(tx) for tx in transactions) > parameters["max_block_bytes"]
 
 
-def _charge(state: Mapping[str, Any], balances: dict, nonces: dict, proposer: str,
+def _unpaid(state: Mapping[str, Any], balances: Mapping[str, int], nonces: Mapping[str, int],
             tx: Mapping[str, Any]) -> Optional[str]:
-    """Charges one transaction when its turn comes: the rule it breaks,
-    which makes its block invalid, or nothing once its fee has moved to
-    the proposer and its sender has taken its next nonce.
+    """The rule of what a block charges that one transaction breaks when
+    its turn comes, which makes its block invalid, or nothing: it changes
+    nothing, and `_pay` charges it.
 
     A transaction that breaks several of these rules makes its block
     invalid by each of them, and the document sets no order among them.
@@ -187,10 +206,26 @@ def _charge(state: Mapping[str, Any], balances: dict, nonces: dict, proposer: st
         return "wrong_nonce"
     if balances.get(sender, 0) < fee:
         return "unpaid_fee"
-    _move(balances, sender, -fee)
-    _move(balances, proposer, fee)
-    nonces[sender] = tx["nonce"] + 1
     return None
+
+
+def _pay(balances: dict, nonces: dict, proposer: str, tx: Mapping[str, Any]) -> None:
+    """A transaction that `_unpaid` lets through is charged: its fee moves
+    to the proposer, and its sender takes its next nonce."""
+    _move(balances, tx["sender"], -tx["fee"])
+    _move(balances, proposer, tx["fee"])
+    nonces[tx["sender"]] = tx["nonce"] + 1
+
+
+def _charge(state: Mapping[str, Any], balances: dict, nonces: dict, proposer: str,
+            tx: Mapping[str, Any]) -> Optional[str]:
+    """Charges one transaction when its turn comes: the rule it breaks,
+    which makes its block invalid, or nothing once its fee has moved to
+    the proposer and its sender has taken its next nonce."""
+    rule = _unpaid(state, balances, nonces, tx)
+    if rule is None:
+        _pay(balances, nonces, proposer, tx)
+    return rule
 
 
 def _transfer(balances: dict, tx: Mapping[str, Any]) -> bool:
@@ -229,11 +264,36 @@ def charge(state: Mapping[str, Any], proposer: str, transactions: Sequence[Mappi
 # ---------------------------------------------------------------------------
 
 
-def _key(network_id: bytes, registry: dict, level: int, tx: Mapping[str, Any]) -> Optional[str]:
+class _Known:
+    """The public keys of a key registry: every entry of every address,
+    the earlier keys of an address among them. They are read off the
+    registry the first time a block looks for one, as the transactions
+    before it left the registry, and each key the block records afterwards
+    is added. A block looks through the registry that way once at most,
+    however many keys it looks for. This is no part of the state: the
+    state holds the registry (section 9.14), and the root reads it."""
+
+    def __init__(self, registry: Mapping[str, Any]) -> None:
+        self.registry = registry
+        self.texts: Optional[set[str]] = None
+
+    def holds(self, text: str) -> bool:
+        """Whether an address has had this public key, given by its text."""
+        if self.texts is None:
+            self.texts = {entry["public_key"] for entries in self.registry.values() for entry in entries}
+        return text in self.texts
+
+    def recorded(self, text: str) -> None:
+        """A public key the block has just recorded in the registry."""
+        if self.texts is not None:
+            self.texts.add(text)
+
+
+def _key_rule(network_id: bytes, registry: Mapping[str, Any], tx: Mapping[str, Any], known: _Known) -> Optional[str]:
     """Looks at the two keys a transaction carries, on the registry as the
     transactions before it left it: the rule it breaks, the first one in
-    the order of the document, which makes its block invalid, or nothing
-    once the keys it carries are recorded from the level of the block.
+    the order of the document, which makes its block invalid, or nothing.
+    It records nothing: `_record` does.
 
     A text form is the one spelling of its key (note, section 5), so two
     keys of a registry are the same key exactly when their texts are."""
@@ -248,10 +308,27 @@ def _key(network_id: bytes, registry: dict, level: int, tx: Mapping[str, Any]) -
     if not keys.public_key_is_valid(public_key):
         return "not_a_key"
     # The public key alone: two addresses may have the same backup key.
-    if any(entry["public_key"] == tx["public_key"] for entries in registry.values() for entry in entries):
+    if known.holds(tx["public_key"]):
         return "key_known"
-    registry[sender] = [{"from": level, "public_key": tx["public_key"], "backup_key": tx["backup_key"]}]
     return None
+
+
+def _record(registry: dict, level: int, tx: Mapping[str, Any], known: _Known) -> None:
+    """The two keys a transaction carries, once `_key_rule` lets them
+    through, recorded for its sender from the level of the block."""
+    if "public_key" in tx:
+        registry[tx["sender"]] = [{"from": level, "public_key": tx["public_key"], "backup_key": tx["backup_key"]}]
+        known.recorded(tx["public_key"])
+
+
+def _key(network_id: bytes, registry: dict, level: int, tx: Mapping[str, Any], known: _Known) -> Optional[str]:
+    """Looks at the two keys a transaction carries: the rule it breaks,
+    which makes its block invalid, or nothing once the keys it carries
+    are recorded from the level of the block."""
+    rule = _key_rule(network_id, registry, tx, known)
+    if rule is None:
+        _record(registry, level, tx, known)
+    return rule
 
 
 def first_keys(network_id: bytes, before: Mapping[str, Any], transactions: Sequence[Mapping[str, Any]]) -> dict:
@@ -260,24 +337,31 @@ def first_keys(network_id: bytes, before: Mapping[str, Any], transactions: Seque
     (`level`) and `keys`. The second transaction of a new account finds
     the keys its first one recorded."""
     registry = copy.deepcopy(before["keys"])
+    known = _Known(registry)
     for position, tx in enumerate(transactions):
-        rule = _key(network_id, registry, before["level"], tx)
+        rule = _key(network_id, registry, before["level"], tx, known)
         if rule is not None:
             return {"valid": False, "rule": rule, "at": position}
     return {"valid": True, "keys": registry}
 
 
-def _signed(network_id: bytes, state: Mapping[str, Any], level: int, tx: Mapping[str, Any]) -> bool:
+def _key_of(state: Mapping[str, Any], level: int, tx: Mapping[str, Any]) -> Optional[bytes]:
+    """The key of the sender of a transaction at the level of its block,
+    once the rules of the keys hold for it: the one it carries, which is
+    recorded from that level, or the one the registry holds. A key that a
+    rotation of this block recorded is current from the next level: it
+    signs nothing here."""
+    if "public_key" in tx:
+        return keys.public_key_from_text(tx["public_key"])
+    return kern_state.current_key(state, tx["sender"], level)
+
+
+def _signed(network_id: bytes, key: Optional[bytes], tx: Mapping[str, Any]) -> bool:
     """The eighth rule of what a block charges: the signature of a
     transaction verifies with the key of its sender at the level of the
     block, and in a `rotate_key` the second signature verifies with the new
-    key, in the context `kern.rotate` (note, sections 6.3 and 6.4).
-
-    The key of the level is the one the registry holds, or the one the
-    transaction has just recorded. A key that a rotation of this block
-    recorded is current from the next level: it signs nothing here."""
-    current = kern_state.current_key(state, tx["sender"], level)
-    if current is None or not schemas.verify_transaction(network_id, tx, current):
+    key, in the context `kern.rotate` (note, sections 6.3 and 6.4)."""
+    if key is None or not schemas.verify_transaction(network_id, tx, key):
         return False
     return tx["kind"] != "rotate_key" or schemas.verify_rotation(network_id, tx)
 
@@ -287,7 +371,7 @@ def _signed(network_id: bytes, state: Mapping[str, Any], level: int, tx: Mapping
 # ---------------------------------------------------------------------------
 
 
-def _rotate(registry: dict, level: int, tx: Mapping[str, Any]) -> str:
+def _rotate(registry: dict, level: int, tx: Mapping[str, Any], known: _Known) -> str:
     """A `rotate_key` on the key registry, in the block of a level:
     `rotated`, or the rule that makes it fail, the first one broken in the
     order of the document, in which case nothing has changed.
@@ -303,7 +387,7 @@ def _rotate(registry: dict, level: int, tx: Mapping[str, Any]) -> str:
     new_key = keys.public_key_from_text(params["new_public_key"])
     if not keys.public_key_is_valid(new_key):
         raise ValueError("a new key that passes no check: its second signature verifies nothing, and no block holds it")
-    if any(entry["public_key"] == params["new_public_key"] for entries in registry.values() for entry in entries):
+    if known.holds(params["new_public_key"]):
         return "key_recorded"
     new_parts = kern_state.key_parts(new_key)
     for entry in mine:
@@ -317,6 +401,7 @@ def _rotate(registry: dict, level: int, tx: Mapping[str, Any]) -> str:
     if level + 1 > INT_MAX:
         return "level_out_of_range"
     mine.append({"from": level + 1, "public_key": params["new_public_key"], "backup_key": params["new_backup_key"]})
+    known.recorded(params["new_public_key"])
     return "rotated"
 
 
@@ -330,7 +415,8 @@ def rotate(network_id: bytes, before: Mapping[str, Any], transactions: Sequence[
     then the registry as they leave it. A rotation that fails stays in its
     block. No signature is verified here."""
     registry = copy.deepcopy(before["keys"])
-    did = [_rotate(registry, before["level"], tx) for tx in transactions]
+    known = _Known(registry)
+    did = [_rotate(registry, before["level"], tx, known) for tx in transactions]
     return {"did": did, "keys": registry}
 
 
@@ -1034,7 +1120,8 @@ def _guard(state: dict, tx: Mapping[str, Any]) -> bool:
     return True
 
 
-def _operate(network_id: bytes, state: dict, tx: Mapping[str, Any], says: Says, signatures: bool) -> bool:
+def _operate(network_id: bytes, state: dict, tx: Mapping[str, Any], says: Says, verifier: Any,
+             known: _Known) -> bool:
     """The operation of a transaction that has paid, on a whole state:
     whether it succeeded. One that fails changes nothing else."""
     kind, level, constants = tx["kind"], state["level"], state["constants"]
@@ -1052,13 +1139,10 @@ def _operate(network_id: bytes, state: dict, tx: Mapping[str, Any], says: Says, 
     if kind in ("originate", "call"):
         return _contract(network_id, state, tx, says) not in CONTRACT_RULES
     if kind == "rotate_key":
-        return _rotate(state["keys"], level, tx) not in ROTATING_RULES
-    signed = None
-    if signatures:
-        def signed(vote: Mapping[str, Any]) -> bool:
-            """A vote quoted as evidence is verified with the key the registry held at its level."""
-            key = kern_state.current_key(state, vote["validator"], vote["level"])
-            return key is not None and schemas.verify_message(network_id, vote, key)
+        return _rotate(state["keys"], level, tx, known) not in ROTATING_RULES
+    def signed(vote: Mapping[str, Any]) -> bool:
+        """A vote quoted as evidence, asked of the verifier with the key the registry held at its level."""
+        return verifier.evidence(network_id, kern_state.current_key(state, vote["validator"], vote["level"]), vote)
     outcome = _report(state, state["governance"]["protocol"], level, period, tx, signed)
     if isinstance(outcome, str):
         return False
@@ -1116,44 +1200,73 @@ def _move_on(state: dict) -> None:
                 _move(balances, proposal["submitter"], bond)
 
 
-def transition(network_id: bytes, state: Mapping[str, Any], block: Mapping[str, Any], language: Any = None, *,
-               signatures: bool = True) -> dict:
-    """What a block does to a whole state, by the eight steps of section
-    9.16: the state it leads to and the positions of the transactions
-    whose operation failed, or the rule that makes the block invalid and
-    the position of the transaction that breaks it. The root of that state
-    is not looked at here: `apply` does.
+class Verifier:
+    """What says whether the signatures of a block verify: this module's
+    own, which verifies each one with the key the registry holds for its
+    level (section 9.14). `apply`, `transition` and `begin` ask this one,
+    and no other.
 
-    The signatures of the block are verified, each with the key of its
-    level, unless `signatures` is false. `language` answers for the
-    language where the block creates or calls a contract: by default an
-    `Interpreter`.
+    - `transaction` is the eighth rule of what a block charges (section
+      9.16): the signature of a transaction verifies with `key`, the key
+      of its sender at the level of the block, and in a `rotate_key` the
+      second signature verifies with the new key, in the context
+      `kern.rotate`. A block that breaks it is invalid.
+    - `evidence` is what a report asks of each of the two votes it quotes
+      (section 9.17): the vote verifies with `key`, the key the registry
+      held for its validator at the level of the vote. A report whose
+      votes do not is an operation that fails, and its block stays valid.
 
-    Raises ValueError on what no block holds: a proposer that is not a
-    validator, which the consensus refuses before this is called, and, when
-    no signature is looked at, a rotation to a key that passes no check."""
-    header, transactions = block["header"], block["transactions"]
-    level, proposer = header["level"], header["proposer"]
-    if level != state["level"] + 1:
-        return {"valid": False, "rule": "wrong_level"}
-    if _too_large(state["parameters"], transactions):
-        return {"valid": False, "rule": "block_too_large"}
-    if _validating(state, proposer) is None:
-        raise ValueError("the proposer of a block is a validator: the consensus says which one")
-    language = Interpreter() if language is None else language
-    new = copy.deepcopy(dict(state))
+    `key` is None for an address that has no key at that level: nothing
+    verifies then. Each method answers for one rule, and neither reads
+    what the other answers. Another object with the same two methods can
+    be given in its place, to `apply_verified_by` and the two functions
+    beside it: the tests give one to read the vectors, whose signatures
+    are fillers."""
+
+    def transaction(self, network_id: bytes, key: Optional[bytes], tx: Mapping[str, Any]) -> bool:
+        return _signed(network_id, key, tx)
+
+    def evidence(self, network_id: bytes, key: Optional[bytes], vote: Mapping[str, Any]) -> bool:
+        return key is not None and schemas.verify_message(network_id, vote, key)
+
+
+_VERIFIED = Verifier()                  # what `apply`, `transition` and `begin` ask, and what nothing replaces
+
+
+def _charged(network_id: bytes, new: Mapping[str, Any], tx: Mapping[str, Any], verifier: Any,
+             known: _Known) -> Optional[str]:
+    """The rule of what a block charges that one transaction breaks, on the
+    state as the transactions before it left it (section 9.16): the first
+    one in the order of this module, the six rules of a block, then the
+    five of the keys, then the signature; or nothing. Nothing changes
+    here, so that a transaction that a block cannot take leaves the state
+    as it found it."""
+    rule = _unpaid(new, new["balances"], new["nonces"], tx) or _key_rule(network_id, new["keys"], tx, known)
+    if rule is None and not verifier.transaction(network_id, _key_of(new, new["level"], tx), tx):
+        rule = SIGNATURE_RULE
+    return rule
+
+
+def _taken(network_id: bytes, new: dict, proposer: str, tx: Mapping[str, Any], says: Says, verifier: Any,
+           known: _Known) -> bool:
+    """A transaction that breaks no rule of what a block charges, taken by
+    its block: its fee moves to the proposer, its sender takes its next
+    nonce, the keys it carries are recorded from the level of the block,
+    and its operation is applied (section 9.16). Whether the operation
+    succeeded: one that fails changes nothing else, and its transaction
+    stays in the block, having paid."""
+    _pay(new["balances"], new["nonces"], proposer, tx)
+    _record(new["keys"], new["level"], tx, known)
+    return _operate(network_id, new, tx, says, verifier, known)
+
+
+def _closed(new: dict, proposer: str) -> None:
+    """Steps 3 to 8 of a block, once its transactions are applied: the
+    reward, the bonds and the delegations that return, the proposals that
+    move on, what leaves the state, and the snapshot at the end of an
+    epoch (section 9.16)."""
+    level = new["level"]
     balances, constants = new["balances"], new["constants"]
-    new["level"] = level                                                                 # step 1
-    failed = []
-    for position, tx in enumerate(transactions):                                         # step 2
-        rule = _charge(new, balances, new["nonces"], proposer, tx) or _key(network_id, new["keys"], level, tx)
-        if rule is None and signatures and not _signed(network_id, new, level, tx):
-            rule = SIGNATURE_RULE
-        if rule is not None:
-            return {"valid": False, "rule": rule, "at": position}
-        if not _operate(network_id, new, tx, _asking(language, position), signatures):
-            failed.append(position)
-    language.done()
     minted = reward(new, proposer)                                                       # step 3
     for holder, amount in minted["credits"].items():
         _move(balances, holder, amount)
@@ -1179,18 +1292,199 @@ def transition(network_id: bytes, state: Mapping[str, Any], block: Mapping[str, 
     if level % constants["epoch_blocks"] == 0:                                           # step 8
         new["consensus_set"] = [{"address": validator["address"], "stake": _backing(new, validator["address"])}
                                 for validator in new["validators"]]
-    return {"valid": True, "state": new, "failed": failed}
 
 
-def apply(network_id: bytes, state: Mapping[str, Any], block: Mapping[str, Any], language: Any = None, *,
-          signatures: bool = True) -> dict:
+def transition(network_id: bytes, state: Mapping[str, Any], block: Mapping[str, Any], language: Any = None) -> dict:
+    """What a block does to a whole state, by the eight steps of section
+    9.16: the state it leads to and the positions of the transactions
+    whose operation failed, or the rule that makes the block invalid and
+    the position of the transaction that breaks it. The root of that state
+    is not looked at here: `apply` does.
+
+    Every signature of the block is verified, each with the key of its
+    level, by this module's `Verifier`: no argument turns that off.
+    `language` answers for the language where the block creates or calls
+    a contract: by default an `Interpreter`.
+
+    Raises ValueError on what no block holds: a proposer that is not a
+    validator, which the consensus refuses before this is called."""
+    return transition_verified_by(_VERIFIED, network_id, state, block, language)
+
+
+def apply(network_id: bytes, state: Mapping[str, Any], block: Mapping[str, Any], language: Any = None) -> dict:
     """A whole block on a whole state: what `transition` gives, when the
     header of the block commits to the state it leads to, by the function
     that state names."""
-    result = transition(network_id, state, block, language, signatures=signatures)
+    return apply_verified_by(_VERIFIED, network_id, state, block, language)
+
+
+def transition_verified_by(verifier: Any, network_id: bytes, state: Mapping[str, Any], block: Mapping[str, Any],
+                           language: Any = None) -> dict:
+    """`transition`, with the signatures of the block verified by
+    `verifier` in the place of this module's `Verifier`: an object with
+    the same two methods, `transaction` and `evidence`. The vectors of
+    tests/vectors/kern/schemas.json are read this way, with a verifier
+    the tests define, since their signatures are fillers. Nothing in the
+    node calls it: tests/test_crypto_inventory.py reads the code of the
+    node, its tools and its networks for a call that names it.
+
+    Raises ValueError as `transition` does, and, with a verifier that
+    lets a rotation through without its second signature, on a rotation
+    to a key that passes no check: no block holds one."""
+    header, transactions = block["header"], block["transactions"]
+    level, proposer = header["level"], header["proposer"]
+    if level != state["level"] + 1:
+        return {"valid": False, "rule": "wrong_level"}
+    if _too_large(state["parameters"], transactions):
+        return {"valid": False, "rule": "block_too_large"}
+    if _validating(state, proposer) is None:
+        raise ValueError("the proposer of a block is a validator: the consensus says which one")
+    language = Interpreter() if language is None else language
+    new = copy.deepcopy(dict(state))                                                     # the one copy
+    new["level"] = level                                                                 # step 1
+    known = _Known(new["keys"])
+    failed = []
+    for position, tx in enumerate(transactions):                                         # step 2
+        rule = _charged(network_id, new, tx, verifier, known)
+        if rule is not None:
+            return {"valid": False, "rule": rule, "at": position}
+        if not _taken(network_id, new, proposer, tx, _asking(language, position), verifier, known):
+            failed.append(position)
+    language.done()
+    _closed(new, proposer)                                                               # steps 3 to 8
+    return {"valid": True, "state": new, "failed": failed}
+
+
+def apply_verified_by(verifier: Any, network_id: bytes, state: Mapping[str, Any], block: Mapping[str, Any],
+                      language: Any = None) -> dict:
+    """`apply`, with the signatures of the block verified by `verifier`,
+    as `transition_verified_by` says: the reading of the vectors."""
+    result = transition_verified_by(verifier, network_id, state, block, language)
     if result["valid"] and block["header"]["state_root"] != kern_state.state_root(network_id, result["state"]).hex():
         return {"valid": False, "rule": "wrong_state_root"}
     return result
+
+
+# ---------------------------------------------------------------------------
+# Section 9.16: a block built one transaction at a time. The proposer of a
+# block chooses what it holds: the steps are those of `transition`, taken
+# as each transaction is offered.
+# ---------------------------------------------------------------------------
+
+# What a block that is built does with a transaction it is offered.
+TAKEN, LEFT, EVICTED = "taken", "left", "evicted"
+
+
+class Building:
+    """The block of the level after a state, built one transaction at a
+    time by its proposer, as `begin` opens it: the working state, which is
+    the state as the transactions taken so far leave it, and what the
+    block holds so far. `offer` says what the block does with one
+    transaction, and takes it when it can; `finish` takes the steps that
+    follow the transactions of a block and gives the root of the state.
+
+    The state given to `begin` is copied once, there. A transaction that
+    is not taken changes nothing of the working state: every rule of what
+    a block charges is looked at before anything moves, so no copy is
+    made to try one. Each transaction is looked at as `transition` looks
+    at it, and the block a building gives is one `apply` accepts, leading
+    to the same state. What verifies its signatures is given once, by
+    `begin` or `begin_verified_by`, and kept as its own: no attribute of a
+    building is one a caller sets."""
+
+    def __init__(self, network_id: bytes, state: Mapping[str, Any], proposer: str, language: Any,
+                 verifier: Any) -> None:
+        level = state["level"] + 1
+        if level > INT_MAX:
+            raise ValueError("a state of the last level there is has no block after it")
+        if _validating(state, proposer) is None:
+            raise ValueError("the proposer of a block is a validator: the consensus says which one")
+        self.network_id, self.proposer, self._verifier = network_id, proposer, verifier          # given once
+        self.language = Interpreter() if language is None else language
+        self.state = copy.deepcopy(dict(state))                                          # the one copy
+        self.state["level"] = level                                                      # step 1
+        self.known = _Known(self.state["keys"])
+        self.room = state["parameters"]["max_block_bytes"]
+        self.transactions: list[Mapping[str, Any]] = []
+        self.failed: list[int] = []
+        self.finished = False
+
+    def offer(self, tx: Mapping[str, Any]) -> tuple[str, Optional[str]]:
+        """What this block does with a transaction, on the state as the
+        transactions it has taken leave it: `(TAKEN, None)` once it is
+        applied, as the next transaction of the block (step 2); or `LEFT`
+        or `EVICTED` with the rule it breaks, in which case nothing has
+        changed.
+
+        A transaction is left when its nonce is ahead of the one of its
+        sender, and below the last one there is, or when the block has no
+        room left for its size: a later block may take it. It is evicted
+        when it breaks any other rule of what a block charges, on the
+        state as it stands. Most of those rules read the state; three of
+        them read a part of it that can change so that the transaction is
+        taken later, by this block or by a later one: `wrong_signature`,
+        for one signed by a key that a rotation records, which signs from
+        the level after the block of the rotation; `unpaid_fee`, for one
+        whose sender does not hold the fee yet, which a later transaction
+        can give it; and `fee_under_floor`, for one whose fee is under the
+        floor, which a protocol proposal can lower or turn off, from the
+        level after the block that decides it. Which of the two a
+        transaction that a block cannot take is, is no rule of the
+        document: it is this module's, and what a node does with a
+        transaction that is evicted is not said here.
+
+        Raises ValueError once the block is finished, and on what no
+        block holds, as `transition` raises: the working state is then of
+        no use."""
+        if self.finished:
+            raise ValueError("a block that is finished takes no more transactions")
+        size = schemas.transaction_size(tx)
+        if size > self.room:
+            return LEFT, "block_too_large"
+        rule = _charged(self.network_id, self.state, tx, self._verifier, self.known)
+        if rule is not None:
+            ahead = self.state["nonces"].get(tx["sender"], 0) < tx["nonce"] < INT_MAX
+            return (LEFT if rule == "wrong_nonce" and ahead else EVICTED), rule
+        position = len(self.transactions)
+        if not _taken(self.network_id, self.state, self.proposer, tx, _asking(self.language, position),
+                      self._verifier, self.known):
+            self.failed.append(position)
+        self.transactions.append(tx)
+        self.room -= size
+        return TAKEN, None
+
+    def finish(self) -> dict:
+        """The block as its transactions leave it, once steps 3 to 8 are
+        taken: the transactions it holds, in their order, the state it
+        leads to, the positions of the transactions whose operation
+        failed, and the root of that state, which its header commits to.
+        The header itself is the proposer's to write and sign (section
+        9.7). Raises ValueError the second time."""
+        if self.finished:
+            raise ValueError("a block that is finished takes no more transactions, and ends once")
+        self.finished = True
+        self.language.done()
+        _closed(self.state, self.proposer)                                               # steps 3 to 8
+        return {"transactions": list(self.transactions), "state": self.state, "failed": list(self.failed),
+                "state_root": kern_state.state_root(self.network_id, self.state).hex()}
+
+
+def begin(network_id: bytes, state: Mapping[str, Any], proposer: str, language: Any = None) -> Building:
+    """The block of the level after `state`, proposed by `proposer`, to be
+    built one transaction at a time (`Building`). Its signatures are
+    verified as `transition` verifies them, and `language` answers for the
+    language as it does for `transition`.
+
+    Raises ValueError on a proposer that is not a validator, which the
+    consensus names, and on a state of the last level there is."""
+    return Building(network_id, state, proposer, language, _VERIFIED)
+
+
+def begin_verified_by(verifier: Any, network_id: bytes, state: Mapping[str, Any], proposer: str,
+                      language: Any = None) -> Building:
+    """`begin`, with the signatures verified by `verifier`, as
+    `transition_verified_by` says: the reading of the vectors."""
+    return Building(network_id, state, proposer, language, verifier)
 
 
 # ---------------------------------------------------------------------------
@@ -1247,11 +1541,12 @@ def ahead(header: Mapping[str, Any], clock: int) -> bool:
 # of each of them at the level of the block (section 9.14).
 # ---------------------------------------------------------------------------
 
-# The rules of this part: one family of names. The document states what
-# they hold and gives them no name, and no vector names them: these are
-# names of this module. The sentence of section 9.18 on the level has two
-# names in the module: `wrong_level` for `apply`, and `not_this_level`
-# here, for a header, a proposal, a vote and a certificate.
+# The rules of this part: one family of names, those section 9.6 gives
+# with what each one holds and the order in which each function looks at
+# them. The vectors whose signatures are real name them (section 9.11).
+# The sentence of section 9.18 on the level has two names: `wrong_level`
+# for `apply`, and `not_this_level` here, for a header, a proposal, a vote
+# and a certificate.
 CONSENSUS_RULES = ("not_this_level", "wrong_parent", "not_the_proposer", "wrong_header_signature",
                    "signer_not_a_validator", "no_quorum", "wrong_message_signature",
                    "not_the_certificate_of_the_block")
@@ -1335,11 +1630,11 @@ def header_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[str
       in the context `kern.header`: it verifies with the key of that
       address at the level of the header (section 9.14).
 
-    The document sets no order among these: the order is that of this
-    module, in which the signature is verified last. Nothing here ties
-    `parent` to `state`: the caller holds a state together with the
-    header of the block that left it. The moment of the block is not
-    looked at: `cadence` does."""
+    An object that breaks several rules is answered by the first one, in
+    the order of section 9.6, in which the signature is verified last.
+    Nothing here ties `parent` to `state`: the caller holds a state
+    together with the header of the block that left it. The moment of the
+    block is not looked at: `cadence` does."""
     if header["level"] != state["level"] + 1:
         return "not_this_level"
     parent_hash = schemas.block_hash(network_id, parent)
@@ -1371,7 +1666,7 @@ def propose_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[st
       validator, in the context `kern.propose`: it verifies with the key
       of that address at the level of the message.
 
-    The order is that of this module, the signature last. What ties the
+    The order is that of section 9.6, the signature last. What ties the
     message to its block and to the proof it travels with is the form of
     the frame that carries them (section 9.8), and is not looked at."""
     if message["level"] != state["level"] + 1:
@@ -1398,7 +1693,7 @@ def vote_signer_rule(network_id: bytes, state: Mapping[str, Any], vote: Mapping[
     of this state holds for the level of the vote. For the level after
     the state that key is settled; for a later level, a rotation in a
     block this state has not seen can still record another. The validator
-    is looked at before the signature, which is an order of this module."""
+    is looked at before the signature, in the order of section 9.6."""
     if vote["validator"] not in _weights(state):
         return "signer_not_a_validator"
     if not _signed_by_its_validator(network_id, state, vote):
@@ -1420,9 +1715,9 @@ def vote_rule(network_id: bytes, state: Mapping[str, Any], vote: Mapping[str, An
       level, and its signature verifies with the key of its address at
       that level.
 
-    The document sets no order among these: the order is that of this
-    module, in which a signature is verified last. Which block the vote is
-    for is not looked at."""
+    An object that breaks several rules is answered by the first one, in
+    the order of section 9.6, in which a signature is verified last. Which
+    block the vote is for is not looked at."""
     if vote["level"] != state["level"] + 1:
         return "not_this_level"
     return vote_signer_rule(network_id, state, vote)
@@ -1480,12 +1775,11 @@ def certificate_rule(network_id: bytes, state: Mapping[str, Any], certificate: M
       that address (`schemas.vote_of`).
 
     Every signature is verified, and not only those of a quorum: the
-    document says every one. It sets no order among its three rules: the
-    order is that of this module, in which the quorum, which costs no
-    verification, is looked at before any signature. Which block the
-    certificate is for is not looked at: the form of a final block and of
-    a frame ties a certificate to its block (sections 9.7 and 9.8), and
-    `final_block_rule` ties it again."""
+    document says every one. The order is that of section 9.6, in which
+    the quorum, which costs no verification, is looked at before any
+    signature. Which block the certificate is for is not looked at: the
+    form of a final block and of a frame ties a certificate to its block
+    (sections 9.7 and 9.8), and `final_block_rule` ties it again."""
     if certificate["level"] != state["level"] + 1:
         return "not_this_level"
     signed, weights = certificate["signatures"], _weights(state)
@@ -1556,10 +1850,9 @@ def final_block_rule(network_id: bytes, state: Mapping[str, Any], parent: Mappin
     consensus reads its validators (docs/consensus-wire.md), and on the
     header of the block that left it.
 
-    That order is a choice of this module: the document sets none. It
-    applies nothing and reads no clock: `apply` says whether the block
-    leads to the state its header commits to, and `ahead` whether a node
-    takes it yet."""
+    That order is the one of section 9.6. It applies nothing and reads no
+    clock: `apply` says whether the block leads to the state its header
+    commits to, and `ahead` whether a node takes it yet."""
     constants, header = state["constants"], final_block["block"]["header"]
     certificate = final_block["certificate"]
     if (certificate["kind"] != "endorse" or certificate["level"] != header["level"]

@@ -90,6 +90,26 @@ def filler_signature(n: int) -> bytes:
     return bytes(data)
 
 
+class Fillers:
+    """What reads the signatures of these vectors: they are fillers, and
+    none of them verifies, so each is taken as it is. kern/transition.py
+    verifies every signature of a block in `apply`, `transition` and
+    `begin`; the tests that read the whole blocks of this file give it
+    this object instead, through `apply_verified_by` and the two functions
+    beside it. It answers yes for the signatures of a transaction and for
+    a vote a report quotes, as the reference does, which verifies none:
+    the two methods of a verifier of that module."""
+
+    def transaction(self, network_id: bytes, key: Any, tx: Any) -> bool:
+        return True
+
+    def evidence(self, network_id: bytes, key: Any, vote: Any) -> bool:
+        return True
+
+
+FILLERS = Fillers()
+
+
 def copy(value: Any) -> Any:
     return json.loads(json.dumps(value))
 

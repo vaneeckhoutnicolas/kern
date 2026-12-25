@@ -9,7 +9,7 @@ the same files.
 | `rfc10073/` | Composite ML-DSA, every combination of the standard; Kern uses `id-MLDSA65-ECDSA-P384-SHA512` | IETF, LAMPS working group |
 | `nist-acvp/` | ML-DSA key generation and signature verification (FIPS 204); Kern uses the ML-DSA-65 groups, and for verification the external, pure interface. SLH-DSA key generation, signature generation and signature verification (FIPS 205), as three extracts: the test groups of the two parameter sets of `kern/slhdsa.py` | NIST, ACVP Server |
 | `wycheproof/` | ML-DSA-65 (verification, and signing from seeds), ECDSA on P-384 with SHA-384, and Ed25519, with many malformed inputs | Project Wycheproof, C2SP |
-| `kern/` | The reference vectors of the signature profile (`docs/hybrid-signatures.md`, section 17): its byte rules, the cases of the rules for ECDSA on P-384 and for Ed25519 on which implementations disagree, composite signatures exchanged between two programs. The vectors of the schemas of structure version 1 (`docs/api-stability.md`, section 9). And the Go program that recomputes them | This repository |
+| `kern/` | The reference vectors of the signature profile (`docs/hybrid-signatures.md`, section 17): its byte rules, the cases of the rules for ECDSA on P-384 and for Ed25519 on which implementations disagree, composite signatures exchanged between two programs. The vectors of the schemas of structure version 1 (`docs/api-stability.md`, section 9), and those of that structure whose signatures are real. And the Go program that recomputes them | This repository |
 
 `SOURCES.json` lists every file of this directory with its origin.
 
@@ -32,6 +32,11 @@ the same files.
   included, through `kern.transition`, and compares that module with the
   reference on blocks drawn at random. `tests/test_protected_parameters.py`
   applies the whole blocks again, to hold what no proposal changes.
+- `tests/test_signed_vectors.py` runs `kern/signed.json`, the vectors of
+  structure version 1 whose signatures are real, through `kern.transition`
+  and `kern.state`, every signature verified, and sees that
+  `tests/signed_vectors.py` writes the file again, to the byte, from the
+  signatures it holds.
 - `tests/test_slhdsa.py` runs the three extracts of `nist-acvp/` through
   `kern.slhdsa`: every key, every signature and every verdict of the test
   groups they keep. The Go program runs their twenty keys, with a key
@@ -39,7 +44,11 @@ the same files.
   does not sign or verify with it.
 - `kern/profile_check.go` does the same with the Go standard library alone.
   The continuous integration runs it on every pull request, on the vectors
-  of `kern/` and, with `-official`, on the official files.
+  of `kern/` and, with `-official`, on the official files. With `-signed`
+  it reads `kern/signed.json`, every signature verified, and makes again,
+  byte for byte, the half of its signatures that it made; the continuous
+  integration runs that mode too, and `tests/signed_vectors.py` runs it on
+  the file it builds, which it keeps only if the Go program accepts it.
 
 ## Unchanged copies, and three extracts
 
@@ -80,6 +89,15 @@ list.
 
 `kern/schemas.json` is not one of the three: the schemas it holds are a
 draft under review, and the file is rebuilt with them.
+
+`kern/signed.json` is not one of them either. It is kept as it was built,
+as `kern/composite_signatures.json` is: the signatures it holds that were
+made in Python are drawn at random, so the tests do not build it again.
+`tests/test_vectors.py` holds a digest of it, and
+`tests/test_signed_vectors.py` sees that it is what
+`tests/signed_vectors.py` writes from the signatures it holds. Its states
+have the fee floor on, at two values the program takes as arguments: a
+file built again for other values takes a new digest.
 
 ## Licences
 

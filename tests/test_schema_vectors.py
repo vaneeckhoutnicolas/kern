@@ -1226,7 +1226,8 @@ def test_what_a_block_charges(read):
                      "`max_block_bytes` bounds every block, whether the fee floor is on or not.",
                      "the next part cuts it in five rules, each with its vectors",
                      "a schema verifies no signature, and no signature of these vectors verifies",
-                     "Its tests are those of `kern/transition.py`, on real keys."):
+                     "`kern/transition.py` names that rule `wrong_signature`, and the vectors whose signatures are "
+                     "real hold it, in whole blocks (section 9.11)."):
         assert sentence in part, sentence
 
 
@@ -1779,7 +1780,7 @@ def test_what_a_slash_takes_and_when_a_report_fails():
                      "A report whose votes are not signed that way fails, like one that breaks a rule of the list.",
                      "`kern/transition.py` names that rule `votes_not_signed`, and looks at it after the five rules "
                      "of a `slash_consensus_equivocation` and before the last rule of the list",
-                     "the tests of that rule are those of `kern/transition.py`, on real keys",
+                     "the vectors whose signatures are real hold that rule, in whole blocks (section 9.11)",
                      "nothing is marked, and the offence can be reported again"):
         assert sentence in PARTS["Reporting an offence"], sentence
 

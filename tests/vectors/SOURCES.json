@@ -157,6 +157,11 @@
    "licence": "Apache-2.0"
   },
   {
+   "path": "kern/signed.json",
+   "generator": "tests/signed_vectors.py, and tests/vectors/kern/profile_check.go for the signatures made in Go",
+   "licence": "Apache-2.0"
+  },
+  {
    "path": "kern/profile_check.go",
    "written_here": "The Go program that recomputes the vectors of kern/ and runs the official files",
    "licence": "Apache-2.0"

@@ -37,12 +37,31 @@
 //
 //	go run profile_check.go -sign composite_signatures.json
 //
+// With -signed it checks the vectors of structure version 1 whose
+// signatures are real (docs/api-stability.md, section 9.11), which
+// tests/signed_vectors.py builds: every signature verified with the key of
+// its level, it must give the same verdicts and the same roots to the whole
+// blocks, the same verdicts to the headers, the propose messages, the
+// votes, the certificates and the final blocks on the state before their
+// block, and the same draws, quorums and backup keys; and it makes again,
+// byte for byte, the half of the signatures that it made itself.
+//
+//	go run profile_check.go -signed signed.json
+//
+// With -signer it makes that half: tests/signed_vectors.py runs it and
+// sends it one request a line.
+//
+//	go run profile_check.go -signer
+//
 // Needs Go 1.27 or later, for crypto/mldsa. Not part of the node and not
 // run by the test suite, which is Python; the continuous integration runs
-// the first three commands on every pull request.
+// the first three commands and the one with -signed on every pull request,
+// and tests/signed_vectors.py runs the one with -signed on the file it
+// builds.
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
@@ -3496,8 +3515,12 @@ func slashValidator(tables map[string]any, offender string, offence uint64) (*bi
 
 // reportOffence applies the report of an offence to the tables of a state:
 // `slashed`, with what each address receives and what is burned, or the
-// first rule it breaks. A report that fails changes nothing.
-func reportOffence(tables map[string]any, protocol []any, level, period uint64, operation map[string]any) (string, credits, *big.Int) {
+// first rule it breaks. A report that fails changes nothing. When `signed`
+// is given, it says of a vote whether its validator signed it with the key
+// of its level: the two votes of a report of consensus are asked once the
+// rules that read them hold, before anything is taken (section 9.17).
+func reportOffence(tables map[string]any, protocol []any, level, period uint64, operation map[string]any,
+	signed func(vote map[string]any) bool) (string, credits, *big.Int) {
 	sender, params := textAt(operation, "sender"), mapAt(operation, "params")
 	breaks, paid := map[string]bool{}, credits{}
 	if textAt(operation, "kind") == "slash_attestation_equivocation" {
@@ -3571,6 +3594,10 @@ func reportOffence(tables map[string]any, protocol []any, level, period uint64, 
 	if broken := firstBroken(breaks); broken != "" {
 		return broken, nil, nil
 	}
+	if signed != nil && textAt(operation, "kind") == "slash_consensus_equivocation" &&
+		!(signed(mapAt(params, "msg_a")) && signed(mapAt(params, "msg_b"))) {
+		return "votes_not_signed", nil, nil
+	}
 	toSender, burned, took := slashValidator(tables, offender, offence)
 	if !took {
 		return "nothing_to_take", nil, nil
@@ -3590,7 +3617,7 @@ func slashBlock(before map[string]any, operations []any) map[string]any {
 	did, paid, burned := []any{}, credits{}, new(big.Int)
 	for _, operation := range objectsOf(operations) {
 		outcome, received, gone := reportOffence(tables, listAt(tables, "protocol"), levelAt(before, "level"),
-			levelAt(before, "delegation_unbonding_blocks"), operation)
+			levelAt(before, "delegation_unbonding_blocks"), operation, nil)
 		did = append(did, outcome)
 		if outcome != "slashed" {
 			continue
@@ -4083,6 +4110,95 @@ func operateBlock(before map[string]any, operations []any, tables []string, lang
 	return after
 }
 
+// ------------------------------------------------- the key of an address at a level
+
+// currentKey is the key of an address at a level (section 9.14): the last
+// entry of the registry whose `from` is not above that level, or nil when
+// the address has none then. A signature made for a level is verified with
+// the key that was current at that level.
+func currentKey(state map[string]any, address string, level uint64) []byte {
+	var key []byte
+	for _, entry := range objectsOf(listAt(mapAt(state, "keys"), address)) {
+		if levelAt(entry, "from") > level {
+			break
+		}
+		key = keyBytes(entry)
+	}
+	return key
+}
+
+// currentBackupKey is the backup key of an address at a level (note,
+// section 6.4): the first entry of an address gives its own from its
+// `from`, and a later one, which a rotation recorded, only
+// backup_key_delay_blocks levels after its `from`; until then the one
+// before counts. Two numbers of 63 bits at most: their sum fits 64 bits.
+func currentBackupKey(state map[string]any, address string, level uint64) []byte {
+	delay := levelAt(mapAt(state, "constants"), "backup_key_delay_blocks")
+	var key []byte
+	for position, entry := range objectsOf(listAt(mapAt(state, "keys"), address)) {
+		from := levelAt(entry, "from")
+		if position > 0 {
+			from += delay
+		}
+		if from > level {
+			break
+		}
+		key = backupBytes(entry)
+	}
+	return key
+}
+
+// messagePurposes are the contexts of the messages of the consensus, by kind.
+var messagePurposes = map[string]string{
+	"propose": "kern.propose", "preendorse": "kern.preendorse", "endorse": "kern.endorse",
+}
+
+// verifies says whether the text of a signature verifies on bytes with a
+// key, in the context of a purpose on the network of the vectors. No key
+// verifies nothing.
+func verifies(key, message []byte, text any, purpose string) bool {
+	written, isText := text.(string)
+	if key == nil || !isText {
+		return false
+	}
+	signature, err := decodeSignatureText(written)
+	return err == nil && compositeVerify(key, message, signature, signingContext(purpose, schemaNetwork))
+}
+
+// transactionSigned is the eighth rule of what a block charges (section
+// 9.16): the signature of a transaction verifies with the key of its sender
+// at the level of the block, the one it carries when it carries one, in the
+// context kern.tx; and the second signature of a rotate_key verifies with
+// the new key, in the context kern.rotate. Both sign the transaction
+// without its witness.
+func transactionSigned(state map[string]any, level uint64, tx map[string]any) bool {
+	key := bytesOf(tx, "public_key", "kpk1.", publicKeySize)
+	if key == nil {
+		key = currentKey(state, textAt(tx, "sender"), level)
+	}
+	message := without(tx, witnessFields...)
+	if !verifies(key, message, tx["signature"], "kern.tx") {
+		return false
+	}
+	fresh := bytesOf(mapAt(tx, "params"), "new_public_key", "kpk1.", publicKeySize)
+	return textAt(tx, "kind") != "rotate_key" || verifies(fresh, message, tx["second_signature"], "kern.rotate")
+}
+
+// messageSigned says whether a vote or a propose message is signed by its
+// validator: its signature verifies, in the context of its kind, with the
+// key of that address at the level of the message. A report asks it of the
+// two votes it quotes, and the consensus of every message it judges.
+func messageSigned(state, message map[string]any) bool {
+	return verifies(currentKey(state, textAt(message, "validator"), levelAt(message, "level")),
+		without(message, "signature"), message["signature"], messagePurposes[textAt(message, "kind")])
+}
+
+// verifying is what applyBlock is given to verify the signatures of a block:
+// those of its transactions, which make it invalid, and the two votes each
+// report quotes, which make the report fail. It keeps what each report of
+// an offence of consensus did, by position.
+type verifying struct{ reports map[string]any }
+
 // ------------------------------------------------- a whole block
 
 // applyBlock takes a whole state through a block, by the eight steps of
@@ -4091,10 +4207,13 @@ func operateBlock(before map[string]any, operations []any, tables []string, lang
 // invalid and the position of the transaction that breaks it (-1 when the
 // rule is about the block as a whole). The root of the state is looked at by
 // the caller. The whole blocks of the vectors hold every kind of
-// transaction. No signature is verified, and neither is the draw of the
-// proposer, nor the moment of the block, which cadenceRule reads on two
-// headers.
-func applyBlock(state, block map[string]any, language *spoken) (map[string]any, []any, string, int) {
+// transaction. The signatures are verified when `verified` is given, each
+// with the key of its level: the vectors of the schemas hold fillers where
+// signatures stand, and give none. Neither the draw of the proposer nor the
+// moment of the block is looked at: headerRule and cadenceRule read them on
+// two headers.
+func applyBlock(state, block map[string]any, language *spoken,
+	verified *verifying) (map[string]any, []any, string, int) {
 	header, transactions := mapAt(block, "header"), listAt(block, "transactions")
 	level, proposer := levelAt(header, "level"), textAt(header, "proposer")
 	if level != levelAt(state, "level")+1 {
@@ -4157,6 +4276,9 @@ func applyBlock(state, block map[string]any, language *spoken) (map[string]any, 
 		if rule := keyRule(mapAt(after, "keys"), level, tx); rule != "" {
 			return nil, nil, rule, i // the key a first transaction carries, or lacks
 		}
+		if verified != nil && !transactionSigned(after, level, tx) {
+			return nil, nil, "wrong_signature", i
+		}
 		pay(sender, proposer, fee)
 		nonces[sender] = json.Number(strconv.FormatUint(taken+1, 10))
 		done := false
@@ -4217,7 +4339,14 @@ func applyBlock(state, block map[string]any, language *spoken) (map[string]any, 
 		case "rotate_key":
 			done = !has(rotatingRules, rotateOperation(mapAt(after, "keys"), level, tx))
 		default:
-			outcome, received, burned := reportOffence(after, listAt(governance, "protocol"), level, period, tx)
+			var signed func(vote map[string]any) bool
+			if verified != nil {
+				signed = func(vote map[string]any) bool { return messageSigned(after, vote) }
+			}
+			outcome, received, burned := reportOffence(after, listAt(governance, "protocol"), level, period, tx, signed)
+			if verified != nil && textAt(tx, "kind") == "slash_consensus_equivocation" {
+				verified.reports[strconv.Itoa(i)] = outcome
+			}
 			if outcome == "slashed" {
 				for address, amount := range received {
 					book.add(address, amount)
@@ -4374,6 +4503,178 @@ const clockSeconds = 10
 func aheadOf(header map[string]any, clock int64) bool {
 	dated := number(header["timestamp"])
 	return dated > clock && dated-clock > clockSeconds
+}
+
+// ------------------------------------------------- what the consensus checks
+
+// The rules of what the consensus checks of a header, a propose message, a
+// vote, a certificate and a final block (section 9.6). Each is judged on the
+// state before its block, the one its parent left, where the consensus reads
+// its validators and their keys; each function names the first rule broken,
+// in the order section 9.6 gives.
+var consensusRules = []string{"not_this_level", "wrong_parent", "not_the_proposer", "wrong_header_signature",
+	"signer_not_a_validator", "no_quorum", "wrong_message_signature", "not_the_certificate_of_the_block"}
+
+// proposerOf is the validator the draw names for a round on a parent block
+// (note, section 4.1): the number of the draw modulo the total of the
+// weights of the snapshot, then the first validator, in the order of the
+// snapshot, at which the running total exceeds it. The total is counted
+// without a bound.
+func proposerOf(state map[string]any, parentHash []byte, round uint32) string {
+	snapshot := objectsOf(listAt(state, "consensus_set"))
+	total := new(big.Int)
+	for _, entry := range snapshot {
+		total.Add(total, amountAt(entry, "stake"))
+	}
+	if total.Sign() <= 0 {
+		panic("weights that add up to nothing are not the snapshot of a state: the draw names nobody")
+	}
+	drawn := new(big.Int).Mod(new(big.Int).SetUint64(proposerDraw(schemaNetwork, parentHash, round)), total)
+	running := new(big.Int)
+	for _, entry := range snapshot {
+		if running.Add(running, amountAt(entry, "stake")).Cmp(drawn) > 0 {
+			return textAt(entry, "address")
+		}
+	}
+	panic("the running total ends at the total, which exceeds the draw")
+}
+
+func isValidator(state map[string]any, address string) bool {
+	for _, entry := range objectsOf(listAt(state, "consensus_set")) {
+		if textAt(entry, "address") == address {
+			return true
+		}
+	}
+	return false
+}
+
+// holdsQuorum is the quorum of a certificate (section 9.6): the validators
+// given, each counted once however often it is given, hold more than two
+// thirds of the weights of the snapshot; two thirds exactly are not enough.
+// Nothing is divided, and both products are counted without a bound: three
+// times what is held passes 64 bits when the stake nears 2^63 - 1.
+func holdsQuorum(state map[string]any, signers []string) bool {
+	weights, total, held, counted := map[string]*big.Int{}, new(big.Int), new(big.Int), map[string]bool{}
+	for _, entry := range objectsOf(listAt(state, "consensus_set")) {
+		weights[textAt(entry, "address")] = amountAt(entry, "stake")
+		total.Add(total, amountAt(entry, "stake"))
+	}
+	for _, signer := range signers {
+		weight, known := weights[signer]
+		if !known {
+			panic("an address that is not a validator holds no weight")
+		}
+		if !counted[signer] {
+			counted[signer] = true
+			held.Add(held, weight)
+		}
+	}
+	return new(big.Int).Mul(held, big.NewInt(3)).Cmp(new(big.Int).Mul(total, big.NewInt(2))) > 0
+}
+
+// headerRule is what the consensus checks of the header of a block, on the
+// state before it and the header of its parent, which for the block of
+// level 1 is the block of level 0 of the genesis: the level after the
+// state, the hash of the parent, the proposer the draw names for the round
+// `payload_round` on that parent, then its signature in the context
+// kern.header, with the key of the proposer at the level of the header.
+func headerRule(state, parent, header map[string]any) string {
+	if levelAt(header, "level") != levelAt(state, "level")+1 {
+		return "not_this_level"
+	}
+	parentHash := blockHash(parent)
+	if textAt(header, "parent_hash") != parentHash {
+		return "wrong_parent"
+	}
+	if textAt(header, "proposer") != proposerOf(state, unhex(parentHash), uint32(levelAt(header, "payload_round"))) {
+		return "not_the_proposer"
+	}
+	if !verifies(currentKey(state, textAt(header, "proposer"), levelAt(header, "level")), without(header, "signature"),
+		header["signature"], "kern.header") {
+		return "wrong_header_signature"
+	}
+	return ""
+}
+
+// proposeRule is what the consensus checks of a propose message: the level
+// after the state, the validator the draw names for its round on the parent,
+// then its signature.
+func proposeRule(state, parent, message map[string]any) string {
+	if levelAt(message, "level") != levelAt(state, "level")+1 {
+		return "not_this_level"
+	}
+	if textAt(message, "validator") != proposerOf(state, unhex(blockHash(parent)), uint32(levelAt(message, "round"))) {
+		return "not_the_proposer"
+	}
+	if !messageSigned(state, message) {
+		return "wrong_message_signature"
+	}
+	return ""
+}
+
+// voteRule is what the consensus checks of a vote: the level after the
+// state, a signer of the snapshot, then its signature. Which block it is for
+// is not looked at.
+func voteRule(state, vote map[string]any) string {
+	switch {
+	case levelAt(vote, "level") != levelAt(state, "level")+1:
+		return "not_this_level"
+	case !isValidator(state, textAt(vote, "validator")):
+		return "signer_not_a_validator"
+	case !messageSigned(state, vote):
+		return "wrong_message_signature"
+	}
+	return ""
+}
+
+// certificateRule is what the consensus checks of a certificate: the level
+// after the state, every signer a validator, the quorum, which costs no
+// verification, then every signature, each that of the vote made of the four
+// fields of the certificate and of its address.
+func certificateRule(state, certificate map[string]any) string {
+	if levelAt(certificate, "level") != levelAt(state, "level")+1 {
+		return "not_this_level"
+	}
+	signatures := mapAt(certificate, "signatures")
+	signers := sortedNames(signatures)
+	for _, address := range signers {
+		if !isValidator(state, address) {
+			return "signer_not_a_validator"
+		}
+	}
+	if !holdsQuorum(state, signers) {
+		return "no_quorum"
+	}
+	for _, address := range signers {
+		vote := map[string]any{"kind": certificate["kind"], "level": certificate["level"],
+			"round": certificate["round"], "block_hash": certificate["block_hash"], "validator": address,
+			"signature": signatures[address]}
+		if !messageSigned(state, vote) {
+			return "wrong_message_signature"
+		}
+	}
+	return ""
+}
+
+// finalBlockRule judges a block and the certificate that makes it final in
+// one go, before the block is applied: first that the certificate is the one
+// of this block, an endorsement of its level, at its payload round or after
+// it, of its hash; then the header, its moment, and the certificate, each on
+// the state before the block.
+func finalBlockRule(state, parent, finalBlock map[string]any) string {
+	header, certificate := mapAt(mapAt(finalBlock, "block"), "header"), mapAt(finalBlock, "certificate")
+	if textAt(certificate, "kind") != "endorse" || levelAt(certificate, "level") != levelAt(header, "level") ||
+		levelAt(certificate, "round") < levelAt(header, "payload_round") ||
+		textAt(certificate, "block_hash") != blockHash(header) {
+		return "not_the_certificate_of_the_block"
+	}
+	if rule := headerRule(state, parent, header); rule != "" {
+		return rule
+	}
+	if rule := cadenceRule(mapAt(state, "constants"), parent, header); rule != "" {
+		return rule
+	}
+	return certificateRule(state, certificate)
 }
 
 // ------------------------------------------------- one request at a time
@@ -5405,7 +5706,7 @@ func checkSchemas(path string) {
 		if len(v.Language) > 0 {
 			language = speaking(mustParse(v.Language).(map[string]any))
 		}
-		after, failed, rule, at := applyBlock(state, block, language)
+		after, failed, rule, at := applyBlock(state, block, language, nil)
 		root := ""
 		if rule == "" {
 			// A header commits to the state its block leads to, by the function that state names.
@@ -5519,6 +5820,372 @@ func sortedCopy(names []string) []string {
 	out := append([]string{}, names...)
 	sort.Strings(out)
 	return out
+}
+
+// ---------------------------------------------------------------- the vectors with real signatures
+
+// signRequests signs what tests/signed_vectors.py asks of this program for the
+// half of signed.json that it signs: one request a line on the standard input,
+// the seed of the key, the network the key is derived for, the network of the
+// context, the purpose and the message, each but the purpose in hexadecimal;
+// one signature a line on the standard output, in hexadecimal. ML-DSA in its
+// deterministic mode and ECDSA with the nonce of RFC 6979: the same request
+// gives the same signature, which is what lets this program rebuild that half.
+func signRequests() {
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(make([]byte, 1<<20), 1<<26)
+	out := bufio.NewWriter(os.Stdout)
+	for in.Scan() {
+		fields := strings.Fields(in.Text())
+		if len(fields) != 5 {
+			panic("a request is five fields: seed, network of the key, network of the context, purpose, message")
+		}
+		seed, keyNetwork, contextNetwork, message := unhex(fields[0]), unhex(fields[1]), unhex(fields[2]),
+			unhex(fields[4])
+		signature := compositeSign(seed, keyNetwork, message, signingContext(fields[3], contextNetwork))
+		fmt.Fprintln(out, hex.EncodeToString(signature))
+		if err := out.Flush(); err != nil {
+			panic(err)
+		}
+	}
+	if err := in.Err(); err != nil {
+		panic(err)
+	}
+}
+
+// signedFamilies are the lists of signed.json that hold vectors, in the
+// order the file gives them.
+var signedFamilies = []string{"blocks", "headers", "proposals", "votes", "certificates", "final_blocks", "state_before",
+	"kept", "draws", "quorums", "backup_keys"}
+
+// valueAt is what stands at a path of a file: names and positions,
+// separated by dots.
+func valueAt(v any, path string) any {
+	for _, step := range strings.Split(path, ".") {
+		switch t := v.(type) {
+		case []any:
+			i, err := strconv.Atoi(step)
+			if err != nil || i < 0 || i >= len(t) {
+				return nil
+			}
+			v = t[i]
+		case map[string]any:
+			v = t[step]
+		default:
+			return nil
+		}
+	}
+	return v
+}
+
+// checkSigned reads signed.json and computes every verdict again with the
+// tables of this program, every signature verified with the key of its
+// level, then checks every signature of the file against its record.
+func checkSigned(path string) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		panic(err)
+	}
+	file := mustParse(raw).(map[string]any)
+	schemaNetwork = unhex(textAt(file, "network_id"))
+	other := unhex(textAt(file, "other_network_id"))
+	check("signed: another network", len(other) == 32 && !bytes.Equal(other, schemaNetwork))
+	states, floor := mapAt(file, "states"), mapAt(file, "fee_floor")
+	for _, name := range sortedNames(states) {
+		state, parameters := states[name].(map[string]any), mapAt(states[name].(map[string]any), "parameters")
+		verdict, breaks := judge("state", state)
+		check("signed, state "+name+": a state that keeps every rule", verdict == "" && len(breaks) == 0)
+		check("signed, state "+name+": the fee floor of the file, on", parameters["fee_floor_enabled"] == true &&
+			number(parameters["fee_floor_base"]) == number(floor["fee_floor_base"]) &&
+			number(parameters["fee_floor_per_byte"]) == number(floor["fee_floor_per_byte"]))
+	}
+	stateOf := func(name string) map[string]any {
+		state, known := states[name].(map[string]any)
+		if !known {
+			panic("a state the file does not hold: " + name)
+		}
+		return state
+	}
+	expected := func(v map[string]any) string { rule, _ := v["rule"].(string); return rule }
+	// A vector of level 1 names the genesis of its state: its parent is the block of level 0 of that genesis.
+	parentOf := func(why string, v map[string]any) map[string]any {
+		parent := mapAt(v, "parent")
+		if hasMember(v, "genesis_timestamp") {
+			state := stateOf(textAt(v, "state"))
+			fields, _ := firstHeader(map[string]any{"network_id": textAt(file, "network_id"),
+				"timestamp": v["genesis_timestamp"], "state": state})
+			mine, _ := canonicalJSON(parent)
+			check(why+": its parent, the block of level 0 of the genesis of its state", levelAt(state, "level") == 0 &&
+				bytes.Equal(mine, fields))
+		} else {
+			form, _ := judge("header", parent)
+			check(why+": the header of its parent", form == "")
+		}
+		return parent
+	}
+	named := func(why, rule string, rules ...string) {
+		check(why+": "+rule+", a rule of this program", rule == "" || has(rules, rule))
+	}
+	// An object that breaks two rules names both, in the order of section 9.6: its verdict is the first.
+	twice := func(why string, v map[string]any, rule string) {
+		if breaks := listAt(v, "breaks"); hasMember(v, "breaks") {
+			check(why+": the first of the two rules it breaks", len(breaks) == 2 && breaks[0] == any(rule))
+		}
+	}
+
+	blockRulesHere := append([]string{"wrong_level", "wrong_state_root", "block_too_large", "fee_under_floor",
+		"wrong_chain", "wrong_nonce", "unpaid_fee", "sent_by_treasury", "wrong_signature"}, keyRules...)
+	for _, v := range objectsOf(listAt(file, "blocks")) {
+		why := "signed, whole block, " + textAt(v, "why")
+		before, block := stateOf(textAt(v, "from")), mapAt(v, "block")
+		form, _ := judge("block", block)
+		check(why+": a block", form == "")
+		verified := &verifying{reports: map[string]any{}}
+		after, failed, rule, at := applyBlock(before, block, speaking(map[string]any{}), verified)
+		root := ""
+		if rule == "" {
+			root = hex.EncodeToString(h("kern.state", schemaNetwork, hashedState(schemaNetwork, after)))
+			if root != textAt(mapAt(block, "header"), "state_root") {
+				rule = "wrong_state_root"
+			}
+		}
+		check(why+": "+rule+", expected "+expected(v), rule == expected(v))
+		named(why, rule, blockRulesHere...)
+		if rule != "" {
+			check(why+": the transaction that breaks the rule", v["at"] != nil && int(number(v["at"])) == at)
+			check(why+": an invalid block leads to no state", !hasMember(v, "then"))
+			// One change away from a valid block: read without its signatures, it breaks no rule.
+			_, _, unsigned, _ := applyBlock(before, block, speaking(map[string]any{}), nil)
+			check(why+": no other rule broken", rule != "wrong_signature" || unsigned == "")
+			continue
+		}
+		then := mapAt(v, "then")
+		mine, _ := canonicalJSON(after)
+		theirs, _ := canonicalJSON(stateOf(textAt(then, "state")))
+		check(why+": the state it leads to", bytes.Equal(mine, theirs))
+		check(why+": the root of its header", root == textAt(then, "state_root"))
+		mine, _ = canonicalJSON(failed)
+		theirs, _ = canonicalJSON(then["failed"])
+		check(why+": the operations that failed", bytes.Equal(mine, theirs))
+		did, _ := then["did"].(map[string]any)
+		if did == nil {
+			did = map[string]any{}
+		}
+		mine, _ = canonicalJSON(verified.reports)
+		theirs, _ = canonicalJSON(did)
+		check(why+": what each report did, "+string(mine), bytes.Equal(mine, theirs))
+		for _, outcome := range verified.reports {
+			named(why, outcome.(string), append([]string{"slashed", "votes_not_signed"}, slashRules...)...)
+		}
+	}
+	for _, v := range objectsOf(listAt(file, "headers")) {
+		why := "signed, header, " + textAt(v, "why")
+		header := mapAt(v, "header")
+		form, _ := judge("header", header)
+		check(why+": a header", form == "")
+		rule := headerRule(stateOf(textAt(v, "state")), parentOf(why, v), header)
+		check(why+": "+rule+", expected "+expected(v), rule == expected(v))
+		named(why, rule, consensusRules...)
+		twice(why, v, rule)
+	}
+	for _, v := range objectsOf(listAt(file, "proposals")) {
+		why := "signed, propose message, " + textAt(v, "why")
+		message := mapAt(v, "message")
+		form, _ := judge("propose message", message)
+		check(why+": a propose message", form == "")
+		rule := proposeRule(stateOf(textAt(v, "state")), parentOf(why, v), message)
+		check(why+": "+rule+", expected "+expected(v), rule == expected(v))
+		named(why, rule, consensusRules...)
+		twice(why, v, rule)
+	}
+	for _, v := range objectsOf(listAt(file, "votes")) {
+		why := "signed, vote, " + textAt(v, "why")
+		vote := mapAt(v, "vote")
+		form, _ := judge("vote", vote)
+		check(why+": a vote", form == "")
+		rule := voteRule(stateOf(textAt(v, "state")), vote)
+		check(why+": "+rule+", expected "+expected(v), rule == expected(v))
+		named(why, rule, consensusRules...)
+		twice(why, v, rule)
+	}
+	for _, v := range objectsOf(listAt(file, "certificates")) {
+		why := "signed, certificate, " + textAt(v, "why")
+		certificate := mapAt(v, "certificate")
+		form, _ := judge("certificate", certificate)
+		check(why+": a certificate", form == "")
+		rule := certificateRule(stateOf(textAt(v, "state")), certificate)
+		check(why+": "+rule+", expected "+expected(v), rule == expected(v))
+		named(why, rule, consensusRules...)
+		twice(why, v, rule)
+	}
+	for _, v := range objectsOf(listAt(file, "final_blocks")) {
+		why := "signed, final block, " + textAt(v, "why")
+		finalBlock := mapAt(v, "final_block")
+		block, certificate := mapAt(finalBlock, "block"), mapAt(finalBlock, "certificate")
+		blockForm, _ := judge("block", block)
+		certificateForm, _ := judge("certificate", certificate)
+		check(why+": a block and a certificate", blockForm == "" && certificateForm == "")
+		rule := finalBlockRule(stateOf(textAt(v, "state")), parentOf(why, v), finalBlock)
+		check(why+": "+rule+", expected "+expected(v), rule == expected(v))
+		named(why, rule, append([]string{"too_soon"}, consensusRules...)...)
+		twice(why, v, rule)
+		// The form of a final block holds the four points of the first rule (section 9.7).
+		form, _ := judge("final block", finalBlock)
+		check(why+": the form of a final block", (form == "") == (rule != "not_the_certificate_of_the_block"))
+	}
+	for _, v := range objectsOf(listAt(file, "state_before")) {
+		why := "signed, state before the block, " + textAt(v, "why")
+		before, after := stateOf(textAt(v, "before")), stateOf(textAt(v, "after"))
+		block, certificate := mapAt(v, "block"), mapAt(v, "certificate")
+		led, _, applied, _ := applyBlock(before, block, speaking(map[string]any{}),
+			&verifying{reports: map[string]any{}})
+		mine, _ := canonicalJSON(led)
+		theirs, _ := canonicalJSON(after)
+		check(why+": the block leads from the one state to the other", applied == "" && bytes.Equal(mine, theirs))
+		header := mapAt(block, "header")
+		check(why+": a certificate of that block", textAt(certificate, "kind") == "endorse" &&
+			textAt(certificate, "block_hash") == blockHash(header) &&
+			levelAt(certificate, "level") == levelAt(header, "level"))
+		rule := certificateRule(before, certificate)
+		check(why+": "+rule+", expected "+expected(v), rule == expected(v))
+		holdsAfter := holdsQuorum(after, sortedNames(mapAt(certificate, "signatures")))
+		check(why+": what the weights of the state after it say, the other reading",
+			holdsAfter == (v["holds_after"] == true) && holdsAfter != (rule == ""))
+	}
+	for _, v := range objectsOf(listAt(file, "kept")) {
+		why := "signed, kept certificate, " + textAt(v, "why")
+		state, given, kept := stateOf(textAt(v, "state")), mapAt(v, "certificate"), mapAt(v, "kept")
+		check(why+": the certificate it is made from holds", certificateRule(state, given) == "")
+		check(why+": a certificate that holds", certificateRule(state, kept) == "")
+		fields := len(kept) == 5
+		for _, name := range []string{"kind", "level", "round", "block_hash"} {
+			mine, _ := canonicalJSON(kept[name])
+			theirs, _ := canonicalJSON(given[name])
+			fields = fields && bytes.Equal(mine, theirs)
+		}
+		check(why+": the four fields of the certificate it is made from", fields)
+		signers, ofGiven := sortedNames(mapAt(kept, "signatures")), mapAt(given, "signatures")
+		for _, address := range signers {
+			check(why+": a signature of the certificate it is made from, "+address,
+				textAt(mapAt(kept, "signatures"), address) == textAt(ofGiven, address))
+		}
+		for i := range signers {
+			fewer := append(append([]string{}, signers[:i]...), signers[i+1:]...)
+			check(why+": no signature taken away keeps the quorum, "+signers[i], !holdsQuorum(state, fewer))
+		}
+	}
+	for i, v := range objectsOf(listAt(file, "draws")) {
+		parentHash, round := unhex(textAt(v, "parent_hash")), uint32(levelAt(v, "round"))
+		check(fmt.Sprintf("signed, draw %d: its number", i),
+			strconv.FormatUint(proposerDraw(schemaNetwork, parentHash, round), 10) == textAt(v, "number"))
+		check(fmt.Sprintf("signed, draw %d: the validator it names", i),
+			proposerOf(v, parentHash, round) == textAt(v, "proposer"))
+	}
+	for _, v := range objectsOf(listAt(file, "quorums")) {
+		var signers []string
+		for _, signer := range listAt(v, "signers") {
+			signers = append(signers, signer.(string))
+		}
+		check("signed, quorum, "+textAt(v, "why"), holdsQuorum(v, signers) == (v["holds"] == true))
+	}
+	for _, v := range objectsOf(listAt(file, "backup_keys")) {
+		key, written := currentBackupKey(stateOf(textAt(v, "state")), textAt(v, "address"), levelAt(v, "level")), ""
+		if key != nil {
+			written = textOf("kbk1.", key)
+		}
+		check(fmt.Sprintf("signed, backup key of %s at level %d", textAt(v, "address"), levelAt(v, "level")),
+			written == textAt(v, "backup_key") && (key == nil) == (v["backup_key"] == nil))
+	}
+
+	// The identities, from their seeds; then every signature, against its record.
+	seeds := map[int64][]byte{}
+	for _, v := range objectsOf(listAt(file, "identities")) {
+		n, seed := number(v["number"]), unhex(textAt(v, "seed"))
+		public, backup := compositePublicKey(seed, schemaNetwork), slhPublicKey(1, seed, schemaNetwork)
+		address, _ := accountAddress(schemaNetwork, public, backup)
+		check(fmt.Sprintf("signed, identity %d: its seed is its number", n),
+			bytes.Equal(seed, binary.BigEndian.AppendUint64(make([]byte, 24), uint64(n))))
+		check(fmt.Sprintf("signed, identity %d: its keys and its address", n),
+			textOf("kpk1.", public) == textAt(v, "public_key") && textOf("kbk1.", backup) == textAt(v, "backup_key") &&
+				address == textAt(v, "address"))
+		seeds[n] = seed
+	}
+	standing := map[string]bool{}
+	var walk func(v any, path string)
+	walk = func(v any, path string) {
+		switch t := v.(type) {
+		case map[string]any:
+			for _, name := range sortedNames(t) {
+				walk(t[name], joinPath(path, name))
+			}
+		case []any:
+			for i, item := range t {
+				walk(item, joinPath(path, strconv.Itoa(i)))
+			}
+		case string:
+			if strings.HasPrefix(t, "ksig1.") {
+				standing[path] = true
+			}
+		}
+	}
+	for _, family := range signedFamilies {
+		walk(file[family], family)
+	}
+	by := map[string]int{}
+	for _, record := range objectsOf(listAt(file, "signatures")) {
+		at := textAt(record, "at")
+		why := "signed, the signature at " + at
+		check(why+": a signature of the vectors, recorded once", standing[at])
+		delete(standing, at)
+		seed, known := seeds[number(record["signer"])]
+		text, _ := valueAt(file, at).(string)
+		signature, err := decodeSignatureText(text)
+		if !known || err != nil {
+			check(why+": a signature of an identity of the file", false)
+			continue
+		}
+		network := schemaNetwork
+		if textAt(record, "network") == "other" {
+			network = other
+		}
+		key, message := compositePublicKey(seed, schemaNetwork), unhex(textAt(record, "message"))
+		context := signingContext(textAt(record, "purpose"), network)
+		check(why+": a purpose and a network", has(purposes, textAt(record, "purpose")) &&
+			(textAt(record, "network") == "this" || textAt(record, "network") == "other"))
+		if hasMember(record, "changed") {
+			undamaged := append([]byte{}, signature...)
+			undamaged[number(record["changed"])] ^= 1
+			check(why+": damaged on purpose, it verifies once its byte is turned back",
+				!compositeVerify(key, message, signature, context) && compositeVerify(key, message, undamaged, context))
+			signature = undamaged
+		} else {
+			check(why+": it verifies with the key of the identity that made it",
+				compositeVerify(key, message, signature, context))
+		}
+		switch textAt(record, "by") {
+		case "go":
+			again := compositeSign(seed, schemaNetwork, message, context)
+			check(why+": made again here, byte for byte", bytes.Equal(signature, again))
+		case "python":
+		default:
+			check(why+": made by one of the two programs", false)
+		}
+		by[textAt(record, "by")]++
+	}
+	check(fmt.Sprintf("signed: every signature of the vectors has its record, %d without", len(standing)),
+		len(standing) == 0)
+	if failures == 0 {
+		fmt.Printf("signed: %d states, %d whole blocks, %d headers, %d propose messages, %d votes, %d certificates, "+
+			"%d final blocks, %d certificates on the state before their block and %d kept certificates, "+
+			"every signature verified, as the Python reference\n",
+			len(states), len(listAt(file, "blocks")), len(listAt(file, "headers")), len(listAt(file, "proposals")),
+			len(listAt(file, "votes")), len(listAt(file, "certificates")), len(listAt(file, "final_blocks")),
+			len(listAt(file, "state_before")), len(listAt(file, "kept")))
+		fmt.Printf("signed: %d draws, %d quorums, %d backup keys of a level; %d identities from their seeds; "+
+			"%d signatures made in Python verified, %d made here made again byte for byte\n",
+			len(listAt(file, "draws")), len(listAt(file, "quorums")), len(listAt(file, "backup_keys")), len(seeds),
+			by["python"], by["go"])
+	}
 }
 
 // ---------------------------------------------------------------- the check
@@ -5684,6 +6351,10 @@ func mustParse(data []byte) any {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "-signer" {
+		signRequests()
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "-sign" {
 		out, err := json.MarshalIndent(ownSignatures(readSignatures(os.Args[2])), "", " ")
 		if err != nil {
@@ -5709,11 +6380,21 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 3 && os.Args[1] == "-signed" {
+		checkSigned(os.Args[2])
+		if failures > 0 {
+			fmt.Println(failures, "differences")
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) != 4 {
 		fmt.Println("usage: go run profile_check.go profile.json ed25519_edge_cases.json composite_signatures.json")
 		fmt.Println("       go run profile_check.go -official directory-of-the-vectors")
 		fmt.Println("       go run profile_check.go -schemas schemas.json")
 		fmt.Println("       go run profile_check.go -sign composite_signatures.json")
+		fmt.Println("       go run profile_check.go -signed signed.json")
+		fmt.Println("       go run profile_check.go -signer")
 		os.Exit(2)
 	}
 	raw, err := os.ReadFile(os.Args[1])
