@@ -48,6 +48,10 @@ first state of the vectors, and `FEE` is above the floor of any
 transaction: this is a choice of these helpers, and says nothing of what
 a network sets. A test turns it off by name.
 
+A first state and its genesis are built by tests/genesis_v1.py, the
+program that writes a genesis: there is one builder, and these helpers
+give it the values of the tests.
+
 This is no test file, and nothing in the node uses it.
 """
 
@@ -61,6 +65,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import genesis_v1
 import identities_v1
 from kern import keys, schemas, transition
 from kern import state as kern_state
@@ -126,29 +131,24 @@ def first_state(validators: Sequence[tuple[keys.Keypair, int]], funded: Mapping[
     Its parameters and its constants are PARAMETERS and CONSTANTS, but
     those a test names: `parameters={"fee_floor_enabled": False}` turns
     the fee floor off, `constants={"epoch_blocks": 2}` makes an epoch of
-    two blocks. Raises ValueError on a name that is not one of theirs."""
+    two blocks. Raises ValueError on a name that is not one of theirs.
+    The state is the one `genesis_v1.first_state` builds from these
+    values, on the network of the keys."""
     network_id = validators[0][0].network_id
-    listed = [{"address": pair.address, "stake": weight} for pair, weight in validators]
-    return {
-        "level": 0, "chain_id": CHAIN, "state_root_function": "json",
-        "total_supply": sum(funded.values()) + sum(weight for _, weight in validators),
-        "treasury_address": address("the treasury", network_id),
-        "guardians": [address(f"guardian {number}", network_id) for number in range(3)],
-        "balances": dict(funded), "nonces": {}, "contracts": {},
-        "keys": {pair.address: [{"from": 0, **carried(pair)}] for pair, _ in validators},
-        "validators": listed, "consensus_set": [dict(entry) for entry in listed],
-        "delegations": {}, "delegation_unbonding": [], "attestations": {}, "consensus_slashes": [],
-        "governance": {"protocol": [], "treasury": []},
-        "parameters": _chosen(PARAMETERS, parameters), "constants": _chosen(CONSTANTS, constants),
-    }
+    chosen_parameters, chosen_constants = _chosen(PARAMETERS, parameters), _chosen(CONSTANTS, constants)
+    return genesis_v1.first_state(
+        network_id, CHAIN, "json", address("the treasury", network_id),
+        [address(f"guardian {number}", network_id) for number in range(3)],
+        [(pair.public_key, pair.backup_key, weight) for pair, weight in validators], funded,
+        chosen_parameters, chosen_constants)
 
 
 def genesis(state: Mapping[str, Any], network_id: bytes = identities_v1.NETWORK, timestamp: int = MOMENT) -> dict:
-    """The genesis of a first state (section 9.15). The block of level 0,
-    the parent of the block of level 1, is what kern.state.first_header
-    computes from it: it reads the network and the moment, which no state
-    holds."""
-    return {"version": 1, "scheme": 1, "network_id": network_id.hex(), "timestamp": timestamp, "state": state}
+    """The genesis of a first state (section 9.15), as `genesis_v1.genesis`
+    writes it. The block of level 0, the parent of the block of level 1,
+    is what kern.state.first_header computes from it: it reads the network
+    and the moment, which no state holds."""
+    return genesis_v1.genesis(network_id, timestamp, state)
 
 
 def sent(pair: keys.Keypair, kind: str, nonce: int, signer: Optional[keys.Keypair] = None, **fields: Any) -> dict:
@@ -238,7 +238,8 @@ def certificate(block: Mapping[str, Any], pairs: Sequence[keys.Keypair], kind: s
 
 def chain(levels: int, validators: int = 4, weight: int = STAKE, funded: Mapping[str, int] = {},
           parameters: Mapping[str, Any] = {}, constants: Mapping[str, int] = {},
-          transactions: Optional[Callable[[dict], Sequence[Mapping[str, Any]]]] = None) -> list:
+          transactions: Optional[Callable[[dict], Sequence[Mapping[str, Any]]]] = None,
+          start: Optional[Mapping[str, Any]] = None) -> list:
     """A small chain on the network of the vectors: `levels` blocks from a
     first state whose validators are the first numbered identities, each
     of the same weight and each holding FUNDS, with the accounts, the
@@ -247,6 +248,12 @@ def chain(levels: int, validators: int = 4, weight: int = STAKE, funded: Mapping
     and certified by every validator. `transactions` is asked what each
     block holds: it is given the state before that block. Without it the
     blocks are empty.
+
+    `start` is a genesis to start from instead, written by
+    tests/genesis_v1.py for instance: the chain is then on its network,
+    and its validators are the first numbered identities of that network,
+    in their order. Everything else is that of the genesis, and an
+    argument that would say otherwise raises ValueError.
 
     Returns one link for each block, in their order:
 
@@ -261,12 +268,21 @@ def chain(levels: int, validators: int = 4, weight: int = STAKE, funded: Mapping
     Raises ValueError when the transactions of a block make it invalid.
     The validators sign with the keys of the genesis: a chain in which one
     of them rotates is built block by block, with `signer`."""
-    pairs = [identities_v1.identity(number) for number in range(validators)]
+    if start is None:
+        pairs = [identities_v1.identity(number) for number in range(validators)]
+        network_id = identities_v1.NETWORK
+        state = first_state([(pair, weight) for pair in pairs],
+                            {**{pair.address: FUNDS for pair in pairs}, **funded}, parameters, constants)
+        parent = kern_state.first_header(genesis(state))
+    else:
+        if (validators, weight, funded, parameters, constants) != (4, STAKE, {}, {}, {}):
+            raise ValueError("a chain that starts from a genesis takes its validators and its values from it")
+        network_id, state = bytes.fromhex(start["network_id"]), start["state"]
+        pairs = [identities_v1.identity(number, network_id) for number in range(len(state["validators"]))]
+        if [pair.address for pair in pairs] != [entry["address"] for entry in state["validators"]]:
+            raise ValueError("the validators of the genesis are not the first numbered identities of its network")
+        parent = kern_state.first_header(start)
     by_address = {pair.address: pair for pair in pairs}
-    network_id = identities_v1.NETWORK
-    state = first_state([(pair, weight) for pair in pairs], {**{pair.address: FUNDS for pair in pairs}, **funded},
-                        parameters, constants)
-    parent = kern_state.first_header(genesis(state))
     links = []
     for _ in range(levels):
         named = by_address[transition.proposer(network_id, state, schemas.block_hash(network_id, parent), 0)]

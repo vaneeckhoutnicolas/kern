@@ -2,21 +2,27 @@
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
 """kern.schemas against the vectors and the reference of structure version 1.
 
-kern.schemas holds the schemas of the first chapter of section 9 of
-docs/api-stability.md, what is signed and what travels: transactions,
-consensus messages, certificates, headers, blocks and frames. It is
-written apart from tests/schema_reference.py, the section as executable
-text, and does not read it. Four things hold the two together here:
+kern.schemas holds the schemas of two chapters of section 9 of
+docs/api-stability.md. The first, what is signed and what travels:
+transactions, consensus messages, certificates, headers, blocks and
+frames. The third, what is hashed outside blocks: rollup batches, forced
+inclusion requests, states of the Mini-EVM and verifier keys, with the
+addresses the Mini-EVM derives. It is written apart from
+tests/schema_reference.py, the section as executable text, and does not
+read it. Four things hold the two together here:
 
 - the vectors of tests/vectors/kern/schemas.json: the accepted objects of
-  the chapter with what the profile computes from each, the refused ones
-  with the rule that refuses each, the mutations the file asks for, the
-  texts as a node receives them, the four bytes of a frame, the answers
-  to a request for blocks;
+  the two chapters with what the profile computes from each, the refused
+  ones with the rule that refuses each, the mutations the file asks for,
+  the texts as a node receives them, the four bytes of a frame, the
+  answers to a request for blocks; and the vectors of the note,
+  tests/vectors/kern/profile.json, for its four objects of the third
+  chapter and the addresses of the Mini-EVM;
 - the tables of the reference, compared field by field: the names, their
-  order, which ones are required;
+  order, which ones are required, and how many rules tie them;
 - objects drawn at random, a few changes away from an accepted one: the
-  module and the reference give the same answer, the rule and the place;
+  module and the reference give the same answer, the rule and the place,
+  and the same hash;
 - signatures made here with a key: what verifies, and what does not.
 
 Nothing in the node uses the module (tests/test_crypto_inventory.py).
@@ -46,6 +52,9 @@ NETWORK = bytes.fromhex(FILE["network_id"])
 OTHER = bytes(range(0xC0, 0xE0))                # another network
 LATER = {type_.name for type_ in sch.CHAPTER_2 + sch.CHAPTER_3}
 CHAPTER_1 = [name for name in sch.SCHEMAS if name not in LATER]
+OUTSIDE = [name for name in sch.SCHEMAS if sch.SCHEMAS[name] in sch.CHAPTER_3]      # chapter 3: four schemas
+PROFILE = json.loads(ref.VECTORS.read_text(encoding="utf-8"))                       # the vectors of the note
+DOCUMENT = (ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8")
 
 
 def said(schema: str, value, network_id: bytes = NETWORK) -> tuple[str, str]:
@@ -96,11 +105,17 @@ def read():
 # What the module holds
 # ---------------------------------------------------------------------------
 
-def test_the_module_holds_the_schemas_the_limits_and_the_rules_of_the_first_chapter():
-    assert list(schemas.SCHEMAS) == CHAPTER_1 and len(CHAPTER_1) == 9
-    # The limits of the chapter are the first eleven of section 9.3, with their values; the rules are the twelve.
-    assert list(schemas.LIMITS.items()) == list(sch.LIMITS.items())[:11]
+def test_the_module_holds_the_schemas_the_limits_and_the_rules_of_the_first_and_the_third_chapters():
+    assert list(schemas.SCHEMAS) == CHAPTER_1 + OUTSIDE and (len(CHAPTER_1), len(OUTSIDE)) == (9, 4)
+    assert OUTSIDE == ["rollup batch", "inclusion request", "Mini-EVM state", "verifier key"]
+    # The limits are those of section 9.3 with their values, but the two that bound a state, which kern.state
+    # holds: the first eleven, then the six of chapter 3. The rules are the twelve.
+    assert list(schemas.LIMITS.items()) == [(name, bound) for name, bound in sch.LIMITS.items()
+                                             if name not in ("validators", "guardians")]
+    assert list(schemas.LIMITS)[:11] == list(sch.LIMITS)[:11] and len(schemas.LIMITS) == 17
     assert all(FILE["limits"][name] == bound for name, bound in schemas.LIMITS.items())
+    # The prime of the field of the curve BN254, which bounds a coordinate of a verifier key (section 9.2).
+    assert schemas.BN254_P == sch.BN254_P and f"p = {schemas.BN254_P}, the prime of its base field" in DOCUMENT
     assert schemas.RULES == tuple(sch.RULES) == tuple(FILE["rules"]) and len(schemas.RULES) == 12
     assert (schemas.INT_MIN, schemas.INT_MAX, schemas.ROUND_MAX) == (sch.INT_MIN, sch.INT_MAX, sch.ROUND_MAX)
     # The fifteen kinds of transactions and the seven frames, in the order of the section.
@@ -283,7 +298,8 @@ def test_what_a_validator_signs_and_the_hash_of_a_block_are_what_the_file_gives(
         assert schemas.block_hash(NETWORK, value).hex() == record["hash"], record["name"]
         assert schemas.block_hash(NETWORK, {**value, "signature": "x"}) == schemas.block_hash(NETWORK, value)
         assert schemas.block_hash(OTHER, value) != schemas.block_hash(NETWORK, value)
-    messages = [(record, value) for record, value in read["accepted"] if record["schema"] in ("vote", "propose message")]
+    messages = [(record, value) for record, value in read["accepted"]
+                if record["schema"] in ("vote", "propose message")]
     assert len(messages) == 5
     for record, value in messages:
         assert schemas.PURPOSES[value["kind"]] == record["context"], record["name"]
@@ -466,11 +482,13 @@ def test_an_answer_is_checked_against_its_request_as_the_reference_checks_it(rea
         (ask(levels[0], schemas.INT_MAX), blocks, ("accepted", "")),
         (ask(1, 9), none, ("accepted", "")),                                  # an empty answer answers any request
         (read["objects"]["frame_get_blocks"], none, ("accepted", "")),
-        (ask(levels[0] - 1, levels[-1]), blocks, ("inconsistent", "blocks")),  # the first block is not the one asked for
+        # The first block is not the one asked for.
+        (ask(levels[0] - 1, levels[-1]), blocks, ("inconsistent", "blocks")),
         (ask(levels[0] + 1, levels[-1]), blocks, ("inconsistent", "blocks")),
         (ask(levels[0], levels[-1] - 1), blocks, ("inconsistent", "blocks")),  # a block above the last one asked for
         (ask(levels[0], levels[0]), blocks, ("inconsistent", "blocks")),
-        ({**fits, "more": 0}, blocks, ("unknown_field", "more")),              # each frame is first a frame of its schema
+        # Each frame is first a frame of its schema.
+        ({**fits, "more": 0}, blocks, ("unknown_field", "more")),
         (fits, {**blocks, "more": 0}, ("unknown_field", "more")),
         (ask(9, 1), blocks, ("inconsistent", "to")),
         (ask(0, 3), blocks, ("out_of_range", "from")),
@@ -490,7 +508,7 @@ def test_an_answer_is_checked_against_its_request_as_the_reference_checks_it(rea
 POOL = [0, 1, -1, 2**63 - 1, 2**63, -(2**63), 2**32 - 1, 2**32, True, False, "", "x", "\xe9", "kn1", "0" * 96,
         "f" * 64, [], {}, [0], {"zz": 0}, "preendorse", "endorse", "propose", "transfer", "call", "yes", "trie",
         1_000_001, 131_072]
-MEMBERS = ["zz", "kind", "level", "signature", "public_key", "backup_key", "params", "valid_round", "proof"]
+MEMBERS = ["zz", "kind", "level", "signature", "public_key", "backup_key", "params", "valid_round", "proof", ""]
 
 
 def _paths(value, prefix: str = ""):
@@ -503,10 +521,11 @@ def _paths(value, prefix: str = ""):
             yield from _paths(item, f"{prefix}.{position}" if prefix else str(position))
 
 
-def _changed(value, rng: random.Random, small: list):
+def _changed(value, rng: random.Random, small: list, pool: list = POOL, members: list = MEMBERS):
     """A copy of `value` with one thing changed somewhere: a member
     removed, a value replaced, a number moved, a text altered, a piece of
-    another object put in its place."""
+    another object put in its place. New values are taken from `pool`,
+    and the name of a member added from `members`."""
     out = sv.copy(value)
     where = rng.choice([path for path in _paths(out) if path])
     holder, step = sv.locate(out, where)
@@ -516,9 +535,9 @@ def _changed(value, rng: random.Random, small: list):
     elif kind == 1:
         target = holder[step]
         if isinstance(target, dict):
-            target[rng.choice(MEMBERS)] = rng.choice(POOL)
+            target[rng.choice(members)] = rng.choice(pool)
         else:
-            holder[step] = rng.choice(POOL)
+            holder[step] = rng.choice(pool)
     elif kind == 2 and isinstance(holder[step], int) and not isinstance(holder[step], bool):
         holder[step] = holder[step] + rng.choice([-1, 1, 2**31, -(2**31)])
     elif kind == 3 and isinstance(holder[step], str) and holder[step]:
@@ -531,7 +550,7 @@ def _changed(value, rng: random.Random, small: list):
         source_holder, source_step = sv.locate(other, rng.choice([path for path in _paths(other) if path]))
         holder[step] = sv.copy(source_holder[source_step])
     else:
-        holder[step] = rng.choice(POOL)
+        holder[step] = rng.choice(pool)
     return out
 
 
@@ -551,15 +570,57 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
         assert said(record["schema"], value) == theirs, (record["name"], theirs)
         answers[theirs[0]] += 1
     # What was drawn is worth the comparison: one object in nine is still accepted, and eleven rules refuse the others.
-    assert answers["accepted"] == 445 and sum(answers.values()) == 4000
+    assert answers["accepted"] == 446 and sum(answers.values()) == 4000
     assert set(answers) == {"accepted"} | (set(schemas.RULES) - {"not_canonical"})
+
+
+def _objects_in(value, path: tuple = ()):
+    """The path of a value that is an object, and of each object it holds."""
+    if isinstance(value, dict):
+        yield path
+        for name, item in value.items():
+            yield from _objects_in(item, path + (name,))
+    elif isinstance(value, list):
+        for position, item in enumerate(value):
+            yield from _objects_in(item, path + (position,))
+
+
+def test_a_member_whose_name_is_empty_is_refused_at_the_place_the_reference_names(read):
+    """The empty string is the name of a member like any other, and a step
+    of the place of a refusal: a member of that name, added to an accepted
+    object of either chapter or to an object it holds, is refused by the
+    rule and at the place of the reference. Under `header`, that place is
+    `header.`."""
+    compared, dotted = 0, 0
+    for record in FILE["accepted"]:
+        if record["schema"] not in schemas.SCHEMAS or record["bytes"] > 30_000:
+            continue
+        for path in _objects_in(read["objects"][record["name"]]):
+            for content in ("1", {"": 1}):
+                changed = sv.copy(read["objects"][record["name"]])
+                holder = changed
+                for step in path:
+                    holder = holder[step]
+                holder[""] = content
+                answer = said(record["schema"], changed)
+                assert answer == reference(record["schema"], changed), (record["name"], path, content)
+                compared += 1
+                dotted += answer[1].endswith(".")
+    # Of the 462 changed objects, 298 are refused at a place that ends with the dot of the empty name, and 152 at
+    # the head of the object, whose place is the empty string; six by a bound of the object that holds the member,
+    # its 257th field or a claim past its size; and six are accepted, in a claim, which holds any member.
+    assert (compared, dotted) == (462, 298)
+    block = sv.copy(read["objects"]["block_empty"])
+    block["header"][""] = "1"
+    assert said("block", block) == reference("block", block) == ("unknown_field", "header.")
 
 
 ODD = [None, 1.5, float("nan"), float("inf"), 2**63, -(2**63) - 1, "\ud800", {"a": 1.5}, {1: 2}, (1, 2), b"x",
        {1, 2}, [None], {"a": None}, True, 0, "", [], {}]
 PLACES = [("call", ["sender"]), ("call", ["params", "x"]), ("call", ["entry"]), ("originate", ["code"]),
-          ("originate", ["initial_storage", "f"]), ("attest", ["params", "claim"]), ("attest", ["params", "claim", "k"]),
-          ("attest", ["params", "subject"]), ("propose_treasury", ["params", "payload", "memo"]),
+          ("originate", ["initial_storage", "f"]), ("attest", ["params", "claim"]),
+          ("attest", ["params", "claim", "k"]), ("attest", ["params", "subject"]),
+          ("propose_treasury", ["params", "payload", "memo"]),
           ("propose_treasury", ["params", "payload", "recipients"]), ("certificate", ["signatures"]),
           ("frame_hello", ["level"]), ("frame_hello", ["network_id"]), ("header", ["version"]),
           ("block", ["transactions"]), ("frame_blocks", ["blocks"])]
@@ -590,7 +651,8 @@ def test_a_value_no_text_gives_is_refused_by_a_rule_and_as_the_reference_refuses
             assert answer == reference(kinds[name], changed), (name, path, value)
             compared += 1
             refused += answer[0] != "accepted"
-    assert compared == len(ODD) * (9 + len(PLACES)) == 475
+    # The thirteen schemas of the module, those of chapter 3 among them, and the places of chapter 1.
+    assert compared == len(ODD) * (13 + len(PLACES)) == 551 and len(schemas.SCHEMAS) == 13
     # Nineteen of them are what their place may hold: true, 0, the empty string, [] and {} as a value of JSON
     # and inside a claim (ten); true, 0 and the empty string in a contract, twice (six); an empty claim, a
     # level of 0 and an empty list of blocks.
@@ -808,6 +870,418 @@ def test_the_signature_under_an_address_in_a_certificate_is_the_signature_of_a_v
 
 
 # ---------------------------------------------------------------------------
+# Chapter 3: what is hashed outside blocks (sections 9.19 to 9.23)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def outside(read):
+    """The vectors of chapter 3, read as a second program reads them: the
+    objects the file accepts, which `read` has built, and those it
+    refuses, each made from an accepted one by the changes its vector
+    names."""
+    vectors = sv.Vectors(NETWORK)
+    vectors.objects = read["objects"]
+    kinds = {record["name"]: record["schema"] for record in FILE["accepted"]}
+    accepted = [(record, read["objects"][record["name"]]) for record in FILE["accepted"] if record["schema"] in OUTSIDE]
+    refused = [(record, kinds[record["from"]],
+                vectors.edited(read["objects"][record["from"]], record.get("remove"), record.get("set")))
+               for record in FILE["refused"] if "from" in record and kinds[record["from"]] in OUTSIDE]
+    assert not [record for record in FILE["refused"] if "from" not in record and record["schema"] in OUTSIDE]
+    return {"accepted": accepted, "refused": refused, "objects": read["objects"]}
+
+
+def _hashed(schema: str) -> tuple:
+    """For a schema of chapter 3: the function of the module that gives
+    the hash of an object, or its identifier, the same function of the
+    reference, and the member of a vector that holds what they give."""
+    return {"rollup batch": (schemas.batch_hash, sch.batch_hash, "hash"),
+            "inclusion request": (schemas.request_hash, sch.request_hash, "hash"),
+            "Mini-EVM state": (schemas.evm_state_hash, sch.evm_state_hash, "hash"),
+            "verifier key": (schemas.verifier_key_id, sch.verifier_key_id, "id")}[schema]
+
+
+def _rules(table) -> list:
+    """The rules a table of the module was built with: the very list its
+    check reads, so that a rule taken out of it is a rule the check no
+    longer applies."""
+    cells = dict(zip(table.__code__.co_freevars, table.__closure__))
+    return cells["rules"].cell_contents
+
+
+def test_the_tables_of_chapter_3_are_the_tables_of_the_reference_field_by_field():
+    """The names of the fields, their order and which ones are required,
+    and for each table as many rules as the section has sentences, in
+    their order. What a field may hold, and what a rule refuses, are
+    compared by the vectors and by the objects drawn at random."""
+    seen: list[str] = []
+    for name in OUTSIDE:
+        _walk(sch.SCHEMAS[name], schemas.SCHEMAS[name], name, seen)
+    assert seen == ["rollup batch", "inclusion request", "Mini-EVM state", "Mini-EVM state.context", "verifier key"]
+    tables = (schemas.BATCH, schemas.REQUEST, schemas.EVM_STATE, schemas.EVM_CONTEXT, schemas.VERIFIER_KEY)
+    assert [table.name for table in tables] == [table.name for table in sch.CHAPTER_3]
+    assert [len(_rules(table)) for table in tables] == [len(table.rules) for table in sch.CHAPTER_3] == [0, 1, 3, 0, 0]
+    # Every member of the chapter is required (section 9.19: no default value).
+    assert all(required for table in tables for _, _, required in table.fields)
+
+
+def test_every_accepted_object_of_chapter_3_is_accepted_with_its_hash_or_its_identifier(outside):
+    assert Counter(record["schema"] for record, _ in outside["accepted"]) == {
+        "rollup batch": 3, "inclusion request": 4, "Mini-EVM state": 5, "verifier key": 3}
+    for record, value in outside["accepted"]:
+        mine, theirs, member = _hashed(record["schema"])
+        assert said(record["schema"], value) == ("accepted", ""), record["name"]
+        encoding = keys.canonical_json(value)
+        assert len(encoding) == record["bytes"], record["name"]
+        assert mine(NETWORK, value).hex() == record[member] == theirs(NETWORK, value).hex(), record["name"]
+        assert len(record[member]) == 96 and mine(OTHER, value) != mine(NETWORK, value), record["name"]
+        # Received as bytes, an object of ordinary size gives the same value: its encoding is canonical.
+        if record["bytes"] <= schemas.LIMITS["transaction_bytes"]:
+            assert schemas.receive(record["schema"], encoding, NETWORK) == value, record["name"]
+    # What the sequencer signs is the batch without its signature, in the context the file names: the signature
+    # is neither signed nor hashed (section 9.20).
+    (record,) = [record for record, _ in outside["accepted"] if record["name"] == "batch"]
+    batch = outside["objects"]["batch"]
+    assert record["context"] == "kern.batch" and record["context"] in keys.PURPOSES
+    assert schemas.signed_batch(batch).decode("utf-8") == record["signed"]
+    assert schemas.signed_batch(batch) == keys.canonical_json({k: v for k, v in batch.items() if k != "signature"})
+    other = {**batch, "signature": outside["objects"]["batch_first"]["signature"]}
+    assert other != batch and schemas.batch_hash(NETWORK, other) == schemas.batch_hash(NETWORK, batch)
+
+
+def test_the_four_objects_of_the_note_and_the_program_of_its_batch_give_back_its_digests(outside):
+    """The note gives one vector for each of the four objects of the
+    chapter (its section 17): the module computes the digest of each, and
+    the hash of the program a batch executed, under its own domain, is
+    the `tx_data_hash` of the batch of the note."""
+    frozen = {entry["domain"]: entry for entry in PROFILE["objects"]}
+    batch = outside["objects"]["batch"]
+    assert {name: value for name, value in batch.items() if name != "signature"} == frozen["kern.batch"]["object"]
+    assert schemas.signed_batch(batch).hex() == frozen["kern.batch"]["encoding"]
+    assert schemas.batch_hash(NETWORK, batch).hex() == frozen["kern.batch"]["digest"]
+    for name, domain, function in (("request", "kern.mailbox", schemas.request_hash),
+                                   ("evm_state", "kern.evm", schemas.evm_state_hash),
+                                   ("verifier_key", "kern.zk_claims.vk", schemas.verifier_key_id)):
+        value = outside["objects"][name]
+        assert value == frozen[domain]["object"] and keys.canonical_json(value).hex() == frozen[domain]["encoding"]
+        assert function(NETWORK, value).hex() == frozen[domain]["digest"], name
+    (program,) = [entry for entry in PROFILE["hash"] if entry["domain"] == "kern.rollup.program"]
+    code = bytes.fromhex(program["data"])
+    assert schemas.program_hash(NETWORK, code).hex() == program["digest"] == batch["tx_data_hash"]
+    assert schemas.program_hash(OTHER, code) != schemas.program_hash(NETWORK, code)
+    # Its domain is its own: the same bytes hashed as the creation code of a contract of the Mini-EVM differ.
+    assert schemas.program_hash(NETWORK, code) != schemas.evm_code_hash(NETWORK, code)
+
+
+def test_every_refused_object_of_chapter_3_is_refused_by_the_rule_and_at_the_place_of_the_reference(outside):
+    assert len(outside["refused"]) == 71
+    rules: Counter = Counter()
+    for record, schema, value in outside["refused"]:
+        rule, where = said(schema, value)
+        assert rule == record["rule"], record["why"]
+        assert (rule, where) == reference(schema, value), record["why"]
+        rules[rule] += 1
+    # Eight rules. The four others are about bytes received, a nesting, a size, or a key, which no object of the
+    # chapter carries: a batch carries none (section 9.20).
+    assert rules == {"bad_text": 26, "out_of_range": 15, "wrong_type": 9, "unknown_field": 8, "missing_field": 5,
+                     "inconsistent": 5, "bad_address": 2, "bad_signature": 1}
+
+
+def test_the_four_families_of_mutations_of_chapter_3_get_the_verdict_and_the_rule_of_the_reference(outside):
+    """Each member removed, each member replaced by a value of another
+    type, a member added, for the four objects of the note: all refused,
+    since no member of the chapter is optional, and the module names the
+    rule and the place the reference names."""
+    counts = {}
+    for record, value in outside["accepted"]:
+        if "mutations" not in record:
+            continue
+        asked = record["mutations"]
+        assert asked["optional"] == [] and asked["free"] == [], record["name"]
+        counts[record["name"]] = 0
+        for change, path, changed in sv.mutations(value, asked["maps"], asked["free"]):
+            rule, where = said(record["schema"], changed)
+            assert rule != "accepted", (record["name"], change, path)
+            assert (rule, where) == reference(record["schema"], changed), (record["name"], change, path)
+            counts[record["name"]] += 1
+    assert counts == {"batch": 24, "request": 17, "evm_state": 42, "verifier_key": 38}
+
+
+def test_every_rule_of_chapter_3_is_a_rule_of_the_module_held_by_the_vectors_that_break_it(outside):
+    """Each of the four sentences of sections 9.21 and 9.22 is a rule of
+    the module, in the order of the section. Taken out alone, it lets
+    through the refused vectors that break it and no other: the vectors
+    whose `breaks` names that sentence."""
+    small = [(record, schema, value) for record, schema, value in outside["refused"] if record["bytes"] <= 200_000]
+    assert len(small) == 66                     # all but the five that grow the largest state by one
+    seen = {}
+    for table, theirs in ((schemas.REQUEST, sch.REQUEST), (schemas.EVM_STATE, sch.EVM_STATE)):
+        rules = _rules(table)
+        assert len(rules) == len(theirs.rules)
+        for position, (sentence, _) in enumerate(theirs.rules):
+            rule = rules.pop(position)
+            try:
+                through = [record["why"] for record, schema, value in small if said(schema, value) == ("accepted", "")]
+            finally:
+                rules.insert(position, rule)
+            broken = [record["why"] for record, _, _ in small if record.get("breaks") == sentence]
+            assert through == broken and broken, sentence
+            seen[sentence] = len(broken)
+    assert len(seen) == 4 and sum(seen.values()) == 5
+    # Every rule is back in its place.
+    for record, schema, value in outside["refused"]:
+        assert said(schema, value)[0] == record["rule"], record["why"]
+
+
+# What objects of chapter 3 drawn at random are given: numbers at the ends of the ranges and past them, texts of
+# digits and of hexadecimal with a zero in front, a sign, a prefix, capitals, a number past p, and pieces of the
+# shapes of the chapter. And the names of members a rollup keeps beside its objects, or that the objects have.
+P = sch.BN254_P
+OUTSIDE_POOL = [0, 1, -1, 2**63 - 1, 2**63, 2**32 - 1, 2**32, True, False, "", "x", "0", "1", "01", "-1", "0x01",
+                "00", "ab", "AB", "2a", "00" * 32, "00" * 33, str(2**160 - 1), str(2**160), str(2**256 - 1),
+                str(2**256), str(P - 1), str(P), "9" * 5000, [], {}, ["1", "2"], [["1", "2"], ["3", "4"]], {"0": "1"},
+                "r", "0" * 96, "f" * 96, "kern.batch"]
+OUTSIDE_MEMBERS = ["zz", "signature", "sequencer_pubkey", "status", "hash", "pc", "storage", "context", "curve", "7",
+                   "07", "10", "halted", "output", ""]
+
+
+def _hash_or_error(function, value) -> str:
+    """What a function of a hash gives of a value, in hexadecimal, or the
+    name of the error it raises when the value has no canonical form."""
+    try:
+        return function(NETWORK, value).hex()
+    except (ValueError, TypeError) as error:
+        return type(error).__name__
+
+
+def test_objects_of_chapter_3_drawn_at_random_get_the_answer_and_the_hash_of_the_reference(outside):
+    """One to three changes away from an accepted object of the chapter,
+    with a fixed seed: the module and the reference, written apart, name
+    the same rule at the same place, or both accept. And they give the
+    same hash, or the same identifier, of every object drawn, whether its
+    schema accepts it or not; or both find that it has no canonical
+    form."""
+    rng = random.Random(20261224)
+    small = [(record, value) for record, value in outside["accepted"] if record["bytes"] <= 30_000]
+    assert len(small) == 12                     # all but the three largest
+    answers: Counter = Counter()
+    for _ in range(4000):
+        record, value = rng.choice(small)
+        for _ in range(rng.choice([1, 1, 1, 2, 3])):
+            value = _changed(value, rng, small, OUTSIDE_POOL, OUTSIDE_MEMBERS)
+        theirs = reference(record["schema"], value)
+        assert said(record["schema"], value) == theirs, (record["name"], theirs)
+        mine_hash, their_hash, _ = _hashed(record["schema"])
+        assert _hash_or_error(mine_hash, value) == _hash_or_error(their_hash, value), record["name"]
+        answers[theirs[0]] += 1
+    # What was drawn is worth the comparison: one object in eleven is still accepted, and each of the eight rules
+    # that the vectors of the chapter name refuses some of the others.
+    assert answers["accepted"] == 355 and sum(answers.values()) == 4000
+    assert set(answers) == {"accepted", "bad_text", "out_of_range", "wrong_type", "unknown_field", "missing_field",
+                            "inconsistent", "bad_address", "bad_signature"}
+
+
+OUTSIDE_PLACES = [("batch", ["tx_hashes"]), ("batch", ["tx_hashes", 0]), ("batch", ["timestamp"]),
+                  ("request", ["l2_tx_payload"]), ("request", ["deadline_blocks"]), ("evm_state", ["stack", 0]),
+                  ("evm_state", ["storage"]), ("evm_state", ["storage", "9"]), ("evm_state", ["halted"]),
+                  ("evm_state", ["context", "calldata"]), ("verifier_key", ["ic", 0]),
+                  ("verifier_key", ["beta2", 1, 0])]
+
+
+def test_a_value_no_text_gives_is_refused_in_an_object_of_chapter_3_as_the_reference_refuses_it(outside):
+    """The values of memory the first chapter is given, put at places of
+    the third: the module answers with a rule, never with an error of its
+    own, and with the rule and the place of the reference."""
+    kinds = {record["name"]: record["schema"] for record, _ in outside["accepted"]}
+    compared, accepted = 0, 0
+    for name, path in OUTSIDE_PLACES:
+        for value in ODD:
+            changed = sv.copy(outside["objects"][name])
+            holder = changed
+            for step in path[:-1]:
+                holder = holder[step]
+            holder[path[-1]] = value
+            answer = said(kinds[name], changed)
+            assert answer == reference(kinds[name], changed), (name, path, value)
+            compared += 1
+            accepted += answer[0] == "accepted"
+    assert compared == len(ODD) * len(OUTSIDE_PLACES) == 228
+    # Five of them are what their place may hold: a batch of no transaction, the moment 0, an empty storage, a
+    # state that has stopped, and a call that is given no data.
+    assert accepted == 5
+
+
+def test_a_word_a_field_element_and_bytes_have_one_text_each(outside):
+    """Section 9.2. A `word`, an address inside the machine and a `field
+    element` are written in decimal, without a sign and without a zero in
+    front, so that one number has one text. `bytes` are written in
+    hexadecimal, in lower case, two characters for each byte, with no
+    prefix. A text longer than the highest number is refused by its
+    length, before any number is read from it: a word of 5,000 digits is
+    refused like a word of 79, by the rule the reference names."""
+    p = schemas.BN254_P
+    state, returned = outside["objects"]["evm_state"], outside["objects"]["evm_state_returned"]
+    key, request = outside["objects"]["verifier_key"], outside["objects"]["request"]
+    words = [("0", "accepted"), ("1", "accepted"), (str(2**256 - 1), "accepted"), (str(2**256), "bad_text"),
+             ("01", "bad_text"), ("00", "bad_text"), ("", "bad_text"), ("-1", "bad_text"), ("+1", "bad_text"),
+             (" 1", "bad_text"), ("1 ", "bad_text"), ("1\n", "bad_text"), ("0x1", "bad_text"), ("1e3", "bad_text"),
+             ("\u0661", "bad_text"), ("9" * 79, "bad_text"), ("9" * 5000, "bad_text"), (1, "wrong_type"),
+             (True, "wrong_type")]
+    machine = [(str(2**160 - 1), "accepted"), (str(2**160), "bad_text"), (str(2**256 - 1), "bad_text")]
+    coordinates = [(str(p - 1), "accepted"), ("0", "accepted"), (str(p), "bad_text"), (str(2**256 - 1), "bad_text"),
+                   ("0" + str(p - 1), "bad_text"), (17, "wrong_type")]
+    memories = [("", "accepted"), ("00" * 32, "accepted"), ("ab" * 64, "accepted"), ("00" * 33, "bad_text"),
+                ("0" * 63, "bad_text"), ("AB" * 32, "bad_text"), ("0x" + "00" * 31, "bad_text"),
+                ("zz" * 32, "bad_text")]
+    outputs = [("", "accepted"), ("2a", "accepted"), ("2", "bad_text"), ("2A", "bad_text"), ("0x2a", "bad_text")]
+    payloads = [("00", "accepted"), ("", "bad_text"), ("deadbee", "bad_text"), ("DEADBEEF", "bad_text")]
+    cases = ([("Mini-EVM state", state, ["stack", 0], *case) for case in words]
+             # A slot holds a word, and never 0 (section 9.22).
+             + [("Mini-EVM state", state, ["storage", "9"], written, "inconsistent" if written == "0" else expected)
+                for written, expected in words]
+             + [("Mini-EVM state", state, ["context", place], *case) for place in ("address", "caller")
+                for case in machine]
+             + [("verifier key", key, path, *case) for path in (["alpha1", 0], ["ic", 1, 1]) for case in coordinates]
+             + [("Mini-EVM state", state, ["memory"], *case) for case in memories]
+             + [("Mini-EVM state", returned, ["output"], *case) for case in outputs]
+             + [("inclusion request", request, ["l2_tx_payload"], *case) for case in payloads])
+    assert len(cases) == 2 * 19 + 2 * 3 + 2 * 6 + 8 + 5 + 4
+    for schema, base, path, written, expected in cases:
+        changed = sv.copy(base)
+        holder = changed
+        for step in path[:-1]:
+            holder = holder[step]
+        holder[path[-1]] = written
+        assert said(schema, changed)[0] == expected, (path, str(written)[:20])
+        assert said(schema, changed) == reference(schema, changed), (path, str(written)[:20])
+    # The name of a slot is a word too, read by the same rule.
+    for slot, expected in (("0", "accepted"), ("007", "bad_text"), (str(2**256), "bad_text"), ("9" * 5000, "bad_text")):
+        changed = sv.copy(state)
+        changed["storage"][slot] = "5"
+        assert said("Mini-EVM state", changed)[0] == expected, slot[:20]
+        assert said("Mini-EVM state", changed) == reference("Mini-EVM state", changed), slot[:20]
+
+
+def test_an_object_of_chapter_3_is_read_on_its_network_where_it_holds_an_address(outside):
+    """A batch names its sequencer and a request its sender: addresses of
+    the network, which fail their checksum on another. A state of the
+    machine and a verifier key hold no address of the network, and their
+    schema reads them on any; what they hash to is of one network all the
+    same."""
+    for name, schema, where in (("batch", "rollup batch", "sequencer"), ("request", "inclusion request", "sender")):
+        value = outside["objects"][name]
+        assert said(schema, value, OTHER) == ("bad_address", where) == reference(schema, value, OTHER), name
+    for name, schema in (("evm_state", "Mini-EVM state"), ("verifier_key", "verifier key")):
+        value = outside["objects"][name]
+        assert said(schema, value, OTHER) == ("accepted", "") == reference(schema, value, OTHER), name
+        assert _hashed(schema)[0](OTHER, value) != _hashed(schema)[0](NETWORK, value), name
+
+
+def test_a_check_of_chapter_3_changes_nothing_in_the_value_it_reads(outside):
+    checked = 0
+    for record, value in outside["accepted"]:
+        if record["bytes"] <= 200_000:
+            before = sv.copy(value)
+            schemas.check(record["schema"], value, NETWORK)
+            assert value == before, record["name"]
+            checked += 1
+    for record, schema, value in outside["refused"]:
+        if record["bytes"] <= 200_000:
+            before = sv.copy(value)
+            assert said(schema, value)[0] == record["rule"]
+            assert value == before, record["why"]
+            checked += 1
+    assert checked == 14 + 66
+
+
+def test_a_batch_signed_by_its_sequencer_verifies_with_its_key_and_no_other(outside, pairs):
+    """Section 9.20: the sequencer signs the batch without its signature,
+    in the context `kern.batch`, and the key is the one the registry holds
+    for it, which a caller gives. What the module signs, and in which
+    context, are what the vector of the batch holds. Either half of the
+    hybrid signature damaged, and the batch is not signed (note, section
+    10, point 3)."""
+    pair, other = pairs
+    # The bytes are the member `signed` of the vector, and the context its member `context`: a signature the module
+    # makes on that batch verifies on them.
+    record, value = next((record, value) for record, value in outside["accepted"] if record["name"] == "batch")
+    made = keys.signature_from_text(schemas.sign_batch(pair, value))
+    assert record["context"] == "kern.batch"
+    assert keys.verify(pair.public_key, record["signed"].encode("utf-8"), made, record["context"], NETWORK) is True
+    batch = sv.copy(outside["objects"]["batch"])
+    batch["sequencer"] = pair.address
+    batch["signature"] = schemas.sign_batch(pair, batch)
+    assert said("rollup batch", batch) == ("accepted", "")
+    assert schemas.verify_batch(NETWORK, batch, pair.public_key) is True
+    assert schemas.verify_batch(NETWORK, batch, other.public_key) is False
+    assert schemas.verify_batch(OTHER, batch, pair.public_key) is False
+    assert schemas.verify_batch(NETWORK, {**batch, "batch_index": batch["batch_index"] + 1}, pair.public_key) is False
+    # The same bytes signed for another purpose are no signature of a batch.
+    for purpose in ("kern.tx", "kern.header"):
+        wrong = {**batch, "signature": keys.signature_text(pair.sign(schemas.signed_batch(batch), purpose))}
+        assert schemas.verify_batch(NETWORK, wrong, pair.public_key) is False, purpose
+    # One byte turned over in the ML-DSA part, then in the ECDSA part after its first two bytes.
+    signature = keys.signature_from_text(batch["signature"])
+    for position in (100, keys.SIGNATURE_MIN_BYTES - 8 + 10):
+        damaged = bytearray(signature)
+        damaged[position] ^= 1
+        changed = {**batch, "signature": keys.signature_text(bytes(damaged))}
+        assert said("rollup batch", changed) == ("accepted", "")                # a schema verifies no signature
+        assert schemas.verify_batch(NETWORK, changed, pair.public_key) is False, position
+    # The signature of the file is written by rule: it has the form of one and is the signature of nothing.
+    assert schemas.verify_batch(NETWORK, outside["objects"]["batch"], pair.public_key) is False
+
+
+def test_the_addresses_of_the_mini_evm_are_those_of_the_vectors_of_the_note():
+    """Note, sections 4.1 and 8. `CREATE` gives the first 20 bytes of
+    H("kern.evm.create", creator || nonce), the creator on 20 bytes and
+    its nonce on 8; `CREATE2` the first 20 bytes of H("kern.evm.create2",
+    creator || salt || code hash), the salt on 32 bytes and the code hash
+    the 48 bytes of H("kern.evm.code", creation code); precompile 0x01
+    returns the first 20 bytes of H("kern.evm.signer", public key), for
+    the Ed25519 key of 32 bytes whose signature it has verified."""
+    e = PROFILE["evm"]
+    creator, salt, code = (bytes.fromhex(e[name]) for name in ("creator", "salt", "creation_code"))
+    signer = bytes.fromhex(e["signer_public_key"])
+    assert (len(creator), len(salt), e["nonce"], len(signer)) == (20, 32, 258, 32)
+    assert schemas.evm_create_address(NETWORK, creator, e["nonce"]).hex() == e["create"]
+    assert schemas.evm_code_hash(NETWORK, code).hex() == e["code_hash"]
+    assert schemas.evm_create2_address(NETWORK, creator, salt, code).hex() == e["create2"]
+    assert schemas.evm_signer_address(NETWORK, signer).hex() == e["signer"]
+    (entry,) = [entry for entry in PROFILE["hash"] if entry["domain"] == "kern.evm.code"]
+    assert (entry["data"], entry["digest"]) == (e["creation_code"], e["code_hash"])
+    # Twenty bytes of a hash of one network, and not the address of an account, whose key is composite.
+    found = (schemas.evm_create_address(NETWORK, creator, 258),
+             schemas.evm_create2_address(NETWORK, creator, salt, code), schemas.evm_signer_address(NETWORK, signer))
+    assert [len(address) for address in found] == [20, 20, 20] and len(schemas.evm_code_hash(NETWORK, code)) == 48
+    assert schemas.evm_create_address(OTHER, creator, 258) != found[0]
+    assert schemas.evm_create2_address(OTHER, creator, salt, code) != found[1]
+    assert schemas.evm_signer_address(OTHER, signer) != found[2] != keys.H("kern.addr", NETWORK, signer)[:20]
+    # What each one is given has a length, and the nonce a range: anything else is refused.
+    for wrong in ((creator[:19], 0), (creator + b"\x00", 0), (creator, -1), (creator, 2**64)):
+        with pytest.raises(ValueError):
+            schemas.evm_create_address(NETWORK, *wrong)
+    for creator_, salt_ in ((creator[:19], salt), (creator, salt[:31]), (creator, salt + b"\x00")):
+        with pytest.raises(ValueError):
+            schemas.evm_create2_address(NETWORK, creator_, salt_, code)
+    for wrong_key in (signer[:31], signer + b"\x00", b""):
+        with pytest.raises(ValueError):
+            schemas.evm_signer_address(NETWORK, wrong_key)
+    # The ends of the nonce, and inputs drawn at random: the addresses the reference gives.
+    rng = random.Random(20261224)
+    for _ in range(200):
+        network = rng.choice([NETWORK, OTHER])
+        creator, salt, signer = rng.randbytes(20), rng.randbytes(32), rng.randbytes(32)
+        code = rng.randbytes(rng.randrange(300))
+        nonce = rng.choice([0, 1, 2**64 - 1, rng.randrange(2**64)])
+        assert schemas.evm_create_address(network, creator, nonce) == ref.evm_create_address(network, creator, nonce)
+        assert schemas.evm_create2_address(network, creator, salt, code) == \
+            ref.evm_create2_address(network, creator, salt, code)
+        assert schemas.evm_signer_address(network, signer) == ref.evm_signer_address(network, signer)
+        assert schemas.evm_code_hash(network, code) == ref.H("kern.evm.code", network, code)
+        assert schemas.program_hash(network, code) == ref.H("kern.rollup.program", network, code)
+
+
+# ---------------------------------------------------------------------------
 # The pages
 # ---------------------------------------------------------------------------
 
@@ -821,11 +1295,20 @@ def test_the_pages_say_that_the_module_is_written_and_that_the_node_does_not_use
     section = inventory[inventory.index("\n### 1.7 "):inventory.index("\n## 2. ")]
     assert "Five modules of the release in preparation are in the repository." in section
     assert "- [`kern/schemas.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/schemas.py)" in section
+    # Each page names the two chapters the module holds.
+    assert "and for what is hashed outside blocks (sections 9.19 to 9.23): rollup batches," in section
+    assert "chapters 1 and 3" in lines[position]
     document = (ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8")
     status = next(line for line in document.splitlines() if line.startswith("> **Status.** Draft for review, in three"))
     assert "`kern/schemas.py`" in status and "Nothing in this section is used by the node" in status
     vectors = (ROOT / "tests" / "vectors" / "README.md").read_text(encoding="utf-8")
     assert "`tests/test_schemas.py`" in vectors and "`kern.schemas`" in vectors
+    said = " ".join(vectors.split())
+    assert "`tests/test_schemas.py` runs the vectors of the first and the third chapters" in said
+    # And all it reads of the vectors of the note: the entry of the Mini-EVM, the four objects of chapter 3, and
+    # the two hashes of the domains of a program and of a creation code.
+    assert ("from `kern/profile.json`, the Mini-EVM entry, the four objects of the third chapter and the two hashes "
+            "under `kern.rollup.program` and `kern.evm.code`, through `kern.schemas`") in said
     # The module says it of itself, and the profile it relies on no longer announces it.
     assert "Nothing in the node uses this module yet" in (schemas.__doc__ or "")
     source = (ROOT / "kern" / "keys.py").read_text(encoding="utf-8")
