@@ -21,9 +21,11 @@ the same files.
 - `tests/test_schema_vectors.py` runs `kern/schemas.json` through
   `tests/schema_reference.py`, which is section 9 of `docs/api-stability.md`
   as executable text.
-- `tests/test_schemas.py` runs the vectors of the first chapter of that file
-  through `kern.schemas`, and compares that module with the reference on
-  objects drawn at random.
+- `tests/test_schemas.py` runs the vectors of the first and the third
+  chapters of that file, and, from `kern/profile.json`, the Mini-EVM
+  entry, the four objects of the third chapter and the two hashes under
+  `kern.rollup.program` and `kern.evm.code`, through `kern.schemas`, and
+  compares that module with the reference on objects drawn at random.
 - `tests/test_state.py` runs its states, its accounts and its genesis, and
   the state roots and the state trie of `kern/profile.json`, through
   `kern.state`, and compares that module with the reference the same way.

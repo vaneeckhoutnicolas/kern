@@ -127,8 +127,9 @@ def test_the_module_holds_the_three_schemas_and_the_two_limits_of_a_state():
     assert state.EMPTY_AT_FIRST == sch.EMPTY_AT_FIRST and state.ACCOUNT_TABLES == ref.ACCOUNT_MAPS
     assert state.KEY_BITS == ref.KEY_BITS == 384 and state.EMPTY == bytes(48)
     assert state.FIRST_PARENT == sch.FIRST_PARENT == "0" * 96
-    # What is signed and what travels stays where it was: nine schemas, and none of these three.
-    assert len(schemas.SCHEMAS) == 9 and not set(schemas.SCHEMAS) & set(state.SCHEMAS)
+    # What is signed and what travels, and what is hashed outside blocks, stay where they were: thirteen schemas,
+    # and none of these three.
+    assert len(schemas.SCHEMAS) == 13 and not set(schemas.SCHEMAS) & set(state.SCHEMAS)
     assert not set(schemas.LIMITS) & set(state.LIMITS)
 
 
@@ -958,6 +959,47 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
     assert set(answers) == {"accepted"} | (set(schemas.RULES) - {"not_canonical", "too_deep", "too_long",
                                                                   "bad_signature"})
     assert answers["inconsistent"] >= 200 and len(places) >= 12
+
+
+def _objects_in(value, path: tuple = ()):
+    """The path of a value that is an object, and of each object it holds."""
+    if isinstance(value, dict):
+        yield path
+        for name, item in value.items():
+            yield from _objects_in(item, path + (name,))
+    elif isinstance(value, list):
+        for position, item in enumerate(value):
+            yield from _objects_in(item, path + (position,))
+
+
+def test_a_member_whose_name_is_empty_is_refused_at_the_place_the_reference_names(read):
+    """The empty string is the name of a member like any other, and a step
+    of the place of a refusal: a member of that name, added to an accepted
+    state, account or genesis or to an object it holds, is refused by the
+    rule and at the place of the reference. Under `balances`, that place
+    is `balances.`."""
+    compared, dotted = 0, 0
+    for record, value in read["accepted"]:
+        if record["bytes"] > 30_000:
+            continue
+        for path in _objects_in(value):
+            for content in ("1", {"": 1}):
+                changed = sv.copy(value)
+                holder = changed
+                for step in path:
+                    holder = holder[step]
+                holder[""] = content
+                answer = said(record["schema"], changed)
+                assert answer == reference(record["schema"], changed), (record["name"], path, content)
+                compared += 1
+                dotted += answer[1].endswith(".")
+    # Of the 584 changed objects, 544 are refused at a place that ends with the dot of the empty name, and 38 at
+    # the head of the object, whose place is the empty string; two are accepted, in the claim of an attestation,
+    # which holds any member.
+    assert (compared, dotted) == (584, 544)
+    first = sv.copy(read["objects"]["state_first"])
+    first["balances"][""] = 1
+    assert said("state", first) == reference("state", first) == ("bad_address", "balances.")
 
 
 ODD = [None, 1.5, float("nan"), float("inf"), 2**63, -(2**63) - 1, "\ud800", {"a": 1.5}, {1: 2}, (1, 2), b"x",

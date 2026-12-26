@@ -6,18 +6,20 @@ kern.schemas
 
 The schemas of structure version 1 for what is signed and what travels
 (docs/api-stability.md, sections 9.2 to 9.8): transactions, consensus
-messages, certificates, headers, blocks and the frames peers exchange.
+messages, certificates, headers, blocks and the frames peers exchange. And
+for what is hashed outside blocks (sections 9.19 to 9.23): rollup batches,
+forced inclusion requests, states of the Mini-EVM and verifier keys.
 
 A schema says, for one kind of object, which members it has, what each one
 may hold and which rules tie them together. An object is a value of
 canonical JSON: this module says whether it is of its schema and, when it
 is not, which rule refuses it and where. It also computes what the profile
 derives from an object: what is signed, identifiers, hashes, the two roots
-of a block.
+of a block, and the three addresses the Mini-EVM derives (note, section 8).
 
     check(schema, value, network_id)     raises Refused unless the value is an object of the schema
     receive(schema, data, network_id)    the same for bytes received from outside, which it decodes
-    SCHEMAS, LIMITS, RULES               the nine schemas, the eleven limits, the twelve rules a refusal names
+    SCHEMAS, LIMITS, RULES               the thirteen schemas, the seventeen limits, the twelve rules a refusal names
 
 It reads no state. Which key is the key of an address at a level is a
 question for the key registry, and whether a certificate carries two
@@ -26,11 +28,14 @@ here only with a key that is given.
 
 Every table here is held by the vectors of tests/vectors/kern/schemas.json
 and compared with the section as executable text, a reference that is
-kept with the tests and that this module does not read.
+kept with the tests and that this module does not read. The addresses of
+the Mini-EVM are held by the vectors of the note,
+tests/vectors/kern/profile.json.
 
 Nothing in the node uses this module yet: it still writes the formats of
-sections 2.1 to 2.7 of that document. The schemas of what is kept and of
-what is hashed outside blocks are not written here.
+sections 2.1 to 2.7 of that document. Nor do kern/rollup.py,
+kern/forced_inclusion.py, kern/evm and kern/zk_claims.py, which hash with
+BLAKE2b what they build. The schemas of what is kept are in kern.state.
 """
 
 from __future__ import annotations
@@ -45,7 +50,8 @@ INT_MAX = 2**63 - 1
 INT_MIN = -(2**63)
 ROUND_MAX = 2**32 - 1
 
-# The limits of structure version 1 that bound what is signed and what travels.
+# The limits of structure version 1 (section 9.3) that bound what is signed and what travels, then those that
+# bound what is hashed outside blocks. The two that bound a state are in kern.state.
 LIMITS = {
     "json_nesting": 64,
     "transaction_nesting": 32,
@@ -58,6 +64,12 @@ LIMITS = {
     "contract_fields": 256,
     "claim_bytes": 16_384,
     "recipients": 64,
+    "batch_transactions": 1_024,
+    "payload_bytes": 32_768,
+    "evm_stack": 1_024,
+    "evm_bytes": 1_048_576,
+    "evm_storage": 16_384,
+    "verifier_key_points": 257,
 }
 
 # The rule a refusal names, as the vectors name it.
@@ -65,18 +77,34 @@ RULES = ("not_canonical", "too_deep", "too_long", "wrong_type", "unknown_field",
          "out_of_range", "bad_text", "bad_address", "bad_key", "bad_signature", "inconsistent")
 
 
+def _place(steps: Sequence[str]) -> str:
+    """The place a path names: its steps joined by dots, from the first one
+    that is not empty. The empty string is the name of a member like any
+    other, and a step of the path: under `header`, its place is `header.`."""
+    place = ""
+    for step in steps:
+        place = f"{place}.{step}" if place else step
+    return place
+
+
 class Refused(ValueError):
     """A value is not what its schema says: the rule that is broken, and
-    where in the value, as a path of member names and positions."""
+    where in the value, as a path of member names and positions. `steps`
+    is that path, and `where` the place it names: the whole path, joined
+    by `_place` as the reference joins it. The constructor takes a place
+    as one step, `where`, or the path itself, `steps`, when a step may be
+    empty."""
 
-    def __init__(self, rule: str, where: str = "", detail: str = "") -> None:
+    def __init__(self, rule: str, where: str = "", detail: str = "",
+                 steps: Optional[tuple[str, ...]] = None) -> None:
         assert rule in RULES, rule
-        super().__init__(f"{rule} at {where or 'the value itself'}" + (f": {detail}" if detail else ""))
-        self.rule, self.where, self.detail = rule, where, detail
+        self.steps: tuple[str, ...] = ((where,) if where else ()) if steps is None else steps
+        self.rule, self.where, self.detail = rule, _place(self.steps), detail
+        super().__init__(f"{rule} at {self.where or 'the value itself'}" + (f": {detail}" if detail else ""))
 
     def under(self, step: object) -> "Refused":
         """The same refusal, seen from the object or the list that holds the value."""
-        return Refused(self.rule, f"{step}.{self.where}" if self.where else str(step), self.detail)
+        return Refused(self.rule, detail=self.detail, steps=(str(step), *self.steps))
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +161,36 @@ def free_text(low: int, high: int) -> Check:
             raise Refused("bad_text", detail="a string that is not valid Unicode") from None
         if not low <= size <= high:
             raise Refused("bad_text", detail=f"{low} to {high} bytes of UTF-8")
+    return check
+
+
+_HEXADECIMAL = re.compile(r"[0-9a-f]*").fullmatch
+_DECIMAL = re.compile(r"0|[1-9][0-9]*").fullmatch
+
+
+def hex_bytes(low: int, high: int, step: int = 1) -> Check:
+    """Bytes written in hexadecimal, in lower case, with no prefix: two
+    characters for each byte (section 9.2). The bounds count bytes, and
+    `step` is 32 where the bytes grow by words of the Mini-EVM."""
+    def check(value: Any, network_id: bytes) -> None:
+        written = _text(value)
+        size, odd = divmod(len(written), 2)
+        if odd or not _HEXADECIMAL(written) or not low <= size <= high or size % step:
+            raise Refused("bad_text", detail=f"{low} to {high} bytes in lower-case hexadecimal, by {step}")
+    return check
+
+
+def decimal(high: int) -> Check:
+    """A whole number from 0 to `high`, written in decimal, without a sign
+    and without a zero in front: one number has one text (section 9.2).
+    Its length is read before its digits, so that no text longer than
+    `high` is ever read as a number."""
+    digits = len(str(high))
+
+    def check(value: Any, network_id: bytes) -> None:
+        written = _text(value)
+        if len(written) > digits or not _DECIMAL(written) or int(written) > high:
+            raise Refused("bad_text", detail=f"1 to {digits} digits, without a zero in front: 0 to {high}")
     return check
 
 
@@ -243,7 +301,7 @@ def obj(name: str, fields: Sequence[Field], rules: Sequence[Rule] = ()) -> Check
             raise Refused("wrong_type", detail="an object")
         for member in value:
             if member not in known:
-                raise Refused("unknown_field", str(member), f"not a field of {name}")
+                raise Refused("unknown_field", detail=f"not a field of {name}", steps=(str(member),))
         for field, type_, required in fields:
             if field in value:
                 try:
@@ -293,6 +351,16 @@ SUBJECT = text(1, 256, r"[\x20-\x7e]+")
 CODE = free_text(1, LIMITS["code_bytes"])
 MEMO = free_text(1, 256)
 FIELDS = map_of(NAME, value, 0, LIMITS["contract_fields"])
+
+# The types of chapter 3, and `period`. A `rollup` names a rollup as a `chain` names a network: the same form, and
+# nothing compares one with the other. A `word` is a word of the Mini-EVM, and a `field element` a coordinate of a
+# point of the curve BN254, below the prime of its base field; `bytes` are the texts of `hex_bytes`.
+ROLLUP = text(1, 64, r"[a-z][a-z0-9-]*")
+BN254_P = 21888242871839275222246405745257275088696311157297823662689037894645226208583
+WORD = decimal(2**256 - 1)
+FIELD_ELEMENT = decimal(BN254_P - 1)
+MACHINE_ADDRESS = decimal(2**160 - 1)                # an address inside the Mini-EVM, written like a word
+PERIOD = integer(1, ROUND_MAX)                       # a number of blocks
 
 # ---------------------------------------------------------------------------
 # Section 9.6: consensus messages and certificates
@@ -667,6 +735,133 @@ def ANY_JSON(value: Any, network_id: bytes) -> None:
         raise Refused("wrong_type", detail=str(exc)) from None
 
 
+# ---------------------------------------------------------------------------
+# Sections 9.19 to 9.23: what is hashed outside blocks. Four objects the note
+# gives a hash domain and field names (its section 4.1), which are neither in
+# a block nor in the state: their forms and their hashes, and nothing of what
+# a rollup does with them. No rule here reads a state, and no member is
+# optional (section 9.19).
+# ---------------------------------------------------------------------------
+
+BATCH = obj("rollup batch", [
+    ("rollup_id", ROLLUP, True),
+    ("batch_index", integer(0, INT_MAX), True),
+    ("parent_state_root", HASH, True),
+    ("state_root", HASH, True),
+    ("tx_hashes", list_of(HASH, 0, LIMITS["batch_transactions"]), True),
+    ("tx_data_hash", HASH, True),
+    ("timestamp", TIME, True),
+    ("sequencer", address, True),
+    ("signature", signature, True),
+])
+
+
+def signed_batch(batch: Mapping[str, Any]) -> bytes:
+    """What the sequencer signs, in the context `kern.batch`, and what the
+    hash of a batch is the hash of: the batch without its signature, as
+    canonical JSON (section 9.20)."""
+    return keys.canonical_json({name: item for name, item in batch.items() if name != "signature"})
+
+
+def batch_hash(network_id: bytes, batch: Mapping[str, Any]) -> bytes:
+    return keys.H("kern.batch", network_id, signed_batch(batch))
+
+
+def program_hash(network_id: bytes, program: bytes) -> bytes:
+    """H("kern.rollup.program", ...) of the program a batch executed, the
+    bytes that are run: what `tx_data_hash` holds (section 9.20; note,
+    section 4.1). The program is not in the batch."""
+    return keys.H("kern.rollup.program", network_id, program)
+
+
+def _deadline_is_a_level(request: dict, network_id: bytes) -> None:
+    """The level of the deadline, `posted_at_l1_level` plus `deadline_blocks`, is at most 2^63 - 1 (section 9.21)."""
+    if request["posted_at_l1_level"] + request["deadline_blocks"] > INT_MAX:
+        raise Refused("inconsistent", "deadline_blocks", "a deadline beyond the last level")
+
+
+REQUEST = obj("inclusion request", [
+    ("rollup_id", ROLLUP, True),
+    ("sender", address, True),
+    ("l2_tx_payload", hex_bytes(1, LIMITS["payload_bytes"]), True),
+    ("posted_at_l1_level", LEVEL, True),
+    ("posted_at_l1_timestamp", TIME, True),
+    ("deadline_blocks", PERIOD, True),
+], [_deadline_is_a_level])
+
+
+def request_hash(network_id: bytes, request: Mapping[str, Any]) -> bytes:
+    """H("kern.mailbox", ...) of the canonical JSON of a request (section 9.21)."""
+    return keys.H("kern.mailbox", network_id, keys.canonical_json(request))
+
+
+EVM_CONTEXT = obj("Mini-EVM context", [
+    ("address", MACHINE_ADDRESS, True),
+    ("caller", MACHINE_ADDRESS, True),
+    ("value", WORD, True),
+    ("calldata", hex_bytes(0, LIMITS["evm_bytes"]), True),
+    ("block_number", LEVEL, True),
+    ("block_timestamp", TIME, True),
+])
+
+
+def _reverted_is_halted(state: dict, network_id: bytes) -> None:
+    """A state that is `reverted` is `halted` (section 9.22)."""
+    if state["reverted"] and not state["halted"]:
+        raise Refused("inconsistent", "reverted", "reverted and not halted")
+
+
+def _output_once_halted(state: dict, network_id: bytes) -> None:
+    """`output` is empty unless the state is `halted` (section 9.22)."""
+    if state["output"] and not state["halted"]:
+        raise Refused("inconsistent", "output", "an output before the state is halted")
+
+
+def _no_zero_slot(state: dict, network_id: bytes) -> None:
+    """No slot of `storage` holds "0": one storage has one text (section 9.22)."""
+    for slot, held in state["storage"].items():
+        if held == "0":
+            raise Refused("inconsistent", f"storage.{slot}", "a slot that holds 0")
+
+
+EVM_STATE = obj("Mini-EVM state", [
+    ("pc", integer(0, INT_MAX), True),
+    ("stack", list_of(WORD, 0, LIMITS["evm_stack"]), True),
+    ("memory", hex_bytes(0, LIMITS["evm_bytes"], 32), True),
+    ("gas", GAS, True),
+    ("halted", boolean, True),
+    ("output", hex_bytes(0, LIMITS["evm_bytes"]), True),
+    ("reverted", boolean, True),
+    ("storage", map_of(WORD, WORD, 0, LIMITS["evm_storage"]), True),
+    ("context", EVM_CONTEXT, True),
+], [_reverted_is_halted, _output_once_halted, _no_zero_slot])
+
+
+def evm_state_hash(network_id: bytes, state: Mapping[str, Any]) -> bytes:
+    """H("kern.evm", ...) of the canonical JSON of a state of the Mini-EVM (section 9.22)."""
+    return keys.H("kern.evm", network_id, keys.canonical_json(state))
+
+
+_POINT = list_of(FIELD_ELEMENT, 2, 2)                # a point of the first group: its two coordinates
+_POINT_2 = list_of(_POINT, 2, 2)                     # a point of the second group: two pairs of them
+
+VERIFIER_KEY = obj("verifier key", [
+    ("alpha1", _POINT, True),
+    ("beta2", _POINT_2, True),
+    ("gamma2", _POINT_2, True),
+    ("delta2", _POINT_2, True),
+    ("ic", list_of(_POINT, 1, LIMITS["verifier_key_points"]), True),
+])
+
+
+def verifier_key_id(network_id: bytes, verifier_key: Mapping[str, Any]) -> bytes:
+    """The identifier of a verifier key: H("kern.zk_claims.vk", ...) of its
+    canonical JSON (section 9.23). Whether its points are on the curve is
+    checked where a proof is verified: neither the schema nor this
+    identifier asks."""
+    return keys.H("kern.zk_claims.vk", network_id, keys.canonical_json(verifier_key))
+
+
 SCHEMAS: dict[str, Check] = {
     "json": ANY_JSON,
     "transaction": TRANSACTION,
@@ -677,6 +872,10 @@ SCHEMAS: dict[str, Check] = {
     "block": BLOCK,
     "final block": FINAL_BLOCK,
     "frame": FRAME,
+    "rollup batch": BATCH,
+    "inclusion request": REQUEST,
+    "Mini-EVM state": EVM_STATE,
+    "verifier key": VERIFIER_KEY,
 }
 
 
@@ -805,3 +1004,63 @@ def sign_header(keypair: keys.Keypair, header: Mapping[str, Any]) -> str:
 def verify_header(network_id: bytes, header: Mapping[str, Any], public_key: bytes) -> bool:
     return keys.verify(public_key, signed_header(header), keys.signature_from_text(header["signature"]),
                        "kern.header", network_id)
+
+
+def sign_batch(keypair: keys.Keypair, batch: Mapping[str, Any]) -> str:
+    """The text of the signature of a sequencer on a batch, in the context
+    `kern.batch` (section 9.20)."""
+    return keys.signature_text(keypair.sign(signed_batch(batch), "kern.batch"))
+
+
+def verify_batch(network_id: bytes, batch: Mapping[str, Any], public_key: bytes) -> bool:
+    """Whether a batch is signed by the key that is given: the one the
+    registry holds for its `sequencer`, which a batch never carries."""
+    return keys.verify(public_key, signed_batch(batch), keys.signature_from_text(batch["signature"]),
+                       "kern.batch", network_id)
+
+
+# ---------------------------------------------------------------------------
+# The addresses the Mini-EVM derives (note, sections 4.1 and 8). They are not
+# the formulas of Ethereum, and an address inside the machine is 20 bytes: no
+# address of the network. Integers are written with their most significant
+# byte first, a hash is its 48 bytes, and each field has the length the note
+# gives it.
+# ---------------------------------------------------------------------------
+
+def _bytes_of(value: Any, length: int, what: str) -> bytes:
+    if not isinstance(value, bytes) or len(value) != length:
+        raise ValueError(f"{what} is {length} bytes")
+    return value
+
+
+def evm_code_hash(network_id: bytes, creation_code: bytes) -> bytes:
+    """H("kern.evm.code", creation code): the hash of the code of a
+    contract of the Mini-EVM, 48 bytes, inside its `CREATE2` address."""
+    return keys.H("kern.evm.code", network_id, creation_code)
+
+
+def evm_create_address(network_id: bytes, creator: bytes, nonce: int) -> bytes:
+    """`CREATE`: the first 20 bytes of H("kern.evm.create", creator ||
+    nonce), the creator on 20 bytes and its nonce on 8. Raises ValueError
+    on another length or on a nonce outside 0 to 2^64 - 1."""
+    if not 0 <= nonce < 2**64:
+        raise ValueError("a nonce is written on 8 bytes")
+    return keys.H("kern.evm.create", network_id, _bytes_of(creator, 20, "a creator") + nonce.to_bytes(8, "big"))[:20]
+
+
+def evm_create2_address(network_id: bytes, creator: bytes, salt: bytes, creation_code: bytes) -> bytes:
+    """`CREATE2`: the first 20 bytes of H("kern.evm.create2", creator ||
+    salt || code hash), the creator on 20 bytes, the salt on 32 and the
+    code hash on 48, the hash `evm_code_hash` gives of the creation code.
+    Raises ValueError on another length."""
+    return keys.H("kern.evm.create2", network_id, _bytes_of(creator, 20, "a creator") + _bytes_of(salt, 32, "a salt")
+                  + evm_code_hash(network_id, creation_code))[:20]
+
+
+def evm_signer_address(network_id: bytes, public_key: bytes) -> bytes:
+    """What precompile 0x01 returns, after 12 zero bytes, for the Ed25519
+    public key whose signature it has verified: the first 20 bytes of
+    H("kern.evm.signer", public key), the key on 32 bytes. It is not the
+    address of an account, whose key is composite. Raises ValueError on
+    another length."""
+    return keys.H("kern.evm.signer", network_id, _bytes_of(public_key, 32, "an Ed25519 public key"))[:20]

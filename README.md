@@ -84,7 +84,7 @@ The genesis distribution is specified: **100 000 000 KRN** genesis supply, broad
 
 ## What's in this repository
 
-This is a **working reference implementation** in Python: **~33 000 lines of code, ~70 markdown specifications, 4613 tests passing.**
+This is a **working reference implementation** in Python: **~33 000 lines of code, ~70 markdown specifications, 4642 tests passing.**
 
 ```
 kern/
@@ -93,7 +93,7 @@ kern/
 │   ├── composite.py            # Composite ML-DSA signatures (RFC 10073); not used by the node yet
 │   ├── slhdsa.py               # SLH-DSA signatures (FIPS 205), two parameter sets; not used by the node yet
 │   ├── keys.py                 # Signature profile: hash, encoding, key derivation, addresses; not used by the node yet
-│   ├── schemas.py              # Schemas of structure version 1: what is signed and what travels; not used by the node yet
+│   ├── schemas.py              # Schemas of structure version 1, chapters 1 and 3; not used by the node yet
 │   ├── state.py                # State of structure version 1: accounts, key registry, genesis; not used by the node yet
 │   ├── transition.py           # Transition of structure version 1: what a block does to a state; not used by the node yet
 │   ├── transaction.py          # 12 OpKinds incl. v1.1-rc attestations
@@ -143,7 +143,7 @@ kern/
 │   ├── build_genesis.py
 │   ├── build_v1_genesis.py     # v1.0 distribution: 70/10/14/3/2/1
 │   └── kern_wallet.py
-├── tests/                      # 4613 tests, none skipped
+├── tests/                      # 4642 tests, none skipped
 ├── docker/
 ├── genesis.json                # 100M KRN, Ethereum-style distribution
 └── genesis_vesting.json        # Off-chain vesting schedules
@@ -209,7 +209,7 @@ Run the test suite:
 
 ```bash
 pytest tests/
-# 4613 passed in several minutes (the multi-process consensus tests start real nodes)
+# 4642 passed in several minutes (the multi-process consensus tests start real nodes)
 ```
 
 ### A multi-node devnet in one command (Docker)
