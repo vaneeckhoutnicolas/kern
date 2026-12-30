@@ -26,9 +26,11 @@ python scripts/devnet.py down                # stop, keep the chain
 python scripts/devnet.py down --reset        # stop and delete the chain and keys
 ```
 
-`up` generates `networks/devnet/` on first use (validator keys, faucet, genesis, `docker-compose.yml`, and `prometheus.yml` with `--monitoring`), builds one image from `docker/Dockerfile`, starts every service and waits until all validators have finalized a few blocks. `--validators N` chooses the size of a new devnet; to change the size or add monitoring later, use `up --regenerate` (this deletes the chain). The generated directory is ignored by git: its keys are public test keys, never to be used anywhere else.
+`up` generates `networks/devnet/` on first use (a network identifier, the keys of the validators, of a faucet and of three guardians of the treasury, a genesis of structure version 1, `docker-compose.yml`, and `prometheus.yml` with `--monitoring`), builds one image from `docker/Dockerfile`, starts every service and waits until all validators have finalized a few blocks. `--validators N` chooses the size of a new devnet; to change the size or add monitoring later, use `up --regenerate` (this deletes the chain). The generated directory is ignored by git: its keys are public test keys, never to be used anywhere else.
 
 Each container gives its validator `--sign-from-level 1` when it makes its data volume: the word that its key has signed nothing, which a validator waits for before it signs. That word is right for a chain that starts. A devnet is therefore reset as a whole, with `down --reset`: one volume deleted alone, under a chain that goes on, would be given that word again for a key that has signed.
+
+**The genesis of a devnet.** Its values are the `DEVNET_*` tables of `networks/devnet_bootstrap.py`: epochs of 120 blocks, a delegation held 86,400 blocks after it ends, governance phases of 100 to 200 blocks, a payment of the treasury released by a guardian within 150 blocks, a fee floor of 100 mukrn and 2 per byte, blocks of 1 MiB that hold one creation and one call of a contract. Two waits are short, 400 blocks, so that a rotation can be seen to its end: a backup key (`backup_key_delay_blocks`) and a declaration (`declaration_blocks`). A network that holds value cannot take such values: its genesis says `holds_value`, and a node refuses to start from it when its backup keys wait fewer than 1,209,600 blocks, when its fee floor is off, or when its keys are those this repository publishes ([api-stability.md](api-stability.md), section 9.15).
 
 | Service | Address (this machine only) |
 |---|---|
@@ -60,11 +62,12 @@ docker network connect --alias baker3 kern-devnet_default kern-devnet-baker3-1
 
 ## What to watch
 
-Each validator exposes Prometheus metrics on its RPC port (`/metrics`); Heimdall on its own (`/metrics`). The dashboard "Kern — Devnet consensus" (`kern_explorer/monitoring/grafana/devnet-consensus.json`) shows:
+Each validator exposes Prometheus metrics on its RPC port (`/metrics`); Heimdall on its own (`/metrics`). These are the ones to watch. The dashboard "Kern — Devnet consensus" (`kern_explorer/monitoring/grafana/devnet-consensus.json`) draws them, but for `kern_chain_head_behind_seconds` and `kern_consensus_level`, which are read on `/metrics`:
 
 | Metric | Meaning |
 |---|---|
 | `kern_chain_height` | Head level, per validator. The spread between validators should stay within a few blocks (scrapes are not simultaneous). |
+| `kern_chain_head_behind_seconds` | Seconds from the date of the head to the clock of the validator, read at each scrape. It grows while no block comes. |
 | `kern_consensus_round`, `kern_consensus_level` | Round in progress at the level being decided. 0 when levels finalize in their first round. |
 | `kern_consensus_last_finalized_round` | Round in which the last block was finalized; above 0 when the first round failed (proposer down, slow network). |
 | `kern_consensus_round_timeouts_total` | Rounds that ended without a block. |
@@ -77,8 +80,7 @@ The alert rules of `kern_explorer/monitoring/alerts/kern-alerts.yml` are loaded 
 
 ## Known limits
 
-- **Dead peers.** A connection to a peer that vanished without closing it (machine off, network cut) stays counted until the operating system gives up on it. Configured peers are tried again every 5 seconds once their connection closes. A multi-machine network will need an application-level keepalive.
-- **Transaction counters.** `kern_transactions_applied_total` and `kern_transactions_rejected_total` are counted when a block is applied, which also happens when a proposal is validated: on a network, most transactions are counted twice. The block counters and gauges are counted once, when a block is appended.
+- **Dead peers.** A connection to a peer that vanished without closing it (machine off, network cut) stays counted until what the node writes to it waits for 10 seconds, or the operating system gives up on it. Configured peers are tried again every 5 seconds once their connection closes. A multi-machine network will need an application-level keepalive.
 - **One machine.** Latency, bandwidth and clock drift are those of a single host.
 
 ## What it found the first time it ran

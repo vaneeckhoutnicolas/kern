@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import tempfile
 import time
@@ -24,9 +25,12 @@ from pathlib import Path
 from typing import Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pytest
 
+import chain_v1
+import identities_v1
 from kern_explorer import __version__ as HEIMDALL_VERSION
 from kern_explorer.db import (
     get_account,
@@ -38,7 +42,6 @@ from kern_explorer.db import (
     init_schema,
     latest_indexed_level,
     list_contracts,
-    list_validators,
     open_db,
     recent_blocks,
     recent_txs,
@@ -73,67 +76,71 @@ def empty_conn(db_path: str):
     conn.close()
 
 
+def _hash(byte: int) -> str:
+    """A hash of structure version 1, 96 hexadecimal digits: one byte 48 times."""
+    return f"{byte:02x}" * 48
+
+
+# Addresses and hashes of structure version 1, as the node writes them: 75 characters, 96 digits.
+BAKER_A, BAKER_B = chain_v1.address("baker a"), chain_v1.address("baker b")
+ALICE, BOB, GHOST = chain_v1.address("alice"), chain_v1.address("bob"), chain_v1.address("ghost")
+ISSUER, DEPLOYER = chain_v1.address("issuer"), chain_v1.address("deployer")
+CONTRACT_STO = chain_v1.address("the contract of an STO")
+BLOCK = {level: _hash(0xB0 + level) for level in (1, 2, 3)}
+TX_TRANSFER, TX_ATTEST, TX_ORIGINATE = _hash(0xA1), _hash(0xA2), _hash(0xA3)
+ATTESTATION = _hash(0xAB)
+
+TX_COLUMNS = ("INSERT INTO txs(hash, block_level, position, block_ts, kind, sender, recipient, amount, fee, nonce, "
+              "gas_limit, entry, code, params_json, initial_storage_json) "
+              "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+
+
 @pytest.fixture
 def seeded_conn(empty_conn):
     """A DB with sample blocks/txs/accounts/attestations for read-path tests."""
     conn = empty_conn
     now = int(time.time())
+    set_meta(conn, "network_id", identities_v1.NETWORK.hex())
     with transaction(conn):
-        # Three blocks, with baker validators
-        for level, ts, baker, n in [(1, now - 30, "kn1baker_a", 0),
-                                    (2, now - 20, "kn1baker_b", 2),
-                                    (3, now - 10, "kn1baker_a", 1)]:
+        # Three blocks, with their proposers as validators
+        for level, ts, proposer, n in [(1, now - 30, BAKER_A, 0),
+                                       (2, now - 20, BAKER_B, 2),
+                                       (3, now - 10, BAKER_A, 1)]:
             conn.execute(
-                "INSERT INTO blocks(level, hash, parent_hash, timestamp, baker, tx_count, indexed_at) "
+                "INSERT INTO blocks(level, hash, parent_hash, timestamp, proposer, tx_count, indexed_at) "
                 "VALUES(?, ?, ?, ?, ?, ?, ?)",
-                (level, f"hash_b{level:04d}", f"hash_b{level - 1:04d}" if level > 1 else None,
-                 ts, baker, n, now),
+                (level, BLOCK[level], BLOCK[level - 1] if level > 1 else None, ts, proposer, n, now),
             )
-            upsert_account(conn, address=baker, is_validator=1, balance=10_000_000,
+            upsert_account(conn, address=proposer, is_validator=1, balance=10_000_000,
                            last_seen_level=level)
 
         # Two transactions in block 2: a transfer and an attest
-        conn.execute(
-            "INSERT INTO txs(hash, block_level, block_ts, kind, sender, recipient, "
-            "amount, fee, gas_used, nonce, success, error, params_json, extra_json) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("tx_transfer_1", 2, now - 20, "transfer", "kn1alice", "kn1bob",
-             5_000_000, 1000, 1000, 0, 1, None, None, None),
-        )
-        conn.execute(
-            "INSERT INTO txs(hash, block_level, block_ts, kind, sender, recipient, "
-            "amount, fee, gas_used, nonce, success, error, params_json, extra_json) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("tx_attest_1", 2, now - 20, "attest", "kn1issuer", None,
-             1_000_000, 2000, 30000, 0, 1, None,
-             json.dumps({"schema_id": "kyc.over_18_v1", "subject": "kn1user",
-                         "claim": {"verified": True}}),
-             json.dumps({"attestation_id": "ab" * 16})),
-        )
+        conn.execute(TX_COLUMNS, (TX_TRANSFER, 2, 0, now - 20, "transfer", ALICE, BOB,
+                                  5_000_000, 1000, 0, 10_000, None, None, None, None))
+        conn.execute(TX_COLUMNS, (TX_ATTEST, 2, 1, now - 20, "attest", ISSUER, None,
+                                  1_000_000, 2000, 0, 10_000, None, None,
+                                  json.dumps({"schema_id": "kyc.over_18_v1", "subject": "a subject",
+                                              "claim": {"verified": True}}), None))
         # One tx in block 3
-        conn.execute(
-            "INSERT INTO txs(hash, block_level, block_ts, kind, sender, recipient, "
-            "amount, fee, gas_used, nonce, success, error, params_json, extra_json) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("tx_originate_1", 3, now - 10, "originate", "kn1deployer", None,
-             0, 5000, 10000, 0, 1, None, None,
-             json.dumps({"new_contract": "kn1contract_sto"})),
-        )
+        conn.execute(TX_COLUMNS, (TX_ORIGINATE, 3, 0, now - 10, "originate", DEPLOYER, None,
+                                  None, 5000, 0, 10_000, None,
+                                  "contract StoStartupEquity { storage { owner: address, } }", None,
+                                  json.dumps({"owner": DEPLOYER})))
 
         # Accounts touched by the txs
-        upsert_account(conn, address="kn1alice", balance=20_000_000,
+        upsert_account(conn, address=ALICE, balance=20_000_000,
                        first_seen_level=2, last_seen_level=2,
                        tx_count_sent=1)
-        upsert_account(conn, address="kn1bob", balance=5_000_000,
+        upsert_account(conn, address=BOB, balance=5_000_000,
                        first_seen_level=2, last_seen_level=2,
                        tx_count_recv=1)
-        upsert_account(conn, address="kn1issuer", balance=999_000_000,
+        upsert_account(conn, address=ISSUER, balance=999_000_000,
                        first_seen_level=2, last_seen_level=2,
                        tx_count_sent=1)
-        upsert_account(conn, address="kn1deployer", balance=50_000_000,
+        upsert_account(conn, address=DEPLOYER, balance=50_000_000,
                        first_seen_level=3, last_seen_level=3,
                        tx_count_sent=1)
-        upsert_account(conn, address="kn1contract_sto", is_contract=1,
+        upsert_account(conn, address=CONTRACT_STO, is_contract=1,
                        first_seen_level=3, last_seen_level=3)
 
         # A contract with detected template
@@ -141,18 +148,18 @@ def seeded_conn(empty_conn):
             "INSERT INTO contracts(address, code, storage_json, skald_template, "
             "originated_at_level, originated_by, last_refreshed_at_level) "
             "VALUES(?, ?, ?, ?, ?, ?, ?)",
-            ("kn1contract_sto",
+            (CONTRACT_STO,
              "contract StoStartupEquity { storage { owner: address, } }",
-             json.dumps({"owner": "kn1deployer"}),
-             "sto-startup-equity", 3, "kn1deployer", 3),
+             json.dumps({"owner": DEPLOYER}),
+             "sto-startup-equity", 3, DEPLOYER, 3),
         )
 
-        # An attestation matching tx_attest_1
+        # An attestation matching TX_ATTEST
         conn.execute(
             "INSERT INTO attestations(attestation_id, issuer, schema_id, subject, "
             "claim_json, bond, issued_at_level, issued_at_ts, is_zk) "
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("ab" * 16, "kn1issuer", "kyc.over_18_v1", "kn1user",
+            (ATTESTATION, ISSUER, "kyc.over_18_v1", "a subject",
              json.dumps({"verified": True}), 1_000_000, 2, now - 20, 0),
         )
 
@@ -169,17 +176,25 @@ def seeded_conn(empty_conn):
 
 
 @pytest.fixture
-def app_client(db_path: str):
-    """A FastAPI TestClient with indexer disabled, pointed at db_path."""
+def app_client(db_path: str, monkeypatch):
+    """A FastAPI TestClient with indexer disabled, pointed at db_path, and
+    at a node that does not answer: a port of 127.0.0.1 that the fixture
+    holds, where nothing listens."""
     from fastapi.testclient import TestClient
     os.environ["HEIMDALL_DB"] = db_path
     os.environ["HEIMDALL_INDEXER"] = "0"
+    held = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    held.bind(("127.0.0.1", 0))
+    monkeypatch.setenv("KERN_RPC", f"http://127.0.0.1:{held.getsockname()[1]}")
     # Reload the app module so it picks up the env
     import importlib
     import kern_explorer.app as app_module
     importlib.reload(app_module)
-    with TestClient(app_module.app) as client:
-        yield client
+    try:
+        with TestClient(app_module.app) as client:
+            yield client
+    finally:
+        held.close()
 
 
 # ===========================================================================
@@ -220,11 +235,11 @@ class TestDB:
     def test_get_block(self, seeded_conn):
         b = get_block(seeded_conn, 2)
         assert b is not None
-        assert b["hash"] == "hash_b0002"
-        assert b["baker"] == "kn1baker_b"
+        assert b["hash"] == BLOCK[2]
+        assert b["proposer"] == BAKER_B
 
     def test_get_block_by_hash(self, seeded_conn):
-        b = get_block_by_hash(seeded_conn, "hash_b0002")
+        b = get_block_by_hash(seeded_conn, BLOCK[2])
         assert b is not None and b["level"] == 2
 
     def test_txs_in_block(self, seeded_conn):
@@ -237,29 +252,23 @@ class TestDB:
         assert rows[0]["kind"] == "attest"
 
     def test_get_tx_decodes_json(self, seeded_conn):
-        tx = get_tx(seeded_conn, "tx_attest_1")
+        tx = get_tx(seeded_conn, TX_ATTEST)
         assert tx is not None
         # params_json field still present; decoded "params" added alongside
         assert tx.get("params") is not None
         assert tx["params"]["schema_id"] == "kyc.over_18_v1"
 
     def test_account_helpers(self, seeded_conn):
-        a = get_account(seeded_conn, "kn1alice")
+        a = get_account(seeded_conn, ALICE)
         assert a is not None and a["balance"] == 20_000_000
         assert a["tx_count_sent"] == 1
-        assert get_account(seeded_conn, "kn1ghost") is None
+        assert get_account(seeded_conn, GHOST) is None
 
     def test_txs_for_address_both_sides(self, seeded_conn):
-        sent = txs_for_address(seeded_conn, "kn1alice")
-        assert len(sent) == 1 and sent[0]["hash"] == "tx_transfer_1"
-        recv = txs_for_address(seeded_conn, "kn1bob")
+        sent = txs_for_address(seeded_conn, ALICE)
+        assert len(sent) == 1 and sent[0]["hash"] == TX_TRANSFER
+        recv = txs_for_address(seeded_conn, BOB)
         assert len(recv) == 1
-
-    def test_list_validators(self, seeded_conn):
-        vs = list_validators(seeded_conn)
-        assert len(vs) == 2
-        # Sorted by balance desc — both have the same balance, so order is tie-broken
-        assert all(v["is_validator"] == 1 for v in vs)
 
     def test_list_contracts_with_template_filter(self, seeded_conn):
         all_c = list_contracts(seeded_conn)
@@ -270,19 +279,13 @@ class TestDB:
         assert len(none) == 0
 
     def test_get_contract_decodes_storage(self, seeded_conn):
-        c = get_contract(seeded_conn, "kn1contract_sto")
+        c = get_contract(seeded_conn, CONTRACT_STO)
         assert c is not None
-        assert c["storage"]["owner"] == "kn1deployer"
+        assert c["storage"]["owner"] == DEPLOYER
 
     def test_stats_summary(self, seeded_conn):
         s = stats_summary(seeded_conn)
-        assert s["n_blocks"] == 3
-        assert s["n_txs"] == 3
-        assert s["n_accounts"] >= 5
-        assert s["n_validators"] == 2
-        assert s["n_contracts"] == 1
-        assert s["n_active_attestations"] == 1
-        assert s["n_slashings"] == 1
+        assert s == {"n_blocks": 3, "n_txs": 3, "n_proposers_senders_recipients": 7, "n_proposers": 2}
 
 
 # ===========================================================================
@@ -332,7 +335,6 @@ class TestMetrics:
         body = render_metrics(db_path)
         assert "kern_chain_head_level 0" in body
         assert "kern_indexed_transactions_total 0" in body
-        assert "kern_attestations_active 0" in body
         # Help and type lines present
         assert "# HELP kern_chain_head_level" in body
         assert "# TYPE kern_chain_head_level gauge" in body
@@ -341,33 +343,39 @@ class TestMetrics:
         body = render_metrics(db_path)
         assert "kern_chain_head_level 3" in body
         assert "kern_indexed_transactions_total 3" in body
-        assert "kern_attestations_active 1" in body
-        assert "kern_attestation_slashings_total 1" in body
-        # Per-schema breakdown is present
-        assert 'kern_attestations_active_by_schema{schema_id="kyc.over_18_v1"}' in body
-        # Per-template breakdown
-        assert 'kern_originated_contracts_by_template{template="sto-startup-equity"}' in body
+        assert "kern_indexed_accounts_total 7" in body and "kern_validators_count 2" in body
+        # Per-kind breakdown is present
+        assert 'kern_indexed_transactions_by_kind_total{kind="attest"} 1' in body
+        # Rows of the tables of contracts, attestations and slashings are not counted
+        assert not [name for name in ("contracts", "attestation", "slash", "sto_", "oracle", "pgf") if name in body]
 
     def test_label_escaping(self, db_path):
         conn = open_db(db_path)
         init_schema(conn)
-        # Insert an attestation with a malicious schema_id containing quotes
-        conn.execute(
-            "INSERT INTO attestations(attestation_id, issuer, schema_id, subject, "
-            "claim_json, bond, issued_at_level, issued_at_ts, is_zk) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("00" * 16, "kn1x", 'evil"schema', "subj", "{}", 0, 1, 1, 0),
-        )
+        # A kind that holds a quote, which the indexer refuses to write
+        conn.execute("INSERT INTO blocks(level, hash, timestamp, tx_count, indexed_at) VALUES(1, ?, 0, 1, 0)",
+                     (BLOCK[1],))
+        conn.execute(TX_COLUMNS, (TX_TRANSFER, 1, 0, 0, 'evil"kind', ALICE, BOB, 1, 1000, 0, 10_000, None, None,
+                                  None, None))
         conn.commit()
         conn.close()
         body = render_metrics(db_path)
         # Should escape the quote, not break the format
-        assert 'evil\\"schema' in body
+        assert 'evil\\"kind' in body
 
 
 # ===========================================================================
 # FastAPI app routes
 # ===========================================================================
+
+@pytest.mark.parametrize("mukrn, krn", [
+    (0, "0"), (1, "0.000001"), (999_999, "0.999999"), (1_000_000, "1"), (1_500_000, "1.5"), (10_000_000, "10"),
+    (100_000_010, "100.00001"), (2**53 - 1, "9007199254.740991"), (2**53 + 1, "9007199254.740993"),
+    (2**63 - 1, "9223372036854.775807"), (2**63 - 2, "9223372036854.775806"), (10**18, "1000000000000")])
+def test_an_amount_in_krn_is_exact_to_the_last_mukrn(mukrn, krn):
+    from kern_explorer.app import _amount_krn
+    assert _amount_krn(mukrn) == krn
+
 
 class TestAppEmpty:
     """Routes must return 200 even against an empty DB."""
@@ -376,7 +384,7 @@ class TestAppEmpty:
         "/", "/blocks", "/txs", "/validators", "/contracts",
         "/attestations", "/governance", "/search?q=", "/search?q=42",
         "/health", "/metrics",
-        "/api/stats", "/api/blocks", "/api/txs", "/api/validators", "/api/contracts",
+        "/api/stats", "/api/blocks", "/api/txs",
     ])
     def test_route_returns_200(self, app_client, path):
         r = app_client.get(path)
@@ -399,14 +407,29 @@ class TestAppSeeded:
     def test_block_detail_renders(self, app_client, seeded_conn):
         r = app_client.get("/block/2")
         assert r.status_code == 200
-        assert "hash_b0002" in r.text
+        assert BLOCK[2] in r.text
 
     def test_block_404(self, app_client, seeded_conn):
         r = app_client.get("/block/999")
         assert r.status_code == 404
 
+    @pytest.mark.parametrize("level", ["9223372036854775808", "99999999999999999999", "-99999999999999999999",
+                                       "9223372036854775807", "-1"])
+    def test_a_level_the_index_cannot_hold_is_not_found(self, app_client, seeded_conn, level):
+        for path in (f"/block/{level}", f"/api/block/{level}"):
+            assert app_client.get(path).status_code == 404, path
+
+    @pytest.mark.parametrize("page", ["9223372036854775807", "9223372036854775808", "99999999999999999999", "4"])
+    def test_a_page_beyond_the_last_holds_nothing_and_does_not_say_the_index_is_empty(self, app_client, seeded_conn,
+                                                                                      page):
+        for path in (f"/blocks?page={page}&per_page=200", f"/txs?page={page}&per_page=200",
+                     f"/txs?kind=attest&page={page}&per_page=200"):
+            r = app_client.get(path)
+            assert r.status_code == 200 and "indexed yet" not in r.text and "on this page" in r.text, path
+            assert 'title="' + BLOCK[1] not in r.text and TX_ATTEST not in r.text, path
+
     def test_tx_detail_renders(self, app_client, seeded_conn):
-        r = app_client.get("/tx/tx_attest_1")
+        r = app_client.get(f"/tx/{TX_ATTEST}")
         assert r.status_code == 200
         assert "kyc.over_18_v1" in r.text
 
@@ -415,28 +438,23 @@ class TestAppSeeded:
         assert r.status_code == 404
 
     def test_account_detail(self, app_client, seeded_conn):
-        r = app_client.get("/account/kn1alice")
+        r = app_client.get(f"/account/{ALICE}")
         assert r.status_code == 200
-        assert "kn1alice" in r.text
+        assert ALICE in r.text
 
-    def test_validators_lists_bakers(self, app_client, seeded_conn):
-        r = app_client.get("/validators")
-        assert r.status_code == 200
-        assert "kn1baker_a" in r.text
-        assert "kn1baker_b" in r.text
-
-    def test_contracts_filter_by_template(self, app_client, seeded_conn):
-        r = app_client.get("/contracts?template=sto-startup-equity")
-        assert r.status_code == 200
-        assert "kn1contract_sto" in r.text
-        r2 = app_client.get("/contracts?template=quadratic-funding")
-        assert r2.status_code == 200
-        assert "kn1contract_sto" not in r2.text
-
-    def test_contract_detail_shows_source(self, app_client, seeded_conn):
-        r = app_client.get("/contract/kn1contract_sto")
-        assert r.status_code == 200
-        assert "StoStartupEquity" in r.text
+    def test_the_rows_of_contracts_and_attestations_are_on_no_page(self, app_client, seeded_conn):
+        """The tables of contracts, attestations and slashings hold a row
+        each here, which the indexer never writes: no page shows it, and
+        no route gives it."""
+        for path in ("/", "/contracts", f"/contract/{CONTRACT_STO}", "/attestations", f"/attestation/{ATTESTATION}",
+                     "/schema/kyc.over_18_v1", "/sto-dashboard"):
+            page = app_client.get(path)
+            assert page.status_code == 200 and "Heimdall keeps no contracts" in page.text, path
+            for row in (CONTRACT_STO, ATTESTATION, "StoStartupEquity", "kyc.over_18_v1", "kn1bad_oracle"):
+                assert row not in page.text, (path, row)
+        for path in ("/api/contracts", "/api/attestations", f"/api/attestation/{ATTESTATION}", "/api/schemas",
+                     "/api/slashings"):
+            assert app_client.get(path).status_code == 501, path
 
     def test_search_by_level(self, app_client, seeded_conn):
         r = app_client.get("/search?q=2")
@@ -444,25 +462,70 @@ class TestAppSeeded:
         assert "/block/2" in r.text
 
     def test_search_by_address(self, app_client, seeded_conn):
-        r = app_client.get("/search?q=kn1alice")
+        r = app_client.get(f"/search?q={ALICE}")
         assert r.status_code == 200
-        assert "/account/kn1alice" in r.text
+        assert f"/account/{ALICE}" in r.text
 
     def test_search_by_tx_hash(self, app_client, seeded_conn):
-        r = app_client.get("/search?q=tx_attest_1")
+        r = app_client.get(f"/search?q={TX_ATTEST}")
         assert r.status_code == 200
-        assert "/tx/tx_attest_1" in r.text
+        assert f"/tx/{TX_ATTEST}" in r.text
 
     def test_search_by_attestation_id(self, app_client, seeded_conn):
-        att_id = "ab" * 16
-        r = app_client.get(f"/search?q={att_id}")
-        assert r.status_code == 200
-        assert att_id in r.text
+        r = app_client.get(f"/search?q={ATTESTATION}")
+        assert r.status_code == 200 and "The identifiers of attestations are not kept." in r.text
+        assert "/attestation" not in r.text
 
-    def test_attestations_overview(self, app_client, seeded_conn):
-        r = app_client.get("/attestations")
+    def test_tx_detail_shows_what_a_transaction_of_structure_version_1_carries(self, app_client, seeded_conn):
+        """A transaction carries its kind, its sender, its fee, its nonce
+        and its gas limit, and the fields of its kind; it is at a place in
+        its block. Nothing of the node says whether its operation failed."""
+        r = app_client.get(f"/tx/{TX_ATTEST}")
         assert r.status_code == 200
-        assert "kyc.over_18_v1" in r.text
+        for shown in (TX_ATTEST, ISSUER, "Position", "Gas limit", "10000", "2000 mukrn", "kyc.over_18_v1"):
+            assert shown in r.text, shown
+        for gone in ("SUCCESS", "FAILED", "Gas used", "Handler result", "Error"):
+            assert gone not in r.text, gone
+        r = app_client.get(f"/tx/{TX_ORIGINATE}")
+        assert r.status_code == 200
+        assert "contract StoStartupEquity" in r.text and "Initial storage" in r.text and DEPLOYER in r.text
+        assert "Amount" not in r.text
+
+    def test_block_detail_names_its_proposer_and_its_certificate(self, app_client, seeded_conn):
+        conn = seeded_conn
+        conn.execute("UPDATE blocks SET payload_round = 0, state_root = ?, certificate_round = 1, "
+                     "certificate_signatures = 3 WHERE level = 2", (_hash(0x5E),))
+        r = app_client.get("/block/2")
+        assert r.status_code == 200
+        for shown in ("Proposer", BAKER_B, "State root", _hash(0x5E), "round 1", "3 signatures", TX_TRANSFER,
+                      TX_ATTEST):
+            assert shown in r.text, shown
+        assert "Baker" not in r.text
+        assert r.text.index(TX_TRANSFER) < r.text.index(TX_ATTEST)          # in the order of the block
+
+    def test_the_kinds_to_filter_by_are_the_fifteen_of_structure_version_1(self, app_client, seeded_conn):
+        from kern import schemas
+        r = app_client.get("/txs")
+        assert r.status_code == 200
+        for kind in schemas.KINDS:
+            assert f'href="/txs?kind={kind}"' in r.text, kind
+        assert r.text.count('href="/txs?kind=') == 15
+
+    def test_blocks_and_home_name_the_proposer(self, app_client, seeded_conn):
+        for path in ("/", "/blocks"):
+            r = app_client.get(path)
+            assert r.status_code == 200
+            assert "Proposer" in r.text and BAKER_A in r.text and "Baker" not in r.text, path
+
+    @pytest.mark.parametrize("query", ["\u00b2", "1" * 20, "9" * 5000, "ab" * 32, "kn1alice"])
+    def test_search_reads_only_the_forms_of_structure_version_1(self, app_client, seeded_conn, query):
+        r = app_client.get("/search", params={"q": query})
+        assert r.status_code == 200
+        assert "Nothing in the index matches." in r.text
+
+    def test_health_names_the_network_of_the_index(self, app_client, seeded_conn):
+        set_meta(seeded_conn, "network_id", "77" * 32)
+        assert app_client.get("/health").json()["network_id"] == "77" * 32
 
     def test_metrics_format(self, app_client, seeded_conn):
         r = app_client.get("/metrics")
@@ -495,9 +558,29 @@ class TestAppJsonApi:
         assert all(t["kind"] == "attest" for t in rows)
 
     def test_api_account(self, app_client, seeded_conn):
-        r = app_client.get("/api/account/kn1alice")
+        r = app_client.get(f"/api/account/{ALICE}")
         assert r.status_code == 200
-        assert r.json()["balance"] == 20_000_000
+        assert r.json()["tx_count_sent"] == 1
+
+    def test_an_account_shows_no_balance_and_no_nonce_when_the_node_gives_none(self, app_client, seeded_conn):
+        """The balance and the nonce of an account are those the node gives:
+        when it gives none, the pages show none, say why, and do not show
+        the columns of the index, which the indexer does not write."""
+        page = app_client.get(f"/account/{ALICE}")
+        assert page.status_code == 200 and ALICE in page.text
+        assert "20 KRN" not in page.text and "the node cannot be reached" in page.text
+        given = app_client.get(f"/api/account/{ALICE}").json()
+        assert (given["balance"], given["nonce"], given["tx_count_sent"]) == (None, None, 1)
+        assert "Balance \u2014" in app_client.get(f"/search?q={ALICE}").text
+
+    def test_the_validators_are_none_when_the_node_gives_none(self, app_client, seeded_conn):
+        """The page of the validators shows those of the node, and not the
+        proposers the index has seen, whose number is another."""
+        page = app_client.get("/validators")
+        assert page.status_code == 200 and "the node cannot be reached" in page.text
+        assert BAKER_A not in page.text and BAKER_B not in page.text
+        refused = app_client.get("/api/validators")
+        assert refused.status_code == 503 and "the node cannot be reached" in refused.json()["detail"]
 
     def test_health_reports_versions(self, app_client, seeded_conn):
         r = app_client.get("/health")

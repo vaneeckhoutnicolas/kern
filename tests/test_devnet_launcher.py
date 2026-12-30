@@ -63,6 +63,29 @@ def test_check_skips_a_node_that_does_not_answer():
 
 
 def test_commands_other_than_up_need_a_devnet(tmp_path):
+    """The refusal gives the command that makes a devnet in the directory that was asked for."""
+    none = tmp_path / "none"
+    with pytest.raises(SystemExit) as refused:
+        devnet.main(["--out", str(none), "status"])
+    assert f"run `{devnet_bootstrap.launcher(none)} up` first" in str(refused.value.code)
+    assert none.as_posix() in str(refused.value.code)
+    assert devnet.main(["--out", str(none), "down"]) == 0
+
+
+@pytest.mark.parametrize("n", [0, devnet_bootstrap.MOST_VALIDATORS + 1])
+def test_a_devnet_has_from_one_validator_to_the_most_its_seeds_allow(tmp_path, capsys, monkeypatch, n):
+    """The seed of a validator is its number repeated: from the 154th on it
+    would be the seed of a guardian. Both programs say the bounds, and
+    write nothing."""
+    assert devnet.MOST_VALIDATORS == devnet_bootstrap.MOST_VALIDATORS
+    said = f"--validators must be from 1 to {devnet_bootstrap.MOST_VALIDATORS}"
+    with pytest.raises(SystemExit) as refused:
+        devnet.main(["--out", str(tmp_path / "up"), "up", "--validators", str(n)])
+    assert said in str(refused.value.code)
+    monkeypatch.setattr(sys, "argv", ["devnet_bootstrap.py", "--validators", str(n), "--out", str(tmp_path / "made")])
     with pytest.raises(SystemExit):
-        devnet.main(["--out", str(tmp_path / "none"), "status"])
-    assert devnet.main(["--out", str(tmp_path / "none"), "down"]) == 0
+        devnet_bootstrap.main()
+    assert said in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
+    seeds = [devnet_bootstrap.VALIDATOR_SEED(i) for i in range(devnet_bootstrap.MOST_VALIDATORS)]
+    assert len({*seeds, devnet_bootstrap.FAUCET_SEED, *devnet_bootstrap.GUARDIAN_SEEDS}) == len(seeds) + 4

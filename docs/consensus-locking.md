@@ -2,6 +2,8 @@
 
 Status: **design reviewed and implemented on 7 November 2026** (E1 step 3). The reviewer's answers and additions are in section 9; where they change sections 4 to 7, section 9 prevails. Section 10 records what the implementation adds to the reviewed text and the results. Not yet run on several machines with independent operators, not audited.
 
+> This page keeps the design and its reviews as they were written, with the names and the formats of their date. The rules of sections 4 and 9 are those the node keeps. The formats are those of structure version 1 ([api-stability.md](api-stability.md), section 9): the certificate of a block stands beside it, and a block has neither `commits` nor `cert_round`; the round of a certificate is in the certificate; the endorsement of a proposer that holds the quorum alone is a vote like any other; a record of the signing journal names the network by its identifier (version 3). [consensus-wire.md](consensus-wire.md) says what a node does today.
+
 ## 1. The defect
 
 `kern/bft.py` forms a pre-endorsement certificate (more than two thirds of stake for one block in one round), endorses, and finalizes on an endorsement certificate. It keeps no memory of what a validator endorsed in an earlier round. With four honest validators of equal stake:
@@ -89,7 +91,12 @@ valid_hash     the block of that certificate
    Otherwise do not pre-endorse in this round.
 3. **Endorse and lock.** On a pre-endorsement certificate for X in the current round, with the proposal for X seen: set `locked = (round, X)`, `valid = (round, X)`, and endorse X. At most once per round.
 4. **Track the valid block.** On a pre-endorsement certificate for X at any round r' greater than `valid_round` (and not above the current round), set `valid = (r', X)`.
-5. **Propose.** The proposer of round r proposes `valid_hash` with `valid_round` and its proof if `valid_round >= 0`; otherwise it builds a new payload.
+5. **Propose.** The proposer of round r proposes the first of these three blocks that it can:
+   1. the block of its valid round, if it holds the block and its certificate, and `valid_round < r`;
+   2. the block of its lock, if it holds the block and its certificate, and `locked_round < r`; the proposal then carries the round of the lock as its `valid_round`;
+   3. a new payload, with `valid_round = -1`.
+
+   In the three cases the block is kept on disk, then the proposal goes through the signing journal, then it is signed. A validator locked on X that knows a later certificate for Y and does not hold Y so proposes X, which it can vote for, as can the validators without a lock, those locked on X, and those whose lock is older. One that no longer holds the block of its lock, or its certificate, proposes a new payload and does not vote for it; the others can. That is a limit of the rule: when there is no quorum without that validator, the level waits until the block of its lock reaches it, or a later certificate with its block. A node that enters a level in that state says so in its log, on one error line.
 6. **Finalize** X at the level when an endorsement certificate for X exists at any round. Store `cert_round`.
 7. **Timeouts grow with the round**: `timeout(r) = base + r * step`, so that after stabilization a round eventually lasts long enough for a whole round trip.
 
@@ -164,7 +171,7 @@ E1 therefore adds an append-only signing journal in the node's data directory:
 
 - One record per message the node is about to sign: `chain_id`, `kind`, `level`, `round`, `block_hash`, and the engine's `locked_round`, `locked_hash`, `valid_round`, `valid_hash` after the step.
 - The record is written and flushed to disk (`fsync`) **before** the signature is released to the network.
-- At start, the node replays the journal before signing anything: it restores the lock and valid state of the current level, and refuses to sign any (kind, level, round) already in the journal for a different block.
+- At start, the node replays the journal before signing anything: it restores the lock and valid state of the current level, with the certificate of each (that of the lock is in the record of the ENDORSE that took it), and refuses to sign any (kind, level, round) already in the journal for a different block.
 - Records below the finalized height can be compacted away.
 - A validator whose journal is missing, holds nothing or is unreadable does not sign, at genesis as above it, until its operator says from which level it signs (the operator documentation says how).
 
@@ -213,7 +220,7 @@ Fix: the self-commit is signed only when the proposer alone holds more than two 
 
 ### 10.2 Round skip on one third of the stake
 
-The node also moves to a later round when validators holding more than one third of the stake have already voted there (Tendermint's rule). At least one honest validator is in that round, so a byzantine minority cannot make honest nodes jump. A valid proposal for a later round moves the node only within the engine window (8 rounds), so a byzantine proposer of a far round cannot push timeouts up.
+The node also moves to a later round when validators holding more than one third of the stake have already voted there (Tendermint's rule), each validator counted once with its weight. At least one honest validator is in that round, so a byzantine minority cannot make honest nodes jump. A valid proposal for a later round does not move a validator: it is kept as the first proposal of its round and judged, and the validator votes for it once its timeout or the votes of more than a third of the stake bring it to that round. A proposer of a later round that sends its proposal early gets no vote in a round the others have not reached. A node without an engine, which votes in no round, follows the valid proposals it accepts within the engine window (8 rounds), so that it keeps relaying them.
 
 ### 10.3 Details fixed by the implementation
 
@@ -223,7 +230,7 @@ The node also moves to a later round when validators holding more than one third
 - The engine accepts a proof for a re-proposal either from the envelope or from a pre-endorsement certificate it saw itself.
 - Proposals are re-gossiped by every node, which is what makes proposal equivocation visible to everyone.
 - A missing journal is treated like an unreadable one, at genesis as above it: no signature until the operator says from which level the validator signs (section 9.2). A fresh validator joining a running chain has no journal: its operator gives it the level it signs from, with `--sign-from-level`. The validators of a new chain are given level 1 when their data directory is made, by `init`.
-- The proposer re-proposes the valid block only if it holds the block body; otherwise it proposes a new payload, which costs liveness for that round, not safety.
+- The proposer proposes again only a block whose body and certificate it holds: that of its valid round, or else that of its lock (rule 5). A proposer that holds neither proposes a new payload, which can cost liveness, not safety.
 
 ### 10.4 Results
 

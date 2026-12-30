@@ -1,5 +1,7 @@
 # Kern v0.4 — what changed
 
+> This page keeps its text as it was written, with the names and the formats of its date: some of the files it names are not in the repository today. [api-stability.md](api-stability.md), section 9, gives the formats and the rules of a node today.
+
 This document summarizes the v0.4 changes made on top of v0.3. Three pieces, in order of integration depth: **issuance wired into block production**, the **Merkle-Patricia trie for state commitments**, and an **expanded EVM opcode set with execution context**.
 
 For the design rationale of each, see the underlying spec documents:

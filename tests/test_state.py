@@ -20,7 +20,7 @@ read it. Five things hold the two together here:
 - objects drawn at random, a few changes away from an accepted one: the
   module and the reference give the same answer, the rule and the place.
 
-Nothing in the node uses the module (tests/test_crypto_inventory.py).
+The node uses the module (tests/test_crypto_inventory.py).
 """
 
 from __future__ import annotations
@@ -127,7 +127,7 @@ def test_the_module_holds_the_three_schemas_and_the_two_limits_of_a_state():
     assert state.EMPTY_AT_FIRST == sch.EMPTY_AT_FIRST and state.ACCOUNT_TABLES == ref.ACCOUNT_MAPS
     assert state.KEY_BITS == ref.KEY_BITS == 384 and state.EMPTY == bytes(48)
     assert state.FIRST_PARENT == sch.FIRST_PARENT == "0" * 96
-    # What is signed and what travels, and what is hashed outside blocks, stay where they were: thirteen schemas,
+    # What is signed and what travels, and what is hashed outside blocks, stay in kern.schemas: thirteen schemas,
     # and none of these three.
     assert len(schemas.SCHEMAS) == 13 and not set(schemas.SCHEMAS) & set(state.SCHEMAS)
     assert not set(schemas.LIMITS) & set(state.LIMITS)
@@ -162,7 +162,7 @@ def test_its_tables_are_the_tables_of_the_reference_field_by_field():
     seen: list[str] = []
     for name in KEPT:
         _walk(sch.SCHEMAS[name], state.SCHEMAS[name], name, seen)
-    assert len(seen) == len(set(seen)) == 44
+    assert len(seen) == len(set(seen)) == 46
     assert {"state.keys[][]", "state.governance.treasury[].payload.recipients[]",
             "genesis.state.constants"} <= set(seen)
     rules = {}
@@ -171,8 +171,8 @@ def test_its_tables_are_the_tables_of_the_reference_field_by_field():
             [(name, required) for name, _, required in mine.fields], theirs.name
         assert len(_rules(mine)) == len(theirs.rules), theirs.name
         rules[theirs.name] = len(theirs.rules)
-    assert (rules["state"], rules["genesis"], rules["account"], sum(rules.values())) == (25, 4, 1, 41)
-    assert (len(state.STATE.fields), len(state.CONSTANTS.fields), len(state.STATE_PARAMETERS.fields)) == (19, 15, 9)
+    assert (rules["state"], rules["genesis"], rules["account"], sum(rules.values())) == (25, 6, 1, 44)
+    assert (len(state.STATE.fields), len(state.CONSTANTS.fields), len(state.STATE_PARAMETERS.fields)) == (21, 21, 9)
     assert all(required for _, _, required in state.STATE.fields + state.STATE_PARAMETERS.fields)
 
 
@@ -197,7 +197,7 @@ def test_the_module_reads_neither_the_reference_nor_a_file():
 # ---------------------------------------------------------------------------
 
 def test_every_accepted_object_is_accepted_with_what_the_profile_computes_from_it(read):
-    assert Counter(record["schema"] for record, _ in read["accepted"]) == {"state": 25, "account": 3, "genesis": 5}
+    assert Counter(record["schema"] for record, _ in read["accepted"]) == {"state": 28, "account": 3, "genesis": 6}
     for record, value in read["accepted"]:
         schema, name = record["schema"], record["name"]
         assert said(schema, value) == ("accepted", ""), name
@@ -216,7 +216,7 @@ def test_every_accepted_object_is_accepted_with_what_the_profile_computes_from_i
 
 
 def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
-    assert Counter(schema for _, schema, _ in read["refused"]) == {"state": 127, "account": 5, "genesis": 26}
+    assert Counter(schema for _, schema, _ in read["refused"]) == {"state": 133, "account": 5, "genesis": 31}
     rules: Counter = Counter()
     for record, schema, value in read["refused"]:
         rule, where = said(schema, value)
@@ -225,7 +225,7 @@ def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
         rules[rule] += 1
     # Eight rules. The others are about bytes, about a signature, or about a size and a nesting no state has.
     assert set(rules) == set(schemas.RULES) - {"not_canonical", "too_deep", "too_long", "bad_signature"}
-    assert rules["inconsistent"] == 106
+    assert rules["inconsistent"] == 114
 
 
 def test_every_mutation_the_file_asks_for_gets_the_verdict_and_the_rule_of_the_reference(read):
@@ -244,7 +244,7 @@ def test_every_mutation_the_file_asks_for_gets_the_verdict_and_the_rule_of_the_r
             assert (rule == "accepted") == expected, (record["name"], change, path, rule)
             assert (rule, where) == reference(record["schema"], changed), (record["name"], change, path)
             counts[record["name"]] += 1
-    assert counts == {"state_first": 203, "state_full": 750, "account": 8, "account_contract": 12, "genesis": 217}
+    assert counts == {"state_first": 246, "state_full": 800, "account": 8, "account_contract": 12, "genesis": 260}
 
 
 def _rules_seen(read, small: int = 200_000) -> dict[tuple[str, str], int]:
@@ -266,10 +266,10 @@ def _rules_seen(read, small: int = 200_000) -> dict[tuple[str, str], int]:
 
 def test_every_rule_of_the_module_is_held_by_a_refused_vector(read):
     """A rule that ties members together is a line a state can cross
-    without any of its tables being wrong. Each of the 41 rules, taken out
+    without any of its tables being wrong. Each of the 42 rules, taken out
     of the module alone, lets through a vector the file refuses."""
     seen = _rules_seen(read)
-    assert len(seen) == 41
+    assert len(seen) == 44
     assert all(count >= 1 for count in seen.values()), {rule: count for rule, count in seen.items() if not count}
     # Every rule is back in its place.
     for record, schema, value in read["refused"]:
@@ -398,10 +398,10 @@ def test_the_root_of_a_state_is_computed_by_the_function_the_state_names(read):
     full = read["states"]["state_full"]
     as_json, as_trie = ({**full, "state_root_function": function} for function in ("json", "trie"))
     # With `json` the state is hashed as it is. With `trie` the three tables of accounts leave the object and
-    # one member stands for them: 19 members, then 17, and each object names its function.
-    assert state.hashed_state(NETWORK, as_json) == as_json and len(as_json) == 19
+    # one member stands for them: 20 members, then 18, and each object names its function.
+    assert state.hashed_state(NETWORK, as_json) == as_json and len(as_json) == 21
     hashed = state.hashed_state(NETWORK, as_trie)
-    assert len(hashed) == 17 and not set(state.ACCOUNT_TABLES) & set(hashed)
+    assert len(hashed) == 19 and not set(state.ACCOUNT_TABLES) & set(hashed)
     assert hashed == {**{name: item for name, item in as_trie.items() if name not in state.ACCOUNT_TABLES},
                       "accounts_root": state.accounts_root(NETWORK, as_trie).hex()}
     assert state.state_root(NETWORK, as_json) != state.state_root(NETWORK, as_trie)
@@ -629,12 +629,12 @@ def _with_real_keys(read):
     three pairs."""
     real = sv.copy(read["states"]["state_first"])
     pairs = [keys.Keypair(bytes([seed]) * 32, NETWORK) for seed in (1, 2, 3)]
-    for validator, entry, pair in zip(real["validators"], real["consensus_set"], pairs):
+    for validator, entry, drawn, pair in zip(real["validators"], real["consensus_set"], real["draw_weights"], pairs):
         was = validator["address"]
         del real["keys"][was]
         if was in real["balances"]:
             real["balances"][pair.address] = real["balances"].pop(was)
-        validator["address"] = entry["address"] = pair.address
+        validator["address"] = entry["address"] = drawn["address"] = pair.address
         real["keys"][pair.address] = [{"from": 0, "public_key": keys.public_key_text(pair.public_key),
                                        "backup_key": keys.backup_key_text(pair.backup_key)}]
     assert said("state", real) == ("accepted", "") == reference("state", real)
@@ -839,6 +839,7 @@ def test_a_genesis_that_a_node_could_not_start_from_is_refused(read):
         (with_state(nonces={genesis["state"]["validators"][0]["address"]: 1}), ("inconsistent", "state.nonces")),
         (with_state(guardians=genesis["state"]["guardians"][:2]), ("out_of_range", "state.guardians")),
         (with_state(consensus_set=genesis["state"]["validators"][::-1]), ("inconsistent", "state.consensus_set")),
+        (with_state(draw_weights=genesis["state"]["validators"][::-1]), ("inconsistent", "state.draw_weights")),
         (with_state(total_supply=genesis["state"]["total_supply"] + 1), ("inconsistent", "state.total_supply")),
     ]
     for changed, expected in cases:
@@ -939,7 +940,7 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
     apart, name the same rule at the same place, or both accept."""
     rng = random.Random(20261203)
     small = [(record, value) for record, value in read["accepted"] if record["bytes"] <= 200_000]
-    assert len(small) == 31                     # all but the two that hold 1,024 validators
+    assert len(small) == 35                     # all but the two that hold 1,024 validators
     answers: Counter = Counter()
     places = set()
     for _ in range(5000):
@@ -955,7 +956,7 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
     # others, and the rules that tie members together refuse at many places. Five thousand objects since the
     # registry holds a backup key beside each public key: a change falls on the text of a key more often, and
     # reaches those rules less often.
-    assert sum(answers.values()) == 5000 and answers["accepted"] == 399
+    assert sum(answers.values()) == 5000 and answers["accepted"] == 463
     assert set(answers) == {"accepted"} | (set(schemas.RULES) - {"not_canonical", "too_deep", "too_long",
                                                                   "bad_signature"})
     assert answers["inconsistent"] >= 200 and len(places) >= 12
@@ -996,7 +997,7 @@ def test_a_member_whose_name_is_empty_is_refused_at_the_place_the_reference_name
     # Of the 584 changed objects, 544 are refused at a place that ends with the dot of the empty name, and 38 at
     # the head of the object, whose place is the empty string; two are accepted, in the claim of an attestation,
     # which holds any member.
-    assert (compared, dotted) == (584, 544)
+    assert (compared, dotted) == (706, 664)
     first = sv.copy(read["objects"]["state_first"])
     first["balances"][""] = 1
     assert said("state", first) == reference("state", first) == ("bad_address", "balances.")
@@ -1014,7 +1015,7 @@ def _places(value) -> list[list]:
     places = [["level"], ["chain_id"], ["state_root_function"], ["treasury_address"], ["guardians"], ["guardians", 0],
               ["balances"], ["balances", first("balances")], ["keys"], ["keys", first("keys")],
               ["keys", first("keys"), 0, "public_key"], ["validators"], ["validators", 0, "stake"],
-              ["consensus_set", 0], ["governance"], ["governance", "protocol"], ["parameters"],
+              ["consensus_set", 0], ["draw_weights", 0], ["governance"], ["governance", "protocol"], ["parameters"],
               ["parameters", "fee_floor_enabled"], ["constants", "epoch_blocks"]]
     if value["contracts"]:
         contract = first("contracts")
@@ -1046,7 +1047,7 @@ def test_a_value_no_text_gives_is_refused_by_a_rule_and_as_the_reference_refuses
             compared += 1
     full = read["states"]["state_full"]
     places = _places(full)
-    assert len(places) == 29
+    assert len(places) == 30
     targets = [("state", full, path) for path in places]
     targets += [("genesis", read["objects"]["genesis"], path) for path in (["network_id"], ["timestamp"], ["state"],
                                                                             ["state", "level"], ["version"])]
@@ -1062,7 +1063,7 @@ def test_a_value_no_text_gives_is_refused_by_a_rule_and_as_the_reference_refuses
             assert answer == reference(schema, changed), (schema, path, value)
             compared += 1
             accepted += answer[0] == "accepted"
-    assert compared == len(ODD) * (3 + len(targets)) == 741
+    assert compared == len(ODD) * (3 + len(targets)) == 760
     # Fifteen of them are what their place may hold: true for a parameter that is a boolean; an empty storage,
     # and true, 0 and the empty string in a field of a contract; an empty claim, and true, 0, the empty
     # string, [] and {} inside a claim; no vote on a proposal; a moment of 0, a first level of 0, a balance of 0.
@@ -1094,6 +1095,9 @@ def test_a_refusal_names_the_rule_and_the_place(read):
     changed = sv.copy(full)
     changed["consensus_set"] = changed["consensus_set"][::-1]
     assert said("state", changed) == ("inconsistent", "consensus_set")
+    changed = sv.copy(full)
+    changed["draw_weights"] = changed["draw_weights"][::-1]
+    assert said("state", changed) == ("inconsistent", "draw_weights")
     changed = sv.copy(full)
     changed["validators"][1]["address"] = changed["validators"][0]["address"]
     assert said("state", changed) == ("inconsistent", "validators")
@@ -1172,7 +1176,7 @@ def test_two_things_wrong_at_once_get_the_answer_of_the_reference(read):
                 assert said("state", value) == theirs, (one["why"], other["why"])
                 compared += 1
                 answers[theirs[0]] += 1
-    assert compared == 1355 and answers["inconsistent"] > compared // 2, answers
+    assert compared == 1427 and answers["inconsistent"] > compared // 2, answers
 
 
 def test_a_state_is_a_state_of_one_network(read):
@@ -1211,24 +1215,23 @@ def test_a_check_changes_nothing_in_the_value_it_reads(read):
 # What the pages say
 # ---------------------------------------------------------------------------
 
-def test_the_pages_say_that_the_module_is_written_and_that_the_node_does_not_use_it():
+def test_the_pages_say_what_the_module_holds_and_that_the_node_uses_it():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     lines = readme.splitlines()
     position = next(i for i, line in enumerate(lines) if " state.py " in line)
-    assert lines[position].endswith("not used by the node yet") and "structure version 1" in lines[position]
+    assert "not used by the node" not in readme and "structure version 1" in lines[position]
     assert " schemas.py " in lines[position - 1] and " transition.py " in lines[position + 1]
     inventory = (ROOT / "docs" / "cryptographic-inventory.md").read_text(encoding="utf-8")
     section = inventory[inventory.index("\n### 1.7 "):inventory.index("\n## 2. ")]
-    assert "Five modules of the release in preparation are in the repository." in section
+    assert "The node runs on them" in section
     assert "- [`kern/state.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/state.py)" in section
     assert "the tests compare `kern/schemas.py` and `kern/state.py` with both" in section
     document = (ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8")
     status = next(line for line in document.splitlines() if line.startswith("> **Status.** Draft for review, in three"))
     assert "`kern/state.py`" in status and "sections 9.12 to 9.15" in status
-    assert "three modules that nothing in the node imports" in status
-    assert "Nothing in this section is used by the node" in status
+    assert "The node runs on this structure version" in status
     vectors = (ROOT / "tests" / "vectors" / "README.md").read_text(encoding="utf-8")
     assert "`tests/test_state.py`" in vectors and "`kern.state`" in vectors
     # The module says it of itself.
-    assert "Nothing in the node uses this module yet" in (state.__doc__ or "")
+    assert "The node uses this module" in (state.__doc__ or "")
     assert "sections 9.12 to\n9.15" in (state.__doc__ or "")

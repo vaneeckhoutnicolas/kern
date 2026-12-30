@@ -1,159 +1,91 @@
-# Kern v1.0 API Stability Specification
+# Kern API Stability Specification
 
-This document declares which parts of the Kern protocol and reference implementation are **frozen at v1.0** — i.e., will not change without a protocol amendment (the on-chain governance process described in [`governance.md`](governance.md)).
+This document declares which parts of the Kern protocol and reference implementation will be **frozen at the first stable release**, and gives in full the formats and the rules a node runs on today, structure version 1 (section 9).
 
 It exists for two reasons:
 
-1. **For application developers**: to know which APIs are safe to depend on without fear of breaking changes.
+1. **For application developers**: to know which APIs are meant to be safe to depend on, and from when.
 2. **For node operators and downstream implementers**: to know which protocol surfaces define interoperability — i.e., what an alternative client implementation (in Rust, Go, OCaml, etc.) must implement identically.
 
-**Status**: this is a v1.0-rc document — the freeze takes effect at v1.0 (after audit cycle 1). v1.0-rc may still iterate on these surfaces if audit findings require it. After v1.0, the only way to change anything in this document is through the protocol-amendment governance cycle.
+**Status**: nothing is frozen yet. The freeze takes effect at the first stable release, after the first audit cycle, whatever its number; no release before it is that freeze. Until then any surface of this document can change, in the release notes of the version that changes it. No network beyond the devnet exists. After the freeze, a frozen surface changes by a protocol amendment, the governance process described in [`governance.md`](governance.md). A vote of structure version 1 changes nine parameters and the function of the state root (section 9.12), and nothing else by itself: any other change is also a new version of the software, which the nodes of the network have to run.
 
 ---
 
 ## 1. Stability tiers
 
-We use three tiers:
+We use three tiers. Each says what holds from the first stable release:
 
 | Tier | Meaning | Change path |
 |---|---|---|
-| **Frozen** | Cannot change without breaking the chain | Protocol amendment (≥ 80% supermajority + 25-day cycle) |
-| **Stable** | Stable API contract; can be extended additively without breaking | Protocol amendment for changes; semver-minor for additions |
-| **Beta** | Best-effort stability; may change in v1.x with reasonable notice | Documented in release notes |
+| **Frozen** | Cannot change without breaking the chain | Protocol amendment (four fifths of the votes, twice) |
+| **Stable** | Stable API contract; can be extended additively without breaking | Protocol amendment for a change of the protocol; a minor release for additions |
+| **Beta** | Best-effort stability; may change with reasonable notice | Documented in release notes |
 
 ---
 
 ## 2. Frozen surfaces
 
-These cannot change in v1.x. Anything depending on these will continue to work for the entire v1.x series.
+These freeze with the first stable release, and hold for the whole series it opens. Sections 2.1 to 2.7 name the formats of structure version 1; section 9 gives them in full, field by field, and is the reference.
 
 ### 2.1 Transaction format
 
-The on-the-wire encoding of a `Transaction`:
+A transaction is an object of section 9.5: canonical JSON, with the fields its kind has and no other. There are fifteen kinds:
 
-```
-Transaction = {
-    "kind":           string (OpKind enum value),
-    "sender":         string (kn1... base58check address),
-    "sender_pubkey":  string (9X... base58check pubkey),
-    "nonce":          int (>= 0),
-    "fee":            int (mukrn, > 0),
-    "gas_limit":      int (>= 0),
-    "recipient":      string or null,
-    "amount":         int (mukrn, >= 0),
-    "code":           string or null (Skald source for ORIGINATE),
-    "initial_storage": object or null,
-    "entry":          string or null (entry point name for CALL),
-    "params":         any,
-    "signature":      string (9X... base58check signature)
-}
-```
-
-**Frozen fields**: All fields above. New fields cannot be added in v1.x.
-
-**Nesting**: a transaction nests arrays and objects 32 deep at most, itself included, so `params` and `initial_storage` hold 31 levels at most. A deeper transaction is malformed.
-
-**Frozen OpKinds** (v1.0 baseline):
 - `transfer`
 - `originate`
 - `call`
 - `governance_propose`
 - `governance_vote`
+- `release_payment`
+- `cancel_payment`
 - `slash_equivocation`
+- `slash_consensus_equivocation`
 - `delegate_stake`
 - `undelegate_stake`
-
-**Added in v1.1** (non-breaking additions; existing v1.0 clients ignore unknown OpKinds in mempool):
 - `attest`
 - `revoke_attestation`
 - `slash_attestation_equivocation`
-- `slash_consensus_equivocation`
+- `rotate_key`
 
-Adding a new OpKind in a v1.x minor release is an additive (non-breaking) change permitted under the versioning policy in §6. Adding a new OpKind in a patch release (v1.x.y) is not permitted. Removing an OpKind requires a protocol amendment.
+**Frozen**: the kinds, the fields of each, their types and their bounds. A kind or a field that is added makes a block that older nodes refuse: it is a protocol amendment.
 
 ### 2.2 Signed-payload computation
 
-The bytes signed by the sender's private key are the canonical JSON of the transaction *without* the signature field, with keys sorted alphabetically and no whitespace. This is the function `Transaction._signed_payload()` in [`kern/transaction.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/transaction.py).
+The bytes signed by the sender are the canonical JSON of the transaction *without* its witness: `signature`, `public_key`, `backup_key` and `second_signature` (section 9.5; `signed_transaction` in [`kern/schemas.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/schemas.py)). They are signed in the context `kern.tx` of the network.
 
 **Frozen**: the canonical encoding rule, the choice of fields included, the byte representation.
 
 ### 2.3 Block format
 
-```
-Block = {
-    "header": BlockHeader,
-    "transactions": [Transaction, ...],
-    "commits": [Commit, ...],      # self-commit of a proposer holding the quorum alone
-    "endorsements": [Commit, ...], # endorsement certificate gathered on the wire
-    "cert_round": int              # round of that certificate (not hashed)
-}
+A block is a header of ten fields and a list of transactions. A final block is a block and the certificate of endorsements that makes it final. Both are in section 9.7.
 
-BlockHeader = {
-    "level":              int (height, monotonic),
-    "payload_round":      int (round at which the payload was first proposed; each level starts at 0),
-    "timestamp":          int (unix seconds),
-    "parent_hash":        string (hex, 64 chars),
-    "state_root":         string (hex, 64 chars),
-    "txs_root":           string (hex, 64 chars),
-    "proposer":           string (kn1... address),
-    "proposer_pubkey":    string (9X... pubkey),
-    "signature":          string
-}
-```
-
-**Frozen**: the field set, types, and serialization order for hashing. Changed once before v1.1 final, in Phase E: the header field `round` became `payload_round` and the body gained `cert_round` (see [consensus-wire.md](consensus-wire.md)).
+**Frozen**: the field set, types, and the bytes that are hashed and signed.
 
 ### 2.4 State-root commitment
 
-The function `state_root_hex(state)` is governance-amendable (the `state_root_function` field in state, with values `"json"` or `"trie"`). The node starts with `"json"`; `"trie"`, the binary Merkle trie of [`kern/trie.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/trie.py), is selected by a protocol amendment. With `"trie"`, the root of that trie stands for the three tables keyed by address, `balances`, `nonces` and `contracts`, and the state is hashed with it in their place: every other field is under the root with both functions. Structure version 1 states both again (section 9.13).
+A state names the function that computes its root, in `state_root_function`: `"json"` or `"trie"`. The genesis of a network gives the first one, and a protocol vote can change it; the genesis of a devnet names `"json"`. With `"trie"`, the root of a binary trie stands for the three tables keyed by address, `balances`, `nonces` and `contracts`, and the state is hashed with it in their place: every other field is under the root with both functions (section 9.13; [`merkle-trie.md`](merkle-trie.md)).
 
-**Frozen**: the dispatch mechanism (state field → function selection). The trie implementation itself is **stable** — its keying, hashing, and proof format are part of the interoperability contract for any future light client.
+**Frozen**: the choice by the state, and what each function hashes. No format of proof of an account is part of it: none is defined.
 
 ### 2.5 Address format
 
-Addresses are `kn1` followed by 33 base58check characters, 36 characters in all, derived as:
-```
-address = base58check_encode(0x05959b || blake2b(pubkey, digest_size=20, key="kern.addr"))
-```
+An address is `kn1` and base 58, 75 characters in all: a prefix, a hash of 384 bits and a checksum that is of one network. The address of an account is the hash of the scheme number, of its public key and of its backup key; that of a contract, the hash of the identifier of the transaction that originated it ([design note](hybrid-signatures.md), section 5; `account_address` and `contract_address` in [`kern/keys.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/keys.py)).
 
-`base58check_encode` appends a checksum, the first 4 bytes of the unkeyed blake2b-256 of the prefixed payload, and writes the result in base58.
+A public key is written `kpk1.` and base64url, 2,737 characters; a backup key `kbk1.`, 69 characters; a signature `ksig1.`, 4,429 to 4,556 characters.
 
-**Frozen**: the prefix, the hash, the encoding.
-
-Public keys are 53 characters starting with `9XY`, derived as `base58check_encode(0x0d0f25 || pubkey_32_bytes)`.
-
-Signatures are 98 characters starting with `9XZL`, derived as `base58check_encode(0x09f5cd86 || sig_64_bytes)`.
-
-These values are read from [`kern/crypto.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/crypto.py) and checked by `tests/test_crypto_inventory.py`.
+**Frozen**: the prefix, the hash, the encoding, the text forms.
 
 ### 2.6 Hash function
 
-All in-protocol hashing uses **blake2b** with **domain-separated keys**. Outputs are 256 bits, except addresses (160 bits) and three identifiers (128 bits). The domains behind the block, transaction and state identities:
+All in-protocol hashing is **SHA3-384** over the name of a domain, the network identifier and the data: the function `H` of the [design note](hybrid-signatures.md), section 4.1. There are 27 domains. The table is in the [cryptographic inventory](cryptographic-inventory.md), section 1.2, and belongs to this frozen surface: an alternative client must reproduce all of them. A test compares that table with the code.
 
-| Key | Output | Use |
-|---|---|---|
-| `kern.tx` | 256 bits | Transaction identity hash: transaction merkle root, mempool key |
-| `kern.block` | 256 bits | Block header hash: chain links |
-| `kern.merkle` | 256 bits | Merkle tree of the transactions of a block |
-| `kern.state` | 256 bits | State commitment in "json" mode (pre-trie state root) |
-| `kern.trie.branch` | 256 bits | Trie internal node |
-| `kern.trie.leaf` | 256 bits | Trie leaf node |
-| `kern.trie.key` | 256 bits | Trie key of an address |
-| `kern.storage` | 256 bits | Contract storage, inside a trie leaf |
-| `kern.code` | 256 bits | Contract code, inside a trie leaf |
-| `kern.addr` | 160 bits | Address derivation (base58check input) |
-
-The complete table, with the domains of rollups, governance, attestations and the Mini-EVM, is in the [cryptographic inventory](cryptographic-inventory.md), section 1.2, and belongs to this frozen surface: an alternative client must reproduce all of them. A test compares both tables with the code.
-
-**Frozen**: blake2b as the hash function, and the keys above. Adding more domains is allowed (no break); changing existing ones is a protocol amendment.
+**Frozen**: SHA3-384 as the hash function, the layout of what is hashed, and the domains. Adding more domains is allowed (no break); changing existing ones is a protocol amendment.
 
 ### 2.7 Signature scheme
 
-**Ed25519** for all signatures (transaction, block, endorsement, governance vote).
+**Composite ML-DSA-65 with ECDSA on P-384** for every signature a node makes or checks (transactions, block headers, consensus messages, key rotations), as the [design note](hybrid-signatures.md) fixes it. A signature is valid only if both components are. What nobody has reviewed yet, and what stays classical outside blocks, is in the [cryptographic inventory](cryptographic-inventory.md).
 
-**Frozen**. A change to a different curve would require a hard fork (validators would need to re-key).
-
-Planned before the freeze takes effect: hybrid signatures, ECDSA on the curve P-384 together with the post-quantum ML-DSA, from the genesis of the first network beyond the devnet. The plan and its cost are in the [cryptographic inventory](cryptographic-inventory.md); none of it is in the node, and the formats of sections 2.1 to 2.7 are those of the devnet until it is. The formats that will replace them are written first, in section 9, and reviewed before any of them is implemented.
+**Frozen**: the scheme, the one rule of verification of ECDSA, the contexts, the derivation of keys. Another scheme is another number, and comes with a protocol amendment (section 9.10).
 
 ### 2.8 KVM (EVM rollup) opcode set
 
@@ -178,7 +110,7 @@ A jump lands on a JUMPDEST that is an instruction, as in Ethereum. A byte `0x5b`
 
 `tests/test_evm_pages.py` compares this section with the machine. `tests/test_evm_jumps_static_context.py` holds where a jump lands.
 
-**Stable** (can be extended additively): new opcodes can be added in v1.x via protocol amendment. Existing opcodes' semantics are frozen.
+**Stable** (can be extended additively): new opcodes can be added by a protocol amendment. Existing opcodes' semantics are frozen.
 
 ### 2.9 Gas pricing
 
@@ -206,49 +138,58 @@ A call reads the last state of a run and no other: `call_contract` and `create_c
 
 | Address | Function | Notes |
 |---|---|---|
-| 0x01 | ECRECOVER (Ed25519) | Kern uses Ed25519 instead of secp256k1 |
+| 0x01 | ECRECOVER (Ed25519) | Verifies Ed25519 and not secp256k1, under the rule of section 2.5 of the [design note](hybrid-signatures.md), on an input of exactly 128 bytes |
 | 0x02 | SHA256 | Standard |
 | 0x03 | RIPEMD160 | Standard |
 | 0x04 | IDENTITY | Standard |
 | 0x05 | MODEXP | Standard |
 | 0x06 | BN_ADD (BN254) | Standard |
 | 0x07 | BN_MUL (BN254) | Standard |
-| 0x08 | BN_PAIRING (BN254) | Standard, EIP-197 |
-| 0x09 | BLAKE2F | Placeholder in v1.0; full F-compression in v1.x |
+| 0x08 | BN_PAIRING (BN254) | Standard, EIP-197; computed by the library py_ecc, without which it raises an error |
+| 0x09 | BLAKE2F | Placeholder: the BLAKE2b hash of its input, not the F compression function |
+
+No block runs the Mini-EVM: the precompiles are outside the rules of a block.
 
 **Frozen**: addresses and roles. Adding new addresses (0x0a, 0x0b…) is a protocol amendment.
 
 ### 2.11 Governance state machine
 
-The phases and thresholds in [`kern/governance.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/governance.py):
+The phases are in [`kern/state.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/state.py) and sections 9.12 and 9.16, the thresholds in section 9.17:
 
 | Track | Phases | Threshold | Quorum |
 |---|---|---|---|
-| Protocol | Submitted → Exploration → Cooldown → Adoption → Activated | 80% supermajority | 25% |
-| Treasury | Submitted → Voting → Executed | 50% majority | 25% |
+| Protocol | `submitted` → `exploration` → `cooldown` → `adoption` → `activated` | Four fifths of what is voted, in each of its two votes | A quarter of all the weights |
+| Treasury | `submitted` → `voting` → `passed` → `executed`, once guardians release the payment | More than half of what is voted | A quarter of all the weights |
 
-**Frozen**: state machine shape. Phase durations are **stable** (amendable).
+A proposal whose vote fails, and a payment that no guardian releases in time, end in the phase `rejected`.
+
+**Frozen**: the phases, the thresholds and the quorum. The length of each phase is a constant that the genesis of a network fixes, and no vote changes it.
 
 ### 2.12 Staking and delegation
 
-- **Min validator self-stake**: 10 000 KRN (frozen)
-- **Validator unbonding period**: 14 days (stable)
-- **Default validator commission**: 10% (stable; per-validator override frozen)
-- **Slashing penalty**: 30% of stake (stable)
-- **Whistleblower reward**: 10% of slashed amount (stable)
-- **Delegation mechanism**: bonded delegation with an unbonding period, no LST derivative. Changed in v1.1-rc Phase D from the earlier liquid, unlocked model, which let consensus weight exist without slashable collateral (see [phase-d-changes.md](phase-d-changes.md)).
+- **Validators**: those of the genesis, 1 to 1,024. No kind of transaction adds a validator, removes one, or withdraws its own stake.
+- **Least stake of a validator**: 1 mukrn. A genesis gives each validator its stake.
+- **Unbonding period of a delegation**: `delegation_unbonding_blocks` blocks after the block that ends it, a constant that the genesis fixes, never lower than an epoch; 86,400 blocks on a devnet, about a day at one block per second. An offence of a validator can be reported for as long.
+- **Commission of a validator**: a tenth of what it receives of a reward, the same for every validator
+- **Slashing penalty**: 30 parts in 100 of the stake of the validator, and of each delegation to it that was bonded at the level of the offence
+- **Reward of whoever reports**: a tenth of what is taken from the stake of the validator; the rest is burned
+- **Delegation mechanism**: bonded delegation with an unbonding period, no LST derivative ([`staking.md`](staking.md)).
+
+**Frozen**: these rules, stated as formulas in sections 9.16 and 9.17.
 
 ### 2.13 Genesis distribution
 
 The 100M KRN distribution per [`tokenomics.md`](tokenomics.md) §4:
-- 70% public sale
+- 70% public allocation
 - 10% founder (4-year vest, 1-year cliff)
 - 14% Foundation
 - 3% early contributors
 - 2% validator bootstrap
 - 1% bootstrap validator stake (from the Foundation pool)
 
-**Frozen at genesis ceremony**. Cannot be changed after the genesis block is signed.
+Whether and how the public allocation is sold is not decided.
+
+**Frozen at genesis ceremony**: the amounts. The vesting is kept outside the chain, and no rule of a block reads it.
 
 ---
 
@@ -273,76 +214,59 @@ GET  /chain/governance
 GET  /metrics
 ```
 
-**Stable**: paths, methods, and response shapes are frozen for v1.x. New endpoints can be added (additive); existing ones cannot break.
+A path that takes an address answers 400, with the reason, to a text that is not an address of the network of the node: a damaged one, or one of another network.
 
-Response payload field additions (new keys in existing JSON objects) are allowed in v1.x. Field removals or type changes are not.
+Each answer is described in [`api.md`](api.md).
+
+**Stable**, from the first stable release: paths, methods, and response shapes. New endpoints can be added (additive); existing ones cannot break. Response payload field additions (new keys in existing JSON objects) are allowed. Field removals or type changes are not.
 
 ### 3.2 Python module entry points
 
-The following are the public API of the `kern` package — what external code is expected to import:
+No entry point in Python is promised before the first stable release. Four modules hold the formats and the rules of structure version 1, and are the ones that the tests and the vectors hold:
 
-```python
-from kern.crypto import KernKeypair
-from kern.transaction import (
-    OpKind, Transaction,
-    make_transfer, make_origination, make_call,
-    make_governance_propose, make_governance_vote,
-    make_slash_equivocation,
-    make_delegate_stake, make_undelegate_stake,
-)
-from kern.block import Block, BlockHeader
-from kern.chain import (
-    apply_block, apply_transaction, empty_state,
-    initial_state_from_genesis, state_root_hex,
-    effective_stake, delegators_of, commission_rate_of,
-)
-from kern.governance import (
-    ProtocolGovernance, TreasuryGovernance,
-    ProtocolPhase, TreasuryPhase, Vote,
-)
-```
+- [`kern.keys`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/keys.py): keys, addresses, the hash function, canonical JSON;
+- [`kern.schemas`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/schemas.py): what is signed and what travels, and how each object is signed, verified and identified;
+- [`kern.state`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/state.py): the state, the genesis, the state root;
+- [`kern.transition`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/transition.py): what a block does to a state.
 
-**Stable**: function signatures and dataclass field sets are part of the contract.
-
-`apply_transaction` and `apply_block` give a result for each transaction, an `ApplyResult`, whose `error` field keeps 1,024 characters at most, for every kind of transaction: the beginning of a longer text, and how long the text was. The words of an error are not stable: a version may say an error otherwise, apart from the words that the pages quote.
-
-Internal helpers (`_apply_*`, `_credit`, `_debit`, etc., with leading underscore) are explicitly **not** part of the API — they may change in any patch release.
+What the functions of these modules answer is what section 9 and its vectors say. Their names, their arguments and the way the code is cut into modules can change in any version.
 
 ### 3.3 Skald language
 
-The Skald lexer, parser, AST, and interpreter as of v1.0. The static type checker in [`kern/skald/typecheck.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/skald/typecheck.py).
+The language of [`skald-language.md`](skald-language.md), its words, its grammar, its types, its bounds and what an execution checks; and the static type checker of [`kern/skald/typecheck.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/skald/typecheck.py) ([`typecheck.md`](typecheck.md)).
 
-**Stable**: existing contract source code that compiles in v1.0 will continue to compile in all v1.x. One bound came to it: a code nested deeper than 64 levels is not read ([`skald-language.md`](skald-language.md), "Bounds"). Near the limit of the Python stack, a deeper code was read or refused according to the node that read it; the bound is set far below that limit, so that every node gives the same answer. It also refuses code that every node read before: a sum of 64 terms, for instance.
+**Stable**, from the first stable release: contract source code that the language reads and accepts then continues to be read and accepted, with the same meaning, in the whole series. Before it, a version may refuse a code that an earlier one accepted.
 
-A second change came to it: the reader takes the grammar of the page and nothing else ([`skald-language.md`](skald-language.md), "Words" and "Grammar"). It took more, and a part of what it took depended on the version of Python that ran the node, so that two nodes could read one code differently. What is not accepted any more: what follows the contract; a character that belongs to no word, which was skipped; a digit or a space outside ASCII; a surrogate that stands alone; an escape that is not one of the four; an expression that no semicolon ends, unless it is the last statement of a function; two fields of the storage that no comma separates; an internal function whose last expression is not of the type it declares. Two things are read otherwise: a text keeps the characters that are written in it, where a character outside ASCII came out as several others; and a minus sign after a value subtracts, so that `n -1` is `n - 1`, where the reader saw the name `n` and then the number `-1`. A view or an internal function that returns a value that is not of its type fails, where it returned the value. A contract created before, whose code is not read any more, is not called any more: each call reads the code again.
+Each of these refuses a contract when it is originated, and is stated in the page of the language:
 
-A third change came to it: a view writes nothing to storage, itself or through the functions it calls, and neither does an invariant ([`skald-language.md`](skald-language.md), "Function classes" and "Invariants"). What is not accepted any more: a view or an invariant that calls a function that assigns a storage field, at any depth of calls. Such a contract is not created, even when the assignment stands in a branch that no call would take: the type checker reads the code, not an execution. An execution that reaches an assignment to a storage field while a view runs or while an invariant is checked fails. A contract created before is still read. A call to it fails when its execution reaches such an assignment, and each call checks the invariants: a contract whose invariant reaches one every time it is checked fails at every call, which still pays its fee, and nothing repairs it.
+- the reader takes the grammar of the page and nothing else ("Words" and "Grammar");
+- a statement is 64 levels deep at most, and a name 64 characters at most ("Bounds"). The bound on the levels stands far below the depth at which the Python stack of a node would decide, so that every node gives the same answer: a sum of 64 terms is refused;
+- a view writes nothing to storage, itself or through the functions it calls, and neither does an invariant ("Function classes" and "Invariants");
+- an operator takes operands of its type and nothing else, a condition is a boolean, and the call of a function that declares no type has no value ("Operators", "Conditions and messages" and "Function classes").
 
-A fourth change came to it: a name is 64 characters at most ([`skald-language.md`](skald-language.md), "Words" and "Bounds"). What is not accepted any more: a code that writes a longer name, wherever the name stands: that of the contract, of a field, of a function, of a parameter, of a local, of a type or of an invariant. Such a contract is not created. A contract created before, whose code writes a longer name, is not read any more, and is not called any more: each call reads the code again. Every call to it fails, which still pays its fee, and nothing repairs it. Its storage and what its address holds stay in the state, and no call changes them any more. What is said of a code that is refused is bounded with it: the type checker reports 64 errors at most, and one more entry says so when a contract has more; the result of a transaction keeps 1,024 characters of the text of an error at most ([`typecheck.md`](typecheck.md)). These two bounds change no code that is accepted and nothing that a transaction does to the state.
+An execution that reaches what the last two refuse fails, and its transaction pays its fee. The type checker reports 64 errors at most. The words of an error are not stable: a version may say an error otherwise, apart from the words that the pages quote. No error enters a state or a block.
 
-A fifth change came to it: an execution checks what it uses. An operator takes operands of its type and nothing else, a condition is a boolean, and the call of a function that declares no type has no value ([`skald-language.md`](skald-language.md), "Operators", "Conditions and messages" and "Function classes"). What is not accepted any more: a contract that uses such a call where a code expects a value, as an operand, as an argument, in an assignment, in a `let`, in a condition, in the message of a `require`, in an invariant, or as what a function that declares a type returns: the expression of a `return`, or the last expression of a view or of an internal function. Such a contract is not created. An execution that gives an operator an operand that is not of its type fails before the operator computes: a text or a boolean where an integer is expected, a value of one type compared with a value of another. An execution whose condition is not a boolean fails where the condition stands: an integer, a text or no value as the condition of an `if` or of a `require`, or as what an invariant gives. A contract created before is still read. A call to it fails when its execution reaches such an operator or such a condition, and still pays its fee; a call that reaches none does what it did. Each call checks the invariants: a contract whose invariant reaches such an operator, or gives no boolean, every time it is checked fails at every call, which still pays its fee, and what its address holds stays there. Nothing repairs it when its code is the cause; when a field of its storage is the cause, only a call that writes the field again without reading it does. A storage that keeps `true` or `false` in an integer field, which a contract could be given while an integer value still took a boolean, is the same case: no operator counts it for 1 or for 0, and each execution that computes with the field fails. So is a storage that keeps an integer or a text in a boolean field: no condition takes it for true or for false, and each execution that chooses by the field, or computes with it, fails. Some errors are said otherwise, which changes no code that is accepted and nothing that a transaction does to the state: the words of an error are not stable (section 3.2). Three of them change for a reason of their own. The message of a `require` that refuses is a text: of a message of another kind, the error says what it is and does not write it. A call that does not name a parameter of its entry point fails with an error of the language that names the parameter. The reader names a word that it does not expect, and an execution a text that it is given where an address is expected or as the name of an entry point or of a view, by its first 64 characters, in ASCII.
-
-A node applies a block, whenever it was made, with the rules of its own version, and refuses it when it does not reach the state the block names. A block made before is refused when one of its transactions did what the five changes above refuse: when it created a contract that is not created any more, or when it is a call that fails now and that changed the storage of the contract or paid it. A chain that holds such a block is not replayed with this version. A block that follows it is not refused for what its state keeps: when its transactions do with this version what they did, a node reaches the state it names from the state kept before it, which still keeps such a contract.
+A node applies a block, whenever it was made, with the rules of its own version, and refuses it when it does not reach the state the block names.
 
 ### 3.4 Storage schema
 
 The SQLite schema in [`kern/storage.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/storage.py) — blocks, state, mempool tables.
 
-**Stable**: existing columns and types are frozen. Migrations for added tables/columns are allowed in v1.x and will be transparent (auto-applied at node startup).
+**Stable**, from the first stable release: existing columns and types. Migrations for added tables/columns are allowed and are transparent (auto-applied at node startup).
 
-The database also carries a format number, in the header of its file, which `init` writes: 1 today. A node does not start on a data directory that has another number, or none, and writes nothing in its database. A node of another version wrote it, or it was restored from an export that does not keep the number, and no migration is defined for it: the version that wrote it runs it, or it is initialised again and synchronised from its peers. No network beyond the devnet exists (section 9).
+The database also carries a format number, in the header of its file, which `init` writes: 2 today. A node does not start on a data directory that has another number, or none, and writes nothing in its database. A node of another version wrote it, or it was restored from an export that does not keep the number, and no migration is defined for it: the version that wrote it runs it, or it is initialised again and synchronised from its peers. No network beyond the devnet exists (section 9).
 
 ---
 
 ## 4. Beta surfaces
 
-These are best-effort but explicitly not frozen — they may change in v1.x with release notes.
+These are best-effort but explicitly not frozen — they may change with release notes.
 
 - **Metrics names** (`kern.observability.REGISTRY`) — new metrics may be added, existing names should be stable but could be renamed if industry conventions change.
-- **Log line format** — JSON-line structured logs may add new fields.
+- **Log lines** — a node writes lines of text, with a date, the name of a module, a level and a message. Their words may change with a release.
 - **Test utilities** in `tests/` — internal harnesses, may change at any time.
 - **Bootstrap scripts** in `scripts/` and `networks/` — operational tooling, may evolve freely.
-- **Genesis pool placeholder addresses** — the deterministic addresses generated by `scripts/build_v1_genesis.py` from seeds 0xF0..0xF4 are placeholders only. The real mainnet genesis uses Foundation-multisig addresses generated independently.
+- **Genesis pool placeholder addresses** — the addresses of `genesis.json`, the table of the planned distribution, are placeholders only, in the address format of before structure version 1: this repository publishes the seeds they were made from (`PLACEHOLDER_SEEDS` in `kern/node.py`). No node starts from that file. The genesis of a main network uses addresses generated independently.
 
 ---
 
@@ -350,16 +274,16 @@ These are best-effort but explicitly not frozen — they may change in v1.x with
 
 A Rust/Go/OCaml implementation of Kern (call it "kern-rs") must implement, identically:
 
-1. The transaction signed-payload computation (§2.2)
-2. The block hash computation (§2.3)
-3. The state-root function (§2.4) for whichever mode is active (governance-controlled)
-4. The address derivation rule (§2.5)
-5. The blake2b-256 domain-separated hashing (§2.6)
-6. The Ed25519 signature verification (§2.7)
-7. The KVM opcode semantics including gas pricing (§2.8, §2.9)
-8. The precompile semantics at each address (§2.10)
-9. The governance state machine transitions (§2.11)
-10. The staking + delegation logic (§2.12)
+1. The [design note](hybrid-signatures.md): the hash function and its domains, canonical JSON, Merkle trees, the derivation of keys, the text forms, addresses, and the one rule of verification of a composite signature (§2.5 to §2.7)
+2. The objects of section 9: transactions, messages, certificates, headers, blocks and frames, with their bounds and the order in which a received text is checked (§2.1 to §2.3)
+3. The state, its two root functions, the key registry and the genesis (sections 9.12 to 9.15)
+4. What a block does to the state, and its arithmetic: fees, rewards, votes, slashes (sections 9.16 to 9.18)
+5. What the consensus checks of a header, a vote, a certificate and a final block, and the draw of the proposer (sections 9.6 and 9.7)
+6. The Skald language: what it reads, what it refuses, and what an execution leaves (§3.3)
+
+The vectors of section 9.11 and of the note are there to compare an implementation with. The language has no vectors of its own that another program can read: its reference is the page and the tests of this repository.
+
+The rollup framework is outside blocks. A client that serves it also implements the opcodes, the gas and the precompiles of the Mini-EVM (§2.8 to §2.10) and the objects of sections 9.19 to 9.23.
 
 Any divergence in any of these causes a chain split. These are the **interoperability surfaces**.
 
@@ -375,11 +299,11 @@ A kern-rs implementation does **not** need to replicate:
 
 | Version | Compatibility guarantee |
 |---|---|
-| v1.0 | First stable. All §2 surfaces frozen. |
-| v1.0.x | Bug fixes only. No API changes. |
-| v1.x.0 | Additive features. New OpKinds via protocol amendment. New RPC endpoints OK. |
-| v1.x.x | Bug fixes within minor. |
-| v2.0 | Breaking changes via protocol amendment. Reserved for the next major coordinated upgrade. |
+| Before the first stable release | None. A release can change any surface, and says what it changes. |
+| The first stable release | All §2 surfaces frozen. |
+| A patch release after it | Bug fixes only. No API changes. |
+| A minor release after it | Additive features. New RPC endpoints OK. |
+| The next major release | Breaking changes via protocol amendment. Reserved for the next major coordinated upgrade. |
 
 Every release of the reference implementation will be tagged in git with `vX.Y.Z`. The version in `pyproject.toml` matches the tag.
 
@@ -389,11 +313,11 @@ Every release of the reference implementation will be tagged in git with `vX.Y.Z
 
 When a Stable surface needs to be retired (rare):
 
-1. **Announcement** in release notes for v1.x.0: feature marked deprecated.
-2. **Continued operation** for at least 12 months in subsequent v1.x.y releases.
-3. **Removal** only at v2.0 (next major), via protocol amendment governance.
+1. **Announcement** in the release notes of a minor release: feature marked deprecated.
+2. **Continued operation** for at least 12 months in the releases that follow.
+3. **Removal** only in the next major release, via protocol amendment governance.
 
-No Stable surface should ever be removed in a v1.x patch.
+No Stable surface should ever be removed in a patch release. This policy starts with the first stable release: before it, a surface can go in any version.
 
 ---
 
@@ -403,35 +327,35 @@ When an implementation bug is discovered that affects a Frozen or Stable surface
 
 | Bug class | Fix path |
 |---|---|
-| Implementation diverges from this spec | Fix the implementation, ship as v1.x.y |
-| Spec ambiguity that allows multiple correct interpretations | Clarify the spec, mark interpretation as preferred, ship as v1.x.y |
-| Spec is broken (e.g., consensus-killing edge case) | Protocol amendment to fix the spec; both spec and implementation update at the same governance-activated block |
+| Implementation diverges from this spec | Fix the implementation, ship as a patch release |
+| Spec ambiguity that allows multiple correct interpretations | Clarify the spec, mark interpretation as preferred, ship as a patch release |
+| Spec is broken (e.g., consensus-killing edge case) | Protocol amendment to fix the spec, and a new version of the software that the nodes of the network have to run |
 | Spec is correct but undesirable (e.g., parameter wants tuning) | Protocol amendment, no implementation change needed |
 
-The standard `kern.governance` workflow handles cases 3 and 4 cleanly: the validator network votes, activates, and the change becomes effective at the activation block. No hard fork needed.
+A vote of structure version 1 handles the fourth case alone, for the nine parameters of section 9.12 and the function of the state root: the validators vote, and the change takes effect with the block that activates it. The third is a change of the rules themselves, which no vote carries to a node by itself.
 
 ---
 
 ## 9. Structure version 1
 
-> **Status.** Draft for review, in three chapters: what is signed and what travels, what is kept, and what is hashed outside blocks. Nothing in this section is used by the node, which writes the formats of sections 2.1 to 2.7, and no network uses the schemas below. The schemas of the first and the third chapters are written in `kern/schemas.py`, the state, its accounts, the key registry and the genesis (sections 9.12 to 9.15) in `kern/state.py`, and what a block does to the state (sections 9.16 to 9.18), with the rule on the moment of a block (section 9.7), in `kern/transition.py`: three modules that nothing in the node imports ([cryptographic inventory](cryptographic-inventory.md), section 1.7).
+> **Status.** Draft for review, in three chapters: what is signed and what travels, what is kept, and what is hashed outside blocks. The node runs on this structure version, and no network beyond the devnet does. The schemas of the first and the third chapters are written in `kern/schemas.py`, the state, its accounts, the key registry and the genesis (sections 9.12 to 9.15) in `kern/state.py`, and what a block does to the state (sections 9.16 to 9.18), with the rules on the moment of a block (section 9.7), in `kern/transition.py` ([cryptographic inventory](cryptographic-inventory.md), section 1.7). The objects of the third chapter are outside blocks: libraries build them, and no block holds one.
 
-Structure version 1 is not version 1.0 of the software. It is the value of the field `version` of a block header in release 1.2, the release that implements the [signature profile](hybrid-signatures.md), called the note in this section. The note fixes what every object shares: canonical JSON, the hash function `H`, Merkle trees, the text forms of keys and signatures, addresses. It leaves one thing to this document (its section 4.3): the fields of each object, their types and their bounds, written before any format is implemented, each with its vectors, and reviewed as the note was.
+Structure version 1 is not version 1.0 of the software. It is the value of the field `version` of a block header in release 1.2, the release that implements the [signature profile](hybrid-signatures.md), called the note in this section. The note fixes what every object shares: canonical JSON, the hash function `H`, Merkle trees, the text forms of keys and signatures, addresses. It leaves one thing to this document (its section 4.3): the fields of each object, their types and their bounds, each with its vectors.
 
-Three chapters, reviewed one after the other:
+Three chapters:
 
 1. **What is signed and what travels** (sections 9.2 to 9.11): transactions, consensus messages, certificates, block headers, blocks, the frames peers exchange, the body of an injection request.
 2. **What is kept** (sections 9.12 to 9.18): the state, the account of the state trie, the key registry, the genesis and the block of level 0, what a block does to the state, the arithmetic of a block, and a whole block.
 3. **What is hashed outside blocks** (sections 9.19 to 9.23): rollup batches, forced inclusion requests, states of the Mini-EVM, verifier keys.
 
-Structure version 1 migrates nothing. No network beyond the devnet exists, and a network of structure version 1 starts from a genesis of its own (section 9.15): how a state written in the formats of today would be carried over is not defined.
+Structure version 1 migrates nothing. No network beyond the devnet exists, and a network of structure version 1 starts from a genesis of its own (section 9.15): how a state written in other formats would be carried over is not defined.
 
 ### 9.1 What a schema is
 
 A schema says, for one kind of object, which members it has, what each one may hold and which rules tie them together. An object that is not what its schema says is not an object of structure version 1:
 
 - a node refuses it wherever it receives it, in a frame from a peer or in the body of a request;
-- a block that holds a transaction that is not of its schema is not a block, and is invalid. Today a transaction that lacks what its kind needs is included in a block, fails and pays its fee.
+- a block that holds a transaction that is not of its schema is not a block, and is invalid.
 
 A schema checks a form. It needs the network identifier, which is in the checksum of every address, and nothing else: no state, no key. Whether a nonce is the next one, whether a balance covers an amount, whether a signature verifies, whether a signer is a validator of the level are rules of the state and of the consensus, stated in the note and in the pages of the consensus. A transaction of the right form can still fail when it is applied.
 
@@ -439,7 +363,7 @@ Three cases are kept apart, since a block does not treat them alike:
 
 - an object that is not of its schema is not a transaction. A node refuses it, and a block that holds it is invalid, as said above;
 - a transaction of the right form whose signature does not verify makes the block that holds it invalid too (note, section 6.3). It is not a transaction that failed: it is not applied, and it pays no fee;
-- a transaction of the right form whose signature verifies can still fail when its operation is applied. It is a transaction of its block like the others: it stays there and pays its fee, as it does today.
+- a transaction of the right form whose signature verifies can still fail when its operation is applied. It is a transaction of its block like the others: it stays there and pays its fee.
 
 What a block does with a transaction whose nonce is not the next one, or whose sender cannot pay the fee, is a rule of the state: chapter 2 states it (section 9.16).
 
@@ -527,7 +451,7 @@ Every text has a bound, and so has every object that travels, with every list an
 Where they come from:
 
 - **64 and 32** are the two limits the node applies since November 2026 ([consensus-wire.md](consensus-wire.md)). They become rules of the structure version, the same in every client: the JSON library of Go reads 10,000 levels, so a client in Go measures by itself.
-- **16,777,216 bytes** is the cap of a frame today, counted the same way: on the bytes that follow the four bytes of length, which are not part of it (section 9.8).
+- **16,777,216 bytes** is the cap of a frame, counted the same way: on the bytes that follow the four bytes of length, which are not part of it (section 9.8).
 - **131,072 bytes per transaction.** A transfer weighs 4,843 bytes, 7,681 when it carries the two keys of its account, and a change of keys 12,178: these are the sizes with the longest signatures, whose ECDSA part has a length that varies (note, section 2.6). The largest example contract of the repository is 14,896 bytes of source.
 - **8,388,608 bytes per block** is the largest value the parameter `max_block_bytes` can take, not its default, which is chosen from measurements (note, section 7). It is set so that a block and a certificate always fit in one frame (section 9.8).
 - **1,024 signatures per certificate** is a bound of the format of a certificate. That a network of structure version 1 has at most 1,024 validators is another rule, of the validator set, which chapter 2 states (section 9.12): the two go together, and neither follows from the other. The note measures up to 100 validators and projects beyond; these bounds are limits of the format, not a claim about performance.
@@ -639,7 +563,7 @@ A kind has the fields of its row, and no other: a cell that is empty is a field 
 
 - **`transfer`** moves `amount` to `recipient`.
 - **`originate`** creates a contract from its `code`, with the fields of `initial_storage`. A field that is not named takes 0, `false` or the empty text, as its type says. A field of the type `address` has no default: an origination that does not name it fails (section 9.16). The map can be empty when the code declares no such field.
-- **`call`** calls the entry point `entry` of the contract at `recipient`, with `params` by name, and moves `amount` to the contract, which can be 0. Parameters are given by name only: the list and the single value that a call may carry today are not forms of structure version 1.
+- **`call`** calls the entry point `entry` of the contract at `recipient`, with `params` by name, and moves `amount` to the contract, which can be 0. Parameters are given by name only: a list or a single value is not a form of structure version 1.
 - **`delegate_stake`** bonds `amount` to a validator, and **`undelegate_stake`** ends the delegation of the sender: it has no field of its own.
 - **`attest`** records an attestation, with `amount` as its bond, which can be 0.
 - **`release_payment`** and **`cancel_payment`** are the transactions of a guardian of the treasury: the first releases a payment that waits, the second cancels it (section 9.16).
@@ -685,7 +609,7 @@ The identifier of the proposal is `H("kern.gov.id", ...)` of the canonical JSON 
 
 The schema checks each value against its own range. What ties two parameters together, such as an `i_min_ppm` that is not above `i_max_ppm`, is a rule of the state: chapter 2 says which combinations a network refuses, and when (section 9.12).
 
-Every parameter is an integer or a boolean. The names that take a fraction today (`i_max` and six others) are not parameters of structure version 1, and neither is `proposer_bonus_ppm`: the proposer of a block receives all that the treasury does not (section 9.17). The smallest block holds the largest transaction, and the largest one fits in a frame with its certificate.
+Every parameter is an integer or a boolean. No name takes a fraction, and there is no `proposer_bonus_ppm`: the proposer of a block receives all that the treasury does not (section 9.17). The smallest block holds the largest transaction, and the largest one fits in a frame with its certificate.
 
 #### Treasury payload
 
@@ -820,7 +744,7 @@ A validator makes three statements about a block, each signed in a context of it
 
 - `valid_round` is lower than `round`.
 
-**What is signed.** The message without `signature`, as canonical JSON, in the context of its kind. Today a new payload is said by a `valid_round` of -1; in structure version 1 the field is absent.
+**What is signed.** The message without `signature`, as canonical JSON, in the context of its kind. For a new payload, `valid_round` is absent.
 
 #### Certificate
 
@@ -838,7 +762,11 @@ What a schema does not check, and the consensus does: every address is a validat
 
 #### What the consensus checks
 
-A header, a propose message, a vote and a certificate are judged on the state before their block: the state its parent left, or the first state for the block of level 1. That state holds the validators of the level and the weight of each (`consensus_set`, section 9.12), and the key of each of them at the level of the block (section 9.14). The header of the parent gives the hash the draw of the proposer reads (note, section 4.1): for the block of level 1, it is the block of level 0 of the genesis (section 9.15). Three kinds of blocks change the weights: a block that ends an epoch, which takes the snapshot again (section 9.16, step 8), a block that slashes a validator, and a block that ends a delegation, which lowers the weight of its validator in that block (section 9.16). The header and the certificate of such a block are judged with the weights of the state before it, and the level it opens with the new ones.
+A header, a propose message, a vote and a certificate are judged on the state before their block: the state its parent left, or the first state for the block of level 1. That state holds the validators of the level and the weight of each (`consensus_set`, section 9.12), and the key of each of them at the level of the block (section 9.14). That state also holds what the draw of the proposer reads with the level of the block: the seed of the epoch, `draw_hash`, and the weights the epoch opened with, `draw_weights` (note, section 4.1; below). Three kinds of blocks change the weights of `consensus_set`: a block that ends an epoch, which takes the snapshot again (section 9.16, step 8), a block that slashes a validator, and a block that ends a delegation, which lowers the weight of its validator in that block (section 9.16). The certificate of such a block is judged with the weights of the state before it, and the level it opens with the new ones.
+
+**The draw of the proposer.** The draw of a round of level `n` reads the state of level `n` - 1: the weights the epoch opened with, `draw_weights`, and its seed, `draw_hash`. Its entry is the 48 bytes of the seed, the last 8 of them XORed with `n` written on 8 bytes, most significant byte first, and its number is the first 8 bytes of H("kern.proposer", entry || round on 4 bytes), read as a number (note, section 4.1). That number is taken modulo the total of the weights, and the proposer is the first validator, in the order of `draw_weights`, at which the running total of the weights exceeds it. The seed is the hash of the parent of the block that took the snapshot of the epoch (section 9.16, step 8), and a first state holds 48 bytes of zeros. The weights are what stood behind each validator in the state before that block (section 9.16, step 1), and no transaction, no end of a delegation and no slash moves them until the next epoch: the draws of every level of an epoch are fixed when the epoch starts, and the proposer of a block does not choose who proposes the block after it. A validator is thus named with its weight of the opening until the end of the epoch, one epoch at most, whatever becomes of its stake or of its delegations meanwhile, and its votes are counted with its weights of the moment, those of `consensus_set`.
+
+**The limit of the draw.** The proposer of the parent of the block that takes the snapshot, the block whose hash becomes the seed, chooses among the variants of its block, of the order of a million in the time it has, and keeps the one that gives the epoch it prefers. By calculation, with an epoch of 120 levels, a validator that holds 1 % of the weights can draw about 8 levels of the epoch, and their rewards, instead of 1.2, and can keep that choice from one epoch to the next. The levels it draws follow one another a few at a time: a censorship of a few seconds, not of a transaction for good. The gain falls as the epoch grows: with an epoch of 14,400 levels, the same validator draws about 1.34 % of the levels. An epoch of one block makes the seed the hash of the block two levels below, and gives back the capture the seed closes. A seed to which each block gives one bit, with random bytes that its proposer draws and writes in the header, replaces this one in the next change of the rules, before any open network.
 
 An object that breaks several of its rules is answered by the first one, in this order:
 
@@ -854,7 +782,7 @@ What each rule holds:
 
 - `not_this_level`: the object is of the level after the state. Of a whole block, that rule is `wrong_level` (section 9.18).
 - `wrong_parent`: the `parent_hash` of the header is the hash of its parent.
-- `not_the_proposer`: the `proposer` of a header is the validator the draw names for the round `payload_round` on its parent, and the `validator` of a propose message is the one the draw names for its `round`. A block proposed again keeps the `payload_round` and the `proposer` of its first proposal; its propose message is the one of the proposer of the later round.
+- `not_the_proposer`: the `proposer` of a header is the validator the draw names for the round `payload_round` at its level, and the `validator` of a propose message is the one the draw names for its `round`. A block proposed again keeps the `payload_round` and the `proposer` of its first proposal; its propose message is the one of the proposer of the later round.
 - `wrong_header_signature`: the signature of the header verifies with the key of its proposer at its level, in the context `kern.header`.
 - `signer_not_a_validator`: the `validator` of a vote, and every address of a certificate, is in `consensus_set`.
 - `no_quorum`: the validators that signed the certificate, each counted once, hold more than two thirds of the weights of `consensus_set`: three times what they hold is more than twice the total. Nothing is divided, and neither product is cut to 64 bits: with a total near 2^63 - 1, both pass 2^64.
@@ -906,24 +834,29 @@ The block of level 0 is described with the genesis, in chapter 2.
 
 - The certificate is of the kind `endorse`, for the level and the hash of the block, at a round that is not lower than `payload_round`.
 
-The certificate is not in the block and not under its hash: it is gathered after the header is signed, and a block has the same hash whichever certificate travels with it. The fields `commits`, `endorsements` and `cert_round` that a block has today are gone. The round of the certificate is its own field `round`, and the endorsement of a proposer that holds the quorum alone is a signature of the certificate like any other.
+The certificate is not in the block and not under its hash: it is gathered after the header is signed, and a block has the same hash whichever certificate travels with it. The round of the certificate is its own field `round`, and the endorsement of a proposer that holds the quorum alone is a signature of the certificate like any other.
 
 #### The moment of a block
 
-A header says when its proposer built the block, in `timestamp`. Two rules tie that moment to the block before it, and to the clock of whoever receives the block:
+A header says when its proposer built the block, in `timestamp`. Three rules tie that moment to the block before it, and to the clock of whoever receives the block:
 
 - The `timestamp` of a block is at least the `timestamp` of its parent plus `min_block_seconds`.
 - A node does not apply a block whose `timestamp` is more than 10 seconds ahead of its clock, and a validator does not vote for one.
+- A validator does not vote for the block of a first proposal whose `timestamp` is more than `behind_seconds` behind its clock.
 
 The first is a rule of a block: one that breaks it is invalid, for every node and at any time. It reads two headers and one constant of the network, `min_block_seconds`, which the genesis fixes and which is 1 at least (section 9.12). It reads no state, so a client checks it on a whole history without applying a block, from the block of level 1, whose parent is the block of level 0 (section 9.15): the first block of a network is dated `min_block_seconds` after its genesis, or later. The rule sets no longest time: a block can come an hour after its parent. It does not read `payload_round`: a block keeps the `timestamp` its proposer gave it, at whatever round it is voted. And no sum is cut to 64 bits: no block follows a block dated at the last second there is.
 
 The second is what a node does, as the rules that answer a request for blocks are (section 9.8). It reads the clock of that node, and says nothing of the block itself: a block that a node does not apply is not invalid, and the same node applies it once its clock has caught up. A node that catches up with a chain finds every block behind its clock. A clock is read in whole seconds since 1 January 1970, as a `timestamp` is written: a block dated 10 seconds ahead is applied, and one dated 11 seconds ahead is not. The 10 seconds are neither a parameter nor a constant: they are written here, the same for every node, and no proposal changes them.
 
-Together the two rules tie the level a node has reached to its clock, counted from the date a block carries. By the first, the block of level `n` + `k` is dated `k` times `min_block_seconds` after the block of level `n`, or later. By the second, a node applies no block dated more than 10 seconds ahead of its clock. A node that keeps both therefore does not apply the block of level `n` + `k` before its clock says the `timestamp` of the block of level `n` plus `k` times `min_block_seconds`, less 10 seconds, whoever builds the blocks and however fast. The bound is counted from the `timestamp` of the block of level `n`: the date that block carries. It is what the two rules give for every period that a state counts in levels, and for the wait of a new backup key, `backup_key_delay_blocks` (section 9.12): with the value the note gives that wait for `k` and a `min_block_seconds` of 1, it is 14 days after the date that block carries, less 10 seconds. The first rule alone bounds the dates that blocks carry, and not the moment at which a node takes them.
+The third is what a validator does, and it says nothing of the block itself either. It reads the clock of that validator and one constant of the network, `behind_seconds`, which the genesis fixes and which is 1 at least (section 9.12): with the 30 seconds the genesis program gives it, a block dated 30 seconds behind the clock is voted for, and one dated 31 seconds behind is not. It judges the block of a first proposal, one that no certificate of pre-endorsements of an earlier round carries (section 9.6). A block proposed again under such a certificate keeps the moment of its first proposal, at whatever round it is voted, and this rule does not read it. A node applies a final block whatever its date: a node that catches up applies blocks of an hour ago. A proposer dates the block it builds with its own clock, once that clock has reached the earliest moment the first rule allows, so the block that starts a chain again after it stopped is dated with the clock of its proposer, and the validators vote for it.
+
+Together the first two rules tie the level a node has reached to its clock, counted from the date a block carries. By the first, the block of level `n` + `k` is dated `k` times `min_block_seconds` after the block of level `n`, or later. By the second, a node applies no block dated more than 10 seconds ahead of its clock. A node that keeps both therefore does not apply the block of level `n` + `k` before its clock says the `timestamp` of the block of level `n` plus `k` times `min_block_seconds`, less 10 seconds, whoever builds the blocks and however fast. The bound is counted from the `timestamp` of the block of level `n`: the date that block carries. It is what the two rules give for every period that a state counts in levels, and for the wait of a new backup key, `backup_key_delay_blocks` (section 9.12): with the value the note gives that wait for `k` and a `min_block_seconds` of 1, it is 14 days after the date that block carries, less 10 seconds. The first rule alone bounds the dates that blocks carry, and not the moment at which a node takes them.
+
+The third ties the date a block carries to the clocks of the validators. A block is final only once validators holding more than two thirds of the stake have voted for it at a round where no certificate of an earlier round carried it. Each of them that keeps this rule did so only if its clock then said that date plus `behind_seconds`, or less, and while less than a third of the stake breaks the rules, one of them at least keeps it. A chain that stopped therefore starts again with a block dated no more than `behind_seconds` behind the clock of such a validator, and not one second after the last block before the stop. Counted from that block, the bound above holds again, and the levels that a stop leaves behind are not passed at once when it ends: when the clocks are on time, a node applies, in the `T` seconds that follow the end of a stop, at most `T` plus `behind_seconds` plus 10 seconds, divided by `min_block_seconds`, levels, and one more.
 
 What the second rule asks of whoever runs a node is a clock that is on time. A node whose clock is more than 10 seconds late still applies the blocks the others apply, each once its own clock says the `timestamp` of that block less 10 seconds, and as a validator it does not vote for one before that. Its clock does not have to be set right for that: when blocks are dated on time, it follows them with a delay of its lateness less 10 seconds.
 
-The node of today has neither rule: nothing reads the `timestamp` of a block. The vectors hold blocks with their parents, as headers, and the constant, each valid or invalid by the first rule, the block of level 1 of a genesis among them; and blocks as a node sees them when its clock says a given second.
+The vectors hold blocks with their parents, as headers, and the constant, each valid or invalid by the first rule, the block of level 1 of a genesis among them; and blocks as a node sees them when its clock says a given second.
 
 ### 9.8 Frames
 
@@ -1025,6 +958,8 @@ With one request waiting at most, the answer to a request is the next `blocks` f
 
 ### 9.9 What changes from the formats of the devnet
 
+The column *The devnet* is about the formats of v1.1.0-rc2 and of the versions before it, which no node of this repository reads.
+
 | Subject | The devnet | Structure version 1 | Why |
 |---|---|---|---|
 | A field that has no value | `null`, or a default | Absent | Note, 4.3 |
@@ -1120,7 +1055,7 @@ What it does not hold, and cannot without new rules: `rotate_key` takes a key of
 `tests/vectors/kern/schemas.json` is built by [`tests/schema_vectors.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/tests/schema_vectors.py). For chapter 1 it holds:
 
 - **accepted objects**: every kind of transaction, vote, proposal, certificate, header, block and frame, for every limit an object that reaches it, and for every range an object at each of its ends. Each one is pinned by the length and the start of the SHA3-384 of its canonical encoding, and comes with what the profile computes from it: the identifier and the witness leaf of a transaction, the hash of a header, the text a validator signs and its context, the identifier of a proposal and of an attestation. Four of them are objects of the vectors of the note, and give back its digests;
-- **refused objects**, each with the rule that refuses it: a value out of its range, a text outside its alphabet, a field of another kind, a field under its name of today, a bound passed by one, a root that does not match. Each is one to three changes away from an accepted object, so that it is refused for the reason it gives; one stands alone, the two largest blocks in one frame;
+- **refused objects**, each with the rule that refuses it: a value out of its range, a text outside its alphabet, a field of another kind, a field under its name in those formats (section 9.9), a bound passed by one, a root that does not match. Each is one to three changes away from an accepted object, so that it is refused for the reason it gives; one stands alone, the two largest blocks in one frame;
 - **mutations**: for most accepted objects, every object one change away must be refused, a member removed, a member added, a value of another JSON type, except where the schema says the member is optional;
 - **texts as a node receives them**: the canonical encoding of a frame, 64 and 65 arrays one inside the other, the same with objects, strings that hold brackets and escaped quotation marks, a frame and a request body at their longest and one byte beyond, and the spellings that are not canonical;
 - **the four bytes of a frame**: what they announce, the largest value a node accepts and the first it refuses, and values that a reader of the least significant byte first, or of a number with a sign, would take for others. Every accepted frame comes with its four bytes;
@@ -1161,10 +1096,10 @@ go run profile_check.go -schemas schemas.json
 
 Neither is the node.
 
-`tests/vectors/kern/signed.json` holds the vectors whose signatures are real, which a schema cannot hold. It is built by [`tests/signed_vectors.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/tests/signed_vectors.py), which signs half of its vectors with `kern.keys`; `tests/vectors/kern/profile_check.go` signs the other half, in its deterministic mode. Its keys are those of numbered seeds, its states have the fee floor on, and each of its objects is a valid one or one change away from one, with the verdict that change gives:
+`tests/vectors/kern/signed.json` holds the vectors whose signatures are real, which a schema cannot hold. It is built by [`tests/signed_vectors.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/tests/signed_vectors.py), which signs half of its vectors with `kern.keys`; `tests/vectors/kern/profile_check.go` signs the other half, in its deterministic mode. Its keys are those of numbered seeds, its states have the fee floor on, and each of its objects is a valid one or one change away from one, with the verdict that change gives; an object that holds the order of the rules is two changes away, breaks two rules, and names both in its member `breaks`:
 
 - **whole blocks**, with the state they lead to and its root, or `wrong_signature` and the transaction that breaks it (section 9.16): the first transaction of an account and the next one, a rotation and what its account signs in that block and in the next one, and reports of offences whose votes are signed with the key of their level or not, with what each one does (section 9.17);
-- **headers, propose messages, votes, certificates and final blocks**, each with the first rule of section 9.6 it breaks on the state before its block, among them those of a validator that rotates its key, each signed with the key of its level and with the other one, certificates of a block that changes the weights, which hold on the state before it and not on the state after it, or the other way round, and certificates at the edge of 64 bits;
+- **headers, propose messages, votes, certificates and final blocks**, each with the first rule of section 9.6 it breaks on the state before its block, among them the vote and the certificate of an account that has a key and is no validator, the header of the block that takes a snapshot, whose draw names another validator with the `draw_weights` of the state after it, those of blocks that follow a slash and the end of a delegation in the same epoch, whose draw names another validator with the weights of `consensus_set`, those of a validator that rotates its key, each signed with the key of its level and with the other one, certificates of a block that changes the weights, which hold on the state before it and not on the state after it, or the other way round, and certificates at the edge of 64 bits;
 - **certificates a node keeps**, of which a reader checks the property, not the choice; the validator a **draw** names, **quorums**, and the **backup key** of a level at both ends of its wait (note, section 6.4).
 
 Every signature comes with what it signs, the identity that made it, its purpose and the network of its context. The signatures made in Python are drawn at random, so the file is kept as it was built: from the signatures it holds, its program writes it again, to the byte, and the Go program makes its own half again. `tests/test_signed_vectors.py` reads the file with `kern/transition.py` and `kern/state.py`, and the Go program with tables of its own; both verify every signature. The program that builds the file runs the Go program on it, and keeps it only if the Go program gives the verdicts and the roots it holds; the continuous integration runs it on every pull request:
@@ -1205,6 +1140,8 @@ Section 9.3 bounds every list and every map of an object that travels. A state i
 | `keys` | map of `address` to list of 1 or more `key entry`, any number of entries | required | The key registry (section 9.14) |
 | `validators` | list of 1 to 1,024 `validator` | required | The validators and their own stakes, in the order of the genesis |
 | `consensus_set` | list of 1 to 1,024 `validator` | required | The weight the consensus counts for each validator during the epoch |
+| `draw_hash` | `hash` | required | The seed of the draws of the proposers of the epoch: the hash of the parent of the block that took its snapshot (section 9.6) |
+| `draw_weights` | list of 1 to 1,024 `validator` | required | The weights that the draws of the proposers of the epoch read: what stood behind each validator before the block that took its snapshot (section 9.6) |
 | `delegations` | map of `address` to `delegation`, any number of entries | required | What each delegator has bonded to a validator |
 | `delegation_unbonding` | list of any number of `unbonding delegation` | required | The delegations that have ended and are not released yet |
 | `attestations` | map of `hash` to `attestation`, any number of entries | required | The attestations, by identifier |
@@ -1213,7 +1150,7 @@ Section 9.3 bounds every list and every map of an object that travels. A state i
 | `parameters` | `state parameters` | required | The nine parameters a protocol proposal can change |
 | `constants` | `constants` | required | What the genesis fixes for the life of the network |
 
-- `validators` holds an address once, and `consensus_set` holds the same addresses in the same order.
+- `validators` holds an address once, and `consensus_set` and `draw_weights` hold the same addresses in the same order.
 - The weight of a validator in `consensus_set` is not above its stake plus the amounts delegated to it.
 - Every validator has a key in `keys`.
 - An address of `contracts` is not in `keys`.
@@ -1263,11 +1200,11 @@ A contract keeps its code and a value for each field it declares. The values are
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
 | `address` | `address` | required | The validator |
-| `stake` | `positive amount` | required | Its own stake in `validators`, its weight in `consensus_set` |
+| `stake` | `positive amount` | required | Its own stake in `validators`, its weight in `consensus_set` and in `draw_weights` |
 
 No kind of transaction adds a validator or removes one: the validators of a network are those of its first state, 1,024 at most (section 9.3). The bound of 1,024 signatures of a certificate goes with it.
 
-The stake of a validator is its own. It is 1 mukrn at least, and it goes down only when the validator is slashed: a slash takes a share of it, rounded down, and never the whole (section 9.17). `consensus_set` gives each validator the weight the consensus counts for it during the epoch: its stake and what was delegated to it when the snapshot was taken. A slash or the end of a delegation lowers that weight at once, and nothing raises it before the next snapshot. A weight is therefore never more than what backs it at that moment, and the weights of a state add up to `total_supply` at most. Both lists are in the order of the genesis, which is the order the draw of the proposer follows (note, section 4.1).
+The stake of a validator is its own. It is 1 mukrn at least, and it goes down only when the validator is slashed: a slash takes a share of it, rounded down, and never the whole (section 9.17). `consensus_set` gives each validator the weight the consensus counts for it during the epoch: its stake and what was delegated to it when the snapshot was taken. A slash or the end of a delegation lowers that weight at once, and nothing raises it before the next snapshot. A weight is therefore never more than what backs it at that moment, and the weights of a state add up to `total_supply` at most. `draw_weights` gives each validator the weight that the draw of the proposers counts for it during the epoch (section 9.6): its stake and what was delegated to it in the state before the block that took the snapshot. Nothing moves it before the next snapshot, so a weight there can be more than what backs the validator now; the draw reads that list, and no other rule does. The three lists are in the order of the genesis, which is the order the draw of the proposer follows (note, section 4.1).
 
 #### Delegation
 
@@ -1403,7 +1340,7 @@ The block of the level at which a phase ends moves the proposal on. A proposal t
 
 **Bonds.** A proposal holds the bond of its track from its submission until it is over; section 9.16 says where the bond goes then.
 
-**Leaving.** A proposal that is over stays in the state for `delegation_unbonding_blocks` levels, so that a double vote of its last phase can be reported for as long as two votes of the consensus can, and leaves with the block of level `ended_at` plus `delegation_unbonding_blocks`. A `slash_equivocation` names a proposal that is in the state: once the proposal has left, it fails. The devnet has a phase `withdrawn`; no transaction withdraws a proposal, and structure version 1 has no such phase.
+**Leaving.** A proposal that is over stays in the state for `delegation_unbonding_blocks` levels, so that a double vote of its last phase can be reported for as long as two votes of the consensus can, and leaves with the block of level `ended_at` plus `delegation_unbonding_blocks`. A `slash_equivocation` names a proposal that is in the state: once the proposal has left, it fails. No transaction withdraws a proposal.
 
 #### State parameters
 
@@ -1420,14 +1357,17 @@ The block of the level at which a phase ends moves the proposal on. A proposal t
 | `max_block_bytes` | integer, 131,072 to 8,388,608 | required | The most bytes the transactions of a block may add up to |
 
 - `i_min_ppm` is not above `i_max_ppm`.
+- `fee_floor_base` plus 131,072 times `fee_floor_per_byte`, the floor of the largest transaction, is not above 100,000,000.
 
 These are the nine parameters of section 9.5, each in the range it has there. A protocol proposal that is activated replaces the values it names. The two rates of issuance are tied: a state never holds a lowest rate above the highest. This is the rule that section 9.5 announced, and a network applies it at three moments. A genesis whose rates are crossed is refused. A `governance_propose` whose `params` hold both rates, crossed, fails when it is applied. A proposal that holds one of them is judged when it would be activated, on the parameters of that moment (section 9.16).
+
+The two values of the fee floor are tied too: no transaction pays more than 100 KRN to the floor, 100,000,000 mukrn, on any network, so that no vote can price every transaction out of a block. The largest transaction a block can carry has 131,072 bytes, the most a transaction has (section 9.5), since `max_block_bytes` is never lower; its floor is `fee_floor_base` plus 131,072 times `fee_floor_per_byte`, in mukrn. The rule holds whether the floor is on or not, so that a vote that turns the floor on finds values within it. A network applies it at the same three moments as the rule of the rates. A genesis whose floor is above it is refused. A `governance_propose` whose `params` put it above, with 0 for a value they do not hold, fails when it is applied. A proposal that names one of the two values is judged when it would be activated, on the parameters of that moment.
 
 #### Constants
 
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
-| `epoch_blocks` | `period` | required | The length of an epoch: `consensus_set` is taken again at each level that is a multiple of it |
+| `epoch_blocks` | `period` | required | The length of an epoch: `consensus_set` and `draw_weights` are taken again at each level that is a multiple of it |
 | `delegation_unbonding_blocks` | `period` | required | How long a delegation that has ended stays held, and how long an offence can be reported |
 | `attestation_unbonding_blocks` | integer, 0 to 2^32 - 1, in blocks | required | How long the bond of a revoked attestation stays held |
 | `protocol_proposal_blocks` | `period` | required | How long a protocol proposal waits before its first vote |
@@ -1442,19 +1382,33 @@ These are the nine parameters of section 9.5, each in the range it has there. A 
 | `treasury_bond` | `amount` | required | The same for a treasury proposal |
 | `backup_key_delay_blocks` | `period` | required | How long the backup key that a rotation records waits before it is current (section 9.14) |
 | `min_block_seconds` | integer, 1 to 2^32 - 1, in seconds | required | The least time between a block and its parent: a block is dated that many seconds after its parent, or more (section 9.7) |
+| `behind_seconds` | integer, 1 to 2^32 - 1, in seconds | required | How far behind its clock a validator lets the block of a first proposal be dated: it votes for none dated earlier (section 9.7) |
+| `declaration_blocks` | `period` | required | How long a declaration that a block holds counts in the thresholds of a departure into the emergency |
+| `emergency_round_ms` | integer, 1 to 2^32 - 1, in milliseconds | required | The base length of a round of the instance of the emergency |
+| `creations_per_block` | integer, 1 to 2^32 - 1, in a block | required | The most transactions of the kind `originate` a block holds (section 9.18) |
+| `calls_per_block` | integer, 1 to 2^32 - 1, in a block | required | The most transactions of the kind `call` a block holds (section 9.18) |
+| `contract_bytes_per_block` | integer, 1 to 2^32 - 1, in bytes | required | The most bytes the creations and the calls of a block add to the contracts of the state (section 9.18) |
 
 - `delegation_unbonding_blocks` is not lower than `epoch_blocks`.
 - `guardian_delay_blocks` is not above `treasury_release_blocks`.
 
-A network fixes these numbers at its genesis and never changes them: no proposal of structure version 1 can. The node of today reads the first three from its genesis, with a default, and has eight others in its code. It does not have the two that time a payment: it pays when a vote passes. Nor does it have the wait of a backup key: it holds no backup key. And it does not have `min_block_seconds`: nothing reads the moment of a block today.
+A network fixes these numbers at its genesis and never changes them: no proposal of structure version 1 can.
 
 `guardian_delay_blocks` is how long after a vote only the first guardian can release a payment, and `treasury_release_blocks` the whole wait of that payment. The first is not above the second: past the delay the other guardians can release, in the last block of the wait at the latest.
 
 `backup_key_delay_blocks` is the wait of section 9.14. A rotation is authorized by the hybrid key alone, and the backup key it records counts only that many levels later, so that whoever forges hybrid signatures cannot replace a backup key just before an emergency (note, section 6.4). The value of the note is 1,209,600, about 14 days at one level per second. The schema takes any period: it does not know what a network is for. A genesis with a lower number gives a network whose backup keys are protected for that many levels and no more: a network of tests can want that, a network that holds value cannot.
 
-`delegation_unbonding_blocks` is the period the others lean on: a delegation that has ended stays held that long, an offence can be reported that long, and a proposal that is over stays in the state that long. It is never shorter than an epoch.
+`delegation_unbonding_blocks` is the period the others lean on: a delegation that has ended stays held that long, an offence can be reported that long, and a proposal that is over stays in the state that long. It is never shorter than an epoch. An epoch of a network that holds value lasts 14,400 levels at least (section 9.15), four hours at one level per second: what the choice of a seed gives falls as the epoch grows (section 9.6).
 
-`min_block_seconds` is the one constant that is counted in seconds. It is 1 at least: two blocks that follow one another never carry the same `timestamp`, and the block of level `n` + `k` is dated `k` seconds after the block of level `n`, or later (section 9.7). It does not say how often blocks come, which is for the consensus: `target_block_time_ms`, a parameter, is what the issuance assumes of it.
+`min_block_seconds` and `behind_seconds` are the two constants that are counted in seconds. `min_block_seconds` is 1 at least: two blocks that follow one another never carry the same `timestamp`, and the block of level `n` + `k` is dated `k` seconds after the block of level `n`, or later (section 9.7). It does not say how often blocks come, which is for the consensus: `target_block_time_ms`, a parameter, is what the issuance assumes of it. `behind_seconds` is 1 at least: it is what a validator allows of the delay and of the gap between two clocks when it judges a first proposal, and it bounds how far a chain that stopped can be dated behind the clocks of its validators when it starts again (section 9.7). The genesis program gives it 30 seconds unless a run gives another. A network that holds value gives it 10 to 300 seconds (section 9.15): under 10, honest validators would refuse a first proposal for the time a full block takes to reach them and to be judged, and for the gap between their clocks; above 300, a chain could be dated more than five minutes in the past.
+
+`declaration_blocks` and `emergency_round_ms` are for the emergency, and no rule of this structure version reads them yet. A network fixes the second by its number of validators, at its genesis: it is the base length of a round of the instance that decides the emergency, in milliseconds.
+
+`creations_per_block` and `calls_per_block` bound what judging a block costs a node in executions of the language. A creation runs the invariants of its contract on its first storage, and a call runs an entry point and the invariants after it, each up to 10,000 steps, on a code of up to 65,536 bytes that the node reads once a block ([skald-language.md](skald-language.md), "Bounds"). A block that holds more creations, or more calls, than they allow is invalid (section 9.18), whatever each would do; a proposer leaves those beyond them for a later block. The genesis program gives them 1 and 1 unless a run gives others, and says of a value above 1 that it is above the measured one. A network that holds value has 1 and 1 (section 9.15). What is measured is the heaviest block found at these bounds: 1,048,576 bytes of transactions, one creation and one call among them, whose contracts have nearly 65,536 bytes of code each, whose executions take nearly 10,000 steps each, and whose call writes 255 texts of 4,096 bytes. It is the heaviest one found, and not the heaviest one the bounds allow. They are constants, as the others: a vote that raised them would raise what every node spends on each block.
+
+`contract_bytes_per_block` bounds what those creations and calls leave in the state: the bytes of the canonical JSON of the entries of `contracts`, after the block and before it (section 9.18). A contract that shrinks gives its bytes back within its block. The bound counts contracts alone: what the protocol records itself, the accounts, the keys, the proposals and the rest of the tables of a state, is not in it, and no transaction of another kind is ever held out of a block by it. A block that adds more is invalid. A proposer runs a creation or a call to know what it adds: one that finds no room in what is left is taken back and waits for a later block, and it counts among the creations and the calls that the proposer runs for its block. One that adds more than the bound by itself fails, as one that the language refuses (section 9.16): it is in the block, has paid, and leaves nothing else. The genesis program gives it 81,920 unless a run gives another, and a network that holds value has no more (section 9.15). A contract of 65,536 bytes of ordinary code fits in it, with its storage and the first call of the same block. The canonical JSON writes in two bytes a quotation mark, a backslash, a tab, a line feed, a carriage return, a backspace and a form feed, and in six every other character below U+0020. A code of that length of which more than about one character in four is written in two bytes does not fit: its creation fails. A code indented with tabs, or whose lines end with a carriage return and a line feed, holds more of these characters than one of the same length indented with spaces, whose lines end with a line feed.
+
+The three bound what a block costs, and price nothing. The fee of a transaction follows its size alone, not what its execution computes, nor what its storage leaves in the state: a price of computation is for a later structure version.
 
 The sharing of a reward, the weights and the thresholds of a vote and the rates of a slash are not in the state. They are rules of the structure version, written in section 9.17: no proposal changes them. Section 9.16 states the order in which a block applies them.
 
@@ -1462,7 +1416,7 @@ The sharing of a reward, the weights and the thresholds of a vote and the rates 
 
 With the function `trie`, the three tables keyed by address leave the object that is hashed, and one hash stands for them: `accounts_root`, the root of the state trie (note, section 4.6). Every other field of the state is hashed as it is, with both functions: the key registry, the validators, the proposals, the parameters and the constants are under the root whichever function computes it.
 
-That trie is the one the note defines. The page [merkle-trie.md](merkle-trie.md) describes the trie of the devnet, which has keys of 256 bits, another hash function and `null` members in its accounts: it is not a reference for structure version 1.
+That trie is the one the note defines, and the page [merkle-trie.md](merkle-trie.md) describes it. No format of proof of an account is defined for it, and the node serves none.
 
 The trie holds one account for each address that is in `balances`, in `nonces` or in `contracts`:
 
@@ -1509,7 +1463,7 @@ A key is checked before it is recorded (note, section 4.5, rule 4), and nothing 
 
 ### 9.15 The genesis and the block of level 0
 
-A genesis is the first state of a network, and four values that are not in the state:
+A genesis is the first state of a network, four values that are not in the state, and one that it may hold:
 
 #### Genesis
 
@@ -1520,11 +1474,14 @@ A genesis is the first state of a network, and four values that are not in the s
 | `network_id` | `network` | required | The identifier of the network, drawn when the genesis is built (note, section 3.1) |
 | `timestamp` | `time` | required | The moment the network starts: the `timestamp` of the block of level 0 |
 | `state` | `state` | required | The first state |
+| `holds_value` | `true` | optional | That the network holds value, as a main network does |
 
 - The `level` of `state` is 0.
 - `nonces`, `contracts`, `delegations`, `delegation_unbonding`, `attestations`, `consensus_slashes` and the two lists of `governance` are empty.
 - Each validator has one key, current from level 0.
 - `consensus_set` is `validators`.
+- The `draw_hash` of `state` is 48 bytes of zeros.
+- `draw_weights` is `consensus_set`.
 
 **The first state is given, not computed.** A node does not build its first state from settings: it reads it. Every balance, every parameter and every constant is written in `state`, which is of the schema of section 9.12 and keeps all its rules. A genesis with 1,025 validators, with two guardians, with rates of issuance that are crossed, with a validator that has no key or with a supply that is not the sum of what it gives is refused.
 
@@ -1550,7 +1507,9 @@ A genesis is the first state of a network, and four values that are not in the s
 
 The block of level 0 commits to the whole first state through `state_root`, to the moment through `timestamp`, and to the network through `H`, which hashes the network identifier with everything (note, section 4.1). Its hash is the `parent_hash` of the block of level 1, so every block of a network leads back to its genesis, and its `timestamp` is the moment the block of level 1 is measured from: that block is dated `min_block_seconds` later, or more (section 9.7). `proposer` names the first validator so that the nine fields are all there: that validator proposes nothing, and the block of level 0 mints nothing.
 
-A genesis names its structure version and its signature scheme, and one that names others is refused. So is a genesis without a `timestamp`, as today: nothing takes the time of the machine in its place.
+A genesis names its structure version and its signature scheme, and one that names others is refused. So is a genesis without a `timestamp`: nothing takes the time of the machine in its place.
+
+**A network that holds value says so.** A genesis whose network holds value, as a main network does, holds `holds_value`, and its value is `true`: a genesis that holds `false` is refused, so that one meaning has one sequence of bytes. No rule of a block reads it. A node refuses to start from such a genesis, and the genesis program refuses to write one, when its fee floor is off, when it is on and `fee_floor_base` and `fee_floor_per_byte` are both 0, which refuses no fee, when `backup_key_delay_blocks` is lower than the value the note gives it (section 9.12), when `behind_seconds` is lower than 10 or higher than 300, when `creations_per_block` or `calls_per_block` is higher than 1, whose cost to a node is measured (section 9.12), when `contract_bytes_per_block` is higher than 81,920, when `epoch_blocks` is lower than 14,400, when one of its validators holds a key made from one of the seeds below, or when the backup key of a validator, or the address of an account it funds or of one of its guardians, is the one that a seed of the placeholder accounts, or of a devnet of four validators, its faucet and its guardians, gives. The keys of the validators are looked for among those of the seeds of one byte repeated 32 times, from 1 to 255, which hold the seeds of the placeholder accounts and of a devnet of any number of validators, and those of the numbered identities of the tests, a number from 0 to 999 on 32 bytes. Among the backup keys and the addresses, neither the numbered identities nor the validators of a devnet beyond the fourth are looked for: an address is made from a backup key too, which takes long to derive. The genesis program, which is given key files, refuses as well one that holds any of these seeds. Both refuse as well a genesis whose `chain_id` holds `mainnet` and that does not hold `holds_value`. A network of tests leaves the member out, and may use short waits and public seeds on purpose. The member is not in the block of level 0, whose hash two operators compare: what the node and the program read to refuse a genesis, the floor, the wait, `behind_seconds`, the bounds of a block, the length of an epoch, the keys and the guardians, is in `state`, which `state_root` commits to.
 
 ### 9.16 What a block does to the state
 
@@ -1558,14 +1517,14 @@ A block of level `n` takes the state of level `n` - 1 to the state of level `n`.
 
 The steps of a block, in this order:
 
-1. `level` becomes the level of the block. Its transactions see that level.
+1. `level` becomes the level of the block. Its transactions see that level. When it is a multiple of `epoch_blocks`, `draw_weights` is taken again: for each validator, its stake and what is delegated to it in the state before the block. They are the weights of the draws of the next epoch, and no transaction of the block is in them.
 2. The transactions are applied, in the order of the block.
 3. The reward of the block is minted and shared (section 9.17).
 4. The bonds of the attestations revoked `attestation_unbonding_blocks` levels earlier return to their issuers.
 5. The delegations whose `release_at` is the level of the block return to their delegators.
 6. The proposals whose phase ends at this level move on, as said below.
 7. What nothing can be reported about any more leaves the state: a proposal that ended `delegation_unbonding_blocks` levels earlier, and a slashed vote that old.
-8. When the level is a multiple of `epoch_blocks`, `consensus_set` is taken again: for each validator, its stake and what is delegated to it at that moment.
+8. When the level is a multiple of `epoch_blocks`, `consensus_set` is taken again: for each validator, its stake and what is delegated to it at that moment. `draw_hash` becomes the `parent_hash` of the block, the seed of the draws of the next epoch.
 
 **The ends of the ranges.** No state holds a number outside its range, so no block writes one. A reward never takes `total_supply` beyond 2^63 - 1: where the full reward would, the block mints what is left under that bound. A sender whose nonce is 2^63 - 1 sends nothing more (below). An operation that would have to write a level above 2^63 - 1, the release of a delegation that ends at one of the last levels for instance, fails. No network reaches these numbers. They are stated so that two clients do the same thing with the same state, whatever it holds.
 
@@ -1582,7 +1541,7 @@ A block holds only transactions it charges. It is valid only if all of the follo
 - The sender of each transaction has a key: the one `keys` holds for it, in which case the transaction carries no `public_key` and no `backup_key`, or the pair the transaction carries, whose hash is the sender and whose `public_key` no address has had.
 - Every signature verifies: `signature` with the key of the sender, and in a `rotate_key` `second_signature` with the new key.
 
-A block that breaks one of them is invalid: this is the rule that section 9.1 announced. Today a transaction that cannot be charged stays in its block and changes nothing. In structure version 1 it has no place there, so every transaction of a block has paid its fee. The proposer of the node already builds its blocks that way.
+A block that breaks one of them is invalid: this is the rule that section 9.1 announced. A transaction that cannot be charged has no place in a block, so every transaction of a block has paid its fee. The proposer of the node builds its blocks that way.
 
 Once these hold for a transaction, its fee moves from its sender to the proposer, the nonce of its sender goes up by one, the keys it carries are recorded from the level of the block, and its operation is applied. The operation succeeds, or it fails and changes nothing else (section 9.1): a transfer whose sender does not hold the amount, a call that the contract refuses, a rotation to a key that was recorded before.
 
@@ -1627,7 +1586,7 @@ The block of level `n` moves on every proposal whose phase ends at `n`. A propos
 - The proposals of the protocol track come first, then those of the treasury track; in each track they are taken in the order of the list.
 - Each proposal is decided, and everything that follows from the decision is done, before the next one is looked at.
 - A proposal whose vote does not pass is rejected.
-- A protocol proposal whose second vote passes is activated: its `params` replace the parameters of those names, and its `swap` sets `state_root_function`. It is rejected instead when its `params` would leave `i_min_ppm` above `i_max_ppm`.
+- A protocol proposal whose second vote passes is activated: its `params` replace the parameters of those names, and its `swap` sets `state_root_function`. It is rejected instead when its `params` would leave `i_min_ppm` above `i_max_ppm`, or the floor of the largest transaction above 100,000,000.
 - A treasury proposal whose vote passes is not paid: it waits, in the phase `passed`, and its bond stays held.
 - A payment that still waits at the end of `passed` is rejected.
 - The bond of a proposal that is activated returns to its submitter. Half the bond of a proposal that is rejected is burned, rounded down, and `total_supply` is lowered by it; the rest goes to the treasury.
@@ -1655,7 +1614,7 @@ The block of the level at which a vote ends applies its transactions before it d
 
 #### What a delegation does
 
-A `delegate_stake` bonds its `amount` to a validator, and an `undelegate_stake` ends the delegation of its sender (section 9.12). A delegation that succeeds takes its `amount` from the balance of its sender. The delegation of the sender is created, or its `amount` goes up; a tranche of the level of the block is added, or the last tranche goes up when it is already of that level. The weight of the validator in `consensus_set` does not move: the next snapshot counts the delegation (step 8). An end that succeeds takes the delegation out of `delegations` and puts it at the end of `delegation_unbonding`, with its tranches, `unbonding_from` at the level of the block and `release_at` at that level plus `delegation_unbonding_blocks`. The weight of its validator in `consensus_set` becomes its stake plus the amounts still delegated to it, when that is lower. Each of the two is charged like any other transaction, and its operation fails, changing nothing else, unless all of the following hold:
+A `delegate_stake` bonds its `amount` to a validator, and an `undelegate_stake` ends the delegation of its sender (section 9.12). A delegation that succeeds takes its `amount` from the balance of its sender. The delegation of the sender is created, or its `amount` goes up; a tranche of the level of the block is added, or the last tranche goes up when it is already of that level. The weight of the validator in `consensus_set` does not move: the next snapshot counts the delegation (step 8). An end that succeeds takes the delegation out of `delegations` and puts it at the end of `delegation_unbonding`, with its tranches, `unbonding_from` at the level of the block and `release_at` at that level plus `delegation_unbonding_blocks`. The weight of its validator in `consensus_set` becomes its stake plus the amounts still delegated to it, when that is lower. Neither of the two moves `draw_weights`. Each of the two is charged like any other transaction, and its operation fails, changing nothing else, unless all of the following hold:
 
 - A `delegate_stake` names a validator of the state.
 - That validator is not its sender.
@@ -1664,7 +1623,7 @@ A `delegate_stake` bonds its `amount` to a validator, and an `undelegate_stake` 
 - The sender of an `undelegate_stake` has a delegation.
 - The level at which that delegation is released, the level of the block plus `delegation_unbonding_blocks`, is not above 2^63 - 1.
 
-The first four rules are those of a `delegate_stake`, the last two those of an `undelegate_stake`. What a sender holds is read when the turn of its operation comes, its fee paid: this goes for every amount and every bond of this section. A validator can delegate to another validator. A delegator whose earlier delegation is unbonding can delegate again, to the same validator or to another: only a delegation that stands ties it to one validator. A delegation that is made in a block can end in that block. An `undelegate_stake` whose sender has no delegation fails: the node of today lets it succeed and change nothing, and the state is the same.
+The first four rules are those of a `delegate_stake`, the last two those of an `undelegate_stake`. What a sender holds is read when the turn of its operation comes, its fee paid: this goes for every amount and every bond of this section. A validator can delegate to another validator. A delegator whose earlier delegation is unbonding can delegate again, to the same validator or to another: only a delegation that stands ties it to one validator. A delegation that is made in a block can end in that block. An `undelegate_stake` whose sender has no delegation fails: it changes nothing, and its sender has paid the fee.
 
 The vectors hold delegations and their ends in one block, with what each one does or the rule that makes it fail, and the tables they leave. An operation that breaks several rules fails all the same: the vectors name the first one, in the order of the list, here and in the three parts that follow.
 
@@ -1675,12 +1634,13 @@ A `governance_propose` submits a proposal to one of the two tracks, and a `gover
 - A `governance_propose` of the protocol track is sent by a validator.
 - No proposal of its track, in the state, has its identifier.
 - Its `params` do not hold an `i_min_ppm` above their `i_max_ppm`.
+- Its `params` do not put the floor of the largest transaction above 100,000,000, with 0 for a value of the floor they do not hold.
 - Its sender holds the bond of its track.
 - A `governance_vote` is sent by a validator.
 - It names a proposal of its `track`, in the state.
 - A vote of that proposal is open: its `phase` is `exploration` or `adoption` on the protocol track, `voting` on the treasury track.
 
-The first four rules are those of a `governance_propose`, the last three those of a `governance_vote`. Whoever holds the bond submits to the treasury track; only a validator submits to the protocol track, and only validators vote. A treasury proposal can ask for more than the treasury holds when it is submitted: what the treasury holds is read when a guardian releases the payment, and a release that does not find the sum fails (above). The third rule reads the `params` of the proposal alone. A proposal that names one of the two rates is submitted whatever the state holds for the other, and is rejected at the end of its second vote if its `params` would leave them crossed (above).
+The first five rules are those of a `governance_propose`, the last three those of a `governance_vote`. Whoever holds the bond submits to the treasury track; only a validator submits to the protocol track, and only validators vote. A treasury proposal can ask for more than the treasury holds when it is submitted: what the treasury holds is read when a guardian releases the payment, and a release that does not find the sum fails (above). The third and the fourth rules read the `params` of the proposal alone. A proposal that names one of the two rates, or one of the two values of the floor, is submitted whatever the state holds for the other, and is rejected at the end of its second vote if its `params` would leave the rates crossed or the floor above its cap (above).
 
 A vote that contradicts the first one of its validator is an operation that succeeds: it writes the double vote, which a `slash_equivocation` can report (section 9.17), and the first vote is the one that is counted. A further vote of that validator in that phase succeeds too, and changes nothing. The block of the level at which a vote ends applies its transactions before it counts the vote (step 2, then step 6): a vote sent at that level is counted. The block of the level at which a vote opens applies its transactions before it opens the vote: for them it is not open, and a vote sent at that level fails. The vectors hold proposals and votes in one block, with what each one does or the rule that makes it fail, and what they leave.
 
@@ -1712,8 +1672,9 @@ An origination that succeeds records the contract at the address made from the i
 - The sender of a `call` holds its `amount`.
 - `entry` is an entry point of that contract, and `params` names the parameters of that entry point, all of them and no other, each with a value of its type.
 - The execution succeeds: no `require` refuses, no value leaves the type `value`, the execution stays within its 10,000 steps and its 64 levels, and the invariants hold on the storage it leaves.
+- What it adds by itself to its contract is `contract_bytes_per_block` bytes at most, in what a contract weighs (section 9.18): for an origination, the contract it creates; for a call, its storage once it has run, less its storage before.
 
-The first six rules are those of an `originate`, the last four those of a `call`. The check of the invariants of an origination and the execution of a call are given four things: `sender`, the sender of the transaction; `amount`, the amount of the transaction, which is 0 for an origination; `self`, the address of the contract; and `balance`, what that address holds at that moment, the amount of the call included. An execution pays nobody: it leaves a storage, and nothing else. The amount of a call that fails does not move.
+The first six rules are those of an `originate`, the four after them those of a `call`, and the last one is for both. The check of the invariants of an origination and the execution of a call are given four things: `sender`, the sender of the transaction; `amount`, the amount of the transaction, which is 0 for an origination; `self`, the address of the contract; and `balance`, what that address holds at that moment, the amount of the call included. An execution pays nobody: it leaves a storage, and nothing else. The amount of a call that fails does not move.
 
 A field of the type `address` has no default: no address stands for nobody, and an origination names each one. A field stands in the storage under a `name` (section 9.2), and a `call` names an entry point and its parameters by a `name` too: 64 characters at most, which is also the most that the language reads of a name, wherever a code writes it. A code that writes a longer name does not read. Of the codes that the language reads, the second rule therefore refuses only those that declare more than 256 fields: each field of such a code already stands under a `name`. A view is not an entry point: a `call` that names one fails. No rule of structure version 1 reads `gas_limit`: an execution is bounded by the size of its code, by that of its values and by the number of its steps. The steps and the levels of an execution are counted by the language, on the tree it builds from the code: this section does not define that tree.
 
@@ -1721,7 +1682,7 @@ Neither the reference nor the Go program has an interpreter of the language. In 
 
 ### 9.17 The arithmetic of a block
 
-Three things in the steps of section 9.16 are computed: the reward of a block and who receives it, whether a vote passes, and what a slash takes. This section writes each of them as formulas on integers, so that two clients find the same numbers to the last mukrn. The pages [adaptive-issuance.md](adaptive-issuance.md), [governance.md](governance.md), [staking.md](staking.md) and [attestations.md](attestations.md) are about the node of today, whose state has other tables: none of them is a reference for structure version 1.
+Three things in the steps of section 9.16 are computed: the reward of a block and who receives it, whether a vote passes, and what a slash takes. This section writes each of them as formulas on integers, so that two clients find the same numbers to the last mukrn. The pages [adaptive-issuance.md](adaptive-issuance.md), [governance.md](governance.md), [staking.md](staking.md) and [attestations.md](attestations.md) say the same rules in words, for a reader who wants to know what they do: where one of them and this section differ, this section holds.
 
 - Every number is an integer, and no result on the way is cut to 64 bits.
 - In a formula `*` is a product and `/` a division rounded down. Products and divisions are done from left to right, before sums and differences: `a * b / c` is the product of `a` and `b`, divided by `c`.
@@ -1742,7 +1703,7 @@ Step 3 of a block mints its reward, on the state as its transactions left it. Th
 
 A delegation that is unbonding is not staked, and neither is a bond. The rate is a number of parts per million a year: it goes from `i_max_ppm`, when nothing is staked, down to `i_min_ppm` at the target, along a curve that is flat at both ends, and stays there above the target. A year is 31,557,600,000 milliseconds, 365.25 days, and the number of its blocks is rounded down before anything is divided by it. The bound comes first and the sharing second: what the treasury and the proposer share is what the block mints, never the reward it would have minted. Nothing is lost to rounding, since the proposer receives what the treasury does not, and a reward of 0 writes nothing.
 
-The proposer is the only validator a block rewards. A block does not say who signed the block before it: its certificate is not under its hash (section 9.7), so nothing in a state tells a validator that endorses from one that is absent, and the proposer alone is known to have done its part. The node of today has a parameter `proposer_bonus_ppm`, the share of a proposer among several rewarded validators: it has no place in structure version 1 (section 9.5). The fees of the transactions of a block go to its proposer too, and are not shared (section 9.16).
+The proposer is the only validator a block rewards. A block does not say who signed the block before it: its certificate is not under its hash (section 9.7), so nothing in a state tells a validator that endorses from one that is absent, and the proposer alone is known to have done its part. The fees of the transactions of a block go to its proposer too, and are not shared (section 9.16).
 
 #### The share of the delegators
 
@@ -1752,7 +1713,7 @@ What the proposer receives of a reward, `received`, is shared with the addresses
 - Each address that has a delegation to the proposer receives `(received - commission) * amount / backing`: `amount` is the amount of its delegation, and `backing` the stake of the proposer plus the amounts of all the delegations to it.
 - The proposer keeps what those addresses do not receive.
 
-A share enters the balance of its address, like what the proposer keeps: nothing is added to a stake or to a delegation. A share of 0 writes nothing. A delegation that is unbonding receives nothing, and a delegation is counted here from the block that bonds it, whatever its validator weighs in `consensus_set`. The commission is the same for every validator: the node of today keeps a rate for each one in a table of its state, and the state of structure version 1 has no such table.
+A share enters the balance of its address, like what the proposer keeps: nothing is added to a stake or to a delegation. A share of 0 writes nothing. A delegation that is unbonding receives nothing, and a delegation is counted here from the block that bonds it, whatever its validator weighs in `consensus_set`. The commission is the same for every validator, and no table of the state holds a rate.
 
 #### Whether a vote passes
 
@@ -1805,14 +1766,18 @@ Two votes of level `L` are reported in the block of level `L` plus `delegation_u
 
 ### 9.18 A whole block
 
-The vectors of the sections before hold each rule on a part of a state. Those of this section apply whole blocks to whole states: the eight steps of section 9.16 in their order, on a state of section 9.12, with the arithmetic of section 9.17. A block is valid only if the rules of section 9.16 hold and both of the following do:
+The vectors of the sections before hold each rule on a part of a state. Those of this section apply whole blocks to whole states: the eight steps of section 9.16 in their order, on a state of section 9.12, with the arithmetic of section 9.17. A block is valid only if the rules of section 9.16 hold and the four following do:
 
 - The `level` of its header is the `level` of the state plus 1.
+- It holds `creations_per_block` transactions of the kind `originate` at most, and `calls_per_block` of the kind `call` at most.
+- It adds `contract_bytes_per_block` bytes to the contracts of the state at most: what they weigh once its transactions are applied, less what they weighed before it. A contract weighs the bytes of the canonical JSON of its entry in `contracts`, its `code` and its `storage`.
 - The `state_root` of its header is the root of the state the block leads to, computed by the function that state names.
+
+A block that breaks several rules is named by the first one, in this order: its level; the size of its transactions, added up; the number of its creations, then of its calls; then its transactions one by one, in the order of the block, each looked at on the state as the ones before it left it (section 9.16); then what it adds to the contracts, and the root. The order says which rule is named, not what is refused: a client that looks at them in another order refuses the same blocks.
 
 The state a block leads to keeps every rule of section 9.12, the one that ties `total_supply` to its tables among them: what a block mints and what it burns is in that sum, and nowhere else. When a block activates a proposal that changes `state_root_function`, the root of its header is computed by the new function: a header commits to the state as the eight steps leave it, and that state names its function.
 
-Each vector gives a state, a block, and the state the block leads to: the members that leave the state and the values put in place, the root of that state, and the pin of its encoding; or the rule that makes the block invalid. The vectors hold an empty block on a first state; the block of a level at which every step has something to do, and the block after it, whose reward reads the parameters the first one activated; a block that changes the function of the state root, and the same block under the root of the old function, which is invalid; reports of offences in the block of a proposer they slash; transactions of guardians; a supply 100 mukrn under the end of its range, on a first state and in a block that burns before it mints; blocks that are invalid; and a chain of eight blocks from a first state whose periods are a few blocks long. That chain holds ten kinds of transactions: the eight whose operation section 9.16 states in its last four parts, a `release_payment` and a `slash_equivocation`. In it accounts send their first transaction with their key, a delegation is made and ends, a proposal of each track goes from its submission to its end, a vote is sent at the last level of its phase, a vote contradicts another and is reported, an attestation is recorded and revoked and its bond returns, a contract is created and called, and the first transaction of a guardian releases a payment. Five blocks that a key makes invalid follow, one for each of the five rules of the key a first transaction carries (section 9.16), and then the last of them on a state that makes it valid. Five blocks hold a `rotate_key`: seven rotations in one block, three of which fail, and the block after it, in which an address rotates again; the first transaction of an account that is a `rotate_key`; and a rotation and a first transaction that name the same key, in one order, which makes the block invalid, and in the other, in which the rotation fails. Six blocks follow on the first state of that chain with every constant at the lowest value of its range (section 9.12): periods and phases of one block, an epoch of one block, a bond of an attestation that is held no block at all, and no bond for a proposal. In them the bond of an attestation returns in the block of its revocation, a delegation weighs from the block that makes it and is released one level after it ends, each vote is open at one level, two guardians release a payment at the one level at which they can, and a slashed vote is recorded and forgotten by one block: the same report finds it later in that block, and at the next level the offence is too old.
+Each vector gives a state, a block, and the state the block leads to: the members that leave the state and the values put in place, the root of that state, and the pin of its encoding; or the rule that makes the block invalid. The vectors hold an empty block on a first state; the block of a level at which every step has something to do, and the block after it, whose reward reads the parameters the first one activated; a block that changes the function of the state root, and the same block under the root of the old function, which is invalid; reports of offences in the block of a proposer they slash; transactions of guardians; a supply 100 mukrn under the end of its range, on a first state and in a block that burns before it mints; blocks that are invalid, two of them for one creation or one call more than the constants of their state allow, next to a block at those bounds, and two for a byte more in its contracts, next to blocks at that bound, in one of which the sum goes past it on the way, and blocks whose creation or whose call adds more by itself, and fails; two blocks that are too large and break another rule too, one by the number of its calls and one by the nonces of its transactions, each named by its size; and a chain of eight blocks from a first state whose periods are a few blocks long. That chain holds ten kinds of transactions: the eight whose operation section 9.16 states in its last four parts, a `release_payment` and a `slash_equivocation`. In it accounts send their first transaction with their key, a delegation is made and ends, a proposal of each track goes from its submission to its end, a vote is sent at the last level of its phase, a vote contradicts another and is reported, an attestation is recorded and revoked and its bond returns, a contract is created and called, and the first transaction of a guardian releases a payment. Five blocks that a key makes invalid follow, one for each of the five rules of the key a first transaction carries (section 9.16), and then the last of them on a state that makes it valid. Five blocks hold a `rotate_key`: seven rotations in one block, three of which fail, and the block after it, in which an address rotates again; the first transaction of an account that is a `rotate_key`; and a rotation and a first transaction that name the same key, in one order, which makes the block invalid, and in the other, in which the rotation fails. Six blocks follow on the first state of that chain with every constant at the lowest value of its range (section 9.12): periods and phases of one block, an epoch of one block, a bond of an attestation that is held no block at all, and no bond for a proposal. In them the bond of an attestation returns in the block of its revocation, a delegation weighs from the block that makes it and is released one level after it ends, each vote is open at one level, two guardians release a payment at the one level at which they can, and a slashed vote is recorded and forgotten by one block: the same report finds it later in that block, and at the next level the offence is too old.
 
 The blocks of these vectors hold every kind of transaction. Where a block creates or calls a contract, its vector carries what the language says of it (section 9.16). Like every vector of the schemas they verify no signature, and they do not check what the consensus checks of a block: its parent, and that its proposer is the one the draw names. Nor do they read its moment, whose rule has vectors of its own (section 9.7). Their proposer is a validator.
 
@@ -1900,7 +1865,7 @@ The Mini-EVM is the machine of the fraud proofs of a rollup (note, section 8). A
 
 The hash of a state is `H("kern.evm", ...)` of its canonical JSON (note, section 4.1). An address inside the machine is a number below 2^160, written like a word (note, section 4.2): it is not an `address` of the network.
 
-A slot that would hold 0 is not kept, so that one storage has one text, and a state that failed has stopped. The sizes are the ones the machine applies today (section 2.9): an instruction that would take the stack, the memory or the storage beyond them halts instead. The program is not in the state: a batch names it by `tx_data_hash`.
+A slot that would hold 0 is not kept, so that one storage has one text, and a state that failed has stopped. The sizes are the ones the machine applies (section 2.9): an instruction that would take the stack, the memory or the storage beyond them halts instead. The program is not in the state: a batch names it by `tx_data_hash`.
 
 ### 9.23 Verifier keys
 

@@ -1,11 +1,13 @@
 # Public Goods Funding on Kern
 
-This document describes how Kern positions itself as **the protocol for community-governed funding of public goods**, and the two mechanisms it ships as native Skald primitives in v1.1-rc:
+This document describes two mechanisms for the funding of public goods, and the two contracts in Skald that keep their accounts:
 
 - **Quadratic Funding (QF)** — matching pool amplifies the signal from many small donors
 - **Retroactive Public Goods Funding (RPGF)** — fund shipped impact rather than predicted impact
 
-The thesis: a multi-billion-euro annual market in foundations, ONGs, supranational bodies (UNESCO, World Bank, EU public sector, Wikimedia), municipal innovation funds, and corporate ESG programs is currently spent on grants administered through opaque selection processes, with high administrative overhead and significant selection bias. Kern's primitives make the selection mechanism mathematically explicit, the votes verifiable, and the disbursement automatic — collapsing administrative cost and replacing political judgment with cryptoeconomically secured collective preference.
+**What runs today.** The templates are contracts in Skald that the type checker accepts, and a chain records them like any contract. Three limits hold for all of them. A contract reads neither an attestation nor another contract: whoever operates it reads them outside and calls it. An execution pays nobody: a contract counts, and the KRN sent to it with a call stay at its address, from which nothing takes them out today. And the interface of a node gives the storage of a contract, not its views nor the attestations ([`api.md`](api.md)).
+
+The thesis: a formula that everyone can compute, and contributions and votes that everyone can read, make the selection of grants explicit.
 
 This document is the design rationale and integration guide for:
 
@@ -32,7 +34,7 @@ Existing mechanisms to fix this:
 
 **Retroactive PGF** addresses the prediction problem — it's far easier to identify what *has worked* than what *will work*, and routing capital to proven impact closes the feedback loop.
 
-Together, these two mechanisms cover most of the meaningful public-goods funding flows. Kern provides them as native, composable, on-chain primitives.
+The two are templates of contracts, not rules of the chain.
 
 ---
 
@@ -52,35 +54,25 @@ The same total contribution, 100× the matching power.
 
 **Why this is the right shape**: under reasonable economic assumptions (Buterin et al., 2018), the QF formula produces the optimal allocation when individual preferences are independent. Many small donors = strong signal that the project provides value to many people = should be matched heavily. One large donor = signal that one person values it = match modestly.
 
-### The plutocracy-resistance
-
-A single donor with €1M cannot dominate a QF round. Their matching coefficient on a single project would be $\sqrt{10^6}^2 = 10^6$, but splitting that same €1M across 1000 different projects gives $1000 \times \sqrt{1000}^2 = 10^9$ — except they can't, because they're a single contributor; the formula counts unique contributors.
-
-### The sybil problem — and why Kern solves it differently
+### The sybil problem
 
 The QF formula is trivially gameable by sybils: create 1000 fake accounts, each donates €1, and now you control €1000 of "many small donors" matching power.
 
-Existing QF systems (Gitcoin) address sybils with hybrid solutions: BrightID, Gitcoin Passport, manual reviews. Effectiveness varies; sybil attacks remain ongoing.
-
-**Kern's solution**: the contribution itself is two-stepped, and the operator must record a separate attestation for each contributor's eligibility. The operator's attestation is **slashable on equivocation** — if the operator double-counts the same person under different identities, anyone can prove it on-chain and slash the operator's bond.
+**The design**: the contribution is two-stepped, and the operator records a separate attestation for each contributor's eligibility. An operator that attests two different things about one contributor can be reported, and loses a part of its bond. The chain does not prove that two addresses are one person: that is what the proof-of-personhood attestations say, and the operator and the readers decide which issuers to trust.
 
 The verification chain:
 
-1. Each contributor must hold an `identity.proof-of-personhood` attestation from a trusted issuer (e.g., Worldcoin orb, BrightID, government KYC)
+1. Each contributor must hold an `identity.proof-of-personhood` attestation from a trusted issuer (e.g., a proof-of-personhood service, a government KYC)
 2. The operator reads these attestations off-chain and records the contribution's sqrt share via `record_sqrt_share`
-3. If the operator equivocates (records the same person twice under different addresses), the proof-of-personhood attestations themselves expose the duplicate, and anyone can submit `SLASH_ATTESTATION_EQUIVOCATION` against the operator's reporting attestation
-
-The operator has skin in the game. Sybil prevention becomes an economic deterrent, not a hope.
+3. Whoever follows the blocks can compare what the operator recorded with the attestations, and report an operator that contradicts itself
 
 ### The Skald template constraint
 
-Skald v1.1 has no `mapping<address, int>` type and no `sqrt()` builtin. So the QF contract:
+Skald has no `mapping<address, int>` type and no `sqrt()` builtin. So the QF contract:
 
 - Tracks ONE project per origination
 - The operator (off-chain) computes `sqrt(c_i)` for each contribution and records it via `record_sqrt_share`
-- A separate "round coordinator" contract (not modeled in v1.1) closes the round and allocates the matching pool across all project contracts
-
-v1.2 Skald will add map types and computable sqrt, allowing a single multi-project round contract.
+- A round coordinator, outside the chain, closes the round and allocates the matching pool across all project contracts
 
 ---
 
@@ -104,7 +96,7 @@ RPGF inverts this:
 2. Anyone can nominate a project that shipped within that window
 3. Evidence of impact is collected (downloads, citations, beneficiary testimonials, usage metrics — all posted as attestations to the chain)
 4. A panel of **badge-holders** (Foundation board + recognized contributors with track records of fair judgment) scores each nomination
-5. The matching pool is distributed proportional to median or trimmed-mean scores
+5. The matching pool is shared in proportion to the median scores
 
 ### Why median, not sum
 
@@ -123,7 +115,7 @@ The Foundation curates the badge-holder list and recognizes new badge-holders ov
 
 If a badge-holder votes consistently for projects they have undisclosed interest in, an outside party can submit attestations exposing the conflict, leading the Foundation to revoke the badge.
 
-In v1.1, badge revocation is a Foundation governance decision (off-chain). In v1.2+, this could be automated via slashable attestations on badge-holder behavior.
+Badge revocation is a decision of the Foundation, off-chain.
 
 ### The Skald template constraint
 
@@ -152,9 +144,9 @@ A typical Foundation might run:
 
 ---
 
-## 5. Use case: UNESCO heritage preservation
+## 5. An example
 
-Hypothetical concrete example:
+A hypothetical example. UNESCO has no part in it:
 
 - UNESCO sets up a Kern-based public goods funding system
 - 10M EUR annual budget for African heritage digitization projects
@@ -163,87 +155,29 @@ Hypothetical concrete example:
 - Contributors include: museums, universities, the affected communities themselves, individual cultural advocates
 - Badge-holders: UNESCO regional experts + recognized academic peers in African heritage studies
 
-What changes vs. current UNESCO grant model:
-
-- Selection is **mathematically explicit** (the QF/RPGF formulas)
-- Selection is **continuously auditable** (every vote and contribution on-chain)
-- Administrative cost drops from ~15% of grant size (typical for international foundations) to ~2% (server costs + badge-holder honoraria)
-- The community being served gets direct say (via QF participation)
-- Bad-faith votes become slashable
-
-UNESCO's brand value and convening power remain. What changes is the *mechanism* of allocation, made transparent and automated.
+What would change: the formulas of the selection are explicit, and every vote and contribution can be read.
 
 ---
 
-## 6. Use case: EU Digital Decade 2030 alignment
-
-EU's Digital Decade 2030 strategy has a stated objective of "75% of EU enterprises adopting AI, cloud, big data." Currently funded via Horizon Europe (~95 billion EUR through 2027), administered through grant calls with months-long evaluation cycles.
-
-If a small fraction (e.g., 1%, or ~950M EUR) were allocated through Kern's primitives:
-
-- Quarterly QF rounds for small-team R&D projects (€500k-2M)
-- Annual RPGF rounds for shipped open-source tools and frameworks used across EU industry
-- Attestations of usage by the targeted enterprises (with bonds — equivocation is slashable)
-- Cross-border coordination automatic (no per-member-state administration)
-
-The political feasibility of this is non-trivial. But the technical feasibility is now demonstrated, and EU's interest in digital-sovereignty-aligned protocols (post-MiCA) creates an opening.
-
----
-
-## 7. Use case: Wikimedia chapter funding
-
-The Wikimedia Foundation distributes ~$15M per year to national Wikimedia chapters for community programs. Currently allocated by the WMF Affiliations Committee through annual budget requests.
-
-Replace with Kern primitives:
-
-- Each chapter submits an RPGF nomination annually (impact: # of edits, # of new editors, # of partnerships, # of educational events, etc.)
-- Evidence: attestations from Wikipedia analytics, partner institutions, editor surveys (all with bonds)
-- Voters: a global panel of Wikimedia stewards + meta-committee members
-- Distribution: proportional to trimmed-mean impact score
-
-Chapters with consistent high-impact delivery get more; chapters with low impact get less. The signal is mechanical and undebatable.
-
----
-
-## 8. Why this is defensible for Kern as a Foundation strategy
-
-Three reasons this positioning is durable for Kern:
-
-### 8.1 Network effect
-
-Once one major foundation (UNESCO, Wikimedia, an EU agency) uses Kern's primitives, others observe the operational efficiency and follow. This is the same pattern as Ethereum's adoption among DeFi: once Uniswap was on Ethereum, every other DEX team chose Ethereum.
-
-### 8.2 Foundation-foundation alignment
-
-Foundations *like* protocols that make their grant-making more accountable and efficient. Foundations *strongly dislike* protocols that primarily speculate (Bitcoin, Solana). Kern as "the protocol for grant-making" puts it in the small set of crypto projects that foundations can openly support.
-
-### 8.3 Brussels-friendly positioning
-
-Brussels (EU institutions, the parliament, the Commission) is currently negotiating MiCA implementation and watching the crypto space cautiously. A protocol positioned as "compliance-by-construction + public goods funding" is *the* example Brussels would want to point to as the "good crypto" answer.
-
-This positioning is natural for an EU-based project. Kern doesn't compete with Solana on TPS or with Ethereum on developer mindshare; it provides what neither can: *institutionally legible* public-purpose blockchain infrastructure.
-
----
-
-## 9. Operating a round end-to-end
+## 6. Operating a round end-to-end
 
 ### Pre-round (weeks -4 to 0)
 
 1. **Foundation announces the round** — type (QF or RPGF), pool size, eligibility window, timeline
 2. **Eligible projects nominate themselves** — for QF: register before contribution window opens; for RPGF: submit nominations with evidence
 3. **Round operator role assigned** — typically the Foundation, sometimes a delegate
-4. **Matching pool funded** — KRN transferred to `matching_pool_address`
+4. **Matching pool funded** — KRN sent to the account `matching_pool_address`, not to a contract
 5. **Per-project / per-nomination contract originations** — one Skald contract per project/nomination, all referencing the same `round_id`
 
 ### During round
 
 **For QF (contributions phase, typically 2-4 weeks):**
 
-- Contributors send KRN to each project's `contribute()` entry
+- Contributors call the `contribute()` entry of each project. What they send with the call stays at the address of the contract: until a contract can pay, a trial of this template is for a test network
 - Round operator verifies sybil-resistance attestations for each contributor (off-chain)
 - Operator calls `record_sqrt_share` for each verified contribution
 - Operator posts a slashable attestation for each operator decision (`qf.contribution-verified`, subject = contributor address, claim = `{c, sqrt_c}`)
-- Anyone can monitor and challenge by submitting `SLASH_ATTESTATION_EQUIVOCATION`
+- Anyone can compare, and report an operator that contradicts itself
 
 **For RPGF (voting phase, typically 4-8 weeks):**
 
@@ -259,36 +193,37 @@ For QF:
 1. Operator calls `close_round(current_level)` on each project contract
 2. Off-chain coordinator computes each project's matching share:
    `matching_i = pool × (sum_sqrt_i)² / Σ (sum_sqrt_j)²`
-3. Matching pool transfers calculated shares to each project via `receive_matching_share`
-4. Recipients withdraw via `withdraw_to_recipient`
+3. The holder of the matching pool pays each recipient by a transfer, and the contract records it
+4. `withdraw_to_recipient` counts what is due as paid: it moves no KRN
 
 For RPGF:
 
 1. Operator records each nomination's median score via `record_median_and_share`
 2. Off-chain coordinator computes shares proportional to median scores
-3. Matching pool transfers shares; recipients withdraw
+3. The holder of the matching pool pays the recipients by transfers
 
 ### Audit trail
 
-Every contribution, vote, attestation, slashing event, and payout is on-chain. The complete audit trail of a round can be reconstructed by anyone, at any time, indefinitely.
+Every call and every attestation is in the blocks, as it was signed. Whoever has the blocks can reconstruct the round.
 
 ---
 
-## 10. Limitations and v1.2 roadmap
+## 7. Limitations
 
-| Limitation in v1.1-rc | v1.2 fix |
+| Limitation | Why |
 |---|---|
-| One project per Skald contract | Skald mapping types → single multi-project round contract |
-| sqrt computed off-chain by operator | Skald math primitives (`isqrt(int) → int`) |
-| Badge-holder votes "one per voter" enforced off-chain | Skald sets/mappings → on-chain enforcement |
-| Round coordinator off-chain | Skald cross-contract calls → on-chain coordinator |
-| Operator can equivocate (slashable but reactive) | Attestation-of-attestation: any single vote requires a counter-signature from a second badge-holder |
+| One project per Skald contract | Skald has no table keyed by an address |
+| sqrt computed off-chain by operator | Skald has no square root |
+| Badge-holder votes "one per voter" enforced off-chain | The same |
+| Round coordinator off-chain | A contract does not call another one |
+| A contract pays nobody | An execution leaves a storage, and nothing else |
+| The operator records what it wants | A report punishes a contradiction, not a false record |
 
-These limitations are real but not blocking — the v1.1 model is operationally usable, just less elegant than v1.2 will be.
+A later version of Skald may lift some of these.
 
 ---
 
-## 11. Reference
+## 8. Reference
 
 - **Templates**: [`kern/skald/examples/quadratic-funding.skald`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/skald/examples/quadratic-funding.skald), [`kern/skald/examples/retroactive-pgf.skald`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/skald/examples/retroactive-pgf.skald)
 - **Slashable attestations**: [`attestations.md`](attestations.md)

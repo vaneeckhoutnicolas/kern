@@ -1,6 +1,6 @@
 # Setup Guides — Index
 
-This directory contains step-by-step setup guides for each role and audience that interacts with Kern. Every guide is **precise and executable** — concrete commands you can copy-paste, file paths, version numbers, port numbers, and verification steps.
+This directory contains step-by-step setup guides for each role and audience that interacts with Kern. Each gives commands to run, file paths, port numbers and verification steps. No public network is in operation: what the guides say of Yggdrasil and Midgard is how they are planned, and their commands can be tried on a local network ([running-a-node.md](running-a-node.md)).
 
 If you don't know where to start, find your role below and jump to the corresponding guide.
 
@@ -14,17 +14,17 @@ If you don't know where to start, find your role below and jump to the correspon
 | **Holding KRN and wanting yield without running a node** | [setup-delegator.md](setup-delegator.md) |
 | **Running a validator node (baker) on Yggdrasil or Midgard** | [setup-validator.md](setup-validator.md) |
 | **Writing and deploying Skald smart contracts** | [setup-dapp-developer.md](setup-dapp-developer.md) |
-| **Running an EVM rollup sequencer on Kern** | [setup-rollup-operator.md](setup-rollup-operator.md) |
+| **Trying the rollup framework: batches, a challenge, its referee** | [setup-rollup-operator.md](setup-rollup-operator.md) |
 | **Building public infrastructure (block explorer, wallet, public RPC)** | [setup-explorer-ops.md](setup-explorer-ops.md) |
 | **Running Heimdall** (Kern's official explorer + monitoring stack) | [setup-heimdall-operator.md](setup-heimdall-operator.md) |
 | **Nicolas Van Eeckhout (founder), setting up the Foundation** | [setup-foundation.md](setup-foundation.md) |
-| **External security auditor (Trail of Bits, OtterSec, etc.)** | [setup-auditor.md](setup-auditor.md) |
+| **External security auditor** | [setup-auditor.md](setup-auditor.md) |
 
 ---
 
 ## Order of operations across the project
 
-These guides depend on each other. Here is the canonical execution order for getting from "v1.0-rc reference implementation" to "Midgard mainnet live":
+These guides depend on each other. Here is the planned order, from this repository to a main network:
 
 ```
                                                   ┌──────────────────────────┐
@@ -61,8 +61,8 @@ These guides depend on each other. Here is the canonical execution order for get
                                      ▼
                           ┌────────────────────────────┐
                       6.  │ setup-rollup-operator.md   │
-                          │ (rollup sequencers on      │
-                          │  Yggdrasil → Midgard)      │
+                          │ (rollups, once the chain   │
+                          │  settles them)             │
                           └──────────┬─────────────────┘
                                      │
                                      ▼
@@ -104,7 +104,7 @@ Every guide follows this structure:
 6. **Common issues** — troubleshooting table
 7. **Next steps** — what to read or do after this guide
 
-Commands are shown in bash blocks unless otherwise noted. File paths are absolute where ambiguity exists. Versions are pinned where it matters.
+Commands are shown in bash blocks unless otherwise noted. File paths are absolute where ambiguity exists.
 
 ---
 

@@ -4,11 +4,11 @@
 
 **Maintainer**: Nicolas Van Eeckhout (founder).
 
-> **Note**: Kern ships with **Heimdall**, an official block explorer + monitoring stack (FastAPI + SQLite indexer + Prometheus metrics + 13 HTML pages including dedicated views for the v1.1-rc verticals: attestations, STO compliance, oracle health, public goods funding). If you want to run the canonical Kern explorer rather than build your own, see [`setup-heimdall-operator.md`](setup-heimdall-operator.md). This present guide covers the broader case: any public infrastructure (custom explorer, faucet, archive node, public RPC, wallet backend, etc.) and includes the read-only node setup that Heimdall requires.
+> **Note**: Kern ships with **Heimdall**, an official block explorer + monitoring stack (FastAPI + SQLite indexer + Prometheus metrics), with pages for the blocks, the transactions, the accounts, the validators and the governance state. If you want to run the canonical Kern explorer rather than build your own, see [`setup-heimdall-operator.md`](setup-heimdall-operator.md). This present guide covers the broader case: any public infrastructure (custom explorer, faucet, archive node, public RPC, wallet backend, etc.) and includes the read-only node setup that Heimdall requires. No public network is in operation: the addresses of Yggdrasil below are examples.
 
 **Prerequisites**:
 - A reliable Kern node (see [setup-validator.md](setup-validator.md) Steps 1-8, sans the validator key — you only need a read-only node)
-- Linux server, 8 GB RAM, 100 GB+ SSD
+- Linux server, 8 GB RAM, and a disk that follows the chain (see Step 8)
 - A domain name with DNS control
 - HTTPS certificate management (Let's Encrypt / Caddy)
 - Familiarity with reverse proxies, rate limiting, web hosting
@@ -17,7 +17,7 @@
 
 **Estimated time**: 2-3 hours for the read-only node + public RPC; building a block explorer or faucet on top is additional work.
 
-**Cost**: ~$30-100/month VPS, plus storage cost growth (~100 MB chain DB growth per month).
+**Cost**: a server, and the storage, which grows with the chain (see Step 8).
 
 ---
 
@@ -44,15 +44,16 @@ sudo -iu kern
 
 git clone https://github.com/vaneeckhoutnicolas/kern.git
 cd kern
-git checkout v1.0.0rc1
+# git checkout <the tag the network names>
 
 python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -e .
 
-# Download canonical genesis for the target network
-curl -sL https://docs.kern.protocol/networks/yggdrasil/genesis.json -o ~/.kern/genesis.json
-mkdir -p /var/lib/kern/data
+# The genesis of the network, from where the network publishes it.
+# Compare its network_id with the one another source gives.
+mkdir -p ~/.kern
+cp <genesis of the network> ~/.kern/genesis.json
 python -m kern.node init --genesis ~/.kern/genesis.json --data-dir /var/lib/kern/data
 ```
 
@@ -68,8 +69,11 @@ Test manually first:
 python -m kern.node start \
     --data-dir /var/lib/kern/data \
     --rpc-port 8732 --rpc-bind 127.0.0.1 \
-    --p2p-port 9732 --p2p-bind 0.0.0.0
+    --p2p-port 9732 --p2p-bind 0.0.0.0 \
+    --peer <address of a peer>:9732
 ```
+
+A node looks for no peer by itself: give it one `--peer` or several.
 
 **Verification**:
 
@@ -98,7 +102,8 @@ WorkingDirectory=/home/kern/kern
 ExecStart=/home/kern/kern/.venv/bin/python -m kern.node start \
     --data-dir /var/lib/kern/data \
     --rpc-port 8732 --rpc-bind 127.0.0.1 \
-    --p2p-port 9732 --p2p-bind 0.0.0.0
+    --p2p-port 9732 --p2p-bind 0.0.0.0 \
+    --peer <address of a peer>:9732
 Restart=always
 RestartSec=10
 MemoryMax=8G
@@ -117,7 +122,9 @@ sudo systemctl start kern-rpc
 
 ## Step 4 — Set up a reverse proxy with rate limiting
 
-The Kern RPC has no built-in auth or rate limiting. **Never expose port 8732 directly to the internet.** Instead, front it with Caddy (or Nginx) for HTTPS termination, rate limits, and request logging.
+The interface of a node has no authentication and no encryption. **Never expose port 8732 directly to the internet.** Instead, front it with Caddy (or Nginx) for HTTPS termination, rate limits, and request logging.
+
+The node has limits of its own ([api.md](api.md), "What bounds a client"), and counts them by the address that connects to it. Behind a proxy on the same machine, all your visitors are one client for the node: together they have 600 reads and 100 injections every 10 seconds, and 32 connections. Set the limits of the proxy for each visitor well under these.
 
 Caddy is simpler — install:
 
@@ -137,15 +144,15 @@ rpc.yourdomain.com {
     # Automatic HTTPS via Let's Encrypt
     encode gzip
 
-    # Rate limit: 30 req/sec per IP
+    # Rate limit for each visitor: 20 requests every 10 seconds
     @per_ip {
         not remote_ip 127.0.0.1
     }
     rate_limit @per_ip {
         zone rpc_zone {
             key {client_ip}
-            events 30
-            window 1s
+            events 20
+            window 10s
         }
     }
 
@@ -154,7 +161,7 @@ rpc.yourdomain.com {
         method GET
         path /chain/head /chain/block/* /chain/balance/* /chain/nonce/* \
              /chain/contract/* /chain/mempool /chain/validators \
-             /chain/health /chain/governance /metrics
+             /chain/health /chain/governance
     }
     handle @readonly {
         reverse_proxy 127.0.0.1:8732
@@ -170,7 +177,7 @@ rpc.yourdomain.com {
             zone inject_zone {
                 key {client_ip}
                 events 5
-                window 1s
+                window 10s
             }
         }
         reverse_proxy 127.0.0.1:8732
@@ -184,7 +191,7 @@ EOF
 sudo systemctl reload caddy
 ```
 
-Note: the `rate_limit` directive requires the Caddy rate-limit plugin (`xcaddy build --with github.com/mholt/caddy-ratelimit`) or you can use `caddy-l4`. If that's too complex, start with `cloudflare` in front for free rate limiting and DDoS protection.
+Note: the `rate_limit` directive requires the Caddy rate-limit plugin (`xcaddy build --with github.com/mholt/caddy-ratelimit`) or you can use `caddy-l4`. If that's too complex, put in front a service that limits the rate and absorbs floods.
 
 **Verification**:
 
@@ -198,7 +205,7 @@ curl https://rpc.yourdomain.com/chain/head
 
 ## Step 5 — Set up monitoring
 
-Same Prometheus scrape as the validator:
+`/metrics` is for your monitoring, and not for the public: the proxy above does not pass it, as the one of Heimdall does not ([setup-heimdall-operator.md](setup-heimdall-operator.md)). Prometheus reads it on the machine of the node, or over a private network. Same scrape as the validator:
 
 ```yaml
 scrape_configs:
@@ -225,7 +232,7 @@ Blockscout is an open-source Ethereum explorer. Forking and adapting for Kern re
 
 1. Implementing a Kern-flavored "ETH RPC" shim that translates Blockscout's expected RPC calls to Kern's
 2. Adapting the address format (Kern uses `kn1...` not `0x...`)
-3. Adapting transaction kinds (Kern has 12 OpKinds; Blockscout assumes Ethereum)
+3. Adapting transaction kinds (Kern has 15; Blockscout assumes Ethereum)
 4. Replacing Solidity decompilation with Skald rendering
 
 Realistic estimate: 6-12 weeks of engineering for an MVP.
@@ -237,6 +244,7 @@ A minimal explorer can be built in 2-4 weeks:
 - Backend: poll the Kern RPC every block, store in PostgreSQL, expose REST API
 - Frontend: simple React app (or just server-rendered HTML)
 - Pages: home (last 10 blocks), block detail, tx detail, address detail (balance + recent txs), contract detail (storage view)
+- A limit to show: the node does not say whether the operation of a transaction succeeded ([api.md](api.md))
 
 This is a great Foundation-grant target. See [contributors-program.md](contributors-program.md) for funding via the Foundation pool.
 
@@ -253,47 +261,59 @@ A faucet dispenses KRN-test to anyone who requests it, throttled to prevent abus
 Minimal faucet:
 
 ```python
-# faucet.py — minimalist Kern testnet faucet
+# faucet.py: a minimal faucet for a test network
+import asyncio, json, time, urllib.request
 from aiohttp import web
-import json, urllib.request
-from kern.crypto import KernKeypair
-from kern.transaction import make_transfer
+from kern import keyfile, keys, schemas
 
-KEYPAIR = KernKeypair.from_seed(bytes.fromhex(open('/path/to/faucet-key.json').read()))
 RPC = "http://127.0.0.1:8732"
-DRIP_AMOUNT = 1000_000_000  # 1000 KRN per request
-RATE_LIMIT = {}  # address -> last-request timestamp
+held = keyfile.load("faucet-key.json")
+faucet, address = keyfile.identity("faucet-key.json", held.network_id)
+DRIP = 100 * 1_000_000                  # mukrn: 100 KRN for each request
+WAIT = 86_400                           # seconds between two requests for one address
+served = {}                             # address -> the moment of its last request
+one_at_a_time = asyncio.Lock()          # each transaction takes the next nonce
 
-async def request_handler(req):
-    body = await req.json()
-    target = body.get("address")
-    amount = min(body.get("amount", 1000) * 1_000_000, DRIP_AMOUNT)
+def get(path):
+    return json.loads(urllib.request.urlopen(RPC + path).read())
 
-    if not target.startswith("kn1"):
-        return web.json_response({"error": "invalid address"}, status=400)
-
-    import time
-    now = time.time()
-    if RATE_LIMIT.get(target, 0) + 86400 > now:
-        return web.json_response({"error": "wait 24h between requests"}, status=429)
-
-    nonce = json.loads(urllib.request.urlopen(f"{RPC}/chain/nonce/{KEYPAIR.address}").read())["nonce"]
-    tx = make_transfer(KEYPAIR, target, amount, nonce=nonce, fee=2000)
-    inject = json.dumps(tx.to_dict()).encode()
+def drip(recipient, nonce):
+    tx = {"kind": "transfer", "sender": address, "nonce": nonce["nonce"], "fee": 20_000, "gas_limit": 10_000,
+          "chain_id": get("/chain/health")["chain_id"], "recipient": recipient, "amount": DRIP}
+    if not nonce["has_key"]:            # the first transaction of the faucet
+        tx["public_key"] = keys.public_key_text(faucet.public_key)
+        tx["backup_key"] = keys.backup_key_text(faucet.backup_key)
+    tx["signature"] = schemas.sign_transaction(faucet, tx)
     urllib.request.urlopen(urllib.request.Request(
-        f"{RPC}/chain/inject_transaction", data=inject,
-        headers={"Content-Type": "application/json"},
-    ))
+        RPC + "/chain/inject_transaction", data=keys.canonical_json(tx))).read()
 
-    RATE_LIMIT[target] = now
-    return web.json_response({"ok": True, "amount_mukrn": amount})
+async def request_handler(request):
+    recipient = (await request.json()).get("address")
+    try:
+        schemas.address(recipient, held.network_id)
+    except schemas.Refused:
+        return web.json_response({"error": "not an address of this network"}, status=400)
+    async with one_at_a_time:
+        if served.get(recipient, 0) + WAIT > time.time():
+            return web.json_response({"error": "one request a day for an address"}, status=429)
+        nonce = await asyncio.to_thread(get, f"/chain/nonce/{address}")
+        try:
+            await asyncio.to_thread(drip, recipient, nonce)
+        except OSError:
+            return web.json_response({"error": "try again after the next block"}, status=503)
+        served[recipient] = time.time()
+    return web.json_response({"ok": True, "amount_mukrn": DRIP})
 
 app = web.Application()
-app.router.add_post('/request', request_handler)
-web.run_app(app, host="127.0.0.1", port=5000)
+app.router.add_post("/request", request_handler)
+
+if __name__ == "__main__":
+    web.run_app(app, host="127.0.0.1", port=5000)
 ```
 
-Run behind Caddy at `faucet.yggdrasil.kern.protocol`. Fund the faucet keypair with a chunk of testnet KRN at network setup.
+A node keeps one transaction of a sender for each nonce: this faucet serves one request in a block, and asks the others to come back.
+
+Run it behind Caddy, with a limit for each visitor. Its account is funded in the genesis of the test network, or by a transfer.
 
 For production: persist rate-limiting state (this in-memory dict is lost on restart). Use Redis or PostgreSQL.
 
@@ -301,9 +321,9 @@ For production: persist rate-limiting state (this in-memory dict is lost on rest
 
 ## Step 8 — Operational hygiene
 
-- **Backup the chain DB** weekly (or daily for high-traffic operators)
-- **Monitor disk usage** — Kern chain DB grows ~100 MB/month at moderate use
-- **Watch the upstream Kern release notes** — upgrade when v1.x.y patches drop
+- **Backup the data directory** weekly, the node stopped or from a snapshot of the disk
+- **Monitor disk usage**: a node keeps every block with its certificate, and removes none. By calculation, a block without transactions on a chain of four validators takes about 19 kB, so one block per second fills about 1.7 GB a day; each signature more in the certificates adds about 4.6 kB to each block
+- **Watch the Kern release notes**, and upgrade as they say
 - **Coordinate with other public infra operators** in community channels for outage response
 - **Subscribe to security disclosures** from the Foundation; apply patches within 48 hours
 
@@ -314,10 +334,10 @@ For production: persist rate-limiting state (this in-memory dict is lost on rest
 | Symptom | Cause | Fix |
 |---|---|---|
 | RPC returns 502 errors | Backend (Kern node) down | `sudo systemctl status kern-rpc`; restart if needed |
-| Rate limit triggers normal users | Threshold too low | Raise the limit, or proxy through Cloudflare for better IP fingerprinting |
-| Chain DB grows fast | Lots of contract storage; mempool buildup | Provision more disk; consider pruning old blocks (off-chain archival) |
-| Faucet drains too fast | RATE_LIMIT logic too lenient | Tighten to per-IP + per-address combined |
-| Public RPC blocked by region | Free hosting providers banning crypto-related traffic | Pay for a real VPS; Hetzner / OVH / DO all work |
+| Rate limit triggers normal users | Threshold too low, or the node's own limits reached by all your visitors together | Raise the limit of the proxy, or run a second node and share the visitors between the two |
+| The data directory grows fast | Every block is kept with its certificate | Provision more disk (Step 8) |
+| Faucet drains too fast | One person can make many addresses | Add a limit for each visitor in front of it |
+| Public RPC blocked by region | The terms of the host, or its network | Rent a server from a host whose terms allow a node |
 
 ---
 
@@ -336,4 +356,4 @@ Operating public infrastructure has real costs. Three ways to recoup:
 - [setup-validator.md](setup-validator.md) — if you want to add baking
 - [api.md](api.md) — full RPC reference
 - [contributors-program.md](contributors-program.md) — funding via the Foundation or treasury
-- [api-stability.md](api-stability.md) — what RPC surfaces are stable
+- [api-stability.md](api-stability.md) — what is promised of the interface, and what is not yet

@@ -1,0 +1,11 @@
+{# SPDX-License-Identifier: Apache-2.0 #}
+{# Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors #}
+{% extends "base.html" %}
+{% block title %}{{ title }} &mdash; Heimdall{% endblock %}
+{% block content %}
+<h1 class="text-2xl font-bold mb-4">{{ title }}</h1>
+<p class="text-sm text-gray-600 dark:text-gray-400 max-w-3xl mb-4">{{ not_kept }}</p>
+<p class="text-sm text-gray-600 dark:text-gray-400 max-w-3xl">The transactions are kept, as they were signed:
+  {% for kind in kinds %}<a href="/txs?kind={{ kind }}"
+    class="text-kern-accent hover:underline">{{ kind }}</a>{{ ", " if not loop.last else "." }}{% endfor %}</p>
+{% endblock %}

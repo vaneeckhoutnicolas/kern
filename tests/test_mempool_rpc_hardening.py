@@ -5,28 +5,43 @@
 These cover the post-v1.1-rc hardening of the two transaction intake
 surfaces that an external review flagged as unbounded: the mempool
 (per-sender and global caps) and the write-facing RPC endpoint
-(`/chain/inject_transaction`, a per-client rate limiter).
+(`/chain/inject_transaction`, a per-client rate limiter). The transactions
+are those of structure version 1, signed by identities of the tests, and a
+row of the mempool holds one by its four facts (kern.ledger.Waiting).
 """
 
 import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from kern.crypto import KernKeypair
+import chain_v1
+import identities_v1
+from kern.ledger import Waiting
 from kern.rpc import RateLimiter, make_read_throttle
 from kern.storage import Storage
-from kern.transaction import make_transfer
+
+NETWORK = identities_v1.NETWORK
 
 
 def _storage(**kw) -> Storage:
     return Storage(tempfile.mkdtemp(), **kw)
 
 
+def make_transfer(pair, recipient: str, amount: int, nonce: int) -> Waiting:
+    """The row of a transfer of an identity, signed."""
+    return Waiting.of(NETWORK, chain_v1.sent(pair, "transfer", nonce, recipient=recipient, amount=amount))
+
+
+def _identity(number: int):
+    return identities_v1.identity(20 + number)
+
+
 def test_per_sender_cap_rejects_flood():
-    alice = KernKeypair.generate()
-    bob = KernKeypair.generate()
+    alice = _identity(0)
+    bob = _identity(1)
     st = _storage(max_mempool_per_sender=3)
 
     admitted = [
@@ -45,8 +60,8 @@ def test_per_sender_cap_rejects_flood():
 
 def test_global_cap_rejects_when_full():
     st = _storage(max_mempool_size=2)
-    senders = [KernKeypair.generate() for _ in range(3)]
-    dest = KernKeypair.generate().address
+    senders = [_identity(n) for n in range(2, 5)]
+    dest = _identity(5).address
     results = [
         st.add_to_mempool(make_transfer(s, recipient=dest, amount=1, nonce=0))
         for s in senders
@@ -56,8 +71,8 @@ def test_global_cap_rejects_when_full():
 
 
 def test_resubmitting_same_tx_does_not_consume_budget():
-    alice = KernKeypair.generate()
-    dest = KernKeypair.generate().address
+    alice = _identity(0)
+    dest = _identity(5).address
     st = _storage(max_mempool_per_sender=1)
     tx = make_transfer(alice, recipient=dest, amount=1, nonce=0)
 
@@ -98,8 +113,8 @@ def test_sender_column_migration_on_legacy_db():
     conn.close()
 
     st = Storage(d)  # must not raise; migration adds the sender column
-    alice = KernKeypair.generate()
-    dest = KernKeypair.generate().address
+    alice = _identity(0)
+    dest = _identity(5).address
     assert st.add_to_mempool(
         make_transfer(alice, recipient=dest, amount=1, nonce=0)
     ) is True
@@ -109,8 +124,11 @@ def test_sender_column_migration_on_legacy_db():
 # --- GET read-throttle middleware ------------------------------------------
 
 def _fake_req(path, method="GET", remote="1.1.1.1"):
+    """A request without a body, to a path that has its route."""
     from types import SimpleNamespace
-    return SimpleNamespace(method=method, path=path, remote=remote)
+    route = SimpleNamespace(resource=SimpleNamespace(canonical=path))
+    return SimpleNamespace(method=method, path=path, remote=remote, body_exists=False,
+                           match_info=SimpleNamespace(route=route))
 
 
 def _run(coro):
@@ -138,7 +156,7 @@ def test_read_throttle_sheds_get_flood():
         assert (await mw(_fake_req("/chain/health"), _ok)).status == 200
         # A different client has its own budget.
         assert (await mw(_fake_req("/chain/head", remote="2.2.2.2"), _ok)).status == 200
-        # POST (the write path) is not touched by the read middleware.
+        # An injection (the write path) is not touched by the read middleware.
         assert (await mw(_fake_req("/chain/inject_transaction", method="POST"), _ok)).status == 200
 
     _run(scenario())

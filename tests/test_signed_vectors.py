@@ -5,11 +5,13 @@
 kern.state, every signature verified.
 
 tests/vectors/kern/signed.json holds states, whole blocks, headers,
-propose messages, votes, certificates and final blocks, each a valid
-object or one change away from one, with the verdict its construction
-gives. tests/signed_vectors.py builds it and signs half of it; the Go
-program kept next to the file signs the other half, and reads the whole
-file with tables of its own:
+propose messages, votes, certificates, final blocks and rollup batches,
+each a valid object or one change away from one, with the verdict its
+construction gives; an object that holds the order of the rules is two
+changes away, and names the two rules it breaks (`breaks`), and the rollup
+batches are read with kern/rollup.py. tests/signed_vectors.py builds it and
+signs half of it; the Go program kept next to the file signs the other half,
+and reads the whole file with tables of its own:
 
     go run profile_check.go -signed signed.json
 
@@ -224,7 +226,7 @@ def test_every_whole_block_leads_where_the_file_says_with_its_signatures_verifie
                 assert position in answer["failed"] and position in trusted["failed"] and votes.asked == 0, why
             seen[did] += 1
         seen["valid"] += 1
-    assert seen == {"valid": 18, transition.SIGNATURE_RULE: 18, "slashed": 4, transition.EVIDENCE_RULE: 2,
+    assert seen == {"valid": 21, transition.SIGNATURE_RULE: 18, "slashed": 4, transition.EVIDENCE_RULE: 2,
                     "too_old": 2}
 
 
@@ -315,6 +317,74 @@ def test_a_certificate_is_judged_on_the_state_before_its_block_where_the_weights
     assert changes == {"the end of an epoch", "a slash", "the end of a delegation"}
 
 
+def test_the_draw_reads_the_weights_the_epoch_opened_with_and_no_other_list(document):
+    """Two kinds of headers say which list the draw reads. The one of a
+    block that takes the snapshot of an epoch: its proposer is named with
+    `draw_weights` of the state before the block, and another validator with
+    those it writes. The one of a block that follows, in the same epoch, a
+    block that slashed a validator or ended a delegation: its proposer is
+    named with `draw_weights`, and another validator with `consensus_set`,
+    which that block lowered."""
+    states, parted = document["states"], []
+    leads = {json.dumps(vector["block"]["header"], sort_keys=True): vector["then"]["state"]
+             for vector in document["blocks"] if "then" in vector}
+    for vector in document["headers"]:
+        header, before = vector["header"], states[vector["state"]]
+        after = states.get(leads.get(json.dumps(header, sort_keys=True), ""))
+        if after is None:
+            continue
+        others = {"written by the block": after["draw_weights"], "consensus_set": before["consensus_set"]}
+        others = {which: weights for which, weights in others.items() if weights != before["draw_weights"]}
+        entry, round_ = transition.draw_entry(before), header["payload_round"]
+        assert transition.proposer(NETWORK, before, entry, round_) == header["proposer"], vector["why"]
+        for which, weights in others.items():
+            assert transition.proposer(NETWORK, {**before, "draw_weights": weights}, entry, round_) != \
+                header["proposer"], vector["why"]
+            parted.append((vector["state"], header["level"], which))
+    assert parted == [("epoch_1", 2, "written by the block"),
+                      ("epoch_3", 4, "written by the block"), ("epoch_3", 4, "consensus_set"),
+                      ("slashing_4_1", 2, "consensus_set"), ("slashing_2_1", 2, "consensus_set")]
+
+
+def test_an_account_that_has_a_key_and_is_no_validator_signs_no_vote_and_no_certificate(document):
+    """The one rule each of these two objects breaks: its level is the one
+    after the state, each signature verifies with the key the registry
+    holds for its address at that level, the validators of the certificate
+    hold the quorum, and one address is no validator."""
+    alone = 0
+    for vector in document["votes"] + document["certificates"]:
+        state, said = document["states"][vector["state"]], vector.get("vote") or vector["certificate"]
+        if vector["rule"] != "signer_not_a_validator" or said["level"] != state["level"] + 1:
+            continue
+        votes = [said] if "vote" in vector else [
+            {**{name: said[name] for name in ("kind", "level", "round", "block_hash")}, "validator": address,
+             "signature": signature} for address, signature in said["signatures"].items()]
+        held = [kern_state.current_key(state, vote["validator"], vote["level"]) for vote in votes]
+        if None in held:
+            continue
+        assert all(schemas.verify_message(NETWORK, vote, key) for vote, key in zip(votes, held)), vector["why"]
+        validators = {entry["address"] for entry in state["consensus_set"]}
+        assert len([vote for vote in votes if vote["validator"] not in validators]) == 1, vector["why"]
+        assert "vote" in vector or transition.two_thirds(state, said["signatures"].keys() & validators), vector["why"]
+        alone += 1
+    assert alone == 2
+
+
+def test_the_votes_of_another_level_on_the_hash_of_a_block_verify_on_that_hash(document):
+    """The final block whose certificate is of another level: its four
+    signatures are votes of level 2 for the hash of the block itself."""
+    [vector] = [vector for vector in document["final_blocks"] if "for another level" in vector["why"]]
+    given, state = vector["final_block"], document["states"][vector["state"]]
+    certificate = given["certificate"]
+    assert certificate["block_hash"] == schemas.block_hash(NETWORK, given["block"]["header"]).hex()
+    assert (certificate["level"], given["block"]["header"]["level"], len(certificate["signatures"])) == (2, 1, 4)
+    for address, signature in certificate["signatures"].items():
+        vote = {**{name: certificate[name] for name in ("kind", "level", "round", "block_hash")},
+                "validator": address, "signature": signature}
+        key = kern_state.current_key(state, address, 2)
+        assert key is not None and schemas.verify_message(NETWORK, vote, key), address
+
+
 def _holds_the_property(state: dict, given: dict, kept: dict) -> None:
     """What a kept certificate is (section 9.6): a certificate that holds,
     with the four fields of the one it was made from and some of its
@@ -342,9 +412,10 @@ def test_a_kept_certificate_holds_the_quorum_with_signatures_of_the_one_it_was_m
 
 def test_the_draws_the_quorums_and_the_backup_keys_of_a_level(document):
     for vector in document["draws"]:
-        parent = bytes.fromhex(vector["parent_hash"])
-        assert str(transition.proposer_draw(NETWORK, parent, vector["round"])) == vector["number"]
-        assert transition.proposer(NETWORK, vector, parent, vector["round"]) == vector["proposer"]
+        entry = transition.draw_entry({"draw_hash": vector["draw_hash"], "level": vector["level"] - 1})
+        assert entry.hex() == vector["entry"]
+        assert str(transition.proposer_draw(NETWORK, entry, vector["round"])) == vector["number"]
+        assert transition.proposer(NETWORK, vector, entry, vector["round"]) == vector["proposer"]
     for vector in document["quorums"]:
         assert transition.two_thirds(vector, vector["signers"]) is vector["holds"], vector["why"]
     # The backup key of a level, at both ends of each wait: the first entry of an address counts from its own
@@ -411,6 +482,50 @@ def test_a_validator_that_rotates_its_key_signs_with_the_key_of_each_level(docum
             seen["headers", "before", vector["rule"]] += 1
     assert set(seen) == {(family, "after", verdict) for family, rule in rules.items() for verdict in (None, rule)} | {
         ("headers", "before", None), ("headers", "before", "wrong_header_signature")}
+
+
+# ---------------------------------------------------------------------------
+# A rollup batch, signed by its sequencer (section 9.20)
+# ---------------------------------------------------------------------------
+
+def test_a_batch_is_verified_with_the_key_the_registry_holds_for_its_sequencer(document):
+    """Section 9.20, read with section 9.14. A batch is signed by its
+    sequencer in the context `kern.batch`, and verified with the key the
+    registry of a state holds for the address of the sequencer at the
+    level the vector gives: a batch carries no key. kern/rollup.py reads
+    each vector: a valid batch is taken by a rollup, and the same batch with
+    either part of its signature turned over, or read at a level whose key
+    is another one, is refused. Each of the two programs signs one."""
+    from kern import rollup
+    vectors = document["batches"]
+    for vector in vectors:
+        batch = vector["batch"]
+        schemas.check("rollup batch", batch, NETWORK)
+        assert schemas.batch_hash(NETWORK, batch).hex() == vector["hash"], vector["why"]
+        key = kern_state.current_key(document["states"][vector["state"]], batch["sequencer"], vector["level"])
+        assert rollup.Batch.from_dict(batch).verify_signature(NETWORK, key) is vector["valid"], vector["why"]
+        posted = rollup.RollupState(rollup=rollup.Rollup(rollup_id=batch["rollup_id"],
+                                                         bridge_address=chain_v1.address("the bridge"),
+                                                         sequencer_address=batch["sequencer"], sequencer_bond=1,
+                                                         genesis_state_root=batch["parent_state_root"]),
+                                    network_id=NETWORK)
+        answer = posted.post_batch(rollup.Batch.from_dict(batch), vector["level"], batch["timestamp"], key)
+        assert answer == ((True, "ok") if vector["valid"] else (False, "invalid sequencer signature")), vector["why"]
+    # For each program: a valid batch, the same batch with its ML-DSA part or its ECDSA part turned over, and the
+    # same batch read at a level whose key is another one.
+    changed = {record["at"]: record.get("changed") for record in document["signatures"]}
+    for program in signed_vectors.PROGRAMS:
+        seen = []
+        for position, vector in enumerate(vectors):
+            if vector["signed_by"] == program:
+                place = changed[f"batches.{position}.batch.signature"]
+                part = None if place is None else "mldsa" if place < signed_vectors.MLDSA_BYTES else "ecdsa"
+                seen.append((part, vector["valid"]))
+        assert sorted(seen, key=str) == sorted([(None, True), ("mldsa", False), ("ecdsa", False), (None, False)],
+                                               key=str), program
+    valid = [vector for vector in vectors if vector["valid"]]
+    later = [vector for vector in vectors if not vector["valid"] and vector["level"] != valid[0]["level"]]
+    assert later and all(vector["batch"] in [other["batch"] for other in valid] for vector in later)
 
 
 # ---------------------------------------------------------------------------

@@ -21,9 +21,16 @@ Four bounds hold in the interpreter:
 What leaves a bound fails like a `require` that refuses: the operation pays
 its fee, its nonce is taken, and nothing else changes. `balance` is what
 the contract holds, with the amount of the call.
+
+What the interpreter raises that is no refusal of the language, a lack of
+memory or a recursion deeper than the stack of the process, fails no
+operation: a node does not judge the block that asks it, and says so to its
+operator, once for each block; a copy of the block that comes before the
+base duration of a round has passed is not judged again.
 """
 
-import copy
+import asyncio
+import logging
 import random
 import subprocess
 import sys
@@ -34,15 +41,20 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 
+import chain_v1  # noqa: E402
 import kern.skald as skald  # noqa: E402
-from kern.block import Block, BlockHeader, txs_merkle_root_hex  # noqa: E402
-from kern.chain import Chain, apply_transaction, derive_contract_address, state_root_hex  # noqa: E402
-from kern.consensus import propose_block  # noqa: E402
-from kern.crypto import KernKeypair  # noqa: E402
+import skald_v1 as v1  # noqa: E402
+import test_a_false_signature_at_every_door as door  # noqa: E402
+from kern import keys, schemas, state as kern_state  # noqa: E402
+from kern import transition as kern_transition  # noqa: E402
+from kern.bft import ConsensusMessage, Keyring, MsgKind  # noqa: E402
+from kern.consensus import BakerConfig  # noqa: E402
+from kern.ledger import Ledger  # noqa: E402
+from kern.node import Node  # noqa: E402
 from kern.skald import SkaldError, interpret_call, interpret_origination, interpret_view, parse  # noqa: E402
 from kern.skald.typecheck import type_check  # noqa: E402
-from kern.transaction import make_call, make_origination, make_transfer  # noqa: E402
 
 INT_MIN, INT_MAX = -(2 ** 63), 2 ** 63 - 1
 ZERO = "kn1" + "0" * 33
@@ -754,78 +766,53 @@ def test_control_a_creation_without_its_context_sees_the_zero_address_and_nothin
 # In a block
 # ---------------------------------------------------------------------------
 
-KRN = 1_000_000
-BAKER, ALICE, BOB = (KernKeypair.from_seed(bytes([seed]) * 32) for seed in (1, 3, 4))
+KRN = v1.KRN
+ALICE, BOB = v1.ALICE, v1.BOB
 SQUARES = "contract Squares { storage { n: int, } entry boom() { n = 2; " + "n = n * n; " * 14 + "} }"
-
-
-def new_chain() -> Chain:
-    state = {
-        "balances": {ALICE.address: 500 * KRN, BOB.address: 500 * KRN},
-        "nonces": {},
-        "contracts": {},
-        "validators": [{"address": BAKER.address, "pubkey": BAKER.public_key_b58, "stake": 1000 * KRN}],
-    }
-    header = BlockHeader(level=0, payload_round=0, timestamp=int(time.time()), parent_hash="0" * 64,
-                         state_root=state_root_hex(state), txs_root=txs_merkle_root_hex([]),
-                         proposer=BAKER.address, proposer_pubkey=BAKER.public_key_b58)
-    header.sign(BAKER)
-    return Chain(Block(header=header, transactions=[], commits=[]), state["validators"], initial_state=state)
-
-
-def proposed(chain: Chain, transactions) -> Block:
-    return propose_block(parent=chain.head, mempool=list(transactions), proposer_keypair=BAKER,
-                         proposer_pubkey_b58=BAKER.public_key_b58, state_before=chain.state, round_=1)
-
-
-def next_block(chain: Chain, transactions) -> Block:
-    block = proposed(chain, transactions)
-    assert [tx.hash() for tx in block.transactions] == [tx.hash() for tx in transactions]
-    chain.append(block)
-    return block
 
 
 def test_a_block_is_built_with_a_call_whose_integer_leaves_64_bits():
     """The call that squares 2 fourteen times. Before the bound it
     succeeded, the root of the state it left raised ValueError, and the
     proposer built no block as long as the call was in its mempool."""
-    chain = new_chain()
-    origination = make_origination(ALICE, SQUARES, None, 0)
-    next_block(chain, [origination])
-    address = derive_contract_address(origination.hash())
+    chain = v1.Chain()
+    origination = v1.originate(ALICE, SQUARES, None, 0)
+    chain.next_block([origination])
+    address = v1.contract_address(origination)
     held = chain.state["balances"][ALICE.address]
 
-    boom = make_call(ALICE, address, "boom", {}, nonce=1)
-    next_block(chain, [boom, make_transfer(BOB, ALICE.address, 1, 0)])
+    boom = v1.call(ALICE, address, "boom", {}, nonce=1)
+    final = chain.next_block([boom, v1.transfer(BOB, ALICE.address, 1, 0)])
 
-    assert chain.height == 2
+    assert chain.height == 2 and chain.failed == [0]
     assert chain.state["contracts"][address]["storage"] == {"n": 0}
-    assert chain.state["balances"][ALICE.address] == held - boom.fee + 1
+    assert chain.state["balances"][ALICE.address] == held - boom["fee"] + 1
     assert chain.state["nonces"][ALICE.address] == 2
-    assert len(state_root_hex(chain.state)) == 64
+    root = kern_state.state_root(v1.NETWORK, chain.state)
+    assert len(root) == keys.HASH_BYTES and final["block"]["header"]["state_root"] == root.hex()
 
 
 def test_a_call_that_leaves_a_bound_pays_its_fee_and_changes_nothing_else():
-    chain = new_chain()
-    origination = make_origination(ALICE, VALUES, None, 0)
-    next_block(chain, [origination])
-    address = derive_contract_address(origination.hash())
+    chain = v1.Chain()
+    origination = v1.originate(ALICE, VALUES, {"who": v1.NOBODY}, 0)
+    chain.next_block([origination])
+    address = v1.contract_address(origination)
+    storage = chain.state["contracts"][address]["storage"]
+    assert storage == {**EMPTY, "who": v1.NOBODY}
 
     for entry, params, reason in [
         ("mul", {"a": 2 ** 62, "b": 2}, "64 bits"),
         ("join", {"a": "a" * 4096, "b": "b"}, "4096 bytes"),
         ("neg", {"a": INT_MIN}, "64 bits"),
     ]:
-        state = copy.deepcopy(chain.state)
-        expected = copy.deepcopy(chain.state)
-        failed = make_call(ALICE, address, entry, params, amount=3 * KRN, nonce=1)
-        result = apply_transaction(state, failed, baker=BAKER.address)
-        assert not result.ok and reason in result.error, entry
-
-        expected["balances"][ALICE.address] -= failed.fee
-        expected["balances"][BAKER.address] = expected["balances"].get(BAKER.address, 0) + failed.fee
-        expected["nonces"][ALICE.address] = 2
-        assert state == expected, entry
+        failed = v1.call(ALICE, address, entry, params, nonce=1, amount=3 * KRN)
+        assert v1.rule(failed, chain.state) == "execution_refused", entry
+        with pytest.raises(SkaldError, match=reason):
+            interpret_call(VALUES, storage, entry, params, sender=ALICE.address, amount=3 * KRN, self_addr=address,
+                           balance=3 * KRN)
+        building = chain.offered(failed)
+        assert building.failed == [0], entry
+        assert v1.tables(building.state) == v1.charged(chain.state, failed), entry
 
 
 def sum_of(terms: int) -> str:
@@ -834,12 +821,12 @@ def sum_of(terms: int) -> str:
 
 def in_a_block(code: str) -> str:
     """What becomes of a creation that the proposer puts in a block and
-    that the chain then appends, as the node that validates it does."""
-    chain = new_chain()
-    block = proposed(chain, [make_origination(ALICE, code, None, 0)])
-    assert len(block.transactions) == 1
+    that the node that validates it then appends."""
+    chain = v1.Chain()
+    built = chain.built([v1.originate(ALICE, code, None, 0)])
+    assert len(built.transactions) == 1
     try:
-        chain.append(block)
+        chain.append(chain.final(built))
     except ValueError as error:
         return f"the block of the proposer is refused: {error}"
     return "created" if chain.state["contracts"] else "not created"
@@ -847,10 +834,12 @@ def in_a_block(code: str) -> str:
 
 def test_the_proposer_and_the_node_that_validates_agree_on_the_deepest_contract():
     """A sum of 63 terms is a statement 64 levels deep. The search goes to
-    the longest sum that a block creates, wherever it is: before the
-    bound it was near 990 terms, where the proposer, whose stack is two
-    frames shorter, still created the contract that the validation
-    refused, and its block was refused with `state_root mismatch`."""
+    the longest sum that a block creates, wherever it is: 63 terms, for
+    the proposer and for the node that validates its block alike. The
+    depth of a statement is a bound of the language, and not of the stack
+    of Python, which is two frames shorter for the proposer: a contract
+    that the proposer created and the node refused would make the node
+    refuse the block, for `wrong_state_root`."""
     created, refused = 1, 2048
     assert in_a_block(sum_of(created)) == "created" and in_a_block(sum_of(refused)) == "not created"
     while refused - created > 1:
@@ -864,30 +853,32 @@ def test_the_proposer_and_the_node_that_validates_agree_on_the_deepest_contract(
 
 
 def test_balance_is_what_the_contract_holds_with_the_amount_of_the_call():
-    chain = new_chain()
-    origination = make_origination(ALICE, PURSE, None, 0)
-    next_block(chain, [origination])
-    address = derive_contract_address(origination.hash())
+    chain = v1.Chain()
+    origination = v1.originate(ALICE, PURSE, None, 0)
+    chain.next_block([origination])
+    address = v1.contract_address(origination)
 
-    next_block(chain, [make_call(ALICE, address, "look", {}, amount=3 * KRN, nonce=1)])
+    chain.next_block([v1.call(ALICE, address, "look", {}, nonce=1, amount=3 * KRN)])
     assert chain.state["contracts"][address]["storage"] == {"seen": 3 * KRN}
-    next_block(chain, [make_call(BOB, address, "look", {}, amount=1 * KRN, nonce=0)])
+    chain.next_block([v1.call(BOB, address, "look", {}, nonce=0, amount=1 * KRN)])
     assert chain.state["contracts"][address]["storage"] == {"seen": 4 * KRN}
     assert chain.state["balances"][address] == 4 * KRN
 
 
 def test_a_creation_sees_its_sender_its_address_and_what_was_sent_there_before():
-    chain = new_chain()
-    origination = make_origination(ALICE, FUNDED, None, 0)
-    address = derive_contract_address(origination.hash())
+    """`nobody` is named, as an address field is in a chain (section 9.16)."""
+    chain = v1.Chain()
+    origination = v1.originate(ALICE, FUNDED, {"nobody": v1.NOBODY}, 0)
+    address = v1.contract_address(origination)
 
-    empty_handed = copy.deepcopy(chain.state)
-    result = apply_transaction(empty_handed, origination, baker=BAKER.address)
-    assert not result.ok and result.error == "invariant 'funded' violated"
+    assert v1.rule(origination, chain.state) == "invariant_refused"
+    with pytest.raises(SkaldError) as refusal:
+        interpret_origination(FUNDED, {"nobody": v1.NOBODY}, sender=ALICE.address, self_addr=address, balance=0)
+    assert str(refusal.value) == "invariant 'funded' violated"
 
-    next_block(chain, [make_transfer(BOB, address, 1, 0)])
-    next_block(chain, [origination])
-    assert chain.state["contracts"][address]["storage"] == UNTOUCHED
+    chain.next_block([v1.transfer(BOB, address, 1, 0)])
+    chain.next_block([origination])
+    assert chain.failed == [] and chain.state["contracts"][address]["storage"] == {**UNTOUCHED, "nobody": v1.NOBODY}
 
 
 # ---------------------------------------------------------------------------
@@ -925,21 +916,20 @@ def test_no_page_gives_an_integer_of_a_contract_more_than_64_bits():
     stability = page("api-stability.md")
     assert ("| What a contract takes and holds | Any JSON in the transaction. An integer outside 64 bits or a text "
             "beyond 4,096 bytes fails the operation, which pays its fee |") in stability
-    assert "a code nested deeper than 64 levels is not read" in stability
+    assert "a statement is 64 levels deep at most" in stability
 
 
 def test_the_page_of_stability_says_what_the_bound_on_nesting_refuses():
     """The bound stands far below the depth at which the Python stack of a
-    node decided, and it also refuses code that every node read before it:
-    a sum of 64 terms is the shortest one, and a sum of 63 terms is read."""
+    node would decide: a sum of 64 terms is refused, and a sum of 63 terms
+    is read."""
     assert interpret_origination(sum_of(63), None) == {"n": 0}
     with pytest.raises(SkaldError, match="a statement is 64 levels deep at most"):
         interpret_origination(sum_of(64), None)
     promise = page("api-stability.md")
     promise = promise[promise.index("### 3.3 Skald language"):promise.index("### 3.4 ")]
-    assert ("Near the limit of the Python stack, a deeper code was read or refused according to the node that read "
-            "it; the bound is set far below that limit, so that every node gives the same answer. It also refuses "
-            "code that every node read before: a sum of 64 terms, for instance.") in promise
+    assert ("The bound on the levels stands far below the depth at which the Python stack of a node would decide, so "
+            "that every node gives the same answer: a sum of 64 terms is refused;") in promise
     assert "no node could promise" not in promise
 
 
@@ -970,10 +960,10 @@ def test_no_page_says_that_a_flat_fee_answers_for_what_a_contract_computes():
     assert "to add a fee component that grows with the size of a transaction and a spam bound" in paper
     opening = " ".join(floor[:floor.index("## Why this is a consensus rule")].split())
     assert ("Skald has no loop and no recursion, and the interpreter bounds every execution (see "
-            "[`skald-language.md`](skald-language.md), \"Bounds\"). That bounds one execution. It provides no fee "
-            "that grows with what a transaction costs a node, and no per-block spam bound.") in opening
-    assert ("an **optional** mechanism that adds a fee floor, which grows with the size of a transaction, and a cap "
-            "on the size of a block, and that is **off by default**") in opening
+            "[`skald-language.md`](skald-language.md), \"Bounds\"). That bounds one execution.") in opening
+    assert "it asks of every transaction a fee that grows with its size" in opening
+    assert ("The fee follows the size of a transaction alone, not what its execution computes nor what its storage "
+            "leaves in the state.") in " ".join(floor.split())
     for text in (paper, floor, page("skald-language.md")):
         words = " ".join(text.split())
         for claim in ("safe against compute", "metering is not required", "compute-proportional",
@@ -1001,3 +991,395 @@ def test_control_the_ten_examples_are_read_as_before():
         if answer == "accepted":
             created.add(path.stem)
     assert created == CREATED_WITH_DEFAULTS
+
+
+# ---------------------------------------------------------------------------
+# What is no answer of the language
+# ---------------------------------------------------------------------------
+
+COUNTER = ("contract Counter { storage { count: int, } invariant kept { count >= 0 } "
+           "entry add() { count = count + 1; } }")
+
+
+def _raising(error: type[BaseException]):
+    def raises(*given, **named):
+        raise error("raised by the interpreter")
+    return raises
+
+
+def _a_round_passes(monkeypatch, node: Node) -> None:
+    """The base duration of a round passes on the monotonic clock of the process."""
+    before, base = time.monotonic, node._base_timeout()
+    monkeypatch.setattr(time, "monotonic", lambda: before() + base)
+
+
+@pytest.mark.parametrize("error", [MemoryError, RecursionError])
+@pytest.mark.parametrize("through", ["a proposal", "a final block"])
+def test_a_block_whose_interpreter_does_not_answer_is_not_judged_and_its_operator_is_told(
+        tmp_path, caplog, monkeypatch, through, error):
+    """A validator that judges a block holding an origination, a proposal or
+    a final block from a peer, while its interpreter runs out of memory or
+    of stack on it: the block is neither taken nor held invalid, the node
+    signs nothing for it, and it says to its operator that it did not judge
+    the block. The same block, judged again once the duration of a round has
+    passed and the interpreter answers, is valid: the validator keeps the
+    block of the proposal, and takes the final block. A copy that comes
+    before is not judged again (the copies, below)."""
+    chain = Ledger(door._genesis())
+    proposer = next(pair for pair in door.VALIDATORS if pair.address == chain.proposer(0))
+    me = next(pair for pair in door.VALIDATORS if pair.address != proposer.address)
+    origination = chain_v1.sent(door.USER, "originate", 0, code=COUNTER, initial_storage={"count": 0},
+                                **chain_v1.carried(door.USER))
+    block = chain_v1.block(chain.state, chain.head, proposer, [origination])
+    assert transition_of(chain, block) == []
+    message = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=0,
+                               block_hash=schemas.block_hash(door.NETWORK, block["header"]).hex(),
+                               validator=proposer.address)
+    message.sign(proposer)
+    final = {"block": block, "certificate": chain_v1.certificate(block, door.VALIDATORS)}
+    node = door._node(tmp_path / "node", BakerConfig(Keyring(me.address, [me]), sign_from_level=1),
+                      lambda: door.ON_TIME)
+    h = node.chain.block_hash(block["header"])
+
+    def comes():
+        if through == "a proposal":
+            asyncio.run(node._on_proposal_msg(Node._envelope(block, message, None)))
+        else:
+            asyncio.run(node._on_block_msg(final))
+
+    try:
+        with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
+            patch.setattr(skald, "interpret_origination", _raising(error))
+            caplog.clear()
+            comes()
+        told = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+        refused = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+        assert len(told) == 1 and "is not judged" in told[0] and error.__name__ in told[0], told
+        assert refused == [], refused
+        assert node.chain.height == 0 and (1, h) not in node._pending and (1, h) not in node._invalid_proposals
+        assert node.network.votes == [] and node.journal.records == []
+        _a_round_passes(monkeypatch, node)
+        comes()
+        if through == "a proposal":
+            assert (1, h) in node._pending and node.journal.has_block(1, h)
+        else:
+            assert node.chain.height == 1
+    finally:
+        node.storage.close()
+
+
+@pytest.mark.parametrize("error", [MemoryError, RecursionError])
+def test_a_kept_block_whose_interpreter_does_not_answer_once_the_clock_has_caught_up_is_not_judged(
+        tmp_path, caplog, monkeypatch, error):
+    """The third door of the test above: a block that a validator kept in
+    its signing journal before it signed for it, holding an origination,
+    dated more than ten seconds ahead of the clock when the node starts
+    again. It waits for the clock; once the clock has caught up it is
+    judged again, and the interpreter runs out of memory or of stack on
+    it: the block is neither taken nor held invalid, the node signs
+    nothing for it, and it says to its operator that it did not judge the
+    block."""
+    chain = Ledger(door._genesis())
+    proposer = next(pair for pair in door.VALIDATORS if pair.address == chain.proposer(0))
+    me = next(pair for pair in door.VALIDATORS if pair.address != proposer.address)
+    origination = chain_v1.sent(door.USER, "originate", 0, code=COUNTER, initial_storage={"count": 0},
+                                **chain_v1.carried(door.USER))
+    made = chain_v1.block(chain.state, chain.head, proposer, [origination])
+    header = {name: value for name, value in made["header"].items() if name != "signature"}
+    header["timestamp"] = door.DATED
+    block = {**made, "header": {**header, "signature": schemas.sign_header(proposer, header)}}
+    assert transition_of(chain, block) == []
+    baker = BakerConfig(Keyring(me.address, [me]), sign_from_level=1)
+    first = door._node(tmp_path / "node", baker, lambda: door.DATED)
+    try:
+        assert first._keep_block(block)
+    finally:
+        first.storage.close()
+    clock = {"now": door.BEHIND}
+    node = door._node(tmp_path / "node", baker, lambda: clock["now"])
+    h = node.chain.block_hash(block["header"])
+    try:
+        assert h in node._ahead_kept and (1, h) not in node._pending
+        clock["now"] = door.DATED + 10
+        with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
+            patch.setattr(skald, "interpret_origination", _raising(error))
+            caplog.clear()
+            asyncio.run(node._retry_ahead())
+        told = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+        assert len(told) == 1 and told[0].startswith("a kept block at level 1 is not judged") and \
+            error.__name__ in told[0], told
+        assert h not in node._ahead_kept and (1, h) not in node._pending and (1, h) not in node._invalid_proposals
+        assert node.network.votes == [] and node.chain.height == 0
+    finally:
+        node.storage.close()
+
+
+@pytest.mark.parametrize("error", [MemoryError, RecursionError])
+def test_a_kept_block_whose_interpreter_does_not_answer_at_start_is_not_judged_and_the_node_starts(
+        tmp_path, caplog, monkeypatch, error):
+    """The fourth door: a block that a validator kept in its signing journal
+    and endorsed, holding an origination, judged again when the node starts,
+    while its interpreter runs out of memory or of stack on it. The node
+    starts: the block is neither taken nor held invalid, the operator is
+    told once, with the stack of the call, and once that the node is locked
+    on a block it does not hold: the lock that the journal holds on the
+    block is there, as it is for a kept block that is no longer valid. A
+    proposal of the block that comes at once is not judged
+    again; one that comes once the duration of a round has passed and the
+    interpreter answers is judged, and the block is valid."""
+    chain = Ledger(door._genesis())
+    proposer = next(pair for pair in door.VALIDATORS if pair.address == chain.proposer(0))
+    me = next(pair for pair in door.VALIDATORS if pair.address != proposer.address)
+    origination = chain_v1.sent(door.USER, "originate", 0, code=COUNTER, initial_storage={"count": 0},
+                                **chain_v1.carried(door.USER))
+    block = chain_v1.block(chain.state, chain.head, proposer, [origination])
+    message = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=0,
+                               block_hash=schemas.block_hash(door.NETWORK, block["header"]).hex(),
+                               validator=proposer.address)
+    message.sign(proposer)
+    baker = BakerConfig(Keyring(me.address, [me]), sign_from_level=1)
+    first = door._node(tmp_path / "node", baker, lambda: door.ON_TIME)
+    h = first.chain.block_hash(block["header"])
+    try:
+        assert first._keep_block(block)
+        first.journal.append("endorse", 1, 0, h, locked_round=0, locked_hash=h, valid_round=0, valid_hash=h)
+    finally:
+        first.storage.close()
+    runs = []
+
+    def raising(*given, **named):
+        runs.append(given)
+        raise error("raised by the interpreter")
+
+    node = None
+    try:
+        with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
+            patch.setattr(skald, "interpret_origination", raising)
+            caplog.clear()
+            node = door._node(tmp_path / "node", baker, lambda: door.ON_TIME)
+            told = [record for record in caplog.records if record.levelno >= logging.ERROR]
+            assert len(told) == 2 and told[0].exc_info is not None, [record.getMessage() for record in told]
+            assert told[0].getMessage().startswith("a kept block at level 1 is not judged")
+            assert told[1].getMessage().startswith("level 1: locked in round 0 on a block that this node no longer holds")
+            assert error.__name__ in told[0].getMessage() and len(runs) == 1
+            assert (1, h) not in node._pending and (1, h) not in node._invalid_proposals
+            lock = node.bft.level_state(1)
+            assert (lock.locked_round, lock.locked_hash, node._round) == (0, h, 0)
+            assert asyncio.run(node._take_proposal(Node._envelope(block, message, None))) is False
+            assert len(runs) == 1 and len([record for record in caplog.records if record.levelno >= logging.ERROR]) == 2
+        asyncio.run(node._set_round(1))
+        _a_round_passes(monkeypatch, node)
+        asyncio.run(node._take_proposal(Node._envelope(block, message, None)))
+        lock = node.bft.level_state(1)
+        assert (1, h) in node._pending and (lock.locked_round, lock.locked_hash) == (0, h)
+        assert node.network.votes == [] and node.chain.height == 0
+    finally:
+        if node is not None:
+            node.storage.close()
+
+
+SAID = {"a proposal": "a proposed block", "a final block": "a final block"}
+
+
+@pytest.mark.parametrize("through", ["a proposal", "a final block"])
+def test_the_copies_of_a_block_that_is_not_judged_are_not_judged_again_before_the_duration_of_a_round(
+        tmp_path, caplog, monkeypatch, through):
+    """The copies: twenty copies of the block of the first two doors, a
+    proposal or a final block, come to a validator at once, while its
+    interpreter runs out of stack on it. The block is judged once, the
+    operator is told once, with the stack of the call, and no copy is
+    counted against the connection that brought it. A change of round alone
+    has no copy judged again. Once the base duration of a round has passed,
+    a copy is judged again, once, and the operator is not told again. That
+    long after, once the interpreter answers, a copy is judged, and the
+    block is valid."""
+    chain = Ledger(door._genesis())
+    proposer = next(pair for pair in door.VALIDATORS if pair.address == chain.proposer(0))
+    me = next(pair for pair in door.VALIDATORS if pair.address != proposer.address)
+    origination = chain_v1.sent(door.USER, "originate", 0, code=COUNTER, initial_storage={"count": 0},
+                                **chain_v1.carried(door.USER))
+    block = chain_v1.block(chain.state, chain.head, proposer, [origination])
+    message = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=0,
+                               block_hash=schemas.block_hash(door.NETWORK, block["header"]).hex(),
+                               validator=proposer.address)
+    message.sign(proposer)
+    final = {"block": block, "certificate": chain_v1.certificate(block, door.VALIDATORS)}
+    node = door._node(tmp_path / "node", BakerConfig(Keyring(me.address, [me]), sign_from_level=1),
+                      lambda: door.ON_TIME)
+    h = node.chain.block_hash(block["header"])
+    runs = []
+
+    def raising(*given, **named):
+        runs.append(given)
+        raise RecursionError("raised by the interpreter")
+
+    def comes() -> bool:
+        if through == "a proposal":
+            return asyncio.run(node._take_proposal(Node._envelope(block, message, None)))
+        return asyncio.run(node._take_block(final))
+
+    try:
+        with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
+            patch.setattr(skald, "interpret_origination", raising)
+            caplog.clear()
+            counted = [comes() for _ in range(20)]
+            assert len(runs) == 1 and counted == [False] * 20
+            asyncio.run(node._set_round(1))
+            assert comes() is False and len(runs) == 1
+            _a_round_passes(monkeypatch, node)
+            assert comes() is False and comes() is False and len(runs) == 2
+        told = [record for record in caplog.records if record.levelno >= logging.ERROR]
+        assert len(told) == 1 and told[0].exc_info is not None, [record.getMessage() for record in told]
+        assert told[0].getMessage().startswith(f"{SAID[through]} at level 1 is not judged")
+        assert node.chain.height == 0 and (1, h) not in node._pending and node.network.votes == []
+        _a_round_passes(monkeypatch, node)
+        comes()
+        if through == "a proposal":
+            assert (1, h) in node._pending and node.journal.has_block(1, h)
+        else:
+            assert node.chain.height == 1
+    finally:
+        node.storage.close()
+
+
+@pytest.mark.parametrize("who", ["a node without a validator key", "a validator"])
+def test_a_final_block_that_could_not_be_judged_once_is_taken_once_the_duration_of_a_round_has_passed(
+        tmp_path, monkeypatch, who):
+    """A final block comes to a node while its interpreter lacks memory,
+    once, and the interpreter answers again. The copies that come at once
+    are not judged. A copy that comes once the base duration of a round has
+    passed is judged, and the node takes the block, with a validator key or
+    without one: a node without one stays in the round it is in, since no
+    proposal comes any more for a level that is final elsewhere."""
+    chain = Ledger(door._genesis())
+    proposer = next(pair for pair in door.VALIDATORS if pair.address == chain.proposer(0))
+    me = next(pair for pair in door.VALIDATORS if pair.address != proposer.address)
+    origination = chain_v1.sent(door.USER, "originate", 0, code=COUNTER, initial_storage={"count": 0},
+                                **chain_v1.carried(door.USER))
+    block = chain_v1.block(chain.state, chain.head, proposer, [origination])
+    final = {"block": block, "certificate": chain_v1.certificate(block, door.VALIDATORS)}
+    baker = BakerConfig(Keyring(me.address, [me]), sign_from_level=1) if who == "a validator" else None
+    node = door._node(tmp_path / "node", baker, lambda: door.ON_TIME)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(skald, "interpret_origination", _raising(MemoryError))
+            asyncio.run(node._take_block(final))
+        for _ in range(5):
+            asyncio.run(node._take_block(final))
+            asyncio.run(node._retry_ahead())
+        assert node.chain.height == 0 and node._round == 0
+        _a_round_passes(monkeypatch, node)
+        asyncio.run(node._take_block(final))
+        assert node.chain.height == 1
+    finally:
+        node.storage.close()
+
+
+def test_what_a_node_remembers_of_the_blocks_it_did_not_judge_is_bounded_and_ends_with_their_level(
+        tmp_path, caplog):
+    """What a node remembers of the blocks it could not judge, to judge none
+    of them again before the duration of a round has passed and to tell its operator of each
+    once, is bounded: beyond NOT_JUDGED_HELD blocks the oldest is
+    forgotten, and a block forgotten that comes again is told again. What
+    it remembers of a level is forgotten once a block of that level is
+    final."""
+    from kern.node import NOT_JUDGED_HELD
+    chain = Ledger(door._genesis())
+    proposer = next(pair for pair in door.VALIDATORS if pair.address == chain.proposer(0))
+    node = door._node(tmp_path / "node", None, lambda: door.ON_TIME)
+    hashes = [f"{number:064x}" for number in range(NOT_JUDGED_HELD + 36)]
+
+    def raised(h: str) -> None:
+        node._leave_unjudged("a proposed block", 1, h, RecursionError("raised by the interpreter"))
+
+    try:
+        with caplog.at_level(logging.ERROR):
+            caplog.clear()
+            for h in hashes:
+                raised(h)
+            raised(hashes[-1])
+            assert len(caplog.records) == len(hashes)
+            raised(hashes[0])
+            assert len(caplog.records) == len(hashes) + 1
+        assert len(node._unjudged) == NOT_JUDGED_HELD and (1, hashes[1]) not in node._unjudged
+        block = chain_v1.block(chain.state, chain.head, proposer, [])
+        asyncio.run(node._take_block({"block": block, "certificate": chain_v1.certificate(block, door.VALIDATORS)}))
+        assert node.chain.height == 1 and node._unjudged == {}
+    finally:
+        node.storage.close()
+
+
+@pytest.mark.parametrize("first", ["the kept block", "a proposal of it"])
+def test_a_kept_block_dated_ahead_and_a_proposal_of_it_are_judged_once_between_them(
+        tmp_path, caplog, monkeypatch, first):
+    """The third door and the first: a block kept in the signing journal,
+    dated more than ten seconds ahead of the clock when the node starts
+    again, and a proposal of the same block, once the clock has caught up,
+    while the interpreter runs out of stack on it. Whichever is judged
+    first, the other is not judged: the interpreter runs once, and the
+    operator is told once. Once the duration of a round has passed the block
+    is judged once more; a kept block whose copy was judged first waits in
+    its room. That long after, once the interpreter answers, it is valid."""
+    chain = Ledger(door._genesis())
+    proposer = next(pair for pair in door.VALIDATORS if pair.address == chain.proposer(0))
+    me = next(pair for pair in door.VALIDATORS if pair.address != proposer.address)
+    origination = chain_v1.sent(door.USER, "originate", 0, code=COUNTER, initial_storage={"count": 0},
+                                **chain_v1.carried(door.USER))
+    made = chain_v1.block(chain.state, chain.head, proposer, [origination])
+    header = {name: value for name, value in made["header"].items() if name != "signature"}
+    header["timestamp"] = door.DATED
+    block = {**made, "header": {**header, "signature": schemas.sign_header(proposer, header)}}
+    message = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=0,
+                               block_hash=schemas.block_hash(door.NETWORK, block["header"]).hex(),
+                               validator=proposer.address)
+    message.sign(proposer)
+    baker = BakerConfig(Keyring(me.address, [me]), sign_from_level=1)
+    keeper = door._node(tmp_path / "node", baker, lambda: door.DATED)
+    try:
+        assert keeper._keep_block(block)
+    finally:
+        keeper.storage.close()
+    clock = {"now": door.BEHIND}
+    node = door._node(tmp_path / "node", baker, lambda: clock["now"])
+    h = node.chain.block_hash(block["header"])
+    runs = []
+
+    def raising(*given, **named):
+        runs.append(given)
+        raise RecursionError("raised by the interpreter")
+
+    def both() -> None:
+        if first == "the kept block":
+            asyncio.run(node._retry_ahead())
+        assert asyncio.run(node._take_proposal(Node._envelope(block, message, None))) is False
+        if first == "a proposal of it":
+            asyncio.run(node._retry_ahead())
+
+    try:
+        assert h in node._ahead_kept
+        clock["now"] = door.DATED + 10
+        with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
+            patch.setattr(skald, "interpret_origination", raising)
+            caplog.clear()
+            both()
+            assert len(runs) == 1
+            asyncio.run(node._set_round(1))
+            _a_round_passes(monkeypatch, node)
+            both()
+            assert len(runs) == 2 and (h in node._ahead_kept) == (first == "a proposal of it")
+        told = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+        assert len(told) == 1 and "at level 1 is not judged" in told[0], told
+        assert (1, h) not in node._pending and node.network.votes == []
+        asyncio.run(node._set_round(2))
+        _a_round_passes(monkeypatch, node)
+        asyncio.run(node._take_proposal(Node._envelope(block, message, None)))
+        assert (1, h) in node._pending and node.chain.height == 0
+    finally:
+        node.storage.close()
+
+
+def transition_of(chain: Ledger, block: dict) -> list:
+    """The positions of the operations of a block that fail on the head of a chain, the block being valid."""
+    answer = kern_transition.transition(door.NETWORK, chain.state, block)
+    assert answer["valid"], answer
+    return answer["failed"]

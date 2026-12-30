@@ -1,5 +1,7 @@
 # Kern v1.0-rc — what changed
 
+> This page keeps its text as it was written, with the names and the formats of its date: some of the files it names are not in the repository today. [api-stability.md](api-stability.md), section 9, gives the formats and the rules of a node today.
+
 This document summarizes everything added between v0.9 and v1.0-rc. The headline themes are:
 
 1. **Economy live**: 100M KRN genesis with full Ethereum-style distribution and modern vesting
@@ -259,7 +261,7 @@ v1.0-rc brings the test count to **368 tests** (up from 335 in v0.9):
 |---|---|---|
 | v0.1 – v0.9 | All shipped | ✅ |
 | **v1.0-rc** | **Genesis distribution + Tezos staking + dynamic gas wired + real BN254 pairing + slashing tx + API freeze spec** | **✅ (this version)** |
-| v1.0-rc → v1.0 | Audit cycle 1 (Trail of Bits / OtterSec / Hashlock / Runtime Verification candidates); fixes applied; ship | 🟡 Awaiting Foundation setup |
+| v1.0-rc → v1.0 | Audit cycle 1; fixes applied; ship | 🟡 Awaiting Foundation setup |
 | v1.0 | First stable release after audit | 🔵 |
 | v1.x | Non-breaking patches | 🔵 |
 | v2.0 | Breaking changes via governance amendment | 🔵 |

@@ -2,11 +2,11 @@
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
 """The program that writes a genesis of structure version 1 writes one a node could start from.
 
-tests/genesis_v1.py builds a genesis in the order that section 9.15 of
+scripts/genesis_v1.py builds a genesis in the order that section 9.15 of
 docs/api-stability.md and the note ask for: the network identifier
 first, the keys of the validators derived for that network, the
 addresses of the funded accounts and of the guardians, the first state
-with its nine parameters and its fifteen constants, checked, and the
+with its nine parameters and its twenty one constants, checked, and the
 hash of the block of level 0. What holds it here:
 
 - a genesis it writes is the canonical JSON of a genesis that kern.state
@@ -21,18 +21,31 @@ hash of the block of level 0. What holds it here:
 - the fee floor is on, and only an argument whose name says that nobody
   else joins the network turns it off;
 - every value a network fixes at its genesis is an argument, for which
-  the program has no value of its own, and a wrong input is refused with
-  nothing written;
+  the program has no value of its own, but three constants: the wait of a
+  backup key, which takes the value of the note unless a run gives
+  another, the time a declaration counts and how far behind its clock a
+  validator lets a first proposal be dated; and a wrong input is refused
+  with nothing written;
+- a genesis of a network that holds value, which says so, is refused as
+  the node refuses it, and nothing is written, when it is made of the
+  seeds the repository publishes (the seeds of the tests, the placeholder
+  seeds, and the seeds of the devnet that networks/devnet_bootstrap.py
+  writes), when its fee floor is off, and when its backup keys wait less
+  than the note asks; and so is a genesis that names a main network and
+  does not say it holds value;
+- a key file of structure version 1 is read on the network it names;
 - nothing secret is in the file or in what the program says.
 
-Nothing in the node uses the program: it stands with the helpers of the
-tests, and the test of the inventory reads scripts/, where it is not.
+Nothing in the node uses the program: it stands in scripts/, and the
+helpers of the tests build their genesis with it.
 """
 
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -43,10 +56,14 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "networks"))
 
 import chain_v1
+import devnet_bootstrap
 import genesis_v1
 import identities_v1
+import kern.node
 from kern import keys, nesting, schemas, transition
 from kern import state as kern_state
 
@@ -54,7 +71,7 @@ ROOT = Path(__file__).resolve().parent.parent
 NETWORK = identities_v1.NETWORK
 OTHER = bytes(range(0xC0, 0xE0))                # another network
 STAKE = chain_v1.STAKE
-# The eight parameters a run gives, the fee floor being on unless a run says otherwise, and the fifteen
+# The eight parameters a run gives, the fee floor being on unless a run says otherwise, and the twenty one
 # constants: those of the helpers of the tests.
 EIGHT = {name: value for name, value in chain_v1.PARAMETERS.items() if name != "fee_floor_enabled"}
 # The hash inside the address of the treasury of the helpers: an address nobody holds a key for, on any network.
@@ -72,7 +89,7 @@ def _key_file(directory: Path, number: int, seed: bytes | None = None) -> Path:
 
 
 def _values(parameters: dict = EIGHT, constants: dict = chain_v1.CONSTANTS) -> list[str]:
-    """The arguments that give the eight parameters and the fifteen constants."""
+    """The arguments that give the eight parameters and the twenty one constants."""
     out: list[str] = []
     for name, value in {**parameters, **constants}.items():
         out += [f"--{name.replace('_', '-')}", str(value)]
@@ -263,6 +280,18 @@ def test_the_fee_floor_is_on_and_only_an_argument_that_says_nobody_else_joins_tu
     dear = {**EIGHT, "fee_floor_base": 1_000, "fee_floor_per_byte": 10}
     assert _run(_given(tmp_path, "dear.json", parameters=dear), capsys)[0] == 0
     assert _read(tmp_path / "dear.json")["state"]["parameters"] == {**dear, "fee_floor_enabled": True}
+    # Its two values at 0 refuse no fee: that floor is written with that argument and no other way. One of them
+    # above 0 is a floor.
+    nothing = {**EIGHT, "fee_floor_base": 0, "fee_floor_per_byte": 0}
+    code, out, err = _run(_given(tmp_path, "nothing.json", parameters=nothing), capsys)
+    assert code == 1 and "refuses no fee" in err and "--fee-floor-off-on-a-network-nobody-else-joins" in err
+    assert out == "" and not (tmp_path / "nothing.json").exists()
+    code, _, _ = _run(_given(tmp_path, "nobody.json", parameters=nothing)
+                      + ["--fee-floor-off-on-a-network-nobody-else-joins"], capsys)
+    assert code == 0 and _read(tmp_path / "nobody.json")["state"]["parameters"] == {**nothing,
+                                                                                     "fee_floor_enabled": False}
+    for part in ("fee_floor_base", "fee_floor_per_byte"):
+        assert _run(_given(tmp_path, f"{part}.json", parameters={**nothing, part: 1}), capsys)[0] == 0, part
     # No other argument names the floor, and no value of a run says whether it is on.
     floor = sorted(option for action in genesis_v1.arguments()._actions for option in action.option_strings
                    if "fee-floor" in option)
@@ -284,21 +313,28 @@ def test_the_fee_floor_is_on_and_only_an_argument_that_says_nobody_else_joins_tu
 def test_every_value_a_network_fixes_is_an_argument_for_which_the_program_has_no_value_of_its_own(
         tmp_path, capsys):
     """The moment, the name of the chain, the function of the root, the
-    eight parameters and the fifteen constants, the treasury, the
-    validators and the guardians are given, and the program has no value
-    of its own for any of them: without one it writes nothing, and names
-    what is missing. The network identifier alone has a way of its own: it
-    is drawn, as the note says (its section 3.1)."""
+    eight parameters and fifteen of the twenty one constants, the treasury,
+    the validators and the guardians are given, and the program has no
+    value of its own for any of them: without one it writes nothing, and
+    names what is missing. The network identifier alone has a way of its
+    own: it is drawn, as the note says (its section 3.1). Five constants
+    have a value of the program, which a run may replace: the wait of a
+    backup key and the time a declaration counts, those of the note, how
+    far behind its clock a validator lets a first proposal be dated, and
+    how many creations and calls of a contract a block holds."""
     parser = genesis_v1.arguments()
+    given = [name for name in chain_v1.CONSTANTS if name not in genesis_v1.DEFAULTS]
     required = {action.dest: action for action in parser._actions if action.required}
-    for name in [*EIGHT, *chain_v1.CONSTANTS, "out", "timestamp", "chain_id", "state_root_function", "validators"]:
+    for name in [*EIGHT, *given, "out", "timestamp", "chain_id", "state_root_function", "validators"]:
         assert name in required and required[name].default is None, name
-    assert set(required) == {*EIGHT, *chain_v1.CONSTANTS, "out", "timestamp", "chain_id", "state_root_function",
-                             "validators"}
+    assert set(required) == {*EIGHT, *given, "out", "timestamp", "chain_id", "state_root_function", "validators"}
     defaults = {action.dest: action.default for action in parser._actions if action.dest != "help"}
-    assert {name: default for name, default in defaults.items() if default not in (None, False, [])} == {}
+    assert {name: default for name, default in defaults.items() if default not in (None, False, [])} == {
+        "backup_key_delay_blocks": 1_209_600, "declaration_blocks": 1_209_600, "behind_seconds": 30,
+        "creations_per_block": 1, "calls_per_block": 1, "contract_bytes_per_block": 81_920} == genesis_v1.DEFAULTS
+    assert "emergency_round_ms" in given and len(given) == 15
     whole = _given(tmp_path)
-    flags = [f"--{name.replace('_', '-')}" for name in [*EIGHT, *chain_v1.CONSTANTS]]
+    flags = [f"--{name.replace('_', '-')}" for name in [*EIGHT, *given]]
     for flag in flags + ["--out", "--timestamp", "--chain-id", "--state-root-function", "--treasury", "--validator"]:
         position = whole.index(flag)
         width = 3 if flag == "--validator" else 2
@@ -392,6 +428,11 @@ def test_a_wrong_input_is_refused_and_nothing_is_written(tmp_path, capsys):
          "nowhere.json"),
         ("a key file nested 100,000 deep", _with(whole, "--validator", str(deep), str(STAKE)),
          f"the key file {deep} nests arrays and objects more than {nesting.MAX_JSON_DEPTH} deep"),
+        ("a fee floor that is on and refuses no fee", _with(_with(whole, "--fee-floor-base", "0"),
+                                                             "--fee-floor-per-byte", "0"),
+         "refused: a fee floor of 0 mukrn and 0 per byte refuses no fee: "),
+        ("a name of file longer than a system takes", _with(whole, "--out", str(tmp_path / ("x" * 300))),
+         "cannot be written"),
         ("a stake that is no whole number", _with(whole, "--validator", key, "ten"), "ten"),
     ]
     # A number is written in decimal digits of ASCII, as a number in a text of section 9.2 is: one number, one
@@ -415,6 +456,18 @@ def test_a_wrong_input_is_refused_and_nothing_is_written(tmp_path, capsys):
             code, out, err = _run(_with(whole, flag, text), capsys)
             assert code == 2 and f"argument {flag}: the value {text!r} is not a whole number" in err, (flag, text, err)
             assert out == "" and not (tmp_path / "genesis.json").exists(), (flag, text)
+    # An option that gives one value is given once, whether the two values differ or not.
+    single = [action.option_strings[0] for action in genesis_v1.arguments()._actions
+              if action.nargs is None and action.option_strings[0] not in ("--guardian", "--guardian-key")]
+    assert len(single) == 5 + 2 + len(EIGHT) + len(chain_v1.CONSTANTS)
+    for flag in single:
+        value = whole[whole.index(flag) + 1] if flag in whole else "ab" * 48
+        code, out, err = _run(whole + [flag, value] * (1 if flag in whole else 2), capsys)
+        assert code == 2 and out == "" and not (tmp_path / "genesis.json").exists(), flag
+        assert "given twice" in err or flag == "--treasury-hash" and "not allowed with" in err, (flag, err)
+    treasury = _without(whole, "--treasury") + ["--treasury-hash", "ab" * 48] * 2
+    code, out, err = _run(treasury, capsys)
+    assert code == 2 and "argument --treasury-hash: given twice" in err and out == ""
     # A genesis is never written over a file: the file is left as it was.
     (tmp_path / "genesis.json").write_bytes(b"kept")
     code, out, err = _run(whole, capsys)
@@ -438,6 +491,64 @@ def test_a_file_that_appears_after_the_first_look_is_not_written_over(tmp_path, 
     code, said, err = _run(_given(tmp_path), capsys)
     assert code == 1 and f"refused: {out} exists: a genesis is never written over a file\n" == err and said == ""
     assert out.read_bytes() == b"written by another"
+    # The file is looked for first: a run whose file exists builds nothing.
+    calls = []
+    monkeypatch.setattr(genesis_v1, "build", lambda *args, **kwargs: calls.append(args) or built(*args, **kwargs))
+    code, said, err = _run(_given(tmp_path), capsys)
+    assert code == 1 and f"refused: {out} exists: a genesis is never written over a file\n" == err and said == ""
+    assert calls == [] and out.read_bytes() == b"written by another"
+
+
+@pytest.mark.parametrize("stop", [OSError(errno.ENOSPC, "No space left on device"), KeyboardInterrupt()],
+                         ids=["the disk is full", "the run is interrupted"])
+def test_a_writing_that_stops_on_the_way_leaves_no_file(tmp_path, capsys, monkeypatch, stop):
+    """A genesis is written whole or not at all: what stops the writing
+    takes away the part that is written, and the same run writes it once
+    nothing stops it."""
+    out, opened = tmp_path / "genesis.json", Path.open
+
+    class Stopped:
+        def __init__(self, file) -> None:
+            self.file = file
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *given) -> None:
+            self.file.close()
+
+        def write(self, data: bytes) -> None:
+            self.file.write(data[:100])
+            self.file.flush()
+            assert out.stat().st_size == 100
+            raise stop
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", lambda self, mode="r", *given, **named:
+                      Stopped(opened(self, mode)) if mode == "xb" else opened(self, mode, *given, **named))
+        if isinstance(stop, OSError):
+            code, said, err = _run(_given(tmp_path), capsys)
+            assert (code, said) == (1, "") and err == f"refused: {out} cannot be written: No space left on device\n"
+        else:
+            with pytest.raises(KeyboardInterrupt):
+                genesis_v1.main(_given(tmp_path))
+    assert not out.exists()
+    assert _run(_given(tmp_path), capsys)[0] == 0 and _read(out)["version"] == 1
+
+
+@pytest.mark.parametrize("name, encoding, said", [("genesis-\u00e9.json", "ascii", "genesis-\\xe9.json"),
+                                                  ("genesis-\udcff.json", "utf-8", "genesis-\\udcff.json")],
+                         ids=["a letter the output has no character for", "a name that is no text"])
+def test_the_program_says_what_it_wrote_on_an_output_that_cannot_say_the_name_of_the_file(tmp_path, monkeypatch, name,
+                                                                                           encoding, said):
+    """A name of file can hold what a strict output refuses to write: the
+    program says it by its number, and says the rest."""
+    held = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(held, encoding=encoding, errors="strict"))
+    assert genesis_v1.main(_given(tmp_path, name)) == 0
+    sys.stdout.flush()
+    text = held.getvalue().decode(encoding)
+    assert said in text and "block of level 0: " in text and (tmp_path / name).exists()
 
 
 def test_a_genesis_its_schema_refuses_is_refused_by_the_function_that_builds_it():
@@ -526,7 +637,7 @@ def test_the_program_runs_from_the_command_line(tmp_path):
     genesis and says the hash of its block of level 0, or stops with 1 and
     says why on its error stream."""
     argv = _given(tmp_path)
-    program = [sys.executable, "-B", str(ROOT / "tests" / "genesis_v1.py")]
+    program = [sys.executable, "-B", str(ROOT / "scripts" / "genesis_v1.py")]
     done = subprocess.run(program + argv, capture_output=True, text=True, timeout=300, cwd=str(tmp_path))
     assert done.returncode == 0, done.stderr
     value = _read(tmp_path / "genesis.json")
@@ -551,7 +662,7 @@ def test_the_program_reads_no_clock_and_draws_nothing_but_the_network_identifier
     assert len(genesis_v1.draw_network_id()) == keys.NETWORK_ID_BYTES
     assert genesis_v1.draw_network_id() != genesis_v1.draw_network_id()
     # In the text of the program: no clock, no other generator, and the one draw in its own function.
-    tree = ast.parse((ROOT / "tests" / "genesis_v1.py").read_text(encoding="utf-8"))
+    tree = ast.parse((ROOT / "scripts" / "genesis_v1.py").read_text(encoding="utf-8"))
     imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
                 for alias in node.names}
     imported |= {(node.module or "").split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
@@ -563,14 +674,273 @@ def test_the_program_reads_no_clock_and_draws_nothing_but_the_network_identifier
     assert [owner.get(node) for node in draws] == ["draw_network_id"]
 
 
-def test_nothing_in_the_node_imports_the_program_and_it_stands_with_the_helpers_of_the_tests():
-    """The program imports kern.keys and kern.state, which the node does
-    not use yet: it is no script, since the test of the inventory reads
-    scripts/ and refuses there what imports them. Nothing outside the
-    tests names it."""
-    assert (ROOT / "tests" / "genesis_v1.py").exists() and not (ROOT / "scripts" / "genesis_v1.py").exists()
-    for directory in ("kern", "kern_explorer", "scripts", "networks"):
+def test_nothing_in_the_node_imports_the_program_and_it_stands_in_the_scripts():
+    """The program is a tool of the operators, in scripts/: nothing in the
+    node or the explorer names it, and the generator of the devnet and the
+    helpers of the tests build their genesis with it."""
+    assert (ROOT / "scripts" / "genesis_v1.py").exists() and not (ROOT / "tests" / "genesis_v1.py").exists()
+    for directory in ("kern", "kern_explorer"):
         for path in sorted((ROOT / directory).rglob("*.py")):
             assert "genesis_v1" not in path.read_text(encoding="utf-8"), path
-    source = " ".join((ROOT / "tests" / "genesis_v1.py").read_text(encoding="utf-8").split())
-    assert "This is no test file, and nothing in the node uses it." in source
+    assert "genesis_v1.build(" in (ROOT / "networks" / "devnet_bootstrap.py").read_text(encoding="utf-8")
+    assert Path(genesis_v1.__file__).resolve() == (ROOT / "scripts" / "genesis_v1.py").resolve()
+
+
+# ---------------------------------------------------------------------------
+# A network that holds value, the wait of a backup key, a key file of structure version 1
+# ---------------------------------------------------------------------------
+
+MAINNET = "kern-mainnet-midgard"                # a `chain_id` that names a main network
+UNPUBLISHED = bytes(range(0x5A, 0x7A))          # a seed of this file alone, of neither form the guards look for
+
+
+def _mainnet(argv: list[str]) -> list[str]:
+    """The same run for a main network, which holds value and says so: its
+    backup keys wait the value of the note, its blocks hold one creation and
+    one call of a contract and add 81,920 bytes to the contracts at most, and
+    its epochs last 14,400 levels."""
+    for option, value in (("--chain-id", MAINNET), ("--backup-key-delay-blocks", "1209600"),
+                          ("--creations-per-block", "1"), ("--calls-per-block", "1"),
+                          ("--contract-bytes-per-block", "81920"), ("--epoch-blocks", "14400"),
+                          ("--delegation-unbonding-blocks", "14400")):
+        argv = _with(argv, option, value)
+    return argv + ["--holds-value"]
+
+
+def _published(number: int) -> str:
+    """The address that a seed of one byte repeated 32 times gives."""
+    return keys.Keypair(bytes([number]) * 32, NETWORK).address
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda d: [], id="its validator is an identity of the tests"),
+    pytest.param(lambda d: ["--guardian-key", str(_key_file(d, 7))], id="a guardian by the key file of a public seed"),
+    pytest.param(lambda d: ["--fund-key", str(_key_file(d, 8)), "1000"], id="an account by the key file of a "
+                                                                            "public seed"),
+    pytest.param(lambda d: ["--fund", _published(0xF1), "1000"], id="the address of a placeholder account"),
+    pytest.param(lambda d: ["--fund", _published(0xFA), "1000"], id="the address of the faucet of the devnet"),
+    pytest.param(lambda d: ["--fund", _published(1), "1000"], id="the address of a validator of the devnet"),
+    pytest.param(lambda d: ["--fund", _published(0x9B), "1000"], id="the address of a guardian of the devnet"),
+    pytest.param(lambda d: ["--validator", str(_key_file(d, 97, bytes([5]) * 32)), str(STAKE)],
+                 id="the fifth validator of a devnet"),
+    pytest.param(lambda d: ["--fund-key", str(_key_file(d, 97, bytes([5]) * 32)), "1000"],
+                 id="an account by the key file of the fifth validator of a devnet"),
+])
+def test_a_main_network_made_of_public_seeds_is_refused_and_nothing_is_written(tmp_path, capsys, change):
+    """A genesis of a network that holds value, and whose validators,
+    guardians or funded accounts are made of the seeds the repository
+    publishes (the placeholder seeds, those of a devnet and the numbered
+    identities of the tests): whoever reads the repository holds their keys.
+    The program refuses to write it, as the node refuses to start from it, by
+    the key file it is given or by the address."""
+    argv = _mainnet(_given(tmp_path))
+    if change(tmp_path):
+        argv = _with(argv, "--validator", str(_key_file(tmp_path, 99, UNPUBLISHED)), str(STAKE)) + change(tmp_path)
+    code, out, err = _run(argv, capsys)
+    assert code == 1 and out == "" and err.startswith("refused: ") and "holds value" in err, err
+    assert "public seeds" in err, err
+    assert not (tmp_path / "genesis.json").exists()
+
+
+# The seeds of a devnet of four validators, the one `scripts/devnet.py up` starts: its validators, its faucet and its
+# three guardians. networks/devnet_bootstrap.py publishes them.
+DEVNET_SEEDS = [*(devnet_bootstrap.VALIDATOR_SEED(number) for number in range(4)), devnet_bootstrap.FAUCET_SEED,
+                *devnet_bootstrap.GUARDIAN_SEEDS]
+
+
+@pytest.mark.parametrize("role", ["a validator", "a guardian", "a funded account"])
+def test_a_main_network_made_of_the_seeds_of_the_devnet_is_refused_and_nothing_is_written(tmp_path, capsys, role):
+    """The devnet publishes its seeds as the tests do theirs: they are among
+    the seeds both guards know, and a genesis of a network that holds value
+    and is made of one of them is refused by the program, which writes
+    nothing."""
+    assert set(DEVNET_SEEDS) <= set(kern.node.public_seeds()) and len(DEVNET_SEEDS) == 8
+    seed = {"a validator": DEVNET_SEEDS[0], "a guardian": DEVNET_SEEDS[5], "a funded account": DEVNET_SEEDS[4]}[role]
+    published = _key_file(tmp_path, 98, seed)
+    change = {"a validator": ["--validator", str(published), str(STAKE)],
+              "a guardian": ["--guardian-key", str(published)],
+              "a funded account": ["--fund-key", str(published), "1000"]}[role]
+    argv = _with(_mainnet(_given(tmp_path)), "--validator", str(_key_file(tmp_path, 99, UNPUBLISHED)), str(STAKE))
+    code, out, err = _run(argv + change, capsys)
+    assert code == 1 and out == "" and err.startswith("refused: ") and "holds value" in err, err
+    assert "public seeds" in err and not (tmp_path / "genesis.json").exists()
+
+
+def test_a_main_network_is_refused_a_guardian_of_the_devnet_given_by_its_address(tmp_path, capsys):
+    """A guardian given by its key file is refused for the seed it holds.
+    Given by its address alone, it is refused as the node refuses it."""
+    guardian = keys.Keypair(DEVNET_SEEDS[5], NETWORK).address
+    argv = _with(_mainnet(_given(tmp_path)), "--validator", str(_key_file(tmp_path, 99, UNPUBLISHED)), str(STAKE))
+    code, out, err = _run(argv + ["--guardian", guardian], capsys)
+    assert (code, out) == (1, "") and not (tmp_path / "genesis.json").exists()
+    assert err == f"refused: genesis '{MAINNET}' holds value, and its guardians are made from public seeds: " \
+                  f"{[guardian]}\n"
+
+
+def test_the_node_refuses_a_main_network_whose_validator_is_one_of_the_devnet():
+    """The node, given such a genesis without the program: a validator of
+    the devnet, on a main network (kern.node.check_genesis_safety)."""
+    pair, guardians = keys.Keypair(DEVNET_SEEDS[1], NETWORK), [chain_v1.address(f"guardian {n}") for n in range(3)]
+    genesis = genesis_v1.build(NETWORK, chain_v1.MOMENT, MAINNET, "json", chain_v1.address("the treasury"),
+                               guardians, [(pair.public_key, pair.backup_key, STAKE)], [], dict(EIGHT),
+                               {**chain_v1.CONSTANTS, "backup_key_delay_blocks": 1_209_600, "creations_per_block": 1,
+                                "calls_per_block": 1, "contract_bytes_per_block": 81_920, "epoch_blocks": 14_400,
+                                "delegation_unbonding_blocks": 14_400}, holds_value=True)
+    with pytest.raises(kern.node.GenesisRefused, match="holds value, and its validators hold keys"):
+        kern.node.check_genesis_safety(genesis)
+
+
+def test_control_a_main_network_of_seeds_nobody_published_is_written(tmp_path, capsys):
+    argv = _with(_mainnet(_given(tmp_path)), "--validator", str(_key_file(tmp_path, 99, UNPUBLISHED)), str(STAKE))
+    code, out, err = _run(argv, capsys)
+    assert code == 0, err
+    written = _read(tmp_path / "genesis.json")
+    assert written["state"]["chain_id"] == MAINNET and written["holds_value"] is True
+    assert kern.node.load_genesis(str(tmp_path / "genesis.json")) == written
+
+
+def test_a_network_that_holds_value_is_refused_what_the_node_refuses_of_it(tmp_path, capsys):
+    """What the node refuses of a network that holds value, the program
+    refuses to write: a fee floor that is off, backup keys that wait less
+    than the value of the note, first proposals dated too near to the clock
+    of a validator, or too far behind it, blocks that hold more than one
+    creation or more than one call of a contract or that add too much to the
+    contracts, and epochs that are too short. Without `--holds-value` the same
+    run is a network of tests, and is written."""
+    mine = _with(_given(tmp_path), "--validator", str(_key_file(tmp_path, 99, UNPUBLISHED)), str(STAKE))
+    for name, argv, said in (
+            ("off.json", _mainnet(mine) + ["--fee-floor-off-on-a-network-nobody-else-joins"],
+             "holds value, and its fee floor is off"),
+            ("short.json", _with(_mainnet(mine), "--backup-key-delay-blocks", "400"),
+             "holds value, and its backup keys wait 400 levels, fewer than the 1,209,600 of the note"),
+            ("near.json", _with(_mainnet(mine), "--behind-seconds", "9"),
+             "holds value, and its validators vote for a first proposal dated up to 9 seconds behind their clock, "
+             "which is not within 10 and 300"),
+            ("far.json", _with(_mainnet(mine), "--behind-seconds", "301"),
+             "holds value, and its validators vote for a first proposal dated up to 301 seconds behind their clock, "
+             "which is not within 10 and 300"),
+            ("creations.json", _with(_mainnet(mine), "--creations-per-block", "2"),
+             "holds value, and its blocks hold up to 2 creations of contracts, more than the 1 whose cost to a node "
+             "is measured"),
+            ("calls.json", _with(_mainnet(mine), "--calls-per-block", "1024"),
+             "holds value, and its blocks hold up to 1,024 calls of contracts, more than the 1 whose cost to a node "
+             "is measured"),
+            ("bytes.json", _with(_mainnet(mine), "--contract-bytes-per-block", "81921"),
+             "holds value, and its blocks add up to 81,921 bytes to the contracts of the state, more than 81,920"),
+            ("epoch.json", _with(_mainnet(mine), "--epoch-blocks", "14399"),
+             "holds value, and its epochs last 14,399 levels, fewer than 14,400")):
+        code, out, err = _run(_with(argv, "--out", str(tmp_path / name)), capsys)
+        assert code == 1 and out == "" and err == f"refused: genesis '{MAINNET}' {said}\n", err
+        assert not (tmp_path / name).exists()
+    code, _, err = _run(_with(mine + ["--fee-floor-off-on-a-network-nobody-else-joins"], "--out",
+                              str(tmp_path / "tests.json")), capsys)
+    assert code == 0, err
+    assert "holds_value" not in _read(tmp_path / "tests.json")
+
+
+def test_a_network_of_tests_is_told_that_its_blocks_hold_more_executions_than_what_is_measured(tmp_path, capsys):
+    """A run that does not say that its network holds value is given the two
+    bounds it asks for, and the program says of each one that is above the
+    measured value that it is. It says nothing of a bound of 1."""
+    said = {"creations_per_block": "creations_per_block: {:,}, above the 1 whose cost to a node is measured",
+            "calls_per_block": "calls_per_block: {:,}, above the 1 whose cost to a node is measured"}
+    for number, (creations, calls) in enumerate(((1, 1), (2, 1), (1, 7), (1_024, 2**32 - 1))):
+        argv = _with(_with(_given(tmp_path, f"{number}.json"), "--creations-per-block", str(creations)),
+                     "--calls-per-block", str(calls))
+        code, out, err = _run(argv, capsys)
+        assert (code, err) == (0, "")
+        given = {"creations_per_block": creations, "calls_per_block": calls}
+        assert {name: _read(tmp_path / f"{number}.json")["state"]["constants"][name] for name in given} == given
+        assert [line for line in out.splitlines() if "measured" in line] == [
+            said[name].format(value) for name, value in given.items() if value > 1]
+
+
+def test_the_program_and_the_node_have_one_source_for_the_bounds_of_a_block():
+    """What the program gives without an argument is what the node lets a
+    network that holds value have at most."""
+    assert (kern.node.MOST_CONTRACT_BYTES_PER_BLOCK, kern.node.LEAST_EPOCH_BLOCKS) == (81_920, 14_400)
+    assert genesis_v1.MOST_CONTRACT_BYTES_PER_BLOCK is kern.node.MOST_CONTRACT_BYTES_PER_BLOCK
+    assert (kern.node.MEASURED_CREATIONS_PER_BLOCK, kern.node.MEASURED_CALLS_PER_BLOCK) == (1, 1)
+    assert genesis_v1.MEASURED_CREATIONS_PER_BLOCK is kern.node.MEASURED_CREATIONS_PER_BLOCK
+    assert genesis_v1.MEASURED_CALLS_PER_BLOCK is kern.node.MEASURED_CALLS_PER_BLOCK
+    assert (genesis_v1.DEFAULTS["creations_per_block"], genesis_v1.DEFAULTS["calls_per_block"]) == (1, 1)
+    text = (ROOT / "scripts" / "genesis_v1.py").read_text(encoding="utf-8")
+    assert '"creations_per_block": MEASURED_CREATIONS_PER_BLOCK' in text
+    assert '"calls_per_block": MEASURED_CALLS_PER_BLOCK' in text
+    assert '"contract_bytes_per_block": MOST_CONTRACT_BYTES_PER_BLOCK' in text
+
+
+def test_a_genesis_that_names_a_main_network_is_written_only_with_holds_value(tmp_path, capsys):
+    """A main network holds value: a run whose `chain_id` holds `mainnet`
+    and that does not say the network holds value is refused, and nothing
+    is written, as the node refuses to start from such a genesis."""
+    mine = _with(_given(tmp_path), "--validator", str(_key_file(tmp_path, 99, UNPUBLISHED)), str(STAKE))
+    argv = _mainnet(mine)[:-1]
+    code, out, err = _run(argv, capsys)
+    assert code == 1 and out == "" and err.startswith(f"refused: genesis '{MAINNET}' names a main network, and does "
+                                                      "not say that it holds value"), err
+    assert not (tmp_path / "genesis.json").exists()
+    code, _, err = _run(argv + ["--holds-value"], capsys)
+    assert code == 0, err
+
+
+def test_the_backup_key_waits_the_value_of_the_note_unless_a_run_gives_another(tmp_path, capsys):
+    """The one constant the note gives a value for: 1,209,600 levels, about
+    fourteen days at one level per second, for a network that holds value
+    (note, section 6.4). A run that gives another, a network of tests,
+    has its own."""
+    argv = _without(_given(tmp_path, "note.json"), "--backup-key-delay-blocks")
+    code, _, err = _run(argv, capsys)
+    assert code == 0, err
+    assert _read(tmp_path / "note.json")["state"]["constants"]["backup_key_delay_blocks"] == 1_209_600
+    code, _, err = _run(_with(_given(tmp_path, "short.json"), "--backup-key-delay-blocks", "7"), capsys)
+    assert code == 0, err
+    assert _read(tmp_path / "short.json")["state"]["constants"]["backup_key_delay_blocks"] == 7
+
+
+def test_a_declaration_counts_and_a_first_proposal_is_dated_behind_by_the_values_of_the_program(tmp_path, capsys):
+    """Two more constants have a value of the program: the time a
+    declaration counts, 1,209,600 levels as the wait of a backup key, and
+    how far behind its clock a validator lets the block of a first proposal
+    be dated, 30 seconds (docs/api-stability.md, section 9.7). A run that
+    gives others has its own."""
+    argv = _without(_without(_given(tmp_path, "defaults.json"), "--declaration-blocks"), "--behind-seconds")
+    code, _, err = _run(argv, capsys)
+    assert code == 0, err
+    constants = _read(tmp_path / "defaults.json")["state"]["constants"]
+    assert (constants["declaration_blocks"], constants["behind_seconds"]) == (1_209_600, 30)
+    argv = _with(_with(_given(tmp_path, "given.json"), "--declaration-blocks", "9"), "--behind-seconds", "45")
+    code, _, err = _run(argv, capsys)
+    assert code == 0, err
+    constants = _read(tmp_path / "given.json")["state"]["constants"]
+    assert (constants["declaration_blocks"], constants["behind_seconds"]) == (9, 45)
+
+
+def _v1_key_file(directory: Path, number: int, network: bytes, address: str | None = None) -> Path:
+    path = directory / f"v1-{number}-{network.hex()[:8]}.json"
+    path.write_text(json.dumps({"address": address or keys.Keypair(identities_v1.seed(number), network).address,
+                                "derivation": "KERN-KEY-DERIVATION-V2", "network_id": network.hex(),
+                                "seed_hex": identities_v1.seed(number).hex()}), encoding="utf-8")
+    return path
+
+
+def test_a_key_file_of_structure_version_1_is_read_on_the_network_it_names(tmp_path, capsys):
+    """A key file that names its network gives its seed on that network.
+    One of another network, and one whose address is not the address of
+    its own keys, the key file of a rotated key, are refused: a genesis
+    records the first keys of a validator, whose hash is its address."""
+    good = _with(_given(tmp_path, "good.json"), "--validator", str(_v1_key_file(tmp_path, 0, NETWORK)), str(STAKE))
+    code, _, err = _run(good, capsys)
+    assert code == 0, err
+    assert _read(tmp_path / "good.json")["state"]["validators"][0]["address"] == identities_v1.identity(0).address
+    other = _v1_key_file(tmp_path, 0, OTHER)
+    code, out, err = _run(_with(_given(tmp_path, "other.json"), "--validator", str(other), str(STAKE)), capsys)
+    assert code == 1 and out == "" and err == (f"refused: the key file {other} is of the network {OTHER.hex()}, "
+                                              f"not of {NETWORK.hex()}\n"), err
+    rotated = _v1_key_file(tmp_path, 1, NETWORK, identities_v1.identity(0).address)
+    code, out, err = _run(_with(_given(tmp_path, "rotated.json"), "--validator", str(rotated), str(STAKE)), capsys)
+    assert code == 1 and out == "" and err == (f"refused: the key file {rotated} signs for "
+                                              f"{identities_v1.identity(0).address}, "
+                                              "which is not the address of its own keys: a genesis records the "
+                                              "first keys of an account\n"), err
+    assert not (tmp_path / "other.json").exists() and not (tmp_path / "rotated.json").exists()

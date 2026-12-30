@@ -11,13 +11,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
 
-from kern.crypto import KernKeypair
+from nacl.signing import SigningKey
+
+from kern import keys, schemas
 from kern.evm import bn254
 from kern.evm.frames import (
     _precompile_ecrecover,
     _precompile_ripemd160,
     _ripemd160_pure,
 )
+
+import identities_v1  # noqa: E402
+
+NETWORK = identities_v1.NETWORK                 # the network identifier of the vectors
 
 # Official RIPEMD-160 test vectors (Dobbertin, Bosselaers, Preneel).
 VECTORS = {
@@ -45,21 +51,22 @@ def test_precompile_never_returns_zeros_without_openssl(monkeypatch):
         return real_new(name, *a, **k)
 
     monkeypatch.setattr(hashlib, "new", no_ripemd)
-    out = _precompile_ripemd160(b"abc")
+    out = _precompile_ripemd160(NETWORK, b"abc")
     assert out == b"\x00" * 12 + bytes.fromhex(VECTORS[b"abc"])
 
 
 def test_ecrecover_is_an_ed25519_verifier():
-    kp = KernKeypair.from_seed(bytes([9]) * 32)
+    # The Ed25519 key the identity 9 has for contracts, which is no part of its account key (note, section 3.2).
+    kp = SigningKey(keys.contract_key(identities_v1.seed(9), NETWORK))
     msg = hashlib.sha256(b"hello").digest()
-    sig = kp.sign(msg)
-    pub = kp.public_key
-    out = _precompile_ecrecover(msg + pub + sig)
-    expected = hashlib.blake2b(pub, digest_size=20, key=b"kern.addr").digest()
+    sig = kp.sign(msg).signature
+    pub = bytes(kp.verify_key)
+    out = _precompile_ecrecover(NETWORK, msg + pub + sig)
+    expected = schemas.evm_signer_address(NETWORK, pub)        # the first 20 bytes of H("kern.evm.signer", key)
     assert out == b"\x00" * 12 + expected
     bad = bytearray(sig)
     bad[0] ^= 1
-    assert _precompile_ecrecover(msg + pub + bytes(bad)) == b"\x00" * 32
+    assert _precompile_ecrecover(NETWORK, msg + pub + bytes(bad)) == b"\x00" * 32
 
 
 def test_pairing_without_backend_raises_instead_of_accepting(monkeypatch):

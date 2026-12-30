@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
-"""Tests for v0.9: observability (logs/metrics), fuzzing harness,
-chaos / stress tests."""
+"""Tests for v0.9: observability (logs/metrics), the bytecode fuzzer of
+the Mini-EVM (tests/evm_fuzzing.py), chaos / stress tests."""
 
 import io
 import json
@@ -10,23 +10,18 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
 
-from kern.fuzzing import (
-    fuzz_evm_determinism,
-    fuzz_governance_invariants,
-    fuzz_transaction_safety,
-    random_bytecode,
-    run_all_fuzzers,
-)
+import kern.observability
+from evm_fuzzing import fuzz_evm_determinism, random_bytecode
 from kern.observability import (
     Counter,
     Gauge,
     Histogram,
     JsonFormatter,
-    REGISTRY,
     Registry,
     configure_structured_logging,
     observe_latency,
@@ -136,19 +131,18 @@ def test_render_metrics_includes_all_canonical():
     # A handful of expected names:
     for name in [
         "kern_blocks_applied_total",
-        "kern_transactions_applied_total",
         "kern_chain_height",
         "kern_total_supply_mukrn",
     ]:
         assert name in output
 
 
-def test_observe_latency_records_to_histogram():
-    h = REGISTRY._metrics["kern_block_apply_seconds"]
-    initial_count = h.count
-    with observe_latency("kern_block_apply_seconds"):
+def test_observe_latency_records_to_histogram(monkeypatch):
+    monkeypatch.setattr(kern.observability, "REGISTRY", Registry())
+    h = kern.observability.REGISTRY.histogram("test_latency_seconds")
+    with observe_latency("test_latency_seconds"):
         time.sleep(0.001)
-    assert h.count == initial_count + 1
+    assert h.count == 1
 
 
 # ===========================================================================
@@ -180,47 +174,6 @@ def test_fuzz_evm_determinism_seeded_reproducible():
 
 
 # ===========================================================================
-# Fuzzing — transaction safety
-# ===========================================================================
-
-def test_fuzz_transaction_safety_conserves_supply():
-    result = fuzz_transaction_safety(iterations=100, seed=1)
-    assert result["supply_conserved"]
-    assert result["success"], f"Failures: {result['failures']}"
-
-
-def test_fuzz_transaction_safety_makes_some_successful():
-    """Sanity: at least some random txs should succeed."""
-    result = fuzz_transaction_safety(iterations=200, seed=1)
-    assert result["successful"] > 0
-
-
-# ===========================================================================
-# Fuzzing — governance invariants
-# ===========================================================================
-
-def test_fuzz_governance_invariants_passes():
-    result = fuzz_governance_invariants(iterations=100, seed=1)
-    assert result["success"], f"Failures: {result['failures']}"
-
-
-def test_fuzz_governance_invariants_creates_proposals():
-    result = fuzz_governance_invariants(iterations=100, seed=42)
-    assert result["proposals_created"] > 0
-
-
-# ===========================================================================
-# Composite chaos run
-# ===========================================================================
-
-def test_run_all_fuzzers_passes_at_low_iterations():
-    """Combined fuzzing run with modest iteration count.
-    The chaos test in CI / nightly bumps iterations to 10000."""
-    result = run_all_fuzzers(iterations=50, seed=7)
-    assert result["overall_success"], result
-
-
-# ===========================================================================
 # Chaos: long-running scenarios
 # ===========================================================================
 
@@ -230,11 +183,6 @@ def test_chaos_evm_determinism_1000_iter():
     the default suite."""
     result = fuzz_evm_determinism(iterations=1000, seed=0)
     assert result["success"], f"Failures: {result['failures'][:3]}"
-
-
-def test_chaos_governance_500_iter():
-    result = fuzz_governance_invariants(iterations=500, seed=0)
-    assert result["success"], result["failures"][:3]
 
 
 if __name__ == "__main__":

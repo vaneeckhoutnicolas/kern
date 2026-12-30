@@ -41,6 +41,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from kern.evm import Op, VmState, execute, single_step_verify, step
 
+import identities_v1  # noqa: E402
+
+NETWORK = identities_v1.NETWORK                 # the network identifier of the vectors
+
 WORD = 32
 PUSH_PRICE = 3
 MSTORE_PRICE = 3
@@ -74,7 +78,7 @@ def store(offset: int, value: int = 1) -> bytes:
 
 def last(code: bytes, gas: int) -> VmState:
     """The state in which `code` stops."""
-    return execute(code, gas=gas).states[-1]
+    return execute(NETWORK, code, gas=gas).states[-1]
 
 
 def held(size: int) -> int:
@@ -204,11 +208,11 @@ def test_the_referee_of_a_dispute_gets_a_verdict(op, length, gas):
     failed = before.clone()
     failed.halted = True
     failed.reverted = True
-    truth, other = failed.commitment_hex(), "00" * 32
+    truth, other = failed.commitment_hex(NETWORK), "00" * 32
 
-    verdict = single_step_verify(code, before, truth, other, 3)
+    verdict = single_step_verify(NETWORK, code, before, truth, other, 3)
     assert verdict.sequencer_wins and verdict.verified_commitment == truth
-    verdict = single_step_verify(code, before, other, truth, 3)
+    verdict = single_step_verify(NETWORK, code, before, other, truth, 3)
     assert verdict.challenger_wins and verdict.verified_commitment == truth
 
 

@@ -1,304 +1,199 @@
 # Setup Guide — Delegator
 
-**Audience**: KRN holders who want to earn baking yield by delegating to a validator, without running their own node.
+**Audience**: KRN holders who want a share of the rewards of a validator, without running a node.
 
 **Maintainer**: Nicolas Van Eeckhout (founder).
 
 **Prerequisites**:
-- KRN balance on Yggdrasil testnet or Midgard mainnet
-- A Kern keypair (private key file or hardware wallet)
-- Network access to a Kern RPC node (your own, or a public one)
-- A terminal with Python 3.11+ for the CLI examples, OR a Kern-compatible wallet (when available)
+- KRN on a Kern network. No public network is in operation: what this guide says of Yggdrasil and Midgard is how they are planned, and its commands can be tried on a [local network](running-a-node.md)
+- The identifier of that network, 64 characters of hexadecimal, from a source you trust
+- The interface of a Kern node (your own, or a public one)
+- A terminal with Python 3.11+ and this repository, installed. The commands below are written for a Unix shell: PowerShell does not read them as they are
 
-**What this guide covers**: Pick a validator, build and sign a `DELEGATE_STAKE` transaction, inject it, verify the delegation, monitor rewards, switch validators, or undelegate.
+**What this guide covers**: Make a key, choose a validator, delegate, read what became of the delegation, change validator, and stop.
 
-**Estimated time**: 10 minutes for the delegation itself; ongoing monitoring of rewards is passive.
+**Estimated time**: 10 minutes for the delegation itself.
 
-**Cost**: ~2 000 mukrn (= 0.002 KRN) per delegate/undelegate transaction.
+**Cost**: the fee of each transaction, the [fee floor](fee-floor.md) of the network when it is on. The wallet shows the fee before it asks.
 
 ---
 
 ## Concept refresher (one paragraph)
 
-Kern uses **bonded delegation**: the amount you delegate leaves your spendable balance and is locked with the validator you choose. No LST derivative is minted. Your bond counts toward that validator's consensus weight from the next epoch, and it is slashed if the validator misbehaves. When you undelegate, the bond stays locked (and slashable) for the unbonding period, 86 400 blocks by default, then returns to your balance. You receive baking yield in proportion to your share of the validator's effective stake, minus the validator's commission (default 10%). For full mechanics see [staking.md](staking.md).
+Kern uses **bonded delegation**: the amount you delegate leaves your spendable balance and is held by the protocol, for the validator you choose. No derivative token is minted. Your bond counts toward that validator's consensus weight from the next epoch, and it is slashed if the validator signs two conflicting votes. When you undelegate, the bond stays locked, and slashable for what was signed before, for the unbonding period of the network (`delegation_unbonding_blocks` in its genesis, 86,400 blocks on a devnet), then returns to your balance. When your validator proposes a block, it keeps a tenth of what it receives as its commission, and the rest is shared in proportion to what backs it. For the full rules see [staking.md](staking.md).
 
 ---
 
-## Step 1 — Locate a Kern RPC endpoint
-
-You need a node to query and to inject transactions through.
-
-**Option A — Public RPC** (recommended for most users):
+## Step 1 — Install the wallet and find a node
 
 ```bash
-# Yggdrasil testnet (when launched):
-export KERN_RPC=https://rpc.yggdrasil.kern.protocol
-
-# Midgard mainnet (after launch):
-export KERN_RPC=https://rpc.midgard.kern.protocol
+git clone https://github.com/vaneeckhoutnicolas/kern.git
+cd kern
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
 ```
 
-(These URLs are placeholders — actual endpoints will be published with each network launch.)
-
-**Option B — Your own local node**:
+The wallet reads the address of the node in `KERN_RPC`:
 
 ```bash
-export KERN_RPC=http://localhost:8732
+# Your own node, which is also the default:
+export KERN_RPC=http://127.0.0.1:8732
+
+# A public one, once a network publishes it:
+# export KERN_RPC=https://...
 ```
 
-See [setup-validator.md](setup-validator.md) if you want to run your own node.
+See [running-a-node.md](running-a-node.md) to run your own node.
 
 **Verification**:
 
 ```bash
-curl -s $KERN_RPC/chain/head | python -m json.tool | head -10
-# Expected: JSON with level, round, timestamp, etc.
+python scripts/kern_wallet.py head
+# Expected: JSON with level, hash, timestamp, proposer
 ```
 
-If the curl fails, the endpoint is wrong or down — try another.
+If the command fails, the address is wrong or the node is down: try another.
 
 ---
 
-## Step 2 — Check your balance
+## Step 2 — Make your key and check your balance
+
+A key is made for one network, and its address is good on that network alone:
 
 ```bash
-export MY_ADDRESS="kn1..."   # your kn1 address
-
-curl -s $KERN_RPC/chain/balance/$MY_ADDRESS | python -m json.tool
-# Expected: {"balance": <integer in mukrn>}
+python scripts/kern_wallet.py keygen --out mykey.json --network-id <network identifier>
 ```
 
-If you don't have KRN yet:
-- Yggdrasil testnet: use the faucet at `https://faucet.yggdrasil.kern.protocol` (URL when launched)
-- Midgard mainnet: acquire from an exchange or from the public sale (see [tokenomics.md](tokenomics.md) §4)
+The file holds the seed of your key in clear text, and is readable by you alone. **Back it up offline.** Whoever holds it can spend your KRN, and nobody can give it back to you. If you already have a key file for this network, use it.
+
+Receive KRN at the address the command prints, then:
+
+```bash
+python scripts/kern_wallet.py balance mykey.json
+# Expected: the address, its balance, its nonce, and whether its key is in the registry
+```
+
+Before it signs anything, the wallet asks the node for the identifier of its network, and signs nothing when it is not the one of the key file.
 
 ---
 
 ## Step 3 — Choose a validator
 
-List active validators:
-
 ```bash
-curl -s $KERN_RPC/chain/validators | python -m json.tool
+python scripts/kern_wallet.py validators
+# Expected: one line for each validator, its address and its weight
 ```
 
-You'll get a list like:
+**Selection criteria** (see [staking.md](staking.md) §5):
 
-```json
-[
-  {
-    "address": "kn1baker1...",
-    "pubkey": "9XYepk...",
-    "stake": 1000000000,
-    "commission_rate": 10
-  },
-  ...
-]
-```
-
-**Selection criteria** (see [staking.md](staking.md) §5 for full guidance):
-
-- **Commission**: lower is better, all else equal. 5-15% is the typical range.
-- **Stake**: avoid the single largest — that concentrates the network.
-- **Uptime**: not visible in this RPC; check the block explorer when available, or ask in community channels.
-- **Identity**: a validator with a public website/Twitter is more reputable than an anonymous one.
+- **Commission**: it is the same for every validator, a tenth. There is nothing to compare.
+- **Weight**: avoid the largest, since that concentrates the network.
+- **Presence**: a validator that is offline proposes nothing and earns nothing. The blocks of the chain name their proposer.
+- **Slashing history**: a validator that signed two conflicting votes once is a warning.
 
 For this guide, set:
 
 ```bash
-export VALIDATOR="kn1baker_address_of_your_choice"
+export VALIDATOR="kn1..."    # the address of the validator you choose
 ```
 
 ---
 
-## Step 4 — Get your current nonce
+## Step 4 — Decide how much
 
-Every transaction needs a strictly-increasing nonce per sender. Fetch yours:
+Keep some KRN in your balance: the transaction that ends a delegation pays its fee from it, and the KRN you delegate cannot pay anything.
 
-```bash
-curl -s $KERN_RPC/chain/nonce/$MY_ADDRESS | python -m json.tool
-# Expected: {"nonce": N}
-```
-
-Note `N`. The next transaction you sign must use `nonce: N`.
+One account delegates to one validator at a time. It can add to its delegation whenever it wants. To delegate to two validators at once, use two accounts.
 
 ---
 
-## Step 5 — Build, sign, and inject the DELEGATE_STAKE transaction
-
-Save your private key (or seed) to a file `mykey.json` in this format (only used locally — never share):
-
-```json
-{
-  "address": "kn1...",
-  "public_key": "9XYepk...",
-  "seed_hex": "<64 hex characters>"
-}
-```
-
-Then run:
+## Step 5 — Delegate
 
 ```bash
-python <<PYEOF
-import json, urllib.request, os
-
-from kern.crypto import KernKeypair
-from kern.transaction import make_delegate_stake
-
-with open("mykey.json") as f:
-    keydata = json.load(f)
-kp = KernKeypair.from_seed(bytes.fromhex(keydata["seed_hex"]))
-
-# Get current nonce
-rpc = os.environ["KERN_RPC"]
-req = urllib.request.urlopen(f"{rpc}/chain/nonce/{kp.address}")
-nonce = json.loads(req.read())["nonce"]
-
-# Build the transaction
-tx = make_delegate_stake(
-    sender_kp=kp,
-    validator=os.environ["VALIDATOR"],
-    nonce=nonce,
-)
-
-# Inject
-body = json.dumps(tx.to_dict()).encode()
-req = urllib.request.Request(
-    f"{rpc}/chain/inject_transaction",
-    data=body,
-    headers={"Content-Type": "application/json"},
-)
-resp = urllib.request.urlopen(req)
-result = json.loads(resp.read())
-print("Injected. Tx hash:", result["hash"])
-PYEOF
+python scripts/kern_wallet.py delegate mykey.json --validator $VALIDATOR --amount 100
 ```
 
-**Verification** (wait ~3 seconds for the next block, then):
+The wallet shows the amount, the fee and the nonce, asks, then signs and sends. It gives the hash of the transaction, which says that the node took it, not that a block did.
+
+**Verification**, after the next block:
 
 ```bash
-curl -s $KERN_RPC/chain/balance/$MY_ADDRESS | python -m json.tool
-# Note the balance — it dropped by ~2_000 mukrn (the delegation fee)
-
-# Inspect the live state to confirm your delegation is on-chain.
-# (Requires direct state inspection; the production /chain/governance
-# endpoint exposes governance state. For delegations, query a future
-# endpoint /chain/delegations/<address> or use a block explorer.)
+python scripts/kern_wallet.py balance mykey.json
 ```
 
-For now, the canonical way to confirm a delegation is to query a block explorer that surfaces it, or run a local node and inspect `state["delegations"][MY_ADDRESS]`.
+Your nonce has gone up by one, and your balance has gone down by the amount and the fee. If it has gone down by the fee alone, the block holds the transaction and the delegation failed: see "Common issues". The interface of a node has no path for a delegation, and does not say whether the operation of a transaction succeeded: the balance is what tells.
 
 ---
 
 ## Step 6 — Monitor your rewards
 
-Once delegated, your share of block rewards is credited to your balance automatically at each block your validator proposes. To check growth:
+Your share is credited to your balance in each block your validator proposes, from the block that holds your delegation. Nothing is to be claimed:
 
 ```bash
-# Snapshot now
-B1=$(curl -s $KERN_RPC/chain/balance/$MY_ADDRESS | python -c "import json,sys; print(json.load(sys.stdin)['balance'])")
-echo "Balance now: $B1 mukrn"
-
-# Wait 1 hour, then re-check
-sleep 3600
-B2=$(curl -s $KERN_RPC/chain/balance/$MY_ADDRESS | python -c "import json,sys; print(json.load(sys.stdin)['balance'])")
-echo "Balance after 1h: $B2 mukrn"
-echo "Earned: $((B2 - B1)) mukrn over 1 hour"
+python scripts/kern_wallet.py balance mykey.json
 ```
 
-Expected yield (at ~50% staking ratio and 10% validator commission):
-
-| Annual yield | Approximate range |
-|---|---|
-| Gross (validator earns) | 0.25% to 3% |
-| After 10% commission | 0.225% to 2.7% |
-| On a 1 000 KRN balance | ~2.25 to 27 KRN per year |
-
-These are protocol-level estimates. Actual yield depends on your validator's uptime and the network's staking ratio.
+A validator is drawn to propose according to its weight, so the time between two credits depends on it. Kern promises no return: what a block pays depends on how much of the supply is staked, on what the treasury takes, and on your validator being there. [`tokenomics.md`](tokenomics.md) §6 gives the rule.
 
 ---
 
 ## Step 7 (optional) — Switch validators
 
-You can re-delegate at any time. There is no waiting period.
+A delegation does not move from one validator to another. To change validator, end the delegation first, then wait for the unbonding period, and delegate the same KRN when they are back in your balance:
 
 ```bash
-export NEW_VALIDATOR="kn1different_baker_address"
+python scripts/kern_wallet.py undelegate mykey.json
 
-# Same as Step 5, but with the new validator and nonce N+1
+# After the unbonding period, once the balance shows the KRN again:
+python scripts/kern_wallet.py delegate mykey.json --validator <the other validator> --amount 100
 ```
 
-Use the same Python snippet from Step 5 with `make_delegate_stake(validator=NEW_VALIDATOR, nonce=current_nonce)`.
+While you delegate to one validator, a delegation to another fails, and its fee is paid. Once the delegation has ended, other KRN of the same account can go to the new validator at once: only those that are unbonding wait.
 
-**Verification**: query the chain state to confirm the new delegation target.
+During the unbonding period your KRN earn nothing, and are still slashed if the first validator is reported for a vote it signed while they backed it.
 
 ---
 
 ## Step 8 (optional) — Stop delegating
 
-If you want to stop delegating entirely (stop earning yield, also stop being exposed to validator slashing):
-
 ```bash
-python <<PYEOF
-import json, urllib.request, os
-
-from kern.crypto import KernKeypair
-from kern.transaction import make_undelegate_stake
-
-with open("mykey.json") as f:
-    keydata = json.load(f)
-kp = KernKeypair.from_seed(bytes.fromhex(keydata["seed_hex"]))
-
-rpc = os.environ["KERN_RPC"]
-nonce = json.loads(urllib.request.urlopen(f"{rpc}/chain/nonce/{kp.address}").read())["nonce"]
-
-tx = make_undelegate_stake(sender_kp=kp, nonce=nonce)
-body = json.dumps(tx.to_dict()).encode()
-req = urllib.request.Request(
-    f"{rpc}/chain/inject_transaction", data=body,
-    headers={"Content-Type": "application/json"},
-)
-print("Injected. Tx hash:", json.loads(urllib.request.urlopen(req).read())["hash"])
-PYEOF
+python scripts/kern_wallet.py undelegate mykey.json
 ```
 
-After the next block, you are no longer delegating.
+It ends the whole delegation: there is no partial end. From the block that holds the transaction, your KRN carry no weight and earn nothing. They return to your balance by themselves in the block that ends the unbonding period, less what a slash took.
 
 ---
 
 ## Slashing risk — what you're exposed to
 
-If your chosen validator misbehaves (double-baking, double-endorsing, or equivocating in governance votes), they are slashed by **30% of their stake**. As a delegator, **you are slashed by the same percentage of your delegated balance**.
+A validator that signs two conflicting votes, in consensus or in governance, loses **30% of its stake**, and so does each delegation that backed it when it signed the second one.
 
-Concretely: if you delegate 1 000 KRN to a validator who gets slashed, you lose 300 KRN (burned, not paid to anyone).
+For example, if 1,000 KRN of yours backed the validator at that level, 300 KRN are burned. Nobody receives them. KRN you delegated after that level, or whose delegation had ended before it, are not touched. See [staking.md](staking.md) §4.
 
-This is the "skin in the game" property that makes validator selection a meaningful decision. See [staking.md](staking.md) §4 for full details.
-
-To minimize slashing risk:
-- Pick validators with publicly verifiable operations
-- Diversify across multiple validators by splitting your KRN across multiple addresses
-- Monitor news of slashing events on the chain explorer
+To limit that risk:
+- Choose a validator whose operator you can identify and ask
+- Split your KRN between several accounts, each with its own validator
 
 ---
 
 ## Common issues
 
+A transaction that a node refuses costs nothing. One whose operation fails is in a block, and has paid its fee.
+
 | Symptom | Cause | Fix |
 |---|---|---|
-| `validator not in active set` error on injection | The validator address is wrong, or that validator was removed | Re-check `chain/validators` for current list |
-| `cannot delegate to self` | You're delegating to your own address | Pick a different validator address |
-| Balance unchanged after 1 hour | Your validator hasn't proposed a block yet | Check `chain/head` — has the level advanced? If not, the chain is paused. If yes, your validator may have very small stake; rewards are slow |
-| Transaction signature fails | Your `seed_hex` is wrong | Verify with a fresh keygen; never edit it manually |
-| `nonce too low` | You used a stale nonce | Re-fetch with `chain/nonce/<address>` and retry |
-| `insufficient balance` | Your balance dropped below fee + gas | Top up the account |
-| Cannot find an explorer to verify delegations | — | Use [Heimdall](setup-heimdall-operator.md), the official Kern block explorer; its `/account/<your-address>` and `/validators` pages show all the information you need |
+| The wallet says that the node is on another network | The key file is for another network | Use the key file of this network, or the node of the right one |
+| The node refuses the transaction | Its answer gives the reason: the nonce, the fee, the balance | Correct what it says, then send again |
+| The fee was paid and nothing was delegated | The address is not one of a validator of the network, or is your own; you already delegate to another validator; or the balance did not hold the amount beside the fee | Check `validators`; end the first delegation; delegate less |
+| The fee was paid and nothing ended | The account has no delegation | Nothing to end |
+| The balance does not move | Your validator has not proposed since | Check that the level goes up with `head`, and that the blocks name your validator as proposer |
 
 ---
 
 ## Next steps
 
-- For a full understanding of the staking economy: [staking.md](staking.md)
-- For the tokenomics broader context: [tokenomics.md](tokenomics.md)
-- To run your own validator instead of delegating: [setup-validator.md](setup-validator.md)
-- To participate in governance votes (validators only): [governance.md](governance.md)
-- To inspect your delegation, your validator's recent activity, and the chain state: [Heimdall](setup-heimdall-operator.md). Run it locally against a public Kern RPC or use a community-hosted instance.
+- The rules of staking: [staking.md](staking.md)
+- The issuance and the supply: [tokenomics.md](tokenomics.md)
+- To run a validator: [setup-validator.md](setup-validator.md)
+- To see your transactions and the weight of each validator in a browser: [Heimdall](setup-heimdall-operator.md), the explorer of this repository, run against your node. It shows a transaction as it was signed, and does not say whether a delegation succeeded.

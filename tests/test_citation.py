@@ -40,6 +40,15 @@ def test_citation_version_is_the_pyproject_version():
     assert f"https://github.com/vaneeckhoutnicolas/kern/releases/tag/v{cff['version']}" in release_urls
 
 
+def test_every_page_says_the_author_is_a_co_founder_of_cogarius():
+    said = 0
+    for path in [ROOT / "README.md", *(ROOT / "docs").glob("*.md"), *(ROOT / "kern_site").glob("*.html")]:
+        for before in re.findall(r"([\w-]*founder)(?: of|,) (?:\[|<a [^>]*>)Cogarius", path.read_text(encoding="utf-8"), re.I):
+            assert before.lower() == "co-founder", path.name
+            said += 1
+    assert said >= 9
+
+
 def test_citation_metadata_needed_by_zenodo():
     cff = _cff()
     assert cff["cff-version"] == "1.2.0"
@@ -52,6 +61,20 @@ def test_citation_metadata_needed_by_zenodo():
     assert cff["title"] and cff["abstract"] and cff["keywords"]
     # The README's BibTeX cites the same version.
     assert f"version = {{{cff['version']}}}" in (ROOT / "README.md").read_text(encoding="utf-8")
+
+
+def test_the_site_has_one_address_and_the_documentation_has_none():
+    """The address of the project is the one of CITATION.cff. No site of
+    the documentation is published, and no text names an address for it."""
+    assert _cff()["url"] == "https://kern-protocol.dev"
+    texts = [ROOT / "README.md", ROOT / "SECURITY.md", ROOT / "mkdocs.yml", *(ROOT / "docs").glob("*.md"),
+             *(ROOT / "kern_site").glob("*.html"), *(ROOT / "kern_explorer").rglob("*.yml")]
+    for path in texts:
+        for named in re.findall(r"[\w.-]*\bkern(?:-protocol)?\.(?:protocol|dev|github\.io)\b", path.read_text(encoding="utf-8")):
+            assert named == "kern-protocol.dev", f"{path.name}: {named}"
+    settings = (ROOT / "mkdocs.yml").read_text(encoding="utf-8")
+    assert re.search(r'^site_url: ""$', settings, re.M) and re.search(r"^repo_name: vaneeckhoutnicolas/kern$", settings, re.M)
+    assert "No documentation site is published today" in (ROOT / "docs" / "building-the-site.md").read_text(encoding="utf-8")
 
 
 # The v1.1.0-rc2 edition archived by Zenodo on 8 November 2026: the version

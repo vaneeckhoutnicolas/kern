@@ -2,7 +2,7 @@
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
 """What the language says of a code that it refuses is short.
 
-Four bounds hold, each in one place:
+Three bounds hold, each in one place:
 
 - a name is 64 characters at most, wherever a code writes one: the reader
   does not read a code that writes a longer one;
@@ -10,14 +10,14 @@ Four bounds hold, each in one place:
   which is the same in every process; when a contract has more, the check
   stops, and one more entry says so;
 - an error names five names of the code at most, and a call cycle by eight
-  of its functions at most;
-- the result of a transaction keeps 1,024 characters of the text of an
-  error at most, and says so when the text was longer.
+  of its functions at most.
 
 The bound on names is a rule of the language: it decides which code is
-read, on every node alike. The three others bound a text and nothing else:
+read, on every node alike. The two others bound a text and nothing else:
 whether a contract is created, and what a transaction leaves in the state,
-do not depend on them.
+do not depend on them. A transaction keeps no text of what the language
+says: its operation succeeds or fails (docs/api-stability.md, section
+9.16), and a test that reads the text reads it of kern.skald.
 """
 from __future__ import annotations
 
@@ -28,25 +28,19 @@ import random
 import re
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
-import kern.chain as chain
 import kern.skald as skald
 import kern.skald.typecheck as typecheck
-from kern import keys, schemas, transition
-from kern.block import Block, BlockHeader, txs_merkle_root_hex
-from kern.chain import ApplyResult, Chain, apply_block, apply_transaction, derive_contract_address, state_root_hex
-from kern.consensus import propose_block
-from kern.crypto import KernKeypair
+from kern import keys, ledger, schemas, transition
 from kern.skald import SkaldError, interpret_call, interpret_origination, interpret_view, parse
 from kern.skald.typecheck import assert_type_correct, type_check
-from kern.transaction import (
-    OpKind, Transaction, make_call, make_delegate_stake, make_governance_propose, make_governance_vote,
-    make_origination, make_transfer,
-)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import skald_v1 as v1  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SOMEONE, ITSELF = "kn1" + "a" * 33, "kn1" + "c" * 33
@@ -54,7 +48,6 @@ SOMEONE, ITSELF = "kn1" + "a" * 33, "kn1" + "c" * 33
 NAME = 64           # the characters of a name
 ERRORS = 64         # the errors a check reports
 CYCLE = 8           # the functions an error names of a call cycle
-KEPT = 1024         # the characters a result keeps of the text of an error
 
 TOO_LONG = r"^a name is 64 characters at most: the one at pos \d+ has {}$"
 TOO_MANY = "too many errors: the checker reports the first 64 and stops"
@@ -102,7 +95,6 @@ def test_the_bounds_are_constants_of_the_modules_that_hold_them():
     assert getattr(skald, "MAX_NAME_CHARS", None) == NAME
     assert getattr(typecheck, "MAX_ERRORS", None) == ERRORS
     assert getattr(typecheck, "MAX_CYCLE_NAMES", None) == CYCLE
-    assert getattr(chain, "MAX_ERROR_CHARS", None) == KEPT
 
 
 # ---------------------------------------------------------------------------
@@ -661,240 +653,84 @@ def test_what_a_check_says_of_any_code_is_short():
 
 
 # ---------------------------------------------------------------------------
-# 5. The result of a transaction keeps 1,024 characters of an error
+# 5. In a block: the bound on names is a rule, the bounds on texts are not
 # ---------------------------------------------------------------------------
 
-def kept(text: str) -> str:
-    """What a result keeps of `text`."""
-    if len(text) <= KEPT:
-        return text
-    mark = f" ... (cut: {len(text)} characters in all)"
-    return text[:KEPT - len(mark)] + mark
-
-
-@pytest.mark.parametrize("length", [0, 1, 1023, 1024])
-def test_control_a_result_keeps_a_text_of_1024_characters_or_fewer_as_it_is(length):
-    assert ApplyResult(ok=False, error="x" * length).error == "x" * length
-    assert ApplyResult(ok=True).error is None
-
-
-@pytest.mark.parametrize("length", [1025, 5000, 1_000_000])
-def test_a_result_keeps_the_beginning_of_a_longer_text_and_says_how_long_it_was(length):
-    result = ApplyResult(ok=False, error="x" * length, gas_used=7)
-    assert len(result.error) == KEPT and result.error == kept("x" * length)
-    assert result.error.endswith(f" ... (cut: {length} characters in all)") and result.error.startswith("x" * 900)
-    assert (result.ok, result.gas_used, result.new_contract, result.extra) == (False, 7, None, None)
-
-
-def test_a_result_keeps_what_it_keeps_of_a_text_outside_ascii_too():
-    text = "\u00e9\u65e5\U0001fae8" * 2000
-    assert ApplyResult(ok=False, error=text).error == kept(text) and len(kept(text)) == KEPT
-
-
-@pytest.mark.parametrize("bound", [0, 1, 10, 33, 34, 64, KEPT])
-def test_a_result_never_keeps_more_than_the_bound_whatever_the_bound_is(bound, monkeypatch):
-    """The words that say how long the text was are longer than the lowest
-    of these bounds: the result keeps the beginning of those words then,
-    and never more characters than the bound."""
-    monkeypatch.setattr(chain, "MAX_ERROR_CHARS", bound)
-    words = " ... (cut: 5000 characters in all)"
-    result = ApplyResult(ok=False, error="x" * 5000)
-    assert len(result.error) == bound and result.error == ("x" * max(bound - len(words), 0) + words)[:bound]
-
-
-def test_a_result_counts_the_characters_of_a_text_and_not_its_bytes():
-    """1,024 characters outside ASCII are 2,048 bytes and more: the
-    result keeps them as they are, and cuts a text of one character more."""
-    for character in ("\u00e9", "\u65e5", "\U0001fae8"):
-        assert ApplyResult(ok=False, error=character * KEPT).error == character * KEPT
-        cut = ApplyResult(ok=False, error=character * (KEPT + 1)).error
-        assert len(cut) == KEPT and cut == kept(character * (KEPT + 1))
-        assert cut.endswith(f" ... (cut: {KEPT + 1} characters in all)") and cut.startswith(character * 900)
-
-
-KRN = 1_000_000
-BAKER, ALICE, BOB = (KernKeypair.from_seed(bytes([seed]) * 32) for seed in (1, 3, 4))
+KRN = v1.KRN
+ALICE, BOB = v1.ALICE, v1.BOB
 COUNTER = "contract Counter { storage { n: int, } entry add(by: int) { n = n + by; } }"
+HELD_BEFORE = v1.HELD_BEFORE      # the address of a contract that a state holds when a chain starts
 
-
-def new_chain() -> Chain:
-    state = {
-        "balances": {ALICE.address: 500 * KRN, BOB.address: 500 * KRN},
-        "nonces": {},
-        "contracts": {},
-        "validators": [{"address": BAKER.address, "pubkey": BAKER.public_key_b58, "stake": 1000 * KRN}],
-    }
-    header = BlockHeader(level=0, payload_round=0, timestamp=int(time.time()), parent_hash="0" * 64,
-                         state_root=state_root_hex(state), txs_root=txs_merkle_root_hex([]),
-                         proposer=BAKER.address, proposer_pubkey=BAKER.public_key_b58)
-    header.sign(BAKER)
-    return Chain(Block(header=header, transactions=[], commits=[]), state["validators"], initial_state=state)
-
-
-def proposed(chain_: Chain, transactions) -> Block:
-    block = propose_block(parent=chain_.head, mempool=list(transactions), proposer_keypair=BAKER,
-                          proposer_pubkey_b58=BAKER.public_key_b58, state_before=chain_.state, round_=1)
-    assert [tx.hash() for tx in block.transactions] == [tx.hash() for tx in transactions]
-    return block
-
-
-def next_block(chain_: Chain, transactions) -> Block:
-    block = proposed(chain_, transactions)
-    chain_.append(block)
-    return block
-
-
-def charged(state: dict, tx) -> dict:
-    """`state` once `tx` has paid its fee and taken its nonce, and nothing else."""
-    after = copy.deepcopy(state)
-    after["balances"][tx.sender] -= tx.fee
-    after["balances"][BAKER.address] = after["balances"].get(BAKER.address, 0) + tx.fee
-    after["nonces"][tx.sender] = tx.nonce + 1
-    return after
-
-
-def on_track(tx, track: str):
-    """`tx`, a transaction of the governance, signed again for `track`."""
-    tx.params["track"] = track
-    return tx.sign(BOB)
-
-
-# The message of a `require` is what a contract says to who calls it: a text, of 4,096 characters here, which
-# the error writes as it is. An invariant of this contract meets the `require` when the contract is created.
-LOUD = ('contract Loud { storage { n: int, } internal sure() -> bool { require n > 0 with "' + "m" * 4096
-        + '"; return true; } invariant kept { sure() } entry go() { n = 1; } }')
-LONG_TEXTS = {      # a transaction that fails, and the text of its error before a result keeps it
-    "a creation with more errors than the check reports": (
-        lambda address: make_origination(ALICE, widened(wrong(200)), None, 0),
-        lambda tx: "type errors in contract:\n" + "\n".join(f"  - {error}" for error in type_check(tx.code))),
-    "a creation that a require refuses with a message as long as a text can be": (
-        lambda address: make_origination(ALICE, LOUD, None, 0),
-        lambda tx: "require: " + "m" * 4096),
-    "a call to a contract that the state does not hold": (
-        lambda address: make_call(BOB, "kn1" + "z" * 5000, "add", {"by": 1}, nonce=0),
-        lambda tx: "contract kn1" + "z" * 5000 + " not found"),
-    "a delegation to a validator that the state does not have": (
-        lambda address: make_delegate_stake(BOB, "kn1" + "z" * 5000, 0, amount=5),
-        lambda tx: "validator kn1" + "z" * 5000 + " not in active set"),
-    "a proposal on a track that is not one": (
-        lambda address: on_track(make_governance_propose(BOB, "protocol", {}, 0), "t" * 5000),
-        lambda tx: "invalid track: " + "t" * 5000),
-    "a vote on a track that is not one": (
-        lambda address: on_track(make_governance_vote(BOB, "protocol", "p", "yes", 0), "t" * 5000),
-        lambda tx: "invalid track: " + "t" * 5000),
-}
-
-
-@pytest.mark.parametrize("make, text", LONG_TEXTS.values(), ids=list(LONG_TEXTS))
-def test_a_transaction_that_fails_keeps_1024_characters_of_its_error_and_pays_its_fee(make, text):
-    made = new_chain()
-    origination = make_origination(BOB, COUNTER, None, 0)
-    address = derive_contract_address(origination.hash())
-    before = copy.deepcopy(made.state)
-    before["contracts"][address] = {"code": COUNTER, "storage": {"n": 0}}
-
-    tx, state = make(address), copy.deepcopy(before)
-    result = apply_transaction(state, tx, baker=BAKER.address)
-    assert not result.ok and len(text(tx)) > 4 * KEPT
-    assert result.error == kept(text(tx)) and len(result.error) == KEPT
-    assert state == charged(before, tx)
-
-
-def test_the_results_of_a_block_keep_1024_characters_of_each_error():
-    made = new_chain()
-    transactions = [make_origination(ALICE, widened(wrong(200)), None, 0),
-                    make_origination(ALICE, widened(fan(200)), None, 1),
-                    make_call(BOB, "kn1" + "z" * 5000, "add", {"by": 1}, nonce=0),
-                    make_transfer(BOB, ALICE.address, 1, 1),
-                    make_origination(ALICE, COUNTER, None, 2)]
-    block = proposed(made, transactions)
-    state, results = apply_block(made.state, block)
-    assert [result.ok for result in results] == [False, False, False, True, True]
-    assert [len(result.error) for result in results[:3]] == [KEPT] * 3
-    assert all(" ... (cut: " in result.error and result.error.endswith(" characters in all)") for result in results[:3])
-    assert results[0].error.startswith("type errors in contract:\n  - [entry go")
-    assert len(state["contracts"]) == 1 and state_root_hex(state) == block.header.state_root
-
-
-def test_no_kind_of_transaction_builds_a_result_that_passes_the_bound(monkeypatch):
-    """A transaction of each kind, which carries nothing of what its kind
-    asks for. The texts of these errors are short: the bound is set below
-    them here, and each result that fails keeps that many characters."""
-    monkeypatch.setattr(chain, "MAX_ERROR_CHARS", 16)
-    made, failed = new_chain(), []
-    for kind in OpKind:
-        tx = Transaction(kind=kind, sender=BOB.address, sender_pubkey=BOB.public_key_b58, nonce=0, fee=10_000,
-                         gas_limit=100_000, params={}).sign(BOB)
-        result = apply_transaction(copy.deepcopy(made.state), tx, baker=BAKER.address)
-        if not result.ok:
-            failed.append(kind)
-            assert len(result.error) == 16 and result.error.startswith(" ... (cut: "), kind
-    assert len(failed) >= len(OpKind) - 1
-
-
-def test_control_an_error_shorter_than_the_bound_is_kept_whole():
-    made = new_chain()
-    result = apply_transaction(copy.deepcopy(made.state), make_origination(ALICE, wrong(3), None, 0),
-                               baker=BAKER.address)
-    assert result.error == "type errors in contract:\n" + "\n".join(["  - [entry go] " + ONE[1]] * 3)
-
-
-# ---------------------------------------------------------------------------
-# 6. In a block: the bound on names is a rule, the bounds on texts are not
-# ---------------------------------------------------------------------------
 
 def test_a_creation_whose_code_writes_a_name_too_long_fails_and_pays_its_fee():
-    made = new_chain()
+    made = v1.Chain()
     code = written("a field", NAME + 1)
-    origination = make_origination(ALICE, code, None, 0)
-    state = copy.deepcopy(made.state)
-    result = apply_transaction(state, origination, baker=BAKER.address)
-    assert not result.ok
-    assert result.error == f"a name is 64 characters at most: the one at pos {code.index('long')} has 65"
-    assert state == charged(made.state, origination) and state["contracts"] == {}
+    origination = v1.originate(ALICE, code, None, 0)
+    assert v1.rule(origination, made.state) == "code_refused"
+    with pytest.raises(SkaldError) as refusal:
+        interpret_origination(code, None, sender=ALICE.address, self_addr=v1.contract_address(origination))
+    assert str(refusal.value) == f"a name is 64 characters at most: the one at pos {code.index('long')} has 65"
+    building = made.offered(origination)
+    assert building.failed == [0]
+    assert v1.tables(building.state) == v1.charged(made.state, origination) and building.state["contracts"] == {}
     # The proposer and the node that validates agree.
-    next_block(made, [origination])
-    assert made.height == 1 and made.state["contracts"] == {}
+    made.next_block([origination])
+    assert made.height == 1 and made.failed == [0] and made.state["contracts"] == {}
 
 
 def test_a_contract_created_before_whose_code_writes_a_name_too_long_is_not_called_any_more():
     """A state that a node from before could hold: the code of this contract
     was read when it was created. A call fails like any other operation
-    that fails, in a block that is valid."""
-    made = new_chain()
-    origination = make_origination(ALICE, COUNTER, None, 0)
-    next_block(made, [origination])
-    address = derive_contract_address(origination.hash())
+    that fails, in a block that is valid. A call names the parameters of
+    its entry point by a `name`, 64 characters at most (section 9.16): one
+    that names the longer parameter of this code is no transaction of
+    structure version 1, and one that names `by`, the parameter of the
+    counter this code was written from, fails all the same."""
     longer = COUNTER.replace("by", wide("by", NAME + 1))
-    before = copy.deepcopy(made.state)
-    before["contracts"][address] = {"code": longer, "storage": {"n": 2}}
-    before["balances"][address] = 7
+    made = v1.Chain({HELD_BEFORE: {"code": longer, "storage": {"n": 2}}})
+    made.next_block([v1.transfer(ALICE, HELD_BEFORE, 7, 0)])
+    assert made.state["balances"][HELD_BEFORE] == 7
+
+    named = v1.call(BOB, HELD_BEFORE, "add", {wide("by", NAME + 1): 2}, nonce=0, amount=9)
+    with pytest.raises(schemas.Refused) as refused:
+        schemas.check("transaction", named, v1.NETWORK)
+    assert refused.value.rule == "bad_text" and refused.value.where == "params." + wide("by", NAME + 1)
+    with pytest.raises(SkaldError) as refusal:
+        interpret_call(longer, {"n": 2}, "add", {wide("by", NAME + 1): 2}, sender=BOB.address, amount=9,
+                       self_addr=HELD_BEFORE, balance=16)
+    assert str(refusal.value) == f"a name is 64 characters at most: the one at pos {longer.index('by_')} has 65"
 
     # The call fails and pays its fee. What it attaches does not move: the
     # storage of the contract and what its address holds are as they were.
-    adding = make_call(BOB, address, "add", {wide("by", NAME + 1): 2}, amount=9, nonce=0)
-    state = copy.deepcopy(before)
-    result = apply_transaction(state, adding, baker=BAKER.address)
-    assert not result.ok
-    assert result.error == f"a name is 64 characters at most: the one at pos {longer.index('by_')} has 65"
-    assert state == charged(before, adding)
-    assert state["contracts"][address] == {"code": longer, "storage": {"n": 2}} and state["balances"][address] == 7
+    adding = v1.call(BOB, HELD_BEFORE, "add", {"by": 2}, nonce=0, amount=9)
+    assert v1.rule(adding, made.state) == "wrong_parameters"
+    building = made.offered(adding)
+    assert building.failed == [0] and v1.tables(building.state) == v1.charged(made.state, adding)
+    made.next_block([adding])
+    assert made.height == 2 and made.failed == [0]
+    assert made.state["contracts"][HELD_BEFORE] == {"code": longer, "storage": {"n": 2}}
+    assert made.state["balances"][HELD_BEFORE] == 7
     with pytest.raises(SkaldError, match=TOO_LONG.format(NAME + 1)):
         interpret_view(longer, {"n": 2}, "add", None)
 
 
 def test_a_block_that_creates_a_contract_with_a_longer_name_is_not_replayed(monkeypatch):
     """The block is made with the bound lifted, which reads that contract;
-    a node that holds the bound does not reach the state the block names."""
-    made = new_chain()
-    genesis, start = made.blocks[0], copy.deepcopy(made.state)
+    a node that holds the bound does not reach the state the block names.
+    The longer name is that of a local: a field stands under a `name`,
+    which section 9.16 holds to its 64 characters whatever the language
+    reads."""
+    made = v1.Chain()
     with monkeypatch.context() as lifted:
         lifted.setattr(skald, "MAX_NAME_CHARS", 10 ** 6)
-        block = next_block(made, [make_origination(ALICE, written("a field", NAME + 1), None, 0)])
-    assert made.height == 1 and len(made.state["contracts"]) == 1
-    replayed = Chain(genesis, start["validators"], initial_state=start)
-    with pytest.raises(ValueError, match="state_root mismatch"):
-        replayed.append(block)
+        assert v1.rule(v1.originate(ALICE, written("a field", NAME + 1), None, 0), made.state) == (
+            "fields_out_of_bounds")
+        final = made.next_block([v1.originate(ALICE, written("a local", NAME + 1), None, 0)])
+    assert made.height == 1 and made.failed == [] and len(made.state["contracts"]) == 1
+    replayed = made.again()
+    with pytest.raises(ledger.Refused) as refusal:
+        v1.appended(replayed, final)
+    assert refusal.value.rule == "wrong_state_root"
     assert replayed.height == 0 and replayed.state["contracts"] == {}
 
 
@@ -904,48 +740,57 @@ def test_a_block_is_refused_for_what_its_transactions_do_and_not_for_what_its_st
     transfer, a call to another contract. A node that holds the bound does
     not replay the chain. From the state kept before each block, it refuses
     the first two, and reaches the state that each of the last two names,
-    which still keeps the contract."""
-    made = new_chain()
-    genesis, states = made.blocks[0], [copy.deepcopy(made.state)]
-    longer = COUNTER.replace("by", wide("by", NAME + 1))
-    creations = [make_origination(ALICE, longer, None, 0), make_origination(ALICE, COUNTER, None, 1)]
-    held, other = (derive_contract_address(creation.hash()) for creation in creations)
+    which still keeps the contract. The longer name is that of a local,
+    which no transaction names."""
+    made = v1.Chain()
+    states = [copy.deepcopy(dict(made.state))]
+    longer = written("a local", NAME + 1)
+    creations = [v1.originate(ALICE, longer, None, 0), v1.originate(ALICE, COUNTER, None, 1)]
+    held, other = (v1.contract_address(creation) for creation in creations)
     with monkeypatch.context() as lifted:
         lifted.setattr(skald, "MAX_NAME_CHARS", 10 ** 6)
         for transactions in (creations,
-                             [make_call(BOB, held, "add", {wide("by", NAME + 1): 2}, amount=7, nonce=0)],
-                             [make_transfer(BOB, ALICE.address, 11, 1)],
-                             [make_call(BOB, other, "add", {"by": 5}, nonce=2)]):
-            next_block(made, transactions)
-            states.append(copy.deepcopy(made.state))
-    blocks = list(made.blocks)
-    assert made.height == 4 and states[4]["contracts"][held]["storage"] == {"n": 2} and states[4]["balances"][held] == 7
+                             [v1.call(BOB, held, "f", {}, nonce=0, amount=7)],
+                             [v1.transfer(BOB, ALICE.address, 11, 1)],
+                             [v1.call(BOB, other, "add", {"by": 5}, nonce=2)]):
+            made.next_block(transactions)
+            assert made.failed == []
+            states.append(copy.deepcopy(dict(made.state)))
+    assert made.height == 4 and states[4]["contracts"][held]["storage"] == {"n": 1} and states[4]["balances"][held] == 7
 
     def applied(level: int) -> dict:
         """The state a node reaches with the block of `level`, from the state kept before it."""
-        node = Chain(genesis, states[0]["validators"], initial_state=states[level - 1])
-        node.blocks = blocks[:level]
-        node.append(blocks[level])
-        return node.state
+        node = made.at(level - 1, states[level - 1])
+        v1.appended(node, made.finals[level - 1])
+        return dict(node.state)
 
     for level in (1, 2):
-        with pytest.raises(ValueError, match="state_root mismatch"):
+        with pytest.raises(ledger.Refused) as refusal:
             applied(level)
+        assert refusal.value.rule == "wrong_state_root"
     for level in (3, 4):
         assert applied(level) == states[level] and states[level]["contracts"][held]["code"] == longer
-    replayed = Chain(genesis, states[0]["validators"], initial_state=states[0])
-    with pytest.raises(ValueError, match="state_root mismatch"):
-        replayed.append(blocks[1])
+    replayed = made.again()
+    with pytest.raises(ledger.Refused) as refusal:
+        v1.appended(replayed, made.finals[0])
+    assert refusal.value.rule == "wrong_state_root"
     assert replayed.height == 0 and replayed.state == states[0]
 
 
 TEXT_BOUNDS = {
-    "the lowest": {"MAX_ERRORS": 1, "MAX_CYCLE_NAMES": 2, "MAX_ERROR_CHARS": 64},
+    "the lowest": {"MAX_ERRORS": 1, "MAX_CYCLE_NAMES": 2},
     "as they are": {},
-    "none": {"MAX_ERRORS": 10 ** 9, "MAX_CYCLE_NAMES": 10 ** 9, "MAX_ERROR_CHARS": 10 ** 9},
+    "none": {"MAX_ERRORS": 10 ** 9, "MAX_CYCLE_NAMES": 10 ** 9},
 }
 APPLIED = [COUNTER, wrong(1), wrong(64), wrong(65), wrong(300), ring(1), ring(40), fan(100), FAMILIES[
     "calls of a view to functions that write"], widened(EVERY_RULE), written("a field", NAME + 1)]
+
+
+def said(code: str) -> str:
+    """What the language says of a creation of `code` that it refuses."""
+    with pytest.raises(SkaldError) as refusal:
+        interpret_origination(code, None)
+    return str(refusal.value)
 
 
 def test_what_a_block_leaves_does_not_depend_on_the_bounds_of_the_texts(monkeypatch):
@@ -955,26 +800,22 @@ def test_what_a_block_leaves_does_not_depend_on_the_bounds_of_the_texts(monkeypa
     for name, bounds in TEXT_BOUNDS.items():
         with monkeypatch.context() as other:
             for constant, value in bounds.items():
-                other.setattr(chain if constant == "MAX_ERROR_CHARS" else typecheck, constant, value)
-            made = new_chain()
-            transactions = [make_origination(ALICE, code, None, nonce) for nonce, code in enumerate(APPLIED)]
-            transactions.append(make_call(BOB, derive_contract_address(transactions[0].hash()), "e" * 3000, {}))
-            block = proposed(made, transactions)
-            state, results = apply_block(made.state, block)
-            made.append(block)
-            assert state == made.state and made.height == 1
-            seen[name] = ([result.ok for result in results], state, [len(result.error or "") for result in results])
-    oks, state, lengths = seen["as they are"]
-    assert oks == [True] + [False] * (len(APPLIED) - 1) + [False] and len(state["contracts"]) == 1
+                other.setattr(typecheck, constant, value)
+            made = v1.Chain()
+            final = made.next_block([v1.originate(ALICE, code, None, nonce) for nonce, code in enumerate(APPLIED)])
+            assert made.height == 1
+            seen[name] = (made.failed, made.state, final["block"]["header"]["state_root"],
+                          [len(said(code)) for code in APPLIED[1:]])
+    failed, state, root, lengths = seen["as they are"]
+    assert failed == list(range(1, len(APPLIED))) and len(state["contracts"]) == 1
     for name in ("the lowest", "none"):
-        assert seen[name][:2] == (oks, state), name
+        assert seen[name][:3] == (failed, state, root), name
     # The texts are what the bounds change, and nothing else.
-    assert max(seen["the lowest"][2]) == 64 and max(lengths) == KEPT and max(seen["none"][2]) > 20 * KEPT
-    assert len({state_root_hex(seen[name][1]) for name in seen}) == 1
+    assert max(seen["the lowest"][3]) < max(lengths) < max(seen["none"][3])
 
 
 # ---------------------------------------------------------------------------
-# 7. Structure version 1: a name of the language is a `name`
+# 6. Structure version 1: a name of the language is a `name`
 # ---------------------------------------------------------------------------
 
 def is_a_name(text: str) -> bool:
@@ -1105,7 +946,7 @@ def test_control_the_rule_on_the_fields_of_a_contract_keeps_its_words_on_names()
 
 
 # ---------------------------------------------------------------------------
-# 8. The pages and the heads of the modules say the bounds
+# 7. The pages and the heads of the modules say the bounds
 # ---------------------------------------------------------------------------
 
 def test_the_page_of_the_language_says_how_long_a_name_is():
@@ -1158,11 +999,8 @@ def test_the_page_of_the_type_checker_says_what_it_reports():
     origination = checker.split("## Integration with origination")[1].split("## Using the checker independently")[0]
     for sentence in (
         "The text of that error holds the errors the checker reports, one on each line.",
-        f"The result of the transaction keeps the first {chain.MAX_ERROR_CHARS:,} characters of the text of an "
-        "error at most, and says so when the text was longer (`MAX_ERROR_CHARS` in "
-        "[`kern/chain.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/chain.py)).",
-        "A result is not part of the state: a tool that wants every error the checker reports asks the checker, as "
-        "below.",
+        "It is not part of the state nor of a block, and the interface of a node does not give it: whoever wants the "
+        "errors of a contract asks the checker before sending it, as below.",
     ):
         assert sentence in origination, sentence
     reference = checker.split("## Reference")[1]
@@ -1173,54 +1011,22 @@ def test_the_page_of_the_type_checker_says_what_it_reports():
     assert "once" not in reference and "twice" not in reference and reference.isascii()
 
 
-def test_the_page_of_stability_says_what_a_result_keeps_of_the_text_of_an_error():
-    """Among the entry points of the package, since the bound is held by
-    the class of the result, whatever kind of transaction fails."""
-    entries = page("api-stability.md").split("### 3.2 Python module entry points")[1].split("### 3.3")[0]
-    assert ("`apply_transaction` and `apply_block` give a result for each transaction, an `ApplyResult`, whose "
-            f"`error` field keeps {chain.MAX_ERROR_CHARS:,} characters at most, for every kind of transaction: the "
-            "beginning of a longer text, and how long the text was.") in entries
-    # The kinds whose error names what the transaction carries, each with a text longer than the bound.
-    assert {make(ITSELF).kind for make, text in LONG_TEXTS.values()} == {
-        OpKind.ORIGINATE, OpKind.CALL, OpKind.DELEGATE_STAKE, OpKind.GOVERNANCE_PROPOSE, OpKind.GOVERNANCE_VOTE}
+def test_the_page_of_stability_says_that_the_words_of_an_error_are_not_stable():
+    """An error is said to whoever asks the interpreter or the checker: a
+    block names the rule of a failure nowhere, and a state neither."""
+    section = page("api-stability.md").split("### 3.3 Skald language")[1].split("### 3.4")[0]
+    assert ("The type checker reports 64 errors at most. The words of an error are not stable: a version may say an "
+            "error otherwise, apart from the words that the pages quote. No error enters a state or a block."
+            ) in section
+    assert typecheck.MAX_ERRORS == 64
 
 
-def test_the_page_of_stability_names_the_fourth_change():
-    """After the three it names already, in the part of the language: what
-    is not accepted any more, and what becomes of a contract created
-    before. Then, once for the four changes, what becomes of a block made
-    before."""
-    stability = page("api-stability.md").split("### 3.3 Skald language")[1].split("### 3.4")[0]
-    third, fourth, blocks = (stability.index(start) for start in (
-        "A third change came to it:", "A fourth change came to it:", "A node applies a block, whenever it was made,"))
-    assert third < fourth < blocks
-    for sentence in (
-        "A fourth change came to it: a name is 64 characters at most ([`skald-language.md`](skald-language.md), "
-        "\"Words\" and \"Bounds\").",
-        "What is not accepted any more: a code that writes a longer name, wherever the name stands: that of the "
-        "contract, of a field, of a function, of a parameter, of a local, of a type or of an invariant.",
-        "Such a contract is not created.",
-        "A contract created before, whose code writes a longer name, is not read any more, and is not called any "
-        "more: each call reads the code again.",
-        "Every call to it fails, which still pays its fee, and nothing repairs it.",
-        "Its storage and what its address holds stay in the state, and no call changes them any more.",
-        "What is said of a code that is refused is bounded with it: the type checker reports 64 errors at most, "
-        "and one more entry says so when a contract has more; the result of a transaction keeps 1,024 characters "
-        "of the text of an error at most ([`typecheck.md`](typecheck.md)).",
-        "These two bounds change no code that is accepted and nothing that a transaction does to the state.",
-    ):
-        assert sentence in stability[fourth:blocks], sentence
-    for sentence in (
-        "A block made before is refused when one of its transactions did what the five changes above refuse: when "
-        "it created a contract that is not created any more, or when it is a call that fails now and that changed "
-        "the storage of the contract or paid it.",
-        "A chain that holds such a block is not replayed with this version.",
-        "A block that follows it is not refused for what its state keeps: when its transactions do with this "
-        "version what they did, a node reaches the state it names from the state kept before it, which still keeps "
-        "such a contract.",
-    ):
-        assert sentence in stability[blocks:], sentence
-    assert "the three changes above" not in stability and "when its state keeps" not in stability
+def test_the_page_of_stability_says_how_long_a_name_is():
+    section = page("api-stability.md").split("### 3.3 Skald language")[1].split("### 3.4")[0]
+    assert "and a name 64 characters at most (\"Bounds\")" in section
+    assert skald.MAX_NAME_CHARS == 64
+    # The part says what holds, and tells no story of the versions before.
+    assert "change came to it" not in section and "A contract created before" not in section
 
 
 def test_the_heads_of_the_modules_say_the_bounds():
@@ -1233,13 +1039,10 @@ def test_the_heads_of_the_modules_say_the_bounds():
     assert ("An error names five names of the code at most, and a call cycle by eight of its functions at most "
             "(`MAX_CYCLE_NAMES`).") in checker
     assert "reports the *first* type error" not in checker and "Future versions will accumulate" not in checker
-    result = " ".join(ApplyResult.__doc__.split())
-    assert ("`error` holds 1,024 characters at most (`MAX_ERROR_CHARS`): the beginning of a longer text, and how "
-            "long the text was.") in result
 
 
 # ---------------------------------------------------------------------------
-# 9. The contracts of the repository
+# 8. The contracts of the repository
 # ---------------------------------------------------------------------------
 
 EXAMPLES = sorted((ROOT / "kern" / "skald" / "examples").glob("*.skald"))

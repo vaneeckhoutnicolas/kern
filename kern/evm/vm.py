@@ -7,8 +7,10 @@ kern.evm.vm
 The Mini-EVM step-wise executor.
 
 For the fraud proofs of a rollup, this machine gives one **state
-commitment** for each instruction it executes: the BLAKE2b hash, under
-the key `kern.evm`, of the canonical serialization of the state.
+commitment** for each instruction it executes: H("kern.evm", ...) of the
+state written as an object of structure version 1, 48 bytes
+(docs/api-stability.md, section 9.22; kern.schemas). The network
+identifier is in every commitment, and whoever asks for one gives it.
 
 The bisection protocol relies on this property: a challenger and a
 defender each compute the trace of commitments for the same input,
@@ -25,9 +27,13 @@ The commitment of a state holds nine fields:
             machine refuses)
 - output:   return data if halted by RETURN or REVERT
 - reverted: halted by REVERT or by a refusal
-- storage:  the slots that do not hold zero
+- storage:  the slots that do not hold zero, written as an object that
+            maps a slot to what it holds
 - context:  what the execution was given (address, caller, value,
             calldata, block number, block timestamp)
+
+A word is written as a text of decimal digits and bytes in hexadecimal
+(section 9.22).
 
 `last_error` says why the machine halted. It is outside the commitment
 and no step reads it.
@@ -39,10 +45,10 @@ jump may land is read from the program alone.
 from __future__ import annotations
 
 import hashlib
-import json
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
+from .. import keys, schemas
 from .opcodes import GAS_COST, Op, is_dup, is_push, is_swap, opcode_name, push_size
 
 
@@ -106,29 +112,37 @@ class VmState:
     # Last error message for debugging (not part of commitment for now)
     last_error: Optional[str] = None
 
-    # ---- canonical serialization (for commitment hashing) -------------------
+    # ---- what is committed (section 9.22) ------------------------------------
 
-    def canonical(self) -> bytes:
-        d = {
+    def to_dict(self) -> dict:
+        """The state as an object of structure version 1: its nine fields,
+        each word as a text of decimal digits, bytes in hexadecimal, and the
+        storage as an object that maps a slot to what it holds
+        (docs/api-stability.md, section 9.22). `last_error` is not in it."""
+        return {
             "pc": self.pc,
-            "stack": [str(x) for x in self.stack],  # stringify to avoid JSON int loss
+            "stack": [str(word) for word in self.stack],
             "memory": self.memory.hex(),
             "gas": self.gas,
             "halted": self.halted,
             "output": self.output.hex(),
             "reverted": self.reverted,
-            # Storage as sorted list of (key_str, value_str) for canonicity.
-            "storage": sorted([[str(k), str(v)] for k, v in self.storage.items()]),
+            "storage": {str(slot): str(held) for slot, held in self.storage.items()},
             "context": self.context.to_dict(),
         }
-        return json.dumps(d, sort_keys=True, separators=(",", ":")).encode()
 
-    def commitment(self) -> bytes:
-        """The blake2b-256 hash of the canonical encoding."""
-        return hashlib.blake2b(self.canonical(), digest_size=32, key=b"kern.evm").digest()
+    def canonical(self) -> bytes:
+        """The canonical JSON of the state (note, section 4.3): what its
+        commitment hashes."""
+        return keys.canonical_json(self.to_dict())
 
-    def commitment_hex(self) -> str:
-        return self.commitment().hex()
+    def commitment(self, network_id: bytes) -> bytes:
+        """H("kern.evm", ...) of the state on the network `network_id`, 48
+        bytes (section 9.22; note, section 4.1)."""
+        return schemas.evm_state_hash(network_id, self.to_dict())
+
+    def commitment_hex(self, network_id: bytes) -> str:
+        return self.commitment(network_id).hex()
 
     def clone(self) -> "VmState":
         return VmState(
@@ -863,7 +877,8 @@ class ExecutionTrace:
     commitment, indexed by step number.
 
     `states[0]` is the initial state; `states[i+1] = step(states[i])`.
-    `commitments[i]` is the hash of `states[i]`.
+    `commitments[i]` is the commitment of `states[i]` on the network the
+    execution was given.
 
     For a program that terminates in N steps, len(states) = N+1, and
     states[N].halted == True.
@@ -884,6 +899,7 @@ class ExecutionTrace:
 
 
 def execute(
+    network_id: bytes,
     code: bytes,
     *,
     gas: int = 1_000_000,
@@ -891,7 +907,8 @@ def execute(
     context: Optional[ExecContext] = None,
     initial_storage: Optional[Dict[int, int]] = None,
 ) -> ExecutionTrace:
-    """Run `code` from a fresh VM state until it halts (or max_steps).
+    """Run `code` from a fresh VM state until it halts (or max_steps), and
+    commit to each state on the network `network_id`.
 
     Optional parameters:
     - `context`: the transaction-level context (caller, value, calldata,
@@ -910,7 +927,7 @@ def execute(
     gas, the context and the initial storage do not make a state of it:
     nothing is copied, nothing is hashed and nothing runs."""
     initial = _initial_state(code, gas, context, initial_storage)
-    commitments: List[bytes] = [initial.commitment()]
+    commitments: List[bytes] = [initial.commitment(network_id)]
     landings = _Landings(code)
 
     last = initial
@@ -918,7 +935,7 @@ def execute(
         if last.halted:
             break
         last = _advance(last, code, landings)
-        commitments.append(last.commitment())
+        commitments.append(last.commitment(network_id))
 
     states = TraceStates._of_an_execution(code, initial, last, len(commitments) - 1, landings)
     return ExecutionTrace(states=states, commitments=commitments)

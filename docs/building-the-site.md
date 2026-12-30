@@ -1,6 +1,6 @@
 # Building and Publishing the Documentation Site
 
-This document describes how to build the Kern documentation site (`docs.kern.protocol` or wherever it's hosted) from this repository.
+This document describes how to build the Kern documentation site from this repository. No documentation site is published today: the pages are read [in the repository](https://github.com/vaneeckhoutnicolas/kern/tree/main/docs).
 
 The intent: the markdown source in `docs/` is the canonical content. **mkdocs-material** adds rendering, navigation, search, and dark mode. The `mkdocs.yml` config at the repo root drives the build.
 
@@ -33,11 +33,9 @@ Once the repo is hosted at `github.com/vaneeckhoutnicolas/kern`:
 mkdocs gh-deploy --force
 ```
 
-GitHub Pages will then serve the site at:
-- `https://kern-protocol.github.io/kern/` (default)
-- `https://docs.kern.protocol/` (with custom CNAME)
+GitHub Pages then serves the site at the address it gives to the account, `https://<username>.github.io/kern/`, or at a custom domain. Write that address in `site_url` of `mkdocs.yml`, which is empty as long as no site is published.
 
-For a custom domain, add a `CNAME` file in `docs/` containing the domain (e.g., `docs.kern.protocol`) — mkdocs will copy it to the gh-pages branch on each deploy. DNS for the domain must point CNAME records to `<username>.github.io`.
+For a custom domain, add a `CNAME` file in `docs/` containing the domain — mkdocs will copy it to the gh-pages branch on each deploy. DNS for the domain must point CNAME records to `<username>.github.io`.
 
 ---
 
@@ -70,7 +68,7 @@ jobs:
       - run: mkdocs gh-deploy --force
 ```
 
-This keeps `docs.kern.protocol` in sync with `main` automatically. No manual deploys.
+This keeps the site in sync with `main` automatically. No manual deploys.
 
 ---
 

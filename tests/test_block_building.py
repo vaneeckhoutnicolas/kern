@@ -23,7 +23,7 @@ block leads to. What holds it here:
 - real keys: what a first transaction carries is verified before it is
   recorded.
 
-Nothing in the node uses the module (tests/test_crypto_inventory.py).
+The node uses the module (tests/test_crypto_inventory.py).
 """
 
 from __future__ import annotations
@@ -91,6 +91,14 @@ def _accepted(before: dict, header: dict, done: dict, language=None) -> None:
 # The whole blocks of the vectors
 # ---------------------------------------------------------------------------
 
+class Answers(sch.Said):
+    """What a vector says of the language, given to a building: an answer
+    that was asked for an execution taken back was asked all the same."""
+
+    def undone(self, position: int) -> None:
+        pass
+
+
 def test_every_whole_block_of_the_vectors_built_one_transaction_at_a_time_is_a_block_apply_accepts(read):
     """Section 9.18. The transactions of each whole block of the vectors
     are offered in their order to a block built on the state the vector
@@ -98,29 +106,55 @@ def test_every_whole_block_of_the_vectors_built_one_transaction_at_a_time_is_a_b
     back its own block and its own state. A vector that a transaction
     makes invalid gives back the transactions before it, all taken, and
     that transaction is not taken, for the rule the vector names; what
-    the building gives is still a block `apply` accepts. The two rules of
-    a whole block cannot be met: a building opens the next level, and
-    gives the root of what it leads to."""
+    the building gives is still a block `apply` accepts. The level and the
+    root of a whole block cannot be wrong: a building opens the next level,
+    and gives the root of what it leads to. A creation or a call that has
+    the contracts grow too much is run and taken back; a building looks at
+    it when it comes, so it does not take the one block of the vectors
+    whose second transaction goes past the bound and whose third one comes
+    back under it: it gives a block apart, without those two."""
     vectors, objects = read["vectors"], read["objects"]
     seen: Counter = Counter()
     for record in FILE["transitions"]:
         before, block = objects[record["from"]], vectors.expand(record["block"])
         header, sent = block["header"], block["transactions"]
         language = record.get("language", {})
+        beyond = record["why"].startswith("the same two, then a call that takes")
+        if beyond:
+            language = {name: language[name] for name in "01"}      # the last call, its nonce ahead, is not run
         given = copy.deepcopy((before, block))
-        building = transition.begin_verified_by(sv.FILLERS, NETWORK, before, header["proposer"], sch.Said(language))
+        # What the language says is what the vector carries; a block that is invalid before any transaction runs
+        # carries nothing of it, and the interpreter of the node answers for what its building takes.
+        building = transition.begin_verified_by(sv.FILLERS, NETWORK, before, header["proposer"],
+                                                Answers(language) if language else None,
+                                                parent_hash=header["parent_hash"])
         verdicts = [building.offer(tx) for tx in sent]
         done = building.finish()
         assert (before, block) == given, record["why"]
         taken = [tx for tx, (verdict, _) in zip(sent, verdicts) if verdict == transition.TAKEN]
         assert done["transactions"] == taken, record["why"]
-        _accepted(before, header, done, sch.Said(language) if language else None)
-        if "rule" not in record:
+        kept = {position: said for position, said in language.items() if int(position) < len(taken)}
+        _accepted(before, header, done, sch.Said(kept) if kept else None)
+        if beyond:
+            assert verdicts == [(transition.TAKEN, None), (transition.LEFT, "contracts_grow_too_much"),
+                                (transition.LEFT, "wrong_nonce")]
+            seen["valid, and built otherwise"] += 1
+        elif "rule" not in record:
             then = record["then"]
             assert verdicts == [(transition.TAKEN, None)] * len(sent), record["why"]
             assert done["state"] == vectors.edited(before, then["remove"], then["set"]), record["why"]
             assert done["failed"] == then["failed"] and done["state_root"] == then["state_root"], record["why"]
             seen["valid"] += 1
+        elif record["rule"] == "too_many_executions":
+            # One creation or one call more than the constants of the state allow: each is taken while the block
+            # has room for its kind, and the last one, which finds none, is left for a later block.
+            assert verdicts == [(transition.TAKEN, None)] * (len(sent) - 1) + [(transition.LEFT, record["rule"])], \
+                record["why"]
+            seen[record["rule"]] += 1
+        elif record["rule"] == "contracts_grow_too_much":
+            # The last transaction fits by itself, and not in what is left of the bound: a later block can take it.
+            assert verdicts == [(transition.TAKEN, None)] * (len(sent) - 1) + [(transition.LEFT, record["rule"])]
+            seen[record["rule"]] += 1
         elif record["rule"] in transition.WHOLE_BLOCK_RULES:
             assert all(verdict == transition.TAKEN for verdict, _ in verdicts), record["why"]
             seen[record["rule"]] += 1
@@ -134,14 +168,24 @@ def test_every_whole_block_of_the_vectors_built_one_transaction_at_a_time_is_a_b
             # that finds none is left for a later block.
             assert record["rule"] == "block_too_large"
             first = next(position for position, (verdict, _) in enumerate(verdicts) if verdict != transition.TAKEN)
+            if verdicts[first][1] != record["rule"]:
+                # The whole block is named by its size, which comes first. Built one transaction at a time, it meets
+                # the other rule before its room is full, and what it takes stays under the bound.
+                assert set(verdicts[first:]) in ({(transition.LEFT, "too_many_executions")},
+                                                 {(transition.LEFT, "wrong_nonce")}), record["why"]
+                seen["too large, and another rule"] += 1
+                continue
             assert verdicts[first] == (transition.LEFT, "block_too_large"), record["why"]
             room = before["parameters"]["max_block_bytes"]
             assert sum(schemas.transaction_size(tx) for tx in sent[:first + 1]) > room >= \
                 sum(schemas.transaction_size(tx) for tx in sent[:first])
             seen[record["rule"]] += 1
-    assert len(FILE["transitions"]) == 43 and seen["valid"] == 31
-    assert seen == {"valid": 31, "wrong_level": 2, "wrong_state_root": 2, "wrong_nonce": 1, "block_too_large": 1,
-                    "key_missing": 1, "key_carried_again": 1, "key_of_another": 1, "not_a_key": 1, "key_known": 2}
+    assert len(FILE["transitions"]) == 53 and seen["valid"] == 35
+    assert seen == {"valid": 35, "valid, and built otherwise": 1, "wrong_level": 2,
+                    "wrong_state_root": 2, "wrong_nonce": 1, "block_too_large": 1, "too large, and another rule": 2,
+                    "too_many_executions": 2, "contracts_grow_too_much": 1, "key_missing": 1,
+                    "key_carried_again": 1, "key_of_another": 1,
+                    "not_a_key": 1, "key_known": 2}
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +232,7 @@ def test_blocks_drawn_at_random_built_one_transaction_at_a_time_are_blocks_apply
             told = _whole(value, block)
             try:
                 building = transition.begin_verified_by(sv.FILLERS, NETWORK, value, header["proposer"],
-                                                        transition.Interpreter())
+                                                        transition.Interpreter(), parent_hash=header["parent_hash"])
             except ValueError:
                 # A proposer that is no validator: what `transition` refuses loudly, unless it finds first that
                 # the block is of another level, or too large.
@@ -337,6 +381,29 @@ def test_a_transaction_a_building_does_not_take_is_left_or_evicted_and_changes_n
                       "proposer": proposer, "signature": filler}, done)
 
 
+def test_a_transaction_of_the_treasury_is_evicted_whatever_its_nonce(read):
+    """No transaction is sent by the treasury address (section 9.16). A
+    block that is built evicts one for that rule whatever its nonce: the
+    next one of the address, one ahead of it and the last there is, which
+    a later block could otherwise be waited for. The document fixes no
+    order between the rules of what a block charges: the module looks at
+    the treasury before the nonce, and the door of the mempool of a node
+    refuses such a transaction whatever its nonce, as no block takes it."""
+    quick = read["objects"]["state_quick"]
+    treasury, proposer = quick["treasury_address"], quick["validators"][1]["address"]
+    filler = read["vectors"].expand({"$sig": 7})
+    building = transition.begin_verified_by(sv.FILLERS, NETWORK, quick, proposer)
+    held = keys.canonical_json(building.state)
+    at = quick["nonces"].get(treasury, 0)
+    for nonce in (at, at + 1, at + 3, INT_MAX):
+        tx = {"kind": "transfer", "sender": treasury, "nonce": nonce, "fee": 400_000, "gas_limit": 10_000,
+              "chain_id": quick["chain_id"], "recipient": proposer, "amount": 1, "signature": filler}
+        schemas.check("transaction", tx, NETWORK)
+        assert building.offer(tx) == (transition.EVICTED, "sent_by_treasury"), nonce
+        assert keys.canonical_json(building.state) == held
+    assert building.finish()["transactions"] == []
+
+
 def test_a_building_opens_the_next_level_for_a_validator_and_ends_once(read):
     """A building is the block of the level after its state, proposed by a
     validator: a proposer that is no validator is refused loudly, as
@@ -396,6 +463,34 @@ def test_a_first_transaction_is_verified_with_the_key_it_carries_before_it_is_re
     assert transition.apply(identities_v1.NETWORK, first, block) == {"valid": True, "state": done["state"],
                                                                       "failed": []}
     assert done["state"]["keys"][account.address] == [{"from": 1, **chain_v1.carried(account)}]
+
+
+def test_a_building_keeps_a_copy_of_what_it_takes_and_not_the_object_of_its_caller():
+    """A transaction offered and taken, then changed by its caller: the
+    block holds the transaction the state applied, and the block that
+    gives is one `apply` accepts, leading to the same state."""
+    pairs = [identities_v1.identity(number) for number in range(3)]
+    account = identities_v1.identity(10)
+    first = chain_v1.first_state([(pair, 10**6) for pair in pairs], {account.address: 10**9})
+    offered = chain_v1.sent(account, "transfer", 0, recipient=pairs[1].address, amount=5, **chain_v1.carried(account))
+    applied = copy.deepcopy(offered)
+    building = transition.begin(identities_v1.NETWORK, first, pairs[0].address)
+    assert building.offer(offered) == (transition.TAKEN, None)
+    offered["amount"] = 6
+    offered["signature"] = "x"
+    done = building.finish()
+    assert done["transactions"] == [applied]
+    assert done["state"]["balances"][pairs[1].address] == first["balances"].get(pairs[1].address, 0) + 5
+    parent = state.first_header(chain_v1.genesis(first))
+    header = {"version": 1, "level": 1, "payload_round": 0, "timestamp": parent["timestamp"] + 1,
+              "parent_hash": schemas.block_hash(identities_v1.NETWORK, parent).hex(), "state_root": done["state_root"],
+              "txs_root": schemas.txs_root(identities_v1.NETWORK, done["transactions"]).hex(),
+              "witness_root": schemas.witness_root(identities_v1.NETWORK, done["transactions"]).hex(),
+              "proposer": pairs[0].address}
+    block = {"header": {**header, "signature": schemas.sign_header(pairs[0], header)},
+             "transactions": done["transactions"]}
+    assert transition.apply(identities_v1.NETWORK, first, block) == {"valid": True, "state": done["state"],
+                                                                      "failed": []}
 
 
 def test_three_rules_evict_a_transaction_a_block_can_take_later():
@@ -503,7 +598,8 @@ def test_the_public_keys_a_block_looks_for_are_read_off_the_registry_once(read):
     def block(transactions: list) -> dict:
         return {"header": {"version": 1, "level": value["level"] + 1, "payload_round": 0,
                            "timestamp": 1_794_000_001, "parent_hash": "ab" * 48, "state_root": "00" * 48,
-                           "txs_root": "00" * 48, "witness_root": "00" * 48, "proposer": proposer,
+                           "txs_root": schemas.txs_root(NETWORK, transactions).hex(),
+                           "witness_root": schemas.witness_root(NETWORK, transactions).hex(), "proposer": proposer,
                            "signature": filler},
                 "transactions": transactions}
 
@@ -544,3 +640,18 @@ def test_the_public_keys_a_block_looks_for_are_read_off_the_registry_once(read):
     assert [building.offer(tx) for tx in many] == [(transition.TAKEN, None)] * len(many)
     assert _Registry.read == [len(quick["keys"])]
     assert building.finish()["state"] == theirs["state"]
+
+
+def test_an_object_nested_without_end_is_evicted_by_the_rule_of_its_schema():
+    """What is offered is checked before it is copied: a transaction with a
+    member nested a hundred thousand levels deep is evicted by `too_deep`,
+    and the block goes on."""
+    validator = identities_v1.identity(0)
+    state = chain_v1.first_state([(validator, chain_v1.STAKE)], {validator.address: chain_v1.FUNDS})
+    building = transition.begin(NETWORK, state, validator.address)
+    sound = chain_v1.sent(validator, "transfer", 0, recipient=validator.address, amount=1)
+    nested: list = []
+    for _ in range(100_000):
+        nested = [nested]
+    assert building.offer({**sound, "params": nested}) == (transition.EVICTED, "too_deep")
+    assert building.offer(sound) == (transition.TAKEN, None)

@@ -14,11 +14,11 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kern — A Layer-1 protocol for institutional legibility</title>
-  <meta name="description" content="Kern is a Layer-1 blockchain protocol combining EVM-compatible tooling with native on-chain governance — built so regulators, auditors, and institutions can read it directly.">
+  <meta name="description" content="Kern is a Layer-1 blockchain protocol with native on-chain governance and a small contract language — designed so that regulators, auditors, and institutions can read its rules directly.">
 
   <!-- Open Graph -->
   <meta property="og:title" content="Kern — Layer-1 for institutional legibility">
-  <meta property="og:description" content="Slashable attestations, tokenized-securities STO templates, on-chain governance, bonded Proof-of-Stake. Reference implementation in Python, audit-ready.">
+  <meta property="og:description" content="Slashable attestations, tokenized-securities STO templates, on-chain governance, bonded Proof-of-Stake. Reference implementation in Python, pre-audit.">
   <meta property="og:type" content="website">
 
   <!-- Fonts: Fraunces (variable editorial serif) + Instrument Sans + JetBrains Mono -->
@@ -272,15 +272,6 @@
       transition: border-color 0.18s, background 0.18s, transform 0.18s ease;
     }
     .btn-ghost:hover { border-color: var(--ink-primary); background: rgba(14, 26, 43, 0.04); transform: translateY(-1px); }
-    .btn-ghost .pdftag {
-      font-family: var(--font-mono);
-      font-size: 0.66rem;
-      letter-spacing: 0.6px;
-      color: var(--amber-deep);
-      border: 1px solid rgba(142, 94, 58, 0.35);
-      border-radius: 4px;
-      padding: 0.05rem 0.3rem;
-    }
 
     /* ===================================================================
        Hero
@@ -1028,7 +1019,7 @@
     <nav class="nav" aria-label="Sections">
       <a href="#what">What</a>
       <a href="#verticals">Verticals</a>
-      <a href="#compare">Compare</a>
+      <a href="#compare">Limits</a>
       <a href="#roadmap">Roadmap</a>
       <a href="how-it-works.html">How it works</a>
       <a href="use-cases.html">Use cases</a>
@@ -1036,7 +1027,6 @@
       <a href="manifesto.html">Manifesto</a>
       <a href="glossary.html">Glossary</a>
       <a href="github.html">Source</a>
-      <a href="kern-institutional-brief.pdf" target="_blank" rel="noopener">Brief</a>
     </nav>
     <a href="#subscribe" class="btn-primary">
       Stay informed
@@ -1054,21 +1044,18 @@
   <div class="container">
     <div class="hero-grid">
       <div>
-        <p class="eyebrow reveal" data-delay="1">Layer-1 · v1.1 release candidate · Audit-ready</p>
+        <p class="eyebrow reveal" data-delay="1">Layer-1 · reference implementation · pre-audit</p>
         <h1 class="reveal" data-delay="2">
           A protocol that <em>regulators</em>, auditors, and institutions can read directly.
         </h1>
         <p class="lead reveal" data-delay="3" style="margin-top: var(--sp-5);">
-          Kern is a Layer-1 blockchain combining EVM-compatible tooling with native on-chain governance — designed so the rules of an STO, a public goods fund, or an oracle network are visible at the source, not buried in a 200-page audit report.
+          Kern is a Layer-1 blockchain with native on-chain governance and a small contract language — designed so that the rules of a register, a public goods fund or an oracle network are read at the source, in the contract itself. It is at devnet stage: no public network is in operation.
         </p>
         <div class="capture reveal" data-delay="4">
           <div style="display:flex; flex-wrap:wrap; gap:0.6rem; align-items:center;">
           <a href="https://www.linkedin.com/in/vaneeckhout/" class="btn-primary" target="_blank" rel="noopener">
             Follow on LinkedIn
             <span class="arrow" aria-hidden="true">→</span>
-          </a>
-          <a href="kern-institutional-brief.pdf" class="btn-ghost" target="_blank" rel="noopener" download>
-            Institutional brief&nbsp;<span class="pdftag">PDF</span>
           </a>
           </div>
           <p class="capture-hint">Built in the open by <a href="https://www.linkedin.com/in/vaneeckhout/" target="_blank" rel="noopener" style="color:inherit;text-decoration:underline;">Nicolas Van Eeckhout</a> — follow along on LinkedIn for protocol milestones, audit results, and testnet launches. No list, no inbox.</p>
@@ -1080,8 +1067,8 @@
       </aside>
     </div>
     <div class="hero-meta reveal" data-delay="4">
-      <span class="item">4642 tests passing</span>
-      <span class="item">~33 000 LOC reference impl</span>
+      <span class="item">5178 tests passing</span>
+      <span class="item">~24 000 LOC reference impl</span>
       <span class="item">Apache-2.0 · open source</span>
       <span class="item pending">Foundation — establishing</span>
     </div>
@@ -1102,17 +1089,17 @@
       <div class="item">
         <span class="ord">01 / Finality</span>
         <h3>Deterministic, by design.</h3>
-        <p>Three-phase BFT consensus. Designed for one-second blocks and two-second finality, not yet measured on a network of independent operators. No probabilistic reorganizations. Validators stake KRN; rewards adapt to participation.</p>
+        <p>A block is final once it has its certificate: endorsements by more than two thirds of the weight of the validators. One block a second is a target, not yet measured on a network of independent operators. The issuance follows how much is staked.</p>
       </div>
       <div class="item">
         <span class="ord">02 / Verification</span>
         <h3>Invariants enforced at runtime.</h3>
-        <p>Smart contracts are written in <span class="mono">Skald</span>, a small statically-typed language. Declared invariants are checked on every state transition. A lending market literally cannot enter an insolvent state.</p>
+        <p>Smart contracts are written in <span class="mono">Skald</span>, a small statically-typed language. Its declared invariants are checked after every call, and a call that would break one changes nothing. They hold for what the contract records, not for what happens outside the chain.</p>
       </div>
       <div class="item">
         <span class="ord">03 / Evolution</span>
-        <h3>Governance on-chain. No forks.</h3>
-        <p>Protocol amendments — consensus parameters, gas pricing, even Skald itself — go through an on-chain governance cycle. Dual-track: protocol upgrades and treasury allocations, with slashing for equivocation.</p>
+        <h3>Governance on-chain.</h3>
+        <p>A vote of the validators changes nine parameters of the protocol and the function of the state root; a second track pays from the treasury. A validator that votes twice on a protocol proposal can be reported, and is slashed. A change of the rules themselves is another version of the software.</p>
       </div>
     </div>
   </div>
@@ -1124,9 +1111,9 @@
 <section id="verticals" class="verticals">
   <div class="container">
     <div class="section-header">
-      <span class="eyebrow">§ 02 / The v1.1 verticals</span>
+      <span class="eyebrow">§ 02 / What the repository holds</span>
       <h2>Built for the institutional surface area.</h2>
-      <p>What's distinctive about Kern is not what it can do generically — it's what it makes legible at the protocol layer.</p>
+      <p>Four families of rules, written so that they can be read. The first is in the chain; the templates are contracts that anyone can originate; the last part is a library, outside the blocks. No institution has a part in any of them.</p>
     </div>
     <div class="vertical-grid">
 
@@ -1134,7 +1121,7 @@
         <span class="rune-bg" aria-hidden="true">ᚱ</span>
         <div class="vertical-num">v01 — Attestation primitive</div>
         <h3>Slashable attestations.</h3>
-        <p>Signed claims about the world — KYC verifications, oracle prices, NAV figures, ESG data — with cryptoeconomic slashing on equivocation. Whistleblowers earn 10% of the bond. The accountability primitive at the L1.</p>
+        <p>A signed claim with a bond in KRN. An issuer that makes two claims that differ about one subject can be reported by anyone: it loses 30% of the larger of the two bonds, a tenth of that to who reported it. A bond answers for a contradiction, not for an error.</p>
         <div class="examples">
           <span>kyc.over_18</span>
           <span>nav.daily_v1</span>
@@ -1146,8 +1133,8 @@
       <article class="vertical">
         <span class="rune-bg" aria-hidden="true">ᛟ</span>
         <div class="vertical-num">v02 — Regulated finance</div>
-        <h3>Tokenized-securities STO templates.</h3>
-        <p>Three audit-ready Skald templates: startup equity, institutional fund (AIFMD-compliant depositary independence), real estate (anti-Ponzi distribution invariants). The regulator reads the source.</p>
+        <h3>Templates for tokenized securities.</h3>
+        <p>Three Skald templates that keep the accounts of an offer: startup equity, an institutional fund whose depositary is not its manager, real estate whose recorded distributions never pass its recorded income. No holder, no transfer and no payment is in them, and they are not a compliance assurance.</p>
         <div class="examples">
           <span>StoStartupEquity</span>
           <span>StoInstitutionalFund</span>
@@ -1159,7 +1146,7 @@
         <span class="rune-bg" aria-hidden="true">ᚷ</span>
         <div class="vertical-num">v03 — Public goods funding</div>
         <h3>Quadratic Funding + Retroactive PGF.</h3>
-        <p>Two grant-making primitives at the protocol layer. Quadratic funding rounds with on-chain matching math; retroactive funding with explicit scoring. Replace committee opacity with explicit formula.</p>
+        <p>Two Skald templates that keep the accounts of a round: contributions and their match, or votes on a work already done. The formula is public, and so is every contribution. The contract counts; it pays nobody.</p>
         <div class="examples">
           <span>QuadraticFundingProject</span>
           <span>RetroactivePgfNomination</span>
@@ -1170,7 +1157,7 @@
         <span class="rune-bg" aria-hidden="true">ᛁ</span>
         <div class="vertical-num">v04 — Verifiable data</div>
         <h3>Oracle networks + ZK-claims.</h3>
-        <p>Generic data + DeFi price oracles backed by the attestation primitive: feeders post slashable claims, circuit breakers trip on divergence. ZK-claims via BN254 for privacy-preserving attestations.</p>
+        <p>Two Skald templates that keep a value agreed on outside the chain, with its age and a circuit breaker, and a third that lists the schemas of attestations. A verifier of Groth16 proofs over BN254 is a library, outside the blocks; no circuit, trusted setup or prover is shipped.</p>
         <div class="examples">
           <span>GenericDataOracle</span>
           <span>DefiPriceOracle</span>
@@ -1184,146 +1171,115 @@
 </section>
 
 <!-- ====================================================================
-     COMPARISON
+     WHAT IT DOES, AND ITS LIMITS
      ==================================================================== -->
 <section id="compare">
   <div class="container">
     <div class="section-header">
-      <span class="section-num">§ 03 / Compared</span>
-      <h2>Different on the dimensions that count.</h2>
-      <p>Other L1s compete on throughput. Kern competes on legibility — the dimension that decides whether a regulator, a foundation, or an institutional fund can use the protocol at all.</p>
+      <span class="section-num">§ 03 / What it does, and its limits</span>
+      <h2>Read both columns.</h2>
+      <p>What the node of the repository does today, and where it stops.</p>
     </div>
     <div class="comparison">
       <table>
         <thead>
           <tr>
             <th>Property</th>
-            <th>Ethereum L1</th>
-            <th>Tezos</th>
-            <th>Solana</th>
-            <th class="us">Kern</th>
+            <th class="us">What Kern does</th>
+            <th>Its limit</th>
           </tr>
         </thead>
         <tbody>
           <tr>
             <td class="feature">Finality</td>
-            <td>Probabilistic (~12 min)</td>
-            <td>Deterministic (~30 s)</td>
-            <td>Deterministic (~12 s)</td>
-            <td class="us">Deterministic by design (target ~2 s)<sup>*</sup></td>
+            <td class="us">A block is final once it has its certificate. No later block replaces it</td>
+            <td>As long as less than a third of the weight is faulty. Tested in simulation and on one machine</td>
           </tr>
           <tr>
-            <td class="feature">Staking model</td>
-            <td>32 ETH locked or LST</td>
-            <td>Liquid PoS, custody preserved</td>
-            <td>Delegated PoS</td>
-            <td class="us">Bonded PoS, no LST</td>
+            <td class="feature">Signatures</td>
+            <td class="us">A composite of ML-DSA-65 and ECDSA on P-384, valid only if both are</td>
+            <td>No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum computers until one has: the <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/cryptographic-inventory.md" target="_blank" rel="noopener" style="color:inherit;text-decoration:underline;">cryptographic inventory</a></td>
           </tr>
           <tr>
-            <td class="feature">Contract language</td>
-            <td>Solidity (no native invariants)</td>
-            <td>Michelson + LIGO</td>
-            <td>Rust (Anchor framework)</td>
-            <td class="us">Skald with runtime-enforced invariants</td>
+            <td class="feature">Stake</td>
+            <td class="us">Validators and delegators bond KRN in the protocol. No derivative token</td>
+            <td>The validators are those of the genesis: no transaction adds one, nor withdraws its own stake</td>
           </tr>
           <tr>
             <td class="feature">Governance</td>
-            <td>Off-chain, hard forks</td>
-            <td>On-chain, self-amending</td>
-            <td>Off-chain</td>
-            <td class="us">On-chain, dual-track + slashable</td>
+            <td class="us">Two tracks: parameters, and payments from the treasury</td>
+            <td>No vote changes the rules of a block: that is another version of the software</td>
           </tr>
           <tr>
-            <td class="feature">Attestation primitive</td>
-            <td>—</td>
-            <td>—</td>
-            <td>—</td>
-            <td class="us">Slashable, generic, schema-indexed</td>
+            <td class="feature">Attestations</td>
+            <td class="us">A signed claim with a bond, slashed when its issuer contradicts itself</td>
+            <td>No contract reads one yet. What it says is public for good</td>
           </tr>
           <tr>
-            <td class="feature">STO templates</td>
-            <td>Community ERC-1400</td>
-            <td>—</td>
-            <td>—</td>
-            <td class="us">MiFID II + AIFMD aligned</td>
+            <td class="feature">EVM</td>
+            <td class="us">A model of an optimistic rollup, and a machine that executes a part of the instructions of Ethereum</td>
+            <td>Outside the blocks: no transaction settles a rollup</td>
           </tr>
           <tr>
-            <td class="feature">EVM compatibility</td>
-            <td>Native L1</td>
-            <td>—</td>
-            <td>—</td>
-            <td class="us">Via optimistic rollups</td>
+            <td class="feature">Reading the chain</td>
+            <td class="us">Every block, balance, proposal and storage is on the interface of a node</td>
+            <td>No light client: whoever wants to check runs a node, or trusts one</td>
           </tr>
         </tbody>
       </table>
-      <p class="comparison-note"><sup>*</sup> Design target. The figures for the other chains are measured on their public networks; Kern's has not yet been measured on a network of independent operators.</p>
     </div>
 
     <div style="margin-top: var(--sp-6);">
       <div class="section-header">
         <span class="section-num">§ 03b / The language</span>
-        <h2>Skald, against the languages you'd otherwise pick.</h2>
-        <p>The contract language is where institutional legibility is won or lost. Skald trades raw power for a property no mainstream contract language offers: invariants as a first-class construct the runtime enforces unconditionally.</p>
+        <h2>Skald, small on purpose.</h2>
+        <p>A contract language that gives up expressive power so that the rules of a contract stand in one place.</p>
       </div>
       <div class="comparison">
         <table>
           <thead>
             <tr>
               <th>Dimension</th>
-              <th>Solidity</th>
-              <th>Move</th>
-              <th>Clarity</th>
-              <th class="us">Skald</th>
+              <th class="us">What Skald does</th>
+              <th>Its limit</th>
             </tr>
           </thead>
           <tbody>
             <tr>
               <td class="feature">Invariants</td>
-              <td>Manual / external tools</td>
-              <td>Prover (compile-time, opt-in)</td>
-              <td>Asserts + decidability</td>
-              <td class="us">First-class, runtime-enforced</td>
+              <td class="us">Declared apart from the functions, and checked after every call</td>
+              <td>They hold for the storage of the contract alone</td>
             </tr>
             <tr>
-              <td class="feature">Reentrancy</td>
-              <td>Famous footgun</td>
-              <td>Hard by design</td>
-              <td>Impossible by design</td>
-              <td class="us">Impossible — atomic entry, no mid-call external calls</td>
+              <td class="feature">Calls</td>
+              <td class="us">One entry at a time: a contract calls no other one</td>
+              <td>A contract reads no other one either</td>
             </tr>
             <tr>
-              <td class="feature">Surface area</td>
-              <td>Large (inheritance, dispatch)</td>
-              <td>Medium (modules, generics)</td>
-              <td>Small (no recursion)</td>
-              <td class="us">Tiny — grammar fits one page</td>
+              <td class="feature">Execution</td>
+              <td class="us">No loop, no recursion: every execution ends</td>
+              <td>A register of many entries is many contracts, or a hash of a list kept elsewhere</td>
             </tr>
             <tr>
-              <td class="feature">Turing-complete</td>
-              <td>Yes</td>
-              <td>Yes</td>
-              <td>No (decidable)</td>
-              <td class="us">No (bounded)</td>
+              <td class="feature">Types</td>
+              <td class="us"><span class="mono">int</span>, <span class="mono">bool</span>, <span class="mono">string</span>, <span class="mono">address</span>, checked before the contract is originated</td>
+              <td>No table and no compound type</td>
             </tr>
             <tr>
-              <td class="feature">Legibility for non-engineers</td>
-              <td>Low</td>
-              <td>Medium</td>
-              <td>Medium-high</td>
-              <td class="us">High — the invariant block is the compliance statement</td>
+              <td class="feature">Payments</td>
+              <td class="us">KRN can be sent with a call</td>
+              <td>They stay at the address of the contract: an execution pays nobody</td>
             </tr>
             <tr>
-              <td class="feature">Ecosystem maturity</td>
-              <td>Largest by far</td>
-              <td>Growing</td>
-              <td>Small</td>
-              <td class="us">Reference impl only — honest about this</td>
+              <td class="feature">Maturity</td>
+              <td class="us">One interpreter, in Python, with ten example contracts</td>
+              <td>No professional audit yet</td>
             </tr>
           </tbody>
         </table>
       </div>
       <p style="font-family: var(--font-mono); font-size: var(--fs-meta); color: var(--ink-muted); margin-top: var(--sp-3); max-width: var(--col-text);">
-        Skald borrows decidability and no-reentrancy from Clarity, the make-bugs-unrepresentable philosophy from Move, and the small-surface discipline from Vyper. Full comparison and honest limitations in the whitepaper.
+        The grammar, the types and the examples: <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/skald-language.md" target="_blank" rel="noopener" style="color:inherit;text-decoration:underline;">docs/skald-language.md</a>.
       </p>
     </div>
   </div>
@@ -1336,27 +1292,27 @@
   <div class="container">
     <div class="section-header">
       <span class="section-num">§ 04 / Roadmap</span>
-      <h2>Six phases. Nine to fifteen months.</h2>
-      <p>From the reference implementation to Midgard mainnet. Network names follow Norse cosmology — devnet to Yggdrasil testnet to Midgard mainnet.</p>
+      <h2>Six phases.</h2>
+      <p>From the reference implementation to Midgard mainnet. None of the phases to come has a date. Network names follow Norse cosmology — devnet to Yggdrasil testnet to Midgard mainnet.</p>
     </div>
     <div class="roadmap-grid">
       <div class="phase done">
         <div class="marker" aria-hidden="true"></div>
         <div class="phase-label">Phase 0 · Done</div>
         <h4>Reference impl</h4>
-        <p>v1.1-rc: 4 verticals, 4642 tests, Heimdall explorer.</p>
+        <p>A node on structure version 1, the Skald language, 5178 tests, the Heimdall explorer.</p>
       </div>
       <div class="phase current">
         <div class="marker" aria-hidden="true"></div>
         <div class="phase-label">Phase 1 · Now</div>
         <h4>Foundation</h4>
-        <p>Foundation establishment. Multisig, treasury, validator registry.</p>
+        <p>Foundation establishment: the legal entity, and the custody of its funds.</p>
       </div>
       <div class="phase">
         <div class="marker" aria-hidden="true"></div>
         <div class="phase-label">Phase 2</div>
         <h4>Audit cycle 1</h4>
-        <p>Independent security audit — Trail of Bits / OtterSec / Hashlock tier.</p>
+        <p>Independent security audit, then the first stable release and the freeze of its interface.</p>
       </div>
       <div class="phase">
         <div class="marker" aria-hidden="true"></div>
@@ -1367,8 +1323,8 @@
       <div class="phase">
         <div class="marker" aria-hidden="true"></div>
         <div class="phase-label">Phase 4–5</div>
-        <h4>Audit 2 · Public sale</h4>
-        <p>Re-audit on post-testnet fixes. 70% public KRN allocation.</p>
+        <h4>Audit 2 · Public allocation</h4>
+        <p>Re-audit on post-testnet fixes. The public allocation is 70%: whether and how it is sold is not decided.</p>
       </div>
       <div class="phase">
         <div class="marker" aria-hidden="true"></div>
@@ -1388,88 +1344,88 @@
     <div class="heimdall-grid">
       <div class="heimdall-text">
         <span class="section-num">§ 05 / Heimdall</span>
-        <h2 style="margin-top: var(--sp-3);">The explorer that surfaces what the chain enforces.</h2>
+        <h2 style="margin-top: var(--sp-3);">The explorer that shows what the chain holds.</h2>
         <p>
-          Heimdall — the Norse god who watches the nine worlds from Bifröst and sounds the Gjallarhorn when something goes wrong — is Kern's official block explorer and monitoring stack. It surfaces what generic block explorers cannot: the live securities-compliance state of each STO, oracle health per feed, the active attestation registry, the slashing economy.
+          Heimdall — the Norse god who watches the nine worlds from Bifröst and sounds the Gjallarhorn when something goes wrong — is Kern's official block explorer and monitoring stack. It shows the blocks, the transactions, the accounts and the validators, as its node gives them. It keeps no contracts, no attestations and no slashings: the answer of the node for a block does not say whether the operation of a transaction succeeded, nor what it creates.
         </p>
         <p>
-          Ships with the v1.1-rc reference implementation. FastAPI + SQLite indexer + Jinja2 + Tailwind, 19 HTML pages, 12 JSON API endpoints, 7 Grafana dashboards, 10 Prometheus alerting rules.
+          Ships with the reference implementation. FastAPI + SQLite indexer + Jinja2 + Tailwind, with a JSON API, Grafana dashboards and Prometheus alerting rules.
         </p>
         <ul>
-          <li>Per-vertical dashboards (STO, public goods, oracles, attestations) with live compliance flags</li>
-          <li>Auto-classification of originated contracts by Skald template</li>
-          <li>Prometheus metrics surface — <span class="mono">kern_attestations_active</span>, <span class="mono">kern_sto_contracts_compliant</span>, <span class="mono">kern_oracle_feeds_circuit_breaker_tripped</span></li>
+          <li>Search by block level, block hash, transaction hash or account address</li>
+          <li>The validators of the next level and their weight, and the governance state</li>
+          <li>Prometheus metrics — <span class="mono">kern_chain_head_level</span>, <span class="mono">kern_chain_head_age_seconds</span>, <span class="mono">kern_indexed_transactions_total</span></li>
           <li>Production deployment: systemd, nginx with CSP, multi-instance topology, Postgres migration path documented</li>
         </ul>
       </div>
       <div class="heimdall-mock" aria-hidden="true">
         <div class="mock-bar">
           <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-          <span class="url">http://127.0.0.1:8800 · Heimdall (ships with the repo)</span>
+          <span class="url">http://127.0.0.1:8800 · Heimdall · an illustration</span>
         </div>
         <div class="mock-nav">
-          <span>Home</span><span>Blocks</span><span>Txs</span>
+          <span class="active">Home</span><span>Blocks</span><span>Txs</span>
           <span class="sep">|</span>
-          <span class="active">Attestations</span><span>STO</span><span>Oracles</span>
+          <span>Validators</span><span>Governance</span>
         </div>
         <div class="mock-body">
           <div class="mock-cards">
             <div class="mock-card">
-              <div class="lbl">Active</div>
-              <div class="val">12,847</div>
+              <div class="lbl">Blocks</div>
+              <div class="val">1,204</div>
             </div>
             <div class="mock-card">
-              <div class="lbl">Bond locked</div>
-              <div class="val">3.2<span class="accent">M</span></div>
+              <div class="lbl">Transactions</div>
+              <div class="val">86</div>
             </div>
             <div class="mock-card">
-              <div class="lbl">Slashings</div>
-              <div class="val">7</div>
+              <div class="lbl">Accounts</div>
+              <div class="val">31</div>
             </div>
             <div class="mock-card">
-              <div class="lbl">ZK-claims</div>
-              <div class="val">1,452</div>
+              <div class="lbl">Validators</div>
+              <div class="val">4</div>
             </div>
           </div>
           <table class="mock-table">
             <thead>
               <tr>
-                <th>Schema</th>
-                <th>Issuer</th>
-                <th>Status</th>
-                <th>Bond</th>
+                <th>Level</th>
+                <th>Kind</th>
+                <th>Sender</th>
+                <th>Amount asked for</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td>kyc.over_18_v1</td>
+                <td>1204</td>
+                <td>transfer</td>
                 <td>kn1q8…f4a3</td>
-                <td><span class="badge ok">active</span></td>
-                <td>1,000 KRN</td>
+                <td>250 KRN</td>
               </tr>
               <tr>
-                <td>nav.daily_v2</td>
+                <td>1198</td>
+                <td>delegate_stake</td>
                 <td>kn1m4…e1bc</td>
-                <td><span class="badge ok">active</span> <span class="badge zk">🔐 zk</span></td>
                 <td>5,000 KRN</td>
               </tr>
               <tr>
-                <td>energy.grid_freq</td>
+                <td>1187</td>
+                <td>attest</td>
                 <td>kn1x9…3d77</td>
-                <td><span class="badge warn">slashed</span></td>
                 <td>300 KRN</td>
               </tr>
               <tr>
-                <td>price.btc_eur_v3</td>
+                <td>1181</td>
+                <td>call</td>
                 <td>kn1k2…a9e0</td>
-                <td><span class="badge ok">active</span></td>
-                <td>2,500 KRN</td>
+                <td>0 KRN</td>
               </tr>
               <tr>
-                <td>carbon.scope3_v1</td>
+                <td>1175</td>
+                <td>governance_vote</td>
                 <td>kn1p7…b621</td>
-                <td><span class="badge ok">active</span> <span class="badge zk">🔐 zk</span></td>
-                <td>800 KRN</td>
+                <td>0 KRN</td>
               </tr>
             </tbody>
           </table>
@@ -1489,17 +1445,17 @@
         <span class="eyebrow">§ 06 / Founder</span>
         <h2>Nicolas Van Eeckhout — built from Brussels.</h2>
         <p>
-          Kern is a personal long-running project by <a href="https://www.linkedin.com/in/vaneeckhout/" style="color: var(--amber-deep); border-bottom: 1px solid rgba(194,136,94,0.4);" target="_blank" rel="noopener"><strong>Nicolas Van Eeckhout</strong></a>: founder of <a href="https://www.cogarius.com" style="color: var(--amber-deep); border-bottom: 1px solid rgba(194,136,94,0.4);" target="_blank" rel="noopener">Cogarius</a>, <a href="https://github.com/tezos-checker/checker-ui" style="color: var(--amber-deep); border-bottom: 1px solid rgba(194,136,94,0.4);" target="_blank" rel="noopener">contributor to the Tezos ecosystem</a>, and co-founder of the <a href="https://www.meetup.com/meetup-blockchain-ethereum-bruxelles/" style="color: var(--amber-deep); border-bottom: 1px solid rgba(194,136,94,0.4);" target="_blank" rel="noopener">Meetup Blockchain-Ethereum group in Brussels</a>. The protocol rests on two convictions.
+          Kern is a personal long-running project by <a href="https://www.linkedin.com/in/vaneeckhout/" style="color: var(--amber-deep); border-bottom: 1px solid rgba(194,136,94,0.4);" target="_blank" rel="noopener"><strong>Nicolas Van Eeckhout</strong></a>: co-founder of <a href="https://www.cogarius.com" style="color: var(--amber-deep); border-bottom: 1px solid rgba(194,136,94,0.4);" target="_blank" rel="noopener">Cogarius</a>, <a href="https://github.com/tezos-checker/checker-ui" style="color: var(--amber-deep); border-bottom: 1px solid rgba(194,136,94,0.4);" target="_blank" rel="noopener">contributor to the Tezos ecosystem</a>, and co-founder of the <a href="https://www.meetup.com/meetup-blockchain-ethereum-bruxelles/" style="color: var(--amber-deep); border-bottom: 1px solid rgba(194,136,94,0.4);" target="_blank" rel="noopener">Meetup Blockchain-Ethereum group in Brussels</a>. The protocol rests on two convictions.
         </p>
         <p>
-          First: that <strong>the EU's regulatory frameworks</strong> — MiCA, AIFMD, MiFID II, DORA — are not obstacles to L1 adoption, but specifications that a well-designed L1 should make trivial to satisfy. Second: that the right place to encode this is the <strong>contract language and the protocol primitives</strong>, not a downstream compliance overlay.
+          First: that <strong>the EU's regulatory frameworks</strong> — MiCA, AIFMD, MiFID II, DORA — ask good questions of whoever designs a Layer 1. Second: that the answers a program can give belong in the <strong>contract language and the protocol primitives</strong>. This is a way to design, and not an assurance of compliance.
         </p>
         <p>
-          The validator set, the contributor program, the audit firms, and the public sale mechanism are all designed for European institutional adoption first, US-style retail second.
+          No audit firm is engaged, and whether and how KRN would be sold is not decided.
         </p>
       </div>
       <blockquote class="pull-quote">
-        EU regulation is the spec sheet. Kern is the implementation.
+        EU regulation is where the questions of Kern come from.
       </blockquote>
     </div>
   </div>
@@ -1512,7 +1468,7 @@
   <div class="container" style="max-width:780px;">
     <p style="font-family:var(--font-mono);font-size:0.65rem;letter-spacing:0.14em;text-transform:uppercase;color:var(--amber-deep);margin:0 0 var(--sp-2);">⚠ Notice — pre-audit software</p>
     <p style="font-family:var(--font-display);font-size:1rem;line-height:1.55;color:var(--ink-secondary);margin:0;font-variation-settings:'opsz' 30;">
-      The Kern reference implementation is provided <strong>"as is," without warranty of any kind</strong>. The author accepts <strong>no liability</strong> for any deployment, financial loss, or regulatory consequence arising from its use. Discussion of EU regulation (MiCA, AIFMD, MiFID II, DORA) is informational and <strong>not a compliance assurance</strong>; no regulator has approved or endorsed this work. Independent professional security audits are planned before the Yggdrasil testnet and are a gating item for the Midgard mainnet. <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/disclaimer.md" target="_blank" rel="noopener" style="color:var(--amber-deep);border-bottom:1px solid rgba(194,136,94,0.4);">Read the full disclaimer</a>.
+      The Kern reference implementation is provided <strong>"as is," without warranty of any kind</strong>. The author accepts <strong>no liability</strong> for any deployment, financial loss, or regulatory consequence arising from its use. Discussion of EU regulation (MiCA, AIFMD, MiFID II, DORA) is informational and <strong>not a compliance assurance</strong>; no regulator has approved or endorsed this work. One independent professional security audit is a gating item before the Yggdrasil testnet, and a second one before the Midgard mainnet. <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/disclaimer.md" target="_blank" rel="noopener" style="color:var(--amber-deep);border-bottom:1px solid rgba(194,136,94,0.4);">Read the full disclaimer</a>.
     </p>
   </div>
 </section>
@@ -1556,10 +1512,9 @@
         <h5>Protocol</h5>
         <ul>
           <li><a href="whitepaper.html">Whitepaper</a></li>
-          <li><a href="kern-institutional-brief.pdf" target="_blank" rel="noopener">Institutional brief (PDF)</a></li>
           <li><a href="manifesto.html">Manifesto</a></li>
-          <li><a href="#compare">Tokenomics</a></li>
-          <li><a href="#verticals">Skald language</a></li>
+          <li><a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/tokenomics.md" target="_blank" rel="noopener">Tokenomics</a></li>
+          <li><a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/skald-language.md" target="_blank" rel="noopener">Skald language</a></li>
         </ul>
       </div>
       <div>

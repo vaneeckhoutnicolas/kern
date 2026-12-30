@@ -13,6 +13,13 @@ account, a sender that cannot pay the fee, a fee under the floor when the
 floor is on, a transaction of more than 131,072 bytes, a transaction signed
 for another chain. What a proposer would remove is not taken in the first
 place (tests/test_proposer_selection.py).
+
+On structure version 1 the door is kern.ledger.door (section 9.5): the
+schema of a transaction, its chain, its four facts (kern.ledger.verdict),
+then its keys and its signature; each reason begins with the name of the
+rule of section 9.16 it stands for. A sender whose key is not in the
+registry carries its two keys in its first transaction, and what it sends
+after waits for that one.
 """
 
 from __future__ import annotations
@@ -30,20 +37,57 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from test_proposer_selection import (
-    ALICE, BOB, CAROL, FLOOR, RICH, _blocks, _node, chain_of, hashes, heavy, key, with_chain,
+    ALICE, BAKER, BOB, CAROL, FLOOR, NETWORK, RICH, _Net, _blocks, _head_transactions, chain_of, hashes, heavy, key,
+    rows, sent, tx_id,
 )
 
-from kern.chain import (
-    DROP, MAX_NONCE_AHEAD, MAX_PROPOSED_BLOCK_BYTES, MAX_TX_BYTES, TAKE, WAIT,
-    admission_error, fee_params, mempool_verdict, proposed_block_bytes, tx_min_fee,
-)
+import chain_v1
+import identities_v1
+from kern import keys, ledger, schemas, transition
+from kern.bft import ConsensusMessage, Keyring, MsgKind
+from kern.consensus import BakerConfig
+from kern.ledger import DROP, MAX_NONCE_AHEAD, MAX_PROPOSED_BLOCK_BYTES, TAKE, WAIT, Waiting
+from kern.node import Node
 from kern.rpc import build_app
+from kern import storage as kern_storage
 from kern.storage import MAX_MEMPOOL_PER_SENDER, Storage
-from kern.transaction import Transaction, Waiting, make_transfer
 
 
-def state_of(balances=None, **more) -> dict:
-    return chain_of(balances, **more)[1]
+def chain_with(balances=None, parameters=None, nonces=None):
+    return chain_of(balances, parameters, nonces)
+
+
+def state_of(balances=None, parameters=None, nonces=None) -> dict:
+    return chain_of(balances, parameters, nonces).state
+
+
+def admission_error(tx, state):
+    return ledger.door(NETWORK, state, tx)
+
+
+def with_chain(tx: dict, pair: keys.Keypair, chain_id: str) -> dict:
+    """The same transaction for another chain, signed again."""
+    unsigned = {name: value for name, value in tx.items() if name != "signature"}
+    unsigned["chain_id"] = chain_id
+    return {**unsigned, "signature": schemas.sign_transaction(pair, unsigned)}
+
+
+def _node(tmp_path, balances, max_txs_per_block=50, keyed=()):
+    """A node of the one validator, on a chain of `balances`, whose clock
+    reads the earliest moment the next block may be dated. The accounts of
+    `keyed` have their key in the registry, at nonce 0."""
+    chain = chain_with(balances, nonces={pair: 0 for pair in keyed})
+    storage = Storage(str(tmp_path))
+    baker = BakerConfig(Keyring(BAKER.address, [BAKER]), max_txs_per_block=max_txs_per_block, sign_from_level=1)
+    node = Node(str(tmp_path), chain, storage, baker, rpc_port=0, p2p_port=0, peers=[], block_time=0.0,
+                clock=lambda: chain.earliest())
+    node.network = _Net()
+    node._refresh_engine()
+    return node, storage
+
+
+def row_hashes(waiting) -> list:
+    return [row.hash_hex for row in waiting]
 
 
 # ---------------------------------------------------------------------------
@@ -51,71 +95,97 @@ def state_of(balances=None, **more) -> dict:
 # ---------------------------------------------------------------------------
 
 def test_the_limits_are_those_of_the_schemas():
-    assert MAX_TX_BYTES == 131_072 and MAX_PROPOSED_BLOCK_BYTES == 8_388_608
+    assert schemas.LIMITS["transaction_bytes"] == 131_072 and MAX_PROPOSED_BLOCK_BYTES == 8_388_608
     # A sender has 256 places in a mempool: a nonce further ahead could not be reached by what waits.
     assert MAX_NONCE_AHEAD == MAX_MEMPOOL_PER_SENDER == 256
 
 
 def test_a_transaction_the_next_block_can_charge_is_taken():
-    state = state_of({ALICE.address: 1_000}, nonces={ALICE.address: 4})
-    assert admission_error(make_transfer(ALICE, BOB.address, 1, nonce=4, fee=1_000), state) is None
+    state = state_of({ALICE.address: 1_000}, nonces={ALICE: 4})
+    assert admission_error(sent(ALICE, 4, fee=1_000), state) is None
     # What its operation will do is not looked at: it pays its fee, that is enough.
-    assert admission_error(make_transfer(ALICE, BOB.address, RICH, nonce=4, fee=1_000), state) is None
-    assert admission_error(make_transfer(ALICE, BOB.address, 1, nonce=4, fee=0), state) is None
+    assert admission_error(sent(ALICE, 4, fee=1_000, amount=RICH), state) is None
+    assert admission_error(sent(ALICE, 4, fee=0), state) is None
 
 
 def test_a_nonce_is_neither_consumed_nor_more_than_256_ahead():
-    state = state_of({ALICE.address: RICH}, nonces={ALICE.address: 4})
-    answers = {nonce: admission_error(make_transfer(ALICE, BOB.address, 1, nonce=nonce), state)
+    state = state_of({ALICE.address: RICH}, nonces={ALICE: 4})
+    answers = {nonce: admission_error(sent(ALICE, nonce, carry=False), state)
                for nonce in (0, 3, 4, 5, 260, 261, 10**18)}
     assert [nonce for nonce, answer in answers.items() if answer is None] == [4, 5, 260]
     assert "consumed" in answers[0] and "consumed" in answers[3]
     assert "more than 256 above" in answers[261] and "more than 256 above" in answers[10**18]
-    # An account that never signed is at nonce zero.
+    # An account that never signed is at nonce zero. Its first transaction alone carries its keys, and those after it
+    # are verified with them.
     fresh = state_of({CAROL.address: RICH})
-    assert admission_error(make_transfer(CAROL, BOB.address, 1, nonce=256), fresh) is None
-    assert admission_error(make_transfer(CAROL, BOB.address, 1, nonce=257), fresh) is not None
+
+    def after_the_first(nonce: int):
+        return ledger.door(NETWORK, fresh, sent(CAROL, nonce, carry=False), carried=lambda sender: CAROL.public_key)
+
+    assert after_the_first(256) is None and "more than 256 above" in after_the_first(257)
+    assert admission_error(sent(CAROL, 0, carry=True), fresh) is None
+    assert admission_error(sent(CAROL, 256, carry=True), fresh).startswith("key_carried_again")
 
 
 def test_the_sender_holds_the_fee():
     for held, fee, taken in ((1_000, 1_000, True), (999, 1_000, False), (0, 1, False), (0, 0, True)):
         state = state_of({ALICE.address: held})
-        answer = admission_error(make_transfer(ALICE, BOB.address, 1, nonce=0, fee=fee), state)
+        answer = admission_error(sent(ALICE, 0, fee=fee), state)
         assert (answer is None) is taken, (held, fee, answer)
-    unknown = admission_error(make_transfer(key(7), BOB.address, 1, nonce=0, fee=1), state_of())
+    unknown = admission_error(sent(key(7), 0, fee=1), state_of())
     assert "cannot pay the fee" in unknown
     # A nonce that waits is refused too when the sender cannot pay for it.
-    assert admission_error(make_transfer(key(7), BOB.address, 1, nonce=3, fee=1), state_of()) is not None
+    assert admission_error(sent(key(7), 3, fee=1, carry=True), state_of()) is not None
 
 
 def test_a_transaction_is_131072_bytes_at_most():
     state = state_of()
     assert admission_error(heavy(ALICE, 0, 131_072), state) is None
-    assert "131072 bytes at most" in admission_error(heavy(ALICE, 0, 131_073), state)
+    refused = admission_error(heavy(ALICE, 0, 131_073), state)
+    assert refused.startswith("too_long") and "131073 bytes" in refused
 
 
 def test_a_transaction_is_signed_for_this_chain():
-    named = state_of(chain_id="kern-test")
-    here = with_chain(make_transfer(ALICE, BOB.address, 1, nonce=0), ALICE, "kern-test")
-    elsewhere = with_chain(make_transfer(ALICE, BOB.address, 1, nonce=0), ALICE, "another-chain")
-    nowhere = make_transfer(ALICE, BOB.address, 1, nonce=0)
-    assert admission_error(here, named) is None
-    assert "wrong chain_id" in admission_error(elsewhere, named) and "wrong chain_id" in admission_error(nowhere, named)
-    # A state without a name takes them all, as its blocks do.
-    assert [admission_error(tx, state_of()) for tx in (here, elsewhere, nowhere)] == [None, None, None]
+    state = state_of()
+    here = sent(ALICE, 0)
+    elsewhere = with_chain(sent(ALICE, 0), ALICE, "another-chain")
+    nowhere = {name: value for name, value in here.items() if name != "chain_id"}
+    assert admission_error(here, state) is None
+    assert admission_error(elsewhere, state).startswith("wrong_chain")
+    assert admission_error(nowhere, state).startswith("missing_field")
+    # The signature binds the network too: the same transaction, signed on another network, is refused.
+    other = identities_v1.identity(10, bytes(range(0x50, 0x70)))
+    assert other.address != ALICE.address and admission_error(sent(other, 0), state) is not None
+
+
+def _at_size(fee: int, size: int) -> dict:
+    """A transfer of Alice that pays `fee` and is `size` bytes long. Each
+    signature is drawn at random, and its length with it: it is signed
+    again until it has that length."""
+    for _ in range(200):
+        tx = sent(ALICE, 0, fee=fee)
+        if schemas.transaction_size(tx) == size:
+            return tx
+    raise AssertionError(f"no transfer of {size} bytes")
 
 
 def test_with_the_floor_on_the_fee_is_at_the_floor_or_above():
-    state = state_of(fee_cfg=FLOOR)
-    fee = 1
-    while tx_min_fee(make_transfer(ALICE, BOB.address, 1, nonce=0, fee=fee), fee_params(state)) != fee:
-        fee = tx_min_fee(make_transfer(ALICE, BOB.address, 1, nonce=0, fee=fee), fee_params(state))
-    assert admission_error(make_transfer(ALICE, BOB.address, 1, nonce=0, fee=fee), state) is None
-    assert "below the fee floor" in admission_error(make_transfer(ALICE, BOB.address, 1, nonce=0, fee=fee - 1), state)
+    state = state_of(parameters=FLOOR)
+    parameters = state["parameters"]
+
+    def floor(tx):
+        return parameters["fee_floor_base"] + parameters["fee_floor_per_byte"] * schemas.transaction_size(tx)
+    tx = sent(ALICE, 0, fee=1)
+    while floor(tx) != tx["fee"]:
+        tx = sent(ALICE, 0, fee=floor(tx))
+    size, fee = schemas.transaction_size(tx), tx["fee"]
+    below = _at_size(fee - 1, size)
+    assert floor(below) == fee
+    assert admission_error(tx, state) is None
+    assert "below the floor" in admission_error(below, state)
     # The same transfer on a state where the floor is off, or set and not switched on.
-    for cfg in (None, {**FLOOR, "fee_floor_enabled": False}):
-        below = make_transfer(ALICE, BOB.address, 1, nonce=0, fee=fee - 1)
-        assert admission_error(below, state_of(fee_cfg=cfg)) is None
+    for chosen in (None, {**FLOOR, "fee_floor_enabled": False}):
+        assert admission_error(below, state_of(parameters=chosen)) is None
 
 
 VERDICTS = [
@@ -134,34 +204,40 @@ VERDICTS = [
 ]
 
 
+def _facts_state(held=0, at=0, parameters=None):
+    return {"parameters": parameters or {"fee_floor_enabled": False}, "treasury_address": "the treasury",
+            "balances": {"someone": held}, "nonces": {"someone": at}}
+
+
 @pytest.mark.parametrize("nonce, fee, size, held, at, verdict, word", VERDICTS)
 def test_the_three_verdicts(nonce, fee, size, held, at, verdict, word):
-    state = {"balances": {"someone": held}, "nonces": {"someone": at}}
-    got, why = mempool_verdict("someone", nonce, fee, size, state, fee_params({}))
+    got, why = ledger.verdict(_facts_state(held, at), "someone", nonce, fee, size)
     assert got == verdict and word in why and (why == "") is (verdict == TAKE)
 
 
 def test_the_floor_counts_the_bytes_of_the_transaction():
-    fees = fee_params({"fee_params": FLOOR})
-    state = {"balances": {"someone": RICH}, "nonces": {}}
-    assert mempool_verdict("someone", 0, 700, 300, state, fees)[0] == TAKE          # 100 + 2 x 300
-    assert mempool_verdict("someone", 0, 699, 300, state, fees)[0] == DROP
-    assert mempool_verdict("someone", 0, 700, 301, state, fees)[0] == DROP
-    assert mempool_verdict("someone", 0, 699, 300, state, fee_params({}))[0] == TAKE
+    state = _facts_state(RICH, 0, FLOOR)
+    assert ledger.verdict(state, "someone", 0, 700, 300)[0] == TAKE          # 100 + 2 x 300
+    assert ledger.verdict(state, "someone", 0, 699, 300)[0] == DROP
+    assert ledger.verdict(state, "someone", 0, 700, 301)[0] == DROP
+    assert ledger.verdict(_facts_state(RICH, 0), "someone", 0, 699, 300)[0] == TAKE
 
 
 def test_a_proposer_fills_what_the_state_allows_and_never_more_than_a_frame_carries():
-    def room(**cfg):
-        return proposed_block_bytes(fee_params({"fee_params": cfg} if cfg else {}))
+    def room(**chosen):
+        state = state_of(parameters=chosen)
+        return transition.begin(NETWORK, state, BAKER.address).room
 
-    assert room() == 8_388_608
-    assert room(fee_floor_enabled=True) == 1_048_576                                 # the default of the floor
+    assert room() == 1_048_576                                                       # the default of the tests
     assert room(fee_floor_enabled=True, max_block_bytes=131_072) == 131_072
     assert room(fee_floor_enabled=True, max_block_bytes=8_388_607) == 8_388_607
     assert room(fee_floor_enabled=True, max_block_bytes=8_388_608) == 8_388_608
-    assert room(fee_floor_enabled=True, max_block_bytes=2**40) == 8_388_608          # a genesis may say so
-    assert room(fee_floor_enabled=True, max_block_bytes=0) == 8_388_608              # zero is no limit for a block
-    assert room(fee_floor_enabled=False, max_block_bytes=131_072) == 8_388_608       # set, and not switched on
+    assert room(fee_floor_enabled=False, max_block_bytes=131_072) == 131_072         # the floor off, the bound kept
+    # A genesis cannot say more than a frame carries, nor less than a transaction: its schema refuses it.
+    for bad in (2**40, 8_388_609, 0, 131_071):
+        genesis = chain_v1.genesis(state_of(parameters={"max_block_bytes": bad}))
+        with pytest.raises(ledger.GenesisRefused, match="max_block_bytes"):
+            ledger.read_genesis(keys.canonical_json(genesis))
 
 
 # ---------------------------------------------------------------------------
@@ -171,7 +247,7 @@ def test_a_proposer_fills_what_the_state_allows_and_never_more_than_a_frame_carr
 def gossip(node, *transactions):
     async def go():
         for tx in transactions:
-            await node._on_tx_msg(tx.to_dict())
+            await node._on_tx_msg(tx)
         await asyncio.sleep(0)                # let the relay run
     asyncio.run(go())
 
@@ -180,28 +256,34 @@ def test_transfers_signed_by_keys_that_hold_nothing_are_neither_kept_nor_passed_
     """The measured case: they used to be stored, sent to every peer, and
     tried at every block."""
     node, storage = _node(tmp_path, {ALICE.address: RICH})
-    junk = [make_transfer(key(n // 20), BOB.address, 1, nonce=n % 20) for n in range(60)]
-    honest = make_transfer(ALICE, BOB.address, 25, nonce=0)
+    junk = [sent(key(n // 20), n % 20, carry=True) for n in range(60)]
+    honest = sent(ALICE, 0, amount=25)
     gossip(node, *junk, honest)
-    assert hashes(storage.drain_mempool()) == [honest.hash_hex()]
-    assert node.network.sent == [honest.to_dict()]
+    assert row_hashes(storage.drain_mempool()) == [tx_id(honest)]
+    assert node.network.sent == [honest]
     _blocks(node, 1)
-    assert hashes(node.chain.head.transactions) == [honest.hash_hex()] and storage.mempool_size() == 0
+    assert hashes(_head_transactions(node, storage)) == [tx_id(honest)] and storage.mempool_size() == 0
     storage.close()
 
 
 REFUSED = {
-    "a nonce that is consumed": lambda: make_transfer(CAROL, BOB.address, 1, nonce=1),
-    "a nonce more than 256 above the account": lambda: make_transfer(CAROL, BOB.address, 1, nonce=259),
-    "a sender that cannot pay the fee": lambda: make_transfer(BOB, ALICE.address, 1, nonce=0, fee=1_000),
+    "a nonce that is consumed": lambda: sent(CAROL, 1),
+    "a nonce more than 256 above the account": lambda: sent(CAROL, 259),
+    "a sender that cannot pay the fee": lambda: sent(BOB, 0, fee=1_000, recipient=ALICE.address),
     "more than 131,072 bytes": lambda: heavy(ALICE, 0, 131_073),
 }
 
 
+def _refusing_node(tmp_path):
+    """Carol has sent two transactions: her key is in the registry."""
+    node, storage = _node(tmp_path, {ALICE.address: RICH, BOB.address: 999, CAROL.address: RICH}, keyed=[CAROL])
+    node.chain.state["nonces"][CAROL.address] = 2
+    return node, storage
+
+
 @pytest.mark.parametrize("what", list(REFUSED))
 def test_what_a_node_refuses_from_a_peer_is_neither_kept_nor_passed_on(tmp_path, what):
-    node, storage = _node(tmp_path, {ALICE.address: RICH, BOB.address: 999, CAROL.address: RICH})
-    node.chain.state["nonces"][CAROL.address] = 2
+    node, storage = _refusing_node(tmp_path)
     gossip(node, REFUSED[what]())
     assert storage.mempool_size() == 0 and node.network.sent == []
     storage.close()
@@ -209,24 +291,42 @@ def test_what_a_node_refuses_from_a_peer_is_neither_kept_nor_passed_on(tmp_path,
 
 def test_a_transaction_refused_today_is_taken_when_it_comes_again_and_can_be_charged(tmp_path):
     node, storage = _node(tmp_path, {ALICE.address: RICH})
-    tx = make_transfer(BOB, CAROL.address, 1, nonce=0, fee=1_000)
+    tx = sent(BOB, 0, fee=1_000, recipient=CAROL.address)
     gossip(node, tx)
     assert storage.mempool_size() == 0                 # Bob holds nothing yet
     node.chain.state["balances"][BOB.address] = 5_000
     gossip(node, tx, tx)
-    assert hashes(storage.drain_mempool()) == [tx.hash_hex()]
-    assert node.network.sent == [tx.to_dict()]         # passed on once
+    assert row_hashes(storage.drain_mempool()) == [tx_id(tx)]
+    assert node.network.sent == [tx]                   # passed on once
+    storage.close()
+
+
+def test_a_transaction_a_proposer_evicted_is_taken_when_a_peer_brings_it_again(tmp_path):
+    """What a block that is built evicts leaves the mempool, and the node
+    forgets that it saw it, as it forgets what leaves for any other reason:
+    the day its sender can pay, a peer can bring it again."""
+    node, storage = _node(tmp_path, {ALICE.address: RICH, BOB.address: 5_000})
+    tx = sent(BOB, 0, fee=1_000, recipient=CAROL.address)
+    gossip(node, tx)
+    assert row_hashes(storage.waiting()) == [tx_id(tx)] and tx_id(tx) in node._seen_txs
+    node.chain.state["balances"][BOB.address] = 0            # it can no longer pay: the block evicts it
+    _blocks(node, 1)
+    assert _head_transactions(node, storage) == [] and storage.mempool_size() == 0
+    assert tx_id(tx) not in node._seen_txs
+    node.chain.state["balances"][BOB.address] = 5_000
+    gossip(node, tx)
+    assert row_hashes(storage.waiting()) == [tx_id(tx)]
     storage.close()
 
 
 def test_what_waits_for_its_nonce_is_taken_and_passed_on(tmp_path):
-    node, storage = _node(tmp_path, {ALICE.address: RICH})
-    later = [make_transfer(ALICE, BOB.address, 1, nonce=n) for n in (2, 1)]
+    node, storage = _node(tmp_path, {ALICE.address: RICH}, keyed=[ALICE])
+    later = [sent(ALICE, n, carry=False) for n in (2, 1)]
     gossip(node, *later)
     assert storage.mempool_size() == 2 and len(node.network.sent) == 2
     _blocks(node, 1)
-    assert node.chain.head.transactions == [] and storage.mempool_size() == 2
-    gossip(node, make_transfer(ALICE, BOB.address, 1, nonce=0))
+    assert _head_transactions(node, storage) == [] and storage.mempool_size() == 2
+    gossip(node, sent(ALICE, 0, carry=False))
     _blocks(node, 3)
     assert node.chain.state["nonces"][ALICE.address] == 3 and storage.mempool_size() == 0
     storage.close()
@@ -236,12 +336,12 @@ def test_what_waits_for_its_nonce_is_taken_and_passed_on(tmp_path):
 # From a client
 # ---------------------------------------------------------------------------
 
-def post(node, tx: Transaction):
+def post(node, tx: dict):
     async def go():
         client = TestClient(TestServer(build_app(node)))
         await client.start_server()
         try:
-            response = await client.post("/chain/inject_transaction", data=json.dumps(tx.to_dict()).encode())
+            response = await client.post("/chain/inject_transaction", data=keys.canonical_json(tx))
             answer = await response.json()
             await asyncio.sleep(0)
             return response.status, answer
@@ -251,33 +351,33 @@ def post(node, tx: Transaction):
 
 
 def test_a_client_is_told_why_its_transaction_is_not_taken(tmp_path):
-    node, storage = _node(tmp_path, {ALICE.address: RICH, BOB.address: 999, CAROL.address: RICH})
-    node.chain.state["nonces"][CAROL.address] = 2
+    node, storage = _refusing_node(tmp_path)
     words = {"a nonce that is consumed": "consumed", "a nonce more than 256 above the account": "more than 256 above",
-             "a sender that cannot pay the fee": "cannot pay the fee", "more than 131,072 bytes": "bytes at most"}
+             "a sender that cannot pay the fee": "cannot pay the fee", "more than 131,072 bytes": "too_long"}
     for what, build in REFUSED.items():
         status, answer = post(node, build())
         assert status == 400 and words[what] in answer["error"], (what, answer)
-    damaged = make_transfer(ALICE, BOB.address, 1, nonce=0)
-    damaged.signature = ALICE.sign_b58(b"not this transaction")
-    assert post(node, damaged) == (400, {"error": "invalid signature"})
+    good = sent(ALICE, 0)
+    damaged = {**good, "signature": sent(ALICE, 0, amount=2)["signature"]}
+    status, answer = post(node, damaged)
+    assert status == 400 and answer["error"].startswith("wrong_signature")
     assert storage.mempool_size() == 0 and node.network.sent == []
     storage.close()
 
 
 def test_a_client_whose_transaction_is_taken_gets_its_identifier(tmp_path):
     node, storage = _node(tmp_path, {ALICE.address: RICH})
-    tx = make_transfer(ALICE, BOB.address, 25, nonce=0)
-    assert post(node, tx) == (200, {"hash": tx.hash_hex()})
-    assert hashes(storage.drain_mempool()) == [tx.hash_hex()] and node.network.sent == [tx.to_dict()]
+    tx = sent(ALICE, 0, amount=25)
+    assert post(node, tx) == (200, {"hash": tx_id(tx)})
+    assert row_hashes(storage.drain_mempool()) == [tx_id(tx)] and node.network.sent == [tx]
     storage.close()
 
 
 def test_a_full_mempool_is_a_reason_to_come_back_later(tmp_path):
     node, storage = _node(tmp_path, {ALICE.address: RICH, CAROL.address: RICH})
     storage.max_mempool_size = 1
-    assert post(node, make_transfer(ALICE, BOB.address, 1, nonce=0))[0] == 200
-    status, answer = post(node, make_transfer(CAROL, BOB.address, 1, nonce=0))
+    assert post(node, sent(ALICE, 0))[0] == 200
+    status, answer = post(node, sent(CAROL, 0))
     assert status == 429 and answer["error"].startswith("mempool full")
     storage.close()
 
@@ -286,25 +386,40 @@ def test_a_full_mempool_is_a_reason_to_come_back_later(tmp_path):
 # The rows of the mempool
 # ---------------------------------------------------------------------------
 
+def _counting_receive(monkeypatch, decoded: list):
+    real = schemas.receive
+
+    def counting(name, data, network_id):
+        answer = real(name, data, network_id)
+        decoded.append(answer["sender"])
+        return answer
+    monkeypatch.setattr(schemas, "receive", counting)
+
+
 def test_a_row_carries_the_four_facts_and_gives_its_transaction_when_asked(tmp_path, monkeypatch):
     storage = Storage(str(tmp_path))
-    txs = [make_transfer(ALICE, BOB.address, 1, nonce=5, fee=1_234), heavy(CAROL, 2, 5_000, fee=99)]
+    txs = [sent(ALICE, 5, fee=1_234), heavy(CAROL, 2, 5_000, fee=99)]
     for tx in txs:
-        assert storage.add_to_mempool(tx)
-    decoded = []
-    real = Transaction.from_dict.__func__
-    monkeypatch.setattr(Transaction, "from_dict", classmethod(lambda cls, d: decoded.append(1) or real(cls, d)))
-    rows = list(storage.waiting())
-    assert [(r.hash_hex, r.sender, r.nonce, r.fee, r.size) for r in rows] == [
-        (tx.hash_hex(), tx.sender, tx.nonce, tx.fee, tx.encoded_size()) for tx in txs]
+        assert storage.add_to_mempool(Waiting.of(NETWORK, tx))
+    decoded: list = []
+    _counting_receive(monkeypatch, decoded)
+    waiting = list(storage.waiting())
+    assert [(r.hash_hex, r.sender, r.nonce, r.fee, r.size) for r in waiting] == [
+        (tx_id(tx), tx["sender"], tx["nonce"], tx["fee"], schemas.transaction_size(tx)) for tx in txs]
     assert decoded == []                               # nothing was decoded to describe them
-    assert [r.transaction().to_dict() for r in rows] == [tx.to_dict() for tx in txs] and len(decoded) == 2
-    storage.remove_from_mempool([txs[0].hash_hex()])
-    assert rows[0].transaction() is None and storage.get_from_mempool("no such hash") is None
-    of = Waiting.of(txs[1])
+    assert [r.transaction(NETWORK) for r in waiting] == txs and len(decoded) == 2
+    storage.remove_from_mempool([tx_id(txs[0])])
+    assert waiting[0].transaction(NETWORK) is None and storage.get_from_mempool("no such hash") is None
+    of = Waiting.of(NETWORK, txs[1])
     assert (of.hash_hex, of.sender, of.nonce, of.fee, of.size) == (
-        txs[1].hash_hex(), CAROL.address, 2, 99, 5_000) and of.transaction() is txs[1]
+        tx_id(txs[1]), CAROL.address, 2, 99, 5_000) and of.transaction(NETWORK) == txs[1]
     storage.close()
+
+
+def _unsigned(pair, nonce):
+    """A transfer as a row holds it: the mempool reads no signature."""
+    tx = chain_v1.sent(pair, "transfer", nonce, recipient=BOB.address, amount=1)
+    return {**tx, "signature": chain_v1.UNSIGNED}
 
 
 def test_the_mempool_is_read_in_the_order_of_arrival_a_page_at_a_time(tmp_path, monkeypatch):
@@ -313,13 +428,13 @@ def test_the_mempool_is_read_in_the_order_of_arrival_a_page_at_a_time(tmp_path, 
     storage = Storage(str(tmp_path))
     clock = [1_794_000_000]
     monkeypatch.setattr(storage_mod.time, "time", lambda: clock[0])
-    txs = [make_transfer(key(n), BOB.address, 1, nonce=0) for n in range(23)]
+    txs = [_unsigned(key(n), 0) for n in range(23)]
     for n, tx in enumerate(txs):
         clock[0] += n % 3 == 0                         # several arrive within the same second
-        assert storage.add_to_mempool(tx)
+        assert storage.add_to_mempool(Waiting.of(NETWORK, tx))
     for page in (1, 2, 5, 22, 23, 24, 2_000):
-        assert [r.hash_hex for r in storage.waiting(page=page)] == hashes(txs), page
-    assert hashes(storage.drain_mempool(max_n=7)) == hashes(txs[:7])
+        assert row_hashes(storage.waiting(page=page)) == hashes(txs), page
+    assert row_hashes(storage.drain_mempool(max_n=7)) == hashes(txs[:7])
     # A proposer that has enough stops reading: the rows that follow are not fetched.
     statements = []
     storage.conn.set_trace_callback(statements.append)
@@ -334,28 +449,26 @@ def test_the_mempool_is_read_in_the_order_of_arrival_a_page_at_a_time(tmp_path, 
 def test_a_proposer_decodes_only_what_its_block_takes(tmp_path, monkeypatch):
     """Two hundred transactions that wait for their nonce and three that
     can be charged: three are decoded."""
-    node, storage = _node(tmp_path, {ALICE.address: RICH, CAROL.address: RICH})
+    node, storage = _node(tmp_path, {ALICE.address: RICH, CAROL.address: RICH}, keyed=[CAROL])
     for n in range(1, 201):
-        assert storage.add_to_mempool(make_transfer(CAROL, BOB.address, 1, nonce=n))
-    ready = [make_transfer(ALICE, BOB.address, 1, nonce=n) for n in range(3)]
+        assert storage.add_to_mempool(Waiting.of(NETWORK, _unsigned(CAROL, n)))
+    ready = [sent(ALICE, n) for n in range(3)]
     for tx in ready:
-        assert storage.add_to_mempool(tx)
-    decoded = []
-    real = Transaction.from_dict.__func__
-    monkeypatch.setattr(Transaction, "from_dict",
-                        classmethod(lambda cls, d: decoded.append(d["sender"]) or real(cls, d)))
+        assert storage.add_to_mempool(Waiting.of(NETWORK, tx))
+    decoded: list = []
+    _counting_receive(monkeypatch, decoded)
     block_and_evicted = []
 
     async def go():
         node._refresh_engine()
         await node._sync_engine_round()
-        await node._propose(node.chain.head)
+        await node._propose()
         block_and_evicted.append(len(decoded))
         await node._try_finalize()
     asyncio.run(go())
     monkeypatch.undo()
     assert block_and_evicted == [3] and set(decoded[:3]) == {ALICE.address}
-    assert hashes(node.chain.head.transactions) == hashes(ready) and storage.mempool_size() == 200
+    assert hashes(_head_transactions(node, storage)) == hashes(ready) and storage.mempool_size() == 200
     storage.close()
 
 
@@ -363,34 +476,71 @@ def test_a_proposer_decodes_only_what_its_block_takes(tmp_path, monkeypatch):
                          ids=["not JSON", "not an object", "not a transaction", "nested without end"])
 def test_a_row_that_can_no_longer_be_read_gives_no_transaction_and_leaves_with_the_next_block(tmp_path, text):
     node, storage = _node(tmp_path, {ALICE.address: RICH})
-    honest = make_transfer(ALICE, BOB.address, 25, nonce=0)
+    honest = sent(ALICE, 0, amount=25)
     storage.conn.execute("INSERT INTO mempool(hash, json, received_at, sender, nonce, fee, size) "
                          "VALUES (?, ?, ?, ?, ?, ?, ?)", ("damaged", text, 1, ALICE.address, 0, 1_000, 300))
-    assert storage.add_to_mempool(honest)
-    assert storage.get_from_mempool("damaged") is None and [r.hash_hex for r in storage.waiting()][0] == "damaged"
+    assert storage.add_to_mempool(Waiting.of(NETWORK, honest))
+    first = next(storage.waiting())
+    assert first.hash_hex == "damaged" and first.transaction(NETWORK) is None
     _blocks(node, 1)
-    assert hashes(node.chain.head.transactions) == [honest.hash_hex()] and storage.mempool_size() == 0
+    assert hashes(_head_transactions(node, storage)) == [tx_id(honest)] and storage.mempool_size() == 0
     storage.close()
+
+
+@pytest.mark.parametrize("number", [0, 1], ids=["without a format number", "of format 1"])
+@pytest.mark.parametrize("columns", ["hash TEXT PRIMARY KEY, json TEXT NOT NULL, received_at INTEGER NOT NULL",
+                                     "hash TEXT PRIMARY KEY, json TEXT NOT NULL, received_at INTEGER NOT NULL, "
+                                     "sender TEXT NOT NULL DEFAULT ''"],
+                         ids=["the first form of the table", "the form with the sender"])
+def test_a_mempool_written_by_an_older_node_is_refused_at_start_and_left_as_it_is(tmp_path, columns, number):
+    """A node of an earlier version wrote a database of its own format: its
+    blocks, and a mempool in one of its two earlier forms, holding
+    transactions of before structure version 1, which no node of this
+    version reads (docs/api-stability.md, section 9.9). The database holds a
+    block and another format number than 2, or none: it is refused when it
+    is opened, with the words of the refusal of another format, and nothing
+    is written in it (section 3.4)."""
+    conn = sqlite3.connect(tmp_path / "kern.sqlite")
+    conn.execute("CREATE TABLE blocks (level INTEGER PRIMARY KEY, hash TEXT NOT NULL UNIQUE, json TEXT NOT NULL)")
+    conn.execute("INSERT INTO blocks VALUES (0, ?, ?)", ("0" * 64, '{"header": {"level": 0}, "transactions": []}'))
+    conn.execute(f"CREATE TABLE mempool ({columns})")
+    with_sender = "sender" in columns
+    for at in range(3):
+        row = (f"{at:064x}", json.dumps({"kind": "transfer", "nonce": at, "sender_pubkey": "edpk"}),
+               1_794_000_000 + at) + (("kn1",) if with_sender else ())
+        conn.execute(f"INSERT INTO mempool VALUES ({', '.join('?' for _ in row)})", row)
+    conn.execute(f"PRAGMA user_version = {number}")
+    conn.commit()
+    conn.close()
+    before = (tmp_path / "kern.sqlite").read_bytes()
+
+    for _ in range(2):                                 # refused each time, and changed by none
+        with pytest.raises(RuntimeError) as refusal:
+            Storage(str(tmp_path))
+        assert type(refusal.value) is kern_storage.Refusal
+        assert str(refusal.value) == kern_storage.other_format(number)
+        assert "an earlier version of the node wrote it" in str(refusal.value)
+        assert (tmp_path / "kern.sqlite").read_bytes() == before
 
 
 def test_a_node_puts_in_a_block_the_number_of_transactions_its_operator_set(tmp_path):
     node, storage = _node(tmp_path, {ALICE.address: RICH}, max_txs_per_block=50)
     for nonce in range(60):
-        assert storage.add_to_mempool(make_transfer(ALICE, BOB.address, 1, nonce=nonce))
+        assert storage.add_to_mempool(Waiting.of(NETWORK, sent(ALICE, nonce)))
     _blocks(node, 1)
-    assert len(node.chain.head.transactions) == 50 and storage.mempool_size() == 10
+    assert len(_head_transactions(node, storage)) == 50 and storage.mempool_size() == 10
     _blocks(node, 1)
-    assert len(node.chain.head.transactions) == 10 and storage.mempool_size() == 0
+    assert len(_head_transactions(node, storage)) == 10 and storage.mempool_size() == 0
     storage.close()
 
 
 def test_thousands_of_transactions_are_removed_from_the_mempool_at_once(tmp_path):
     storage = Storage(str(tmp_path))
-    txs = [make_transfer(key(n // 250), BOB.address, 1, nonce=n % 250) for n in range(1_201)]
+    txs = [_unsigned(key(n // 250), n % 250) for n in range(1_201)]
     for tx in txs:
-        assert storage.add_to_mempool(tx)
+        assert storage.add_to_mempool(Waiting.of(NETWORK, tx))
     storage.remove_from_mempool(hashes(txs[:1_200]) + ["no such hash"])
-    assert hashes(storage.drain_mempool()) == [txs[-1].hash_hex()]
+    assert row_hashes(storage.drain_mempool()) == [tx_id(txs[-1])]
     storage.remove_from_mempool([])
     assert storage.mempool_size() == 1
     storage.close()
@@ -399,45 +549,16 @@ def test_thousands_of_transactions_are_removed_from_the_mempool_at_once(tmp_path
 def test_a_nonce_or_a_fee_no_row_can_hold_is_not_taken(tmp_path):
     storage = Storage(str(tmp_path))
     top = 2**63 - 1
-    assert storage.add_to_mempool(make_transfer(ALICE, BOB.address, 1, nonce=top, fee=top)) is True
-    assert storage.add_to_mempool(make_transfer(ALICE, BOB.address, 1, nonce=top + 1, fee=1)) is False
-    assert storage.add_to_mempool(make_transfer(ALICE, BOB.address, 1, nonce=1, fee=top + 1)) is False
+
+    def row(nonce, fee):
+        return Waiting(f"{nonce:x}{fee:x}", ALICE.address, nonce, fee, 300, "transfer", lambda: None)
+    assert storage.add_to_mempool(Waiting.of(NETWORK, {**_unsigned(ALICE, 0), "nonce": top, "fee": top})) is True
+    assert storage.add_to_mempool(row(top + 1, 1)) is False
+    assert storage.add_to_mempool(row(1, top + 1)) is False
     assert [(r.nonce, r.fee) for r in storage.waiting()] == [(top, top)]
-    storage.close()
-
-
-@pytest.mark.parametrize("columns", ["hash TEXT PRIMARY KEY, json TEXT NOT NULL, received_at INTEGER NOT NULL",
-                                     "hash TEXT PRIMARY KEY, json TEXT NOT NULL, received_at INTEGER NOT NULL, "
-                                     "sender TEXT NOT NULL DEFAULT ''"],
-                         ids=["the first form of the table", "the form with the sender"])
-def test_a_mempool_written_by_an_older_node_is_read_by_this_one(tmp_path, columns):
-    """The rows it holds get their nonce, fee and size when the database
-    is opened; a row that is not a transaction is removed."""
-    txs = [make_transfer(ALICE, BOB.address, 1, nonce=n, fee=1_000 + n) for n in range(3)]
-    conn = sqlite3.connect(tmp_path / "kern.sqlite")
-    conn.execute(f"CREATE TABLE mempool ({columns})")
-    with_sender = "sender" in columns
-    for at, tx in enumerate(txs):
-        row = (tx.hash_hex(), json.dumps(tx.to_dict()), 1_794_000_000 + at) + ((tx.sender,) if with_sender else ())
-        conn.execute(f"INSERT INTO mempool VALUES ({', '.join('?' for _ in row)})", row)
-    for at, text in enumerate(('{"kind": "transfer"}', "not json", "[1, 2]", "[" * 100_000 + "]" * 100_000)):
-        row = (f"junk{at}", text, 1_793_000_000 + at) + (("",) if with_sender else ())
-        conn.execute(f"INSERT INTO mempool VALUES ({', '.join('?' for _ in row)})", row)
-    conn.commit()
-    conn.close()
-
-    for _ in range(2):                                 # opening it again changes nothing
-        storage = Storage(str(tmp_path))
-        assert [(r.hash_hex, r.sender, r.nonce, r.fee, r.size) for r in storage.waiting()] == [
-            (tx.hash_hex(), ALICE.address, tx.nonce, tx.fee, tx.encoded_size()) for tx in txs]
-        assert storage._mempool_count_for_sender(ALICE.address) == 3
-        storage.close()
-
-    node, storage = _node(tmp_path, {ALICE.address: RICH})
-    _blocks(node, 1)
-    assert hashes(node.chain.head.transactions) == hashes(txs) and storage.mempool_size() == 0
-    indexes = {row[1] for row in storage.conn.execute("PRAGMA index_list(mempool)")}
-    assert {"mempool_arrival", "mempool_sender"} <= indexes
+    # Such a transaction is not of its schema: the door refuses it before any row is written.
+    for changed in ({"nonce": top + 1}, {"fee": top + 1}):
+        assert admission_error({**sent(ALICE, 0), **changed}, state_of()).startswith("out_of_range")
     storage.close()
 
 
@@ -447,42 +568,62 @@ def test_a_mempool_written_by_an_older_node_is_read_by_this_one(tmp_path, column
 
 def _validator_node(tmp_path, liquid: int):
     """A node of one of four validators, which holds `liquid` outside its stake."""
-    from test_phase_d_bonded_stake import STAKE, _genesis, _keys
-
-    from kern.block import Block, BlockHeader, txs_merkle_root_hex
-    from kern.chain import Chain, state_root_hex
-    from kern.consensus import BakerConfig
-    from kern.node import Node
-
-    keys = _keys(4, base=0x60)
-    me = keys[0]
-    state = _genesis([(k, STAKE) for k in keys], {k.address: STAKE + (liquid if k is me else 0) for k in keys})
-    header = BlockHeader(level=0, payload_round=0, timestamp=1_794_000_000, parent_hash="0" * 64,
-                         state_root=state_root_hex(state), txs_root=txs_merkle_root_hex([]),
-                         proposer=me.address, proposer_pubkey=me.public_key_b58)
-    header.sign(me)
-    chain = Chain(Block(header=header, transactions=[], commits=[]), state["validators"], initial_state=state)
+    pairs = [identities_v1.identity(160 + n) for n in range(4)]
+    me = pairs[0]
+    state = chain_v1.first_state([(pair, chain_v1.STAKE) for pair in pairs], {me.address: liquid} if liquid else {},
+                                 {"fee_floor_enabled": False})
+    from kern.ledger import Ledger
+    chain = Ledger(chain_v1.genesis(state))
     storage = Storage(str(tmp_path))
-    node = Node(str(tmp_path), chain, storage, BakerConfig(me, me.public_key_b58, sign_from_level=1),
-                rpc_port=0, p2p_port=0, peers=[], block_time=1.0)
-    return node, storage, keys
+    node = Node(str(tmp_path), chain, storage, BakerConfig(Keyring(me.address, [me]), sign_from_level=1),
+                rpc_port=0, p2p_port=0, peers=[], block_time=1.0, clock=lambda: chain.earliest())
+    return node, storage, pairs
+
+
+def _vote(pair, block_hash, level):
+    message = ConsensusMessage(kind=MsgKind.ENDORSE, level=level, round=0, block_hash=block_hash,
+                               validator=pair.address)
+    message.sign(pair)
+    return message
 
 
 def _two_votes(node, offender, level=1):
-    from test_phase_d_bonded_stake import _vote
-
     async def feed():
-        await node._ingest_consensus(_vote(offender, "aa" * 32, level), from_wire=True)
-        await node._ingest_consensus(_vote(offender, "bb" * 32, level), from_wire=True)
+        await node._ingest_consensus(_vote(offender, "aa" * 48, level), from_wire=True)
+        await node._ingest_consensus(_vote(offender, "bb" * 48, level), from_wire=True)
     asyncio.run(feed())
+
+
+def _filed(storage):
+    return [row.transaction(NETWORK) for row in storage.drain_mempool()]
+
+
+def test_the_node_takes_the_conflicting_vote_and_files_a_report_in_its_mempool(tmp_path):
+    """Two votes of one validator for two blocks at one level and round,
+    received from peers: the node takes both, the second one as the first
+    that conflicts with the first, since its key of what it has seen holds
+    the block hash, and files in its own mempool one report of them,
+    signed by its validator (docs/api-stability.md, section 9.5,
+    `slash_consensus_equivocation`)."""
+    node, storage, pairs = _validator_node(tmp_path, liquid=10_000)
+    me, evil = pairs[0], pairs[3]
+    _two_votes(node, evil)
+    filed = _filed(storage)
+    assert len(filed) == 1
+    report = filed[0]
+    assert report["kind"] == "slash_consensus_equivocation" and report["sender"] == me.address
+    assert {report["params"][name]["validator"] for name in ("msg_a", "msg_b")} == {evil.address}
+    assert {report["params"][name]["block_hash"] for name in ("msg_a", "msg_b")} == {"aa" * 48, "bb" * 48}
+    assert schemas.verify_transaction(NETWORK, report, me.public_key)
+    storage.close()
 
 
 def test_the_next_nonce_of_a_sender_is_the_first_that_nothing_waiting_has_taken(tmp_path):
     storage = Storage(str(tmp_path))
     assert storage.next_free_nonce(ALICE.address, 0) == 0 and storage.next_free_nonce(ALICE.address, 7) == 7
     for nonce in (0, 1, 2, 4, 9):
-        assert storage.add_to_mempool(make_transfer(ALICE, BOB.address, 1, nonce=nonce))
-    assert storage.add_to_mempool(make_transfer(CAROL, BOB.address, 1, nonce=3))        # another sender
+        assert storage.add_to_mempool(Waiting.of(NETWORK, _unsigned(ALICE, nonce)))
+    assert storage.add_to_mempool(Waiting.of(NETWORK, _unsigned(CAROL, 3)))        # another sender
     free = [storage.next_free_nonce(ALICE.address, at) for at in (0, 1, 2, 3, 4, 5, 9, 10)]
     assert free == [3, 3, 3, 3, 5, 5, 10, 10]
     assert storage.next_free_nonce(CAROL.address, 3) == 4
@@ -493,53 +634,55 @@ def test_a_report_takes_the_first_nonce_that_is_free(tmp_path):
     """The node used to count the nonces it had handed out. A report that
     left the mempool without being charged left its nonce behind, and every
     later report waited for it for ever."""
-    node, storage, keys = _validator_node(tmp_path, liquid=10_000)
-    _two_votes(node, keys[2])
-    first, = storage.drain_mempool()
-    assert first.nonce == 0 and first.kind.value == "slash_consensus_equivocation"
-    storage.remove_from_mempool([first.hash_hex()])               # as a proposer removes what cannot be charged
-    _two_votes(node, keys[3])
-    second, = storage.drain_mempool()
-    assert second.nonce == 0 and second.hash_hex() != first.hash_hex()
+    node, storage, pairs = _validator_node(tmp_path, liquid=10_000)
+    _two_votes(node, pairs[2])
+    first, = _filed(storage)
+    assert first["nonce"] == 0 and first["kind"] == "slash_consensus_equivocation"
+    storage.remove_from_mempool([tx_id(first)])                   # as a proposer removes what cannot be charged
+    _two_votes(node, pairs[3])
+    second, = _filed(storage)
+    assert second["nonce"] == 0 and tx_id(second) != tx_id(first)
     # And one more while the second still waits: the nonce after it.
-    _two_votes(node, keys[1])
-    assert sorted(tx.nonce for tx in storage.drain_mempool()) == [0, 1]
+    _two_votes(node, pairs[1])
+    assert sorted(tx["nonce"] for tx in _filed(storage)) == [0, 1]
     storage.close()
 
 
 def test_a_validator_that_cannot_pay_for_a_report_keeps_its_evidence_until_it_can(tmp_path):
     """Filed at once, the report would wait in a mempool no block could
     take it from, and its nonce would hold back every later one."""
-    node, storage, keys = _validator_node(tmp_path, liquid=999)
-    me = keys[0]
-    _two_votes(node, keys[2])
+    node, storage, pairs = _validator_node(tmp_path, liquid=999)
+    me = pairs[0]
+    _two_votes(node, pairs[2])
     assert storage.mempool_size() == 0 and len(node.bft.pending_evidence) == 1
     # It can pay for one: the first report is filed, the second waits in the engine.
     node.chain.state["balances"][me.address] = 1_999
-    _two_votes(node, keys[3])
-    assert [tx.nonce for tx in storage.drain_mempool()] == [0] and len(node.bft.pending_evidence) == 1
-    assert storage.waiting_fees(me.address) == 1_000 and storage.waiting_fees(keys[1].address) == 0
+    _two_votes(node, pairs[3])
+    assert [tx["nonce"] for tx in _filed(storage)] == [0] and len(node.bft.pending_evidence) == 1
+    assert storage.waiting_fees(me.address) == 1_000 and storage.waiting_fees(pairs[1].address) == 0
     node.chain.state["balances"][me.address] = 2_000
     node._submit_evidence()
-    filed = storage.drain_mempool()
-    assert sorted(tx.nonce for tx in filed) == [0, 1] and node.bft.pending_evidence == []
-    assert all(tx.fee == 1_000 and tx.sender == me.address and tx.verify_signature() for tx in filed)
-    offenders = {tx.params["msg_a"]["validator"] for tx in filed}
-    assert offenders == {keys[2].address, keys[3].address}
+    filed = _filed(storage)
+    assert sorted(tx["nonce"] for tx in filed) == [0, 1] and node.bft.pending_evidence == []
+    state = node.chain.state
+    assert all(tx["fee"] == 1_000 and tx["sender"] == me.address and ledger.door(NETWORK, state, tx) is None
+               for tx in filed)
+    offenders = {tx["params"]["msg_a"]["validator"] for tx in filed}
+    assert offenders == {pairs[2].address, pairs[3].address}
     node._submit_evidence()                                       # nothing left to file
     assert storage.mempool_size() == 2
     storage.close()
 
 
 def test_reports_that_wait_in_the_engine_are_filed_together_when_all_can_be_paid(tmp_path):
-    node, storage, keys = _validator_node(tmp_path, liquid=0)
-    _two_votes(node, keys[2])
-    _two_votes(node, keys[3])
+    node, storage, pairs = _validator_node(tmp_path, liquid=0)
+    _two_votes(node, pairs[2])
+    _two_votes(node, pairs[3])
     assert storage.mempool_size() == 0 and len(node.bft.pending_evidence) == 2
-    node.chain.state["balances"][keys[0].address] = 1_999        # what pays for one, and two are waiting
+    node.chain.state["balances"][pairs[0].address] = 1_999        # what pays for one, and two are waiting
     node._submit_evidence()
     assert storage.mempool_size() == 0 and len(node.bft.pending_evidence) == 2
-    node.chain.state["balances"][keys[0].address] = 2_000
+    node.chain.state["balances"][pairs[0].address] = 2_000
     node._submit_evidence()
-    assert sorted(tx.nonce for tx in storage.drain_mempool()) == [0, 1] and node.bft.pending_evidence == []
+    assert sorted(tx["nonce"] for tx in _filed(storage)) == [0, 1] and node.bft.pending_evidence == []
     storage.close()

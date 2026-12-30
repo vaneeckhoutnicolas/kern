@@ -261,18 +261,14 @@ REGISTRY = Registry()
 
 # Pre-declared metrics used across the codebase.
 def _bootstrap_metrics() -> None:
-    """Declare the canonical metrics so the registry is populated even
-    before any operation increments anything."""
+    """Declare the metrics of a node, so that a scrape gives each of them
+    from the start. Each one is updated by kern/node.py: a name that nothing
+    updates is not declared."""
     REGISTRY.counter("kern_blocks_produced_total", "Number of blocks the local baker produced")
     REGISTRY.counter("kern_blocks_applied_total", "Number of blocks applied to local chain (own + peers)")
-    REGISTRY.counter("kern_transactions_applied_total", "Transactions applied")
-    REGISTRY.counter("kern_transactions_rejected_total", "Transactions that failed apply")
-    REGISTRY.counter("kern_governance_proposals_total", "Governance proposals seen")
-    REGISTRY.counter("kern_governance_activations_total", "Governance proposals that reached ACTIVATED")
-    REGISTRY.counter("kern_governance_equivocations_total", "Equivocations detected")
-    REGISTRY.counter("kern_treasury_executions_total", "Treasury proposals executed")
 
     REGISTRY.gauge("kern_chain_height", "Current chain head level")
+    REGISTRY.gauge("kern_chain_head_behind_seconds", "Seconds from the date of the chain head to the clock of the node")
     REGISTRY.gauge("kern_mempool_size", "Number of transactions in mempool")
     REGISTRY.gauge("kern_peers_connected", "Number of connected P2P peers")
     REGISTRY.gauge("kern_total_supply_mukrn", "Total KRN supply in mukrn")
@@ -289,11 +285,6 @@ def _bootstrap_metrics() -> None:
                    "Proposal equivocations kept as evidence (in memory)")
     REGISTRY.counter("kern_consensus_vote_equivocations_total",
                      "Vote equivocations detected and reported for slashing")
-
-    REGISTRY.histogram("kern_block_apply_seconds", "Time to apply a block to state")
-    REGISTRY.histogram("kern_tx_apply_seconds", "Time to apply a single transaction")
-    REGISTRY.histogram("kern_rpc_request_seconds", "RPC handler latency",
-                       buckets=(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0))
 
 
 _bootstrap_metrics()
@@ -322,7 +313,7 @@ def render_metrics() -> str:
 
 # Timer context manager for histograms.
 class Timer:
-    """`with observe_latency("kern_rpc_request_seconds"):  ...`"""
+    """`with observe_latency(NAME):  ...`, for a histogram the registry holds."""
     def __init__(self, hist_name: str):
         self.hist_name = hist_name
         self.start = 0.0

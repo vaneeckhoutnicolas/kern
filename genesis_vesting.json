@@ -1,5 +1,5 @@
 {
-  "_doc": "Vesting schedules for non-public pools. These are enforced off-chain by holding the locked KRN in a multisig and releasing per schedule. The protocol does NOT enforce vesting in v1.0-rc; on-chain balances appear immediately spendable. A future protocol amendment may add native vesting enforcement.",
+  "_doc": "Vesting schedules planned for the pools that are not public. The protocol enforces none of them: a balance is spendable at once, and no account has several signers. Whoever holds KRN that are not vested keeps them, and releases them on the schedule, by rules kept outside the chain.",
   "schedules": {
     "early_contributors": {
       "amount_krn": 3000000,
@@ -16,7 +16,7 @@
       "cliff_months": 12,
       "recipient": "Nicolas Van Eeckhout (Kern founder)",
       "schedule_type": "linear_after_cliff",
-      "vesting_months": 48
+      "vesting_months": 36
     },
     "validator_bootstrap": {
       "amount_krn": 2000000,

@@ -1,33 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
 """What a validator takes back from its signing journal, and what it
-does when the journal can no longer tell it (review of 88eedb4).
+does when the journal can no longer tell it.
 
 Three things.
 
 A journal that holds no record says nothing of what its validator
-signed. Until the node kept the last level it signed at (review of
-41f5d0a), compaction left such a journal every 64 levels, until the next
-signature: a validator whose database then went back signed another
-block. A journal without a record is now treated as a missing one.
-Since the review of 690f7b5 neither lets its validator sign again by
-itself: it waits for its operator
-(tests/test_validator_without_journal.py), and since the review of
-6f4fc9d at genesis as well (tests/test_validator_at_genesis.py).
+signed: it is treated as a missing one. Neither lets its validator sign
+again by itself: it waits for its operator
+(tests/test_validator_without_journal.py), at genesis as well
+(tests/test_validator_at_genesis.py).
 
-The certificate of a level is checked with the validators of that level.
-After a block that changed them, at an epoch boundary, the node restored
-the level it entered while its engine still held the validators of the
-level before: the lock came back, the certificate did not.
+The certificate of a level is checked with the validators of that level,
+those of the state after the block below it (docs/api-stability.md,
+section 9.6): after a block that changes them, at an epoch boundary, the
+engine is given the state of the chain before the level is restored.
 
 And the name of a file is an entry of its directory, which syncing the
-file does not sync. The directory of the journal is now synced before
-the first signature that follows the creation of one of its two files,
-or a start, and when a file replaces another, at a compaction.
+file does not sync. The directory of the journal is synced before the
+first signature that follows the creation of one of its two files, or a
+start, and when a file replaces another, at a compaction.
 """
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import errno
 import json
@@ -41,25 +38,26 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import chain_v1
+import identities_v1
 from kern import signing_journal
-from kern.bft import ConsensusMessage, MsgKind, QuorumCertificate
-from kern.block import Block, BlockHeader, txs_merkle_root_hex
-from kern.chain import Chain, initial_state_from_genesis, state_root_hex
-from kern.consensus import BakerConfig, propose_block, select_proposer
-from kern.crypto import KernKeypair
+from kern.bft import Keyring, MsgKind, QuorumCertificate
+from kern.consensus import BakerConfig
+from kern.ledger import Ledger
 from kern.node import Node
 from kern.signing_journal import BLOCKS_FILE, JOURNAL_FILE, SigningJournal
 from kern.storage import Storage
-from kern.transaction import make_delegate_stake
 
 from test_data_directory import _run, _until, _validator
 from test_database_behind_journal import BLOCK_TIME, REFUSED, _files, _goes_back, _hashes, _lives, _warnings
-from test_phase_e_locking import _engine as _an_engine, _keys as _some_keys, _vote as _a_vote
+from test_phase_e_locking import LATER, _engine as _an_engine, _keys as _some_keys
 from test_start_refusals import _initialised
 
-A = "aa" * 32
+A = "aa" * 48
+NETWORK = identities_v1.NETWORK
 NO_RECORD = ("holds no record at height {}: it does not say what this validator signed. "
              "Not signing until its operator says from which level it signs (--sign-from-level)")
 # Where a directory can be opened to be synced. Windows has no such thing.
@@ -72,9 +70,8 @@ DIRECTORIES_SYNC = hasattr(os, "O_DIRECTORY")
 
 def _left_without_a_record(directory, how):
     """The journal of a validator that signed, as three things can leave
-    it. Empty: what the compaction of the node did, every 64 levels, until
-    the review of 41f5d0a. A blank line. Or the start of one record: a
-    write cut by a crash, which the node removes when it reads the file."""
+    it: empty, a blank line, or the start of one record, a write cut by a
+    crash, which the node removes when it reads the file."""
     journal = directory / JOURNAL_FILE
     first = next(line for line in journal.read_bytes().split(b"\n") if b'"kind":"signs_from"' not in line)
     assert len(first) > 80
@@ -99,7 +96,7 @@ def test_a_validator_whose_journal_holds_no_record_signs_nothing_at_the_level_in
     _goes_back(directory, key, copies, top - 1)
     caplog.set_level(logging.WARNING, logger="kern.node")
     node = _validator(directory, key, block_time=BLOCK_TIME)
-    assert SigningJournal(str(directory / JOURNAL_FILE)).lowest_level() is None
+    assert SigningJournal(str(directory / JOURNAL_FILE), NETWORK.hex()).lowest_level() is None
     assert node.chain.height == top - 1
     withheld = node.bft.signing_withheld
 
@@ -158,10 +155,9 @@ def test_a_journal_without_a_record_is_not_believed_where_the_database_did_not_g
 
 def test_a_validator_whose_journal_holds_no_record_does_not_resume_by_itself_once_the_level_is_finalized(tmp_path):
     """The block it had finalized comes back from elsewhere, as a peer
-    would send it: the validator takes it. It signed from the level above
-    until the review of 690f7b5. It no longer does: its database may have
-    gone back further than one level, and its journal is what would have
-    said so. Its operator says from which level it signs
+    would send it: the validator takes it, and signs nothing above it. Its
+    database may have gone back further than one level, and its journal is
+    what would have said so. Its operator says from which level it signs
     (tests/test_validator_without_journal.py)."""
     directory, key, copies, before = _lives(tmp_path, 4)
     top = max(before)
@@ -183,14 +179,13 @@ def test_a_validator_whose_journal_holds_no_record_does_not_resume_by_itself_onc
     # The block of before at each level, no other, and none above.
     assert node.chain.height == top
     assert _hashes(node, 1, top) == {level: before[level] for level in range(1, top + 1)}
-    assert SigningJournal(str(directory / JOURNAL_FILE)).lowest_level() is None      # it signed nothing
+    assert SigningJournal(str(directory / JOURNAL_FILE), NETWORK.hex()).lowest_level() is None      # it signed nothing
 
 
 def test_at_genesis_a_journal_without_a_record_does_not_let_its_validator_sign_either(tmp_path, caplog):
-    """It let a new network start, and this test said so: it let as well a
-    data directory made again for a key that had signed (review of
-    6f4fc9d). A new chain is told by `init`, and a journal that holds that
-    word is not an empty one."""
+    """A data directory made again for a key that had signed holds no
+    record either. A new chain is told by `init`, and a journal that holds
+    that word is not an empty one."""
     directory, _, key = _initialised(tmp_path)
     (directory / JOURNAL_FILE).write_bytes(b"")
     caplog.set_level(logging.WARNING, logger="kern.node")
@@ -208,7 +203,7 @@ def test_at_genesis_a_journal_without_a_record_does_not_let_its_validator_sign_e
 def test_control_a_journal_that_holds_what_was_signed_suspends_nothing(tmp_path, caplog):
     directory, key, _, before = _lives(tmp_path, 3)
     top = max(before)
-    assert SigningJournal(str(directory / JOURNAL_FILE)).lowest_level() is not None
+    assert SigningJournal(str(directory / JOURNAL_FILE), NETWORK.hex()).lowest_level() is not None
     caplog.set_level(logging.WARNING, logger="kern.node")
     node = _validator(directory, key, block_time=BLOCK_TIME)
     assert node.bft.no_signing_through_level == -1 and not _warnings(caplog, "holds no record")
@@ -244,35 +239,28 @@ STAKE = 1_000_000_000
 def _two_validators(tmp_path, me):
     """Two validators of the same stake, an epoch of three blocks, and an
     account that can delegate. The node is the validator `me`."""
-    v0, v1 = (KernKeypair.from_seed(bytes([0x90 + i]) * 32) for i in range(2))
-    delegator = KernKeypair.from_seed(bytes([0x99]) * 32)
-    state = initial_state_from_genesis({
-        "balances": {v0.address: 10 * STAKE, v1.address: 10 * STAKE, delegator.address: 5 * STAKE},
-        "validators": [{"address": k.address, "pubkey": k.public_key_b58, "stake": STAKE} for k in (v0, v1)],
-        "epoch_blocks": 3})
-    state["_current_level"] = 0
-    header = BlockHeader(level=0, payload_round=0, timestamp=int(time.time()) - 10, parent_hash="0" * 64,
-                         state_root=state_root_hex(state), txs_root=txs_merkle_root_hex([]),
-                         proposer=v0.address, proposer_pubkey=v0.public_key_b58)
-    header.sign(v0)
-    chain = Chain(Block(header=header, transactions=[], commits=[]), state["validators"], initial_state=state)
+    v0, v1, delegator = (identities_v1.identity(number) for number in (95, 96, 97))
+    state = chain_v1.first_state([(v0, STAKE), (v1, STAKE)],
+                                 {v0.address: 10 * STAKE, v1.address: 10 * STAKE, delegator.address: 5 * STAKE},
+                                 constants={"epoch_blocks": 3})
+    chain = Ledger(chain_v1.genesis(state))
     storage = Storage(str(tmp_path))
     own = (v0, v1)[me]
-    node = Node(str(tmp_path), chain, storage, BakerConfig(own, own.public_key_b58, sign_from_level=1),
-                rpc_port=0, p2p_port=0, peers=[], block_time=1.0)
+    node = Node(str(tmp_path), chain, storage, BakerConfig(Keyring(own.address, [own]), sign_from_level=1),
+                rpc_port=0, p2p_port=0, peers=[], block_time=1.0, clock=lambda: LATER)
     return node, storage, v0, v1, delegator
 
 
 def _next_block(node, pairs, transactions=()):
     """The node takes the next block of its chain, as when a block is
-    finalized: built by whoever is selected first among `pairs`."""
+    finalized: built by whoever the draw names first among `pairs`, and
+    certified by them."""
     chain = node.chain
-    round_, pair = next((r, k) for r in range(64) for k in pairs
-                        if select_proposer(chain.head.hash_hex(), chain.validators, r)["address"] == k.address)
-    block = propose_block(parent=chain.head, mempool=list(transactions), proposer_keypair=pair,
-                          proposer_pubkey_b58=pair.public_key_b58, state_before=chain.state, round_=round_)
-    chain.append(block)
-    node._after_block_applied(block, broadcast=False)
+    round_, pair = next((r, k) for r in range(64) for k in pairs if chain.proposer(r) == k.address)
+    block = chain_v1.block(chain.state, chain.head, pair, list(transactions), round_=round_)
+    kept = chain.append({"block": block, "certificate": chain_v1.certificate(block, list(pairs), round_=round_)},
+                        LATER)
+    node._after_block_applied({"block": block, "certificate": kept}, broadcast=False)
     return block
 
 
@@ -283,19 +271,19 @@ def _shares(node):
 
 def _certificate(level, signers):
     """A certificate of pre-endorsements of the block A at round 0 of `level`."""
-    signatures = {}
-    for pair in signers:
-        vote = ConsensusMessage(kind=MsgKind.PREENDORSE, level=level, round=0, block_hash=A,
-                                validator=pair.address, validator_pubkey=pair.public_key_b58)
-        vote.sign(pair)
-        signatures[pair.address] = vote.signature
+    signatures = {pair.address: chain_v1.vote(pair, "preendorse", level, 0, A)["signature"] for pair in signers}
     return QuorumCertificate(kind=MsgKind.PREENDORSE, level=level, round=0, block_hash=A, signatures=signatures)
+
+
+DELEGATED = 5 * STAKE - 10_000 - chain_v1.FEE     # what the delegator delegates: all it holds but the fee
 
 
 def _to_the_boundary(node, v0, v1, delegator):
     """Blocks 1 and 2. A delegation to the second validator is in block 1:
     it weighs from the block of level 3, where the epoch ends."""
-    _next_block(node, (v0, v1), [make_delegate_stake(delegator, v1.address, nonce=0, amount=5 * STAKE - 10_000)])
+    delegation = chain_v1.sent(delegator, "delegate_stake", 0, amount=DELEGATED, params={"validator": v1.address},
+                               **chain_v1.carried(delegator))
+    _next_block(node, (v0, v1), [delegation])
     _next_block(node, (v0, v1))
     assert node.chain.height == 2 and _shares(node) == [50.0, 50.0]
 
@@ -314,12 +302,13 @@ def test_the_certificate_of_the_level_after_an_epoch_boundary_comes_back_from_th
         # Signed by the second validator alone: one half of the stake until level 3, six
         # sevenths of it from level 4.
         certificate = _certificate(4, [v1])
-        assert not certificate.verify(node.chain.validators)[0]
         _signed_at_level_4(node, certificate)
         caplog.set_level(logging.INFO)
+        before = node.chain.state
         _next_block(node, (v0, v1))                               # the block of level 3: the epoch ends
         assert node.chain.height == 3 and _shares(node) == [14.3, 85.7]
-        assert certificate.verify(node.chain.validators)[0]
+        assert certificate.verify(NETWORK, node.chain.state)[0]
+        assert certificate.verify(NETWORK, {**before, "level": 3}) == (False, "no_quorum")   # the weights before
         # The node entered level 4: its lock is back, and the certificate behind it.
         level = node.bft.level_state(4)
         assert (level.locked_round, level.locked_hash, level.valid_round, level.valid_hash) == (0, A, 0, A)
@@ -334,8 +323,8 @@ def test_the_certificate_of_the_level_after_an_epoch_boundary_comes_back_from_th
 
 def test_a_certificate_the_validators_of_its_level_do_not_back_is_still_ignored(tmp_path, caplog):
     """The other way round: backed by one half of the stake when the epoch
-    ends, by one seventh of it at its own level. It was ignored for the
-    wrong weights, and is ignored for the right ones."""
+    ends, by one seventh of it at its own level: ignored, by the weights of
+    its level."""
     node, storage, v0, v1, delegator = _two_validators(tmp_path, me=0)
     try:
         _to_the_boundary(node, v0, v1, delegator)
@@ -343,14 +332,14 @@ def test_a_certificate_the_validators_of_its_level_do_not_back_is_still_ignored(
         _signed_at_level_4(node, certificate)
         caplog.set_level(logging.INFO)
         _next_block(node, (v0, v1))
-        assert _shares(node) == [14.3, 85.7] and not certificate.verify(node.chain.validators)[0]
+        assert _shares(node) == [14.3, 85.7] and not certificate.verify(NETWORK, node.chain.state)[0]
         level = node.bft.level_state(4)
         assert (level.locked_round, level.locked_hash) == (0, A)       # the lock stays: it costs nothing to keep
         assert node.bft._state(4, 0).preendorsements == {}
         said = [record.getMessage() for record in _warnings(caplog, "ignoring a certificate that does not verify")]
         total = sum(v["stake"] for v in node.chain.validators)
-        assert total == 7 * STAKE - 10_000 and len(said) == 1
-        assert f"insufficient stake: {STAKE}/{total} " in said[0]
+        assert total == 2 * STAKE + DELEGATED and len(said) == 1
+        assert said[0].endswith("ignoring a certificate that does not verify: no_quorum")
     finally:
         storage.close()
 
@@ -425,7 +414,7 @@ def _record(journal, level, round_=0):
 
 def test_the_directory_is_synced_once_a_file_of_the_journal_is_born_and_not_at_each_record(tmp_path, monkeypatch):
     seen = _synced(monkeypatch, tmp_path)
-    journal = SigningJournal(str(tmp_path / JOURNAL_FILE))
+    journal = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())
     assert _taken(seen) == [] and not (tmp_path / JOURNAL_FILE).exists()
     _record(journal, 1)                                   # the file is born with its first record
     assert _taken(seen) == _expected("file", "directory")
@@ -441,7 +430,7 @@ def test_the_directory_is_synced_once_a_file_of_the_journal_is_born_and_not_at_e
     other = tmp_path / "other"
     other.mkdir()
     seen = _synced(monkeypatch, other)
-    journal = SigningJournal(str(other / JOURNAL_FILE))
+    journal = SigningJournal(str(other / JOURNAL_FILE), NETWORK.hex())
     journal.record_block(1, A, {"level": 1})
     assert _taken(seen) == _expected("file", "directory") and not (other / JOURNAL_FILE).exists()
     _record(journal, 1)
@@ -467,13 +456,13 @@ def test_the_directory_is_synced_after_the_record_and_before_append_returns(tmp_
 
     monkeypatch.setattr(os, "fsync", fsync)
     monkeypatch.setattr(SigningJournal, "_index", index)
-    journal = SigningJournal(str(tmp_path / JOURNAL_FILE))
+    journal = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())
     _record(journal, 1)
     assert order == _expected("file", "directory") + ["indexed"]
 
 
 def test_the_directory_is_synced_each_time_a_file_replaces_another(tmp_path, monkeypatch):
-    journal = SigningJournal(str(tmp_path / JOURNAL_FILE))
+    journal = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())
     for level in (1, 2, 3):
         _record(journal, level)
         journal.record_block(level, A, {"level": level})
@@ -485,20 +474,19 @@ def test_the_directory_is_synced_each_time_a_file_replaces_another(tmp_path, mon
     assert _taken(seen) == []
     # A record cut by a crash is removed when the journal is read: one more file replaced.
     with open(tmp_path / JOURNAL_FILE, "ab") as file:
-        file.write(b'{"v": 2, "kind": "endor')
-    again = SigningJournal(str(tmp_path / JOURNAL_FILE))
+        file.write(b'{"v": 3, "kind": "endor')
+    again = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())
     assert _taken(seen) == _expected("file", "directory") and again.lowest_level() == 2
 
 
 def test_a_journal_found_at_start_has_its_directory_synced_before_the_first_signature(tmp_path, monkeypatch):
-    """A file written by an earlier process, or by a version that did not
-    sync its directory: its name is made sure of once, with the first
-    record that follows, and reading it syncs nothing."""
-    first = SigningJournal(str(tmp_path / JOURNAL_FILE))
+    """A file written by an earlier process: its name is made sure of once,
+    with the first record that follows, and reading it syncs nothing."""
+    first = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())
     _record(first, 1)
     first.record_block(1, A, {"level": 1})
     seen = _synced(monkeypatch, tmp_path)
-    journal = SigningJournal(str(tmp_path / JOURNAL_FILE))
+    journal = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())
     assert journal.lowest_level() == 1 and _taken(seen) == []
     journal.record_block(2, A, {"level": 2})              # what the node writes first: the block it signs for
     assert _taken(seen) == _expected("file", "directory")
@@ -531,10 +519,10 @@ def test_a_directory_that_cannot_be_synced_leaves_the_caller_without_its_record(
     the node signs nothing. The next record tries again."""
     answers = [OSError(errno.EIO, "Input/output error")]
     calls = _stands_in(monkeypatch, answers)
-    journal = SigningJournal(str(tmp_path / JOURNAL_FILE))
+    journal = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())
     with pytest.raises(OSError):
         _record(journal, 1)
-    assert journal.records == [] and not journal.conflicts("endorse", 1, 0, "bb" * 32)
+    assert journal.records == [] and not journal.conflicts("endorse", 1, 0, "bb" * 48)
     with pytest.raises(OSError):                          # the file exists now, and its name is still not sure
         _record(journal, 1)
     with pytest.raises(OSError):
@@ -546,25 +534,19 @@ def test_a_directory_that_cannot_be_synced_leaves_the_caller_without_its_record(
     engine = _an_engine(keys, journal=journal)
     assert engine.make_proposal(1, 0, A, -1) is None
     assert len(calls) == 4 and journal.records == []
-    # Nor does it take the commit a proposer that holds the quorum alone signs when it builds
-    # its block: the node then does not show that block.
-    commit = _a_vote(keys[0], MsgKind.ENDORSE, A, round_=0)
-    assert not engine.adopt_self_commit(commit)
-    assert engine.level_state(1).locked_hash is None and len(calls) == 5 and journal.records == []
     answers[0] = True
     proposal = engine.make_proposal(1, 0, A, -1)
-    assert proposal is not None and proposal.verify_signature() and len(calls) == 6
-    assert engine.adopt_self_commit(commit) and engine.level_state(1).locked_hash == A
-    assert [record["kind"] for record in journal.records] == ["propose", "endorse"]
+    assert proposal is not None and proposal.signed_by(NETWORK, engine.state) and len(calls) == 5
+    assert [record["kind"] for record in journal.records] == ["propose"]
     _record(journal, 2)
     journal.record_block(2, A, {"level": 2})
-    assert len(calls) == 6                                # the names are sure: nothing more is asked
+    assert len(calls) == 5                                # the names are sure: nothing more is asked
 
 
 def test_a_system_that_has_no_sync_for_a_directory_is_said_once_and_the_journal_goes_on(tmp_path, monkeypatch, caplog):
     calls = _stands_in(monkeypatch, [False])
     caplog.set_level(logging.WARNING, logger="kern.signing_journal")
-    journal = SigningJournal(str(tmp_path / JOURNAL_FILE))
+    journal = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())
     for level in (1, 2, 3):
         _record(journal, level)
         journal.record_block(level, A, {"level": level})
@@ -578,7 +560,7 @@ def test_a_system_that_has_no_sync_for_a_directory_is_said_once_and_the_journal_
 def test_a_directory_that_is_synced_is_not_said(tmp_path, monkeypatch, caplog):
     calls = _stands_in(monkeypatch, [True])
     caplog.set_level(logging.WARNING, logger="kern.signing_journal")
-    journal = SigningJournal(str(tmp_path / JOURNAL_FILE))
+    journal = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())
     for level in (1, 2, 3):
         _record(journal, level)
         journal.record_block(level, A, {"level": level})
@@ -592,7 +574,7 @@ def test_on_any_system_the_journal_asks_for_its_directory_each_time_a_name_is_ne
     another, once for a journal found at a start, and never for a record
     whose names are sure."""
     calls = _stands_in(monkeypatch, [True])
-    journal = SigningJournal(str(tmp_path / JOURNAL_FILE))
+    journal = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())
     assert calls == []
     journal.record_block(1, A, {"level": 1})              # the order of a node: the block it signs for, then its record
     assert len(calls) == 1 and not (tmp_path / JOURNAL_FILE).exists()
@@ -606,7 +588,7 @@ def test_on_any_system_the_journal_asks_for_its_directory_each_time_a_name_is_ne
     assert len(calls) == 4 and journal.lowest_level() == 2
     journal.compact(3)                                    # nothing to remove: nothing replaced, nothing asked
     assert len(calls) == 4
-    again = SigningJournal(str(tmp_path / JOURNAL_FILE))   # found at a start: reading it asks for nothing
+    again = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())   # found at a start: asks for nothing
     assert again.lowest_level() == 2 and len(calls) == 4
     again.record_block(3, A, {"level": 3})                # what the node writes first
     assert len(calls) == 5
@@ -629,7 +611,7 @@ def test_where_no_directory_can_be_opened_the_journal_syncs_its_files_alone(tmp_
     monkeypatch.setattr(os, "open", opening)
     seen = _synced(monkeypatch, tmp_path)
     caplog.set_level(logging.WARNING, logger="kern.signing_journal")
-    journal = SigningJournal(str(tmp_path / JOURNAL_FILE))
+    journal = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())
     for level in (1, 2, 3):
         _record(journal, level)
         journal.record_block(level, A, {"level": level})
@@ -723,7 +705,7 @@ def _in_a_directory_of_its_own(tmp_path):
     """A journal in a directory that holds nothing else."""
     data = tmp_path / "data"
     data.mkdir()
-    return data, SigningJournal(str(data / JOURNAL_FILE))
+    return data, SigningJournal(str(data / JOURNAL_FILE), NETWORK.hex())
 
 
 @pytest.mark.parametrize("answer, said", [(None, 0), (OSError(errno.EINVAL, "Invalid argument"), 1)])
@@ -766,6 +748,16 @@ def test_the_error_the_system_gives_for_the_directory_is_the_one_the_caller_of_t
 PAGES = Path(__file__).resolve().parent.parent / "docs"
 
 
+def test_the_journal_has_no_way_in_that_nothing_takes():
+    """Each method of the journal is called by the node or by the journal
+    itself: what only a test would call is not a way a signature takes."""
+    called = {node.attr for path in (PAGES.parent / "kern").glob("*.py")
+              for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))) if isinstance(node, ast.Attribute)}
+    methods = {name for name, value in vars(SigningJournal).items()
+               if callable(value) or isinstance(value, (classmethod, property))} - {"__init__"}
+    assert "restore" in methods and methods - called == set()
+
+
 @pytest.mark.parametrize("page, sentence", [
     ("consensus-wire.md",
      "A journal that holds no record does not say what its validator signed: it is treated as a missing one"),
@@ -783,9 +775,7 @@ PAGES = Path(__file__).resolve().parent.parent / "docs"
     ("consensus-locking.md",
      "the engine is given the validators of the chain before a level is restored"),
     ("setup-validator.md",
-     "A journal that holds no record is treated as a missing one"),
-    ("setup-validator.md",
-     "an older version of the node left such a journal after each compaction, until its next signature"),
+     "A journal that holds no record is treated as a missing one, whatever emptied it"),
 ])
 def test_the_pages_say_what_a_validator_takes_back_from_its_journal(page, sentence):
     text = " ".join((PAGES / page).read_text(encoding="utf-8").split())

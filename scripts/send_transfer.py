@@ -3,72 +3,52 @@
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
 """Send a transfer to a running Kern node.
 
+The transfer is the one of the wallet, scripts/kern_wallet.py: signed by
+the identity of a key file (kern.keyfile) for the network it names, or for
+the network of `--genesis` when it holds a seed alone, which the node must
+run, and with the fee floor of the state the node reads
+unless a fee is given. A fee found from the floor that is above `--max-fee`,
+1 KRN unless another bound is given, is not paid: nothing is sent.
+
 Usage:
 
     python scripts/send_transfer.py \\
         --rpc http://localhost:8732 \\
         --key keys/baker1.json \\
-        --to kn1xyz... \\
+        --to kn1V... \\
         --amount 1000000
 """
 from __future__ import annotations
 
 import argparse
-import json
+import os
 import sys
 from pathlib import Path
 
-import urllib.request
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from kern.crypto import KernKeypair
-from kern.transaction import make_transfer
-
-
-def get_nonce(rpc: str, addr: str) -> int:
-    req = urllib.request.Request(f"{rpc}/chain/nonce/{addr}")
-    with urllib.request.urlopen(req) as r:
-        return json.loads(r.read())["nonce"]
-
-
-def get_chain_id(rpc: str):
-    req = urllib.request.Request(f"{rpc}/chain/health")
-    with urllib.request.urlopen(req) as r:
-        return json.loads(r.read()).get("chain_id")
-
-
-def inject(rpc: str, tx_dict: dict) -> dict:
-    data = json.dumps(tx_dict).encode("utf-8")
-    req = urllib.request.Request(
-        f"{rpc}/chain/inject_transaction",
-        data=data, method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req) as r:
-        return json.loads(r.read())
+import kern_wallet  # noqa: E402
 
 
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--rpc", default="http://localhost:8732")
     p.add_argument("--key", required=True)
+    p.add_argument("--genesis", help="The genesis whose network a key file that holds a seed alone is for")
     p.add_argument("--to", required=True)
     p.add_argument("--amount", type=int, required=True, help="In mukrn (1 KRN = 1_000_000 mukrn).")
-    p.add_argument("--fee", type=int, default=1_000)
+    p.add_argument("--fee", type=int, default=None, help="In mukrn (default: the fee floor of the state).")
+    p.add_argument("--max-fee", type=int, default=kern_wallet.DEFAULT_MAX_FEE,
+                   help=f"The most a fee found from the floor may be, in mukrn "
+                        f"(default: {kern_wallet.DEFAULT_MAX_FEE}).")
     args = p.parse_args()
 
-    with open(args.key, encoding="utf-8") as f:
-        keyfile = json.load(f)
-    kp = KernKeypair.from_seed(bytes.fromhex(keyfile["seed_hex"]))
-
-    nonce = get_nonce(args.rpc, kp.address)
-    tx = make_transfer(kp, recipient=args.to, amount=args.amount, nonce=nonce, fee=args.fee)
-    # Sign for the node's network: transactions for another chain_id are rejected.
-    tx.chain_id = get_chain_id(args.rpc)
-    tx.sign(kp)
-    resp = inject(args.rpc, tx.to_dict())
-    print(f"Injected transaction: {resp.get('hash')}")
+    os.environ["KERN_RPC"] = args.rpc
+    given = argparse.Namespace(keyfile=args.key, genesis=args.genesis, fee=args.fee, max_fee=args.max_fee,
+                               gas_limit=kern_wallet.DEFAULT_GAS_LIMIT)
+    tx, _, _ = kern_wallet.build(given, "transfer", {"recipient": args.to, "amount": args.amount})
+    print(f"Injected transaction: {kern_wallet.rpc_inject(tx)}")
     return 0
 
 

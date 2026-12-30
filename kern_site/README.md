@@ -6,11 +6,12 @@ Public-facing marketing site for Kern. Single-file HTML pages, no build pipeline
 
 | File | What it is |
 |---|---|
-| `index.html` | Landing page — hero, verticals, comparison, roadmap, Heimdall, founder, email capture |
+| `index.html` | Landing page — what Kern is, what the repository holds, what the node does and its limits, roadmap, Heimdall, founder |
 | `whitepaper.html` | Whitepaper, rendered from `../docs/whitepaper.md` — sticky TOC sidebar, drop caps, scroll progress, print stylesheet |
 | `manifesto.html` | Founder's manifesto — single column, 8 sections, dramatic typography, alternating light/dark |
-| `how-it-works.html` | Mechanics, visualised — animated BFT round, gas flow, reward split, issuance curve, attestation lifecycle |
-| `use-cases.html` | One animated diagram per use case (6 personas: equity, fund, real estate, public goods, energy, telco) |
+| `how-it-works.html` | Mechanics, visualised — animated BFT round, fees, reward split, issuance curve, attestation lifecycle |
+| `use-cases.html` | One animated diagram per target (registers, statements with a bond, rounds of funding, shared data, settlement of rollups), with what exists and what is missing |
+| `glossary.html` | The names of the project, the units, the staking model and the runes |
 | `github.html` | Source page — repo overview, quick-start terminal mockup, repo tree, docs index, contribute paths |
 | `favicon.svg` / `favicon-dark.svg` / `apple-touch-icon.svg` | Site favicons (Kaun rune ᚴ, drawn as SVG paths to render identically without runic fonts) |
 | `build_whitepaper.py` | Generator script — reads `../docs/whitepaper.md` and produces `whitepaper.html` |
@@ -46,15 +47,6 @@ The site is fully static. Deploy the whole `kern_site/` folder, including `figur
 - **GitHub Pages**: enable Pages on the `kern_site/` folder of the main branch (or copy to a `docs/` folder)
 - **Vercel**: `vercel kern_site/`
 - **Local test**: `cd kern_site && python3 -m http.server 8000`
-
-## Email capture wiring
-
-The forms currently show a local acknowledgement (`✓ Thank you. You're on the list.`). To wire them to a real provider:
-
-1. Replace the `e.preventDefault()` JS handler at the bottom of `index.html` with a `fetch()` to your endpoint, OR
-2. Replace the `<form class="capture">` tag with `<form action="https://...">` pointing at your provider's embed endpoint.
-
-Providers known to integrate cleanly: Buttondown, ConvertKit, EmailOctopus, Mailchimp embed.
 
 ## License
 

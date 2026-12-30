@@ -54,7 +54,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import kern.evm
 import kern.rollup
 from evm_states import a_program, a_state
-from kern.crypto import KernKeypair
 from kern.evm import (
     ExecContext,
     ExecutionTrace,
@@ -70,6 +69,12 @@ from kern.evm import (
 )
 from kern.evm import dynamic_gas, frames, vm
 from kern.rollup import Batch, BatchStatus, FraudProof, Rollup, RollupState, program_hash
+
+import chain_v1  # noqa: E402
+import identities_v1  # noqa: E402
+
+NETWORK = identities_v1.NETWORK                 # the network identifier of the vectors
+SEQUENCER = 30                                  # the numbered identity of the sequencer of a rollup
 
 # The limits, written here as numbers: a test that read them from the code
 # would follow the code wherever it went.
@@ -105,7 +110,7 @@ def read_back(state: VmState) -> VmState:
     return VmState(
         pc=form["pc"], stack=[int(word) for word in form["stack"]], memory=bytearray.fromhex(form["memory"]),
         gas=form["gas"], halted=form["halted"], output=bytes.fromhex(form["output"]), reverted=form["reverted"],
-        storage={int(slot): int(held) for slot, held in form["storage"]},
+        storage={int(slot): int(held) for slot, held in form["storage"].items()},
         context=ExecContext(
             address=int(context["address"]), caller=int(context["caller"]), value=int(context["value"]),
             calldata=bytes.fromhex(context["calldata"]), block_number=context["block_number"],
@@ -115,33 +120,33 @@ def read_back(state: VmState) -> VmState:
 
 
 def neither_copied_nor_hashed(patch) -> None:
-    """From here on, copying a state or hashing one fails the test."""
+    """From here on, copying a state or hashing one fails the test: a state
+    is hashed as the object `to_dict` writes."""
     patch.setattr(VmState, "clone", lambda self: pytest.fail("the state was copied"))
-    patch.setattr(VmState, "canonical", lambda self: pytest.fail("the state was hashed"))
+    patch.setattr(VmState, "to_dict", lambda self: pytest.fail("the state was hashed"))
 
 
 def challenge(code: bytes, honest, seq, chal):
     """A rollup whose only batch runs `code`, challenged and bisected down
     to one step. `seq` and `chal` are the commitments each side reveals."""
-    sequencer = KernKeypair.from_seed(bytes([0x71]) * 32)
+    sequencer = identities_v1.identity(SEQUENCER)
     rollup = Rollup(
         rollup_id="kern-evm-test",
-        bridge_address=KernKeypair.from_seed(bytes([0x72]) * 32).address,
+        bridge_address=chain_v1.address("the bridge"),
         sequencer_address=sequencer.address,
-        sequencer_pubkey=sequencer.public_key_b58,
         sequencer_bond=1,
         challenge_window_seconds=600,
         genesis_state_root=honest.commitments[0].hex(),
     )
-    state = RollupState(rollup=rollup)
+    state = RollupState(rollup=rollup, network_id=NETWORK)
     batch = Batch(
         rollup_id=rollup.rollup_id, batch_index=0,
         parent_state_root=honest.commitments[0].hex(), state_root=seq[-1],
-        tx_hashes=[], tx_data_hash=program_hash(code), timestamp=int(time.time()),
-        sequencer=sequencer.address, sequencer_pubkey=sequencer.public_key_b58,
+        tx_hashes=[], tx_data_hash=program_hash(NETWORK, code), timestamp=int(time.time()),
+        sequencer=sequencer.address,
     )
     batch.sign(sequencer)
-    assert state.post_batch(batch, 1, int(time.time()))[0]
+    assert state.post_batch(batch, 1, int(time.time()), sequencer.public_key)[0]
     proof = FraudProof("kern-evm-test", 0, "kn1challenger", chal[-1], seq[-1], {"n_steps": honest.n_steps})
     assert state.open_challenge(proof, int(time.time()))[0]
     bis = state.bisections[0]
@@ -157,9 +162,9 @@ def lying_from(commitments, step_index: int, lie: str):
 def an_honest_sequencer_is_challenged_on_step(code: bytes, position: int, **start):
     """The sequencer posts the truth. The challenger lies from the state
     after step `position` on, so that the dispute ends on that step."""
-    honest = execute(code, gas=100_000, **start)
+    honest = execute(NETWORK, code, gas=100_000, **start)
     truth = [commitment.hex() for commitment in honest.commitments]
-    state, bis = challenge(code, honest, seq=truth, chal=lying_from(truth, position + 1, "dd" * 32))
+    state, bis = challenge(code, honest, seq=truth, chal=lying_from(truth, position + 1, "dd" * 48))
     assert (bis.lo, bis.hi) == (position, position + 1)
     return state, honest, truth
 
@@ -185,22 +190,22 @@ def test_a_step_reads_nothing_that_the_commitment_of_a_state_does_not_hold():
     """Every state of an execution, read back from its committed form, takes
     the step the execution took. The second write did not: its price read
     what the slot held when the program started."""
-    trace = execute(EMPTIED_THEN_WRITTEN, gas=100_000, initial_storage={7: 5})
+    trace = execute(NETWORK, EMPTIED_THEN_WRITTEN, gas=100_000, initial_storage={7: 5})
     assert trace.states[-1].halted and not trace.states[-1].reverted
     for position in range(trace.n_steps):
         before = read_back(trace.states[position])
-        assert before.commitment() == trace.commitments[position]
-        assert step(before, EMPTIED_THEN_WRITTEN).commitment() == trace.commitments[position + 1], position
+        assert before.commitment(NETWORK) == trace.commitments[position]
+        assert step(before, EMPTIED_THEN_WRITTEN).commitment(NETWORK) == trace.commitments[position + 1], position
 
 
 def test_a_slot_emptied_and_written_again_pays_as_a_slot_that_holds_zero():
-    trace = execute(EMPTIED_THEN_WRITTEN, gas=100_000, initial_storage={7: 5})
+    trace = execute(NETWORK, EMPTIED_THEN_WRITTEN, gas=100_000, initial_storage={7: 5})
     assert [paid(trace, 2), paid(trace, THE_SECOND_WRITE)] == [5_000, 20_000]
     assert trace.states[-1].storage == {7: 9}
 
 
 def test_control_a_slot_empty_at_the_start_pays_the_same_each_time_it_is_filled():
-    trace = execute(write(7, 9) + write(7, 0) + write(7, 9) + bytes([Op.STOP]), gas=100_000)
+    trace = execute(NETWORK, write(7, 9) + write(7, 0) + write(7, 9) + bytes([Op.STOP]), gas=100_000)
     assert [paid(trace, position) for position in (2, 5, 8)] == [20_000, 5_000, 20_000]
 
 
@@ -234,7 +239,7 @@ def test_a_rollup_gives_an_honest_sequencer_its_batch_on_a_state_read_back_from_
     state, honest, truth = an_honest_sequencer_is_challenged_on_step(
         EMPTIED_THEN_WRITTEN, THE_SECOND_WRITE, initial_storage={7: 5})
     handed_in = read_back(honest.states[THE_SECOND_WRITE])
-    assert handed_in.commitment_hex() == truth[THE_SECOND_WRITE]
+    assert handed_in.commitment_hex(NETWORK) == truth[THE_SECOND_WRITE]
     assert state.resolve_challenge(0, EMPTIED_THEN_WRITTEN, handed_in) == (True, "sequencer")
     assert state.batches[0].status == BatchStatus.PENDING
 
@@ -287,7 +292,7 @@ def whose_context_lost_a_field() -> VmState:
 
 def that_answers_for_its_own_commitment() -> VmState:
     state = a_state_with()
-    state.commitment_hex = lambda: "00" * 32          # the instance answers, and not the class
+    state.commitment_hex = lambda network_id: "00" * 48   # the instance answers, and not the class
     return state
 
 
@@ -392,7 +397,7 @@ ADDS = bytes(3) + bytes([Op.ADD, Op.STOP])
 def test_control_the_state_the_others_are_made_from_runs():
     state = a_state_with()
     assert step(state, ADDS).stack == [3]
-    assert single_step_verify(ADDS, state, "aa" * 32, "bb" * 32, 1).challenger_wins
+    assert single_step_verify(NETWORK, ADDS, state, "aa" * 48, "bb" * 48, 1).challenger_wins
 
 
 def test_the_state_the_others_are_made_from_is_a_state_of_the_machine():
@@ -445,7 +450,7 @@ def test_the_referee_of_a_step_gives_no_verdict_on_what_is_not_a_state(name, mon
     handed_in = build()
     neither_copied_nor_hashed(monkeypatch)
     with pytest.raises(ValueError, match=f"^{NOT_A_STATE}: {answer}$"):
-        single_step_verify(ADDS, handed_in, "aa" * 32, "bb" * 32, 1)
+        single_step_verify(NETWORK, ADDS, handed_in, "aa" * 48, "bb" * 48, 1)
 
 
 ORDINARY = bytes([Op.PUSH1, 1, Op.PUSH1, 2, Op.ADD, Op.PUSH1, 3, Op.ADD, Op.STOP])
@@ -509,7 +514,7 @@ def test_a_state_that_hashes_like_the_agreed_one_and_is_not_it_wins_nothing(name
     state, honest, truth = an_honest_sequencer_is_challenged_on_step(code, position, **start)
     agreed = honest.states[position]
     handed_in = lookalike(agreed)
-    assert handed_in.commitment_hex() == truth[position]
+    assert handed_in.commitment_hex(NETWORK) == truth[position]
 
     assert state.resolve_challenge(0, code, handed_in) != (True, "challenger")
     assert still_open(state)
@@ -525,7 +530,7 @@ def test_an_object_that_answers_for_its_own_commitment_wins_nothing():
     holds, had the referee run a state nobody agreed on."""
     state, honest, truth = an_honest_sequencer_is_challenged_on_step(ORDINARY, 2)
     handed_in = VmState(gas=1, halted=True)
-    handed_in.commitment_hex = lambda: truth[2]
+    handed_in.commitment_hex = lambda network_id: truth[2]
     ok, reason = state.resolve_challenge(0, ORDINARY, handed_in)
     assert (ok, reason) == (False, f"pre_state is {NOT_A_STATE}: it is not a VmState")
     assert state.resolve_challenge(0, ORDINARY, honest.states[2]) == (True, "sequencer")
@@ -544,10 +549,10 @@ def test_a_step_from_a_state_of_the_machine_gives_a_state_of_the_machine():
         code = a_program(rng)
         state = a_state(rng, code, large=draw % 100 == 0)
         assert kern.evm.not_a_state(state) is None, draw
-        seen = state.commitment()
+        seen = state.commitment(NETWORK)
         after = step(state, code)
         assert kern.evm.not_a_state(after) is None, (draw, code.hex())
-        assert state.commitment() == seen, draw
+        assert state.commitment(NETWORK) == seen, draw
 
 
 def test_no_instruction_takes_a_state_of_the_machine_out_of_the_machine():
@@ -612,15 +617,16 @@ def peak_of(action) -> int:
 
 
 def test_control_the_program_that_holds_its_memory_runs_for_thousands_of_steps():
-    trace = execute(holds_its_memory(), gas=20_000)
+    trace = execute(NETWORK, holds_its_memory(), gas=20_000)
     final = trace.states[-1]
     assert trace.n_steps > 4_000 and len(final.memory) == HELD and "out of gas" in final.last_error
 
 
 def test_a_call_hashes_no_state(monkeypatch):
     w = world(holds_its_memory())
-    monkeypatch.setattr(VmState, "canonical", lambda self: pytest.fail("the state was hashed"))
-    result = call_contract(w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=0, calldata=b"", gas=20_000)
+    monkeypatch.setattr(VmState, "to_dict", lambda self: pytest.fail("the state was hashed"))
+    result = call_contract(NETWORK, w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=0, calldata=b"",
+                           gas=20_000)
     assert not result.success and result.gas_remaining < 12
 
 
@@ -628,15 +634,16 @@ def test_a_call_keeps_no_state_on_its_way():
     """Thousands of steps on 8,192 bytes of memory: the call held each of
     those memories until it ended, tens of mebibytes to read one state."""
     w = world(holds_its_memory())
-    held = peak_of(lambda: call_contract(w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=0,
+    held = peak_of(lambda: call_contract(NETWORK, w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=0,
                                          calldata=b"", gas=20_000))
     assert held < MIB
 
 
 def test_a_creation_hashes_no_state_and_keeps_none(monkeypatch):
     w = world()
-    monkeypatch.setattr(VmState, "canonical", lambda self: pytest.fail("the state was hashed"))
-    held = peak_of(lambda: create_contract(w, creator=CALLER, init_code=holds_its_memory(), value=0, gas=20_000))
+    monkeypatch.setattr(VmState, "to_dict", lambda self: pytest.fail("the state was hashed"))
+    held = peak_of(lambda: create_contract(NETWORK, w, creator=CALLER, init_code=holds_its_memory(), value=0,
+                                           gas=20_000))
     assert held < MIB
 
 
@@ -644,7 +651,7 @@ def test_a_trace_keeps_one_commitment_for_each_step_and_two_states():
     kept = {}
 
     def trace_it():
-        kept["trace"] = execute(holds_its_memory(), gas=20_000)
+        kept["trace"] = execute(NETWORK, holds_its_memory(), gas=20_000)
 
     tracemalloc.start()
     try:
@@ -655,25 +662,25 @@ def test_a_trace_keeps_one_commitment_for_each_step_and_two_states():
     trace = kept["trace"]
     assert len(trace.commitments) == trace.n_steps + 1 > 4_000
     assert held_at_the_end < MIB
-    assert trace.states[-1].commitment() == trace.commitments[-1]
+    assert trace.states[-1].commitment(NETWORK) == trace.commitments[-1]
 
 
 SMALL = write(7, 9) + push(42) + push(0) + bytes([Op.MSTORE]) + push(32) + push(0) + bytes([Op.RETURN])
 
 
 def test_control_the_states_of_a_trace_are_the_states_of_its_steps():
-    trace = execute(SMALL, gas=100_000, context=ExecContext(**CONTEXT), initial_storage={5: 6})
+    trace = execute(NETWORK, SMALL, gas=100_000, context=ExecContext(**CONTEXT), initial_storage={5: 6})
     states = trace.states
     assert len(states) == trace.n_steps + 1 == len(trace.commitments) == 10
     for position in range(len(states)):
-        assert states[position].commitment() == trace.commitments[position]
-        assert states[position - len(states)].commitment() == trace.commitments[position]
-    assert [state.commitment() for state in states] == trace.commitments
-    assert [state.commitment() for state in states[2:5]] == trace.commitments[2:5]
-    assert [state.commitment() for state in states[::3]] == trace.commitments[::3]
-    assert [state.commitment() for state in states[:-1]] == trace.commitments[:-1]
-    assert [state.commitment() for state in states[::-1]] == trace.commitments[::-1]
-    assert [state.commitment() for state in states[7:1:-2]] == trace.commitments[7:1:-2]
+        assert states[position].commitment(NETWORK) == trace.commitments[position]
+        assert states[position - len(states)].commitment(NETWORK) == trace.commitments[position]
+    assert [state.commitment(NETWORK) for state in states] == trace.commitments
+    assert [state.commitment(NETWORK) for state in states[2:5]] == trace.commitments[2:5]
+    assert [state.commitment(NETWORK) for state in states[::3]] == trace.commitments[::3]
+    assert [state.commitment(NETWORK) for state in states[:-1]] == trace.commitments[:-1]
+    assert [state.commitment(NETWORK) for state in states[::-1]] == trace.commitments[::-1]
+    assert [state.commitment(NETWORK) for state in states[7:1:-2]] == trace.commitments[7:1:-2]
     assert states[4:4] == [] and len(states[:]) == 10
     for outside in (len(states), -len(states) - 1):
         with pytest.raises(IndexError):
@@ -682,38 +689,38 @@ def test_control_the_states_of_a_trace_are_the_states_of_its_steps():
 
 
 def test_changing_a_state_read_from_a_trace_changes_nothing_in_the_trace():
-    trace = execute(SMALL, gas=100_000, initial_storage={5: 6})
+    trace = execute(NETWORK, SMALL, gas=100_000, initial_storage={5: 6})
     trace.states[0].stack.append(5)
     trace.states[0].storage.clear()
     trace.states[-1].stack.append(5)
     seen = []
     for state in trace.states:
-        seen.append(state.commitment())
+        seen.append(state.commitment(NETWORK))
         state.memory.extend(b"\x01" * 32)
         state.stack.append(5)
     assert seen == trace.commitments
     for position in range(trace.n_steps + 1):
-        assert trace.states[position].commitment() == trace.commitments[position]
+        assert trace.states[position].commitment(NETWORK) == trace.commitments[position]
 
 
 def test_control_an_execution_runs_on_its_own_copy_of_the_storage_it_is_given():
     given = {5: 6}
-    trace = execute(SMALL, gas=100_000, initial_storage=given)
+    trace = execute(NETWORK, SMALL, gas=100_000, initial_storage=given)
     given[5], given[8] = 7, 9
-    assert trace.states[0].commitment() == trace.commitments[0]
+    assert trace.states[0].commitment(NETWORK) == trace.commitments[0]
     assert trace.states[0].storage == {5: 6} and trace.states[-1].storage == {5: 6, 7: 9}
 
 
 def test_control_a_trace_made_of_a_list_of_states_still_reads():
     """The form the public examples write: the states of one trace and the
     commitments of another."""
-    honest = execute(ORDINARY)
+    honest = execute(NETWORK, ORDINARY)
     lied = list(honest.commitments)
-    lied[-1] = b"\xee" * 32
+    lied[-1] = b"\xee" * 48
     fake = ExecutionTrace(states=honest.states, commitments=lied)
     assert fake.n_steps == honest.n_steps == 6
     from_a_list = ExecutionTrace(states=list(honest.states), commitments=list(honest.commitments))
-    assert from_a_list.n_steps == 6 and from_a_list.states[3].commitment() == honest.commitments[3]
+    assert from_a_list.n_steps == 6 and from_a_list.states[3].commitment(NETWORK) == honest.commitments[3]
 
 
 RUNS = {
@@ -730,11 +737,11 @@ RUNS = {
 @pytest.mark.parametrize("name", [pytest.param(name, id=name.replace(" ", "-")) for name in RUNS])
 def test_run_gives_the_last_state_of_an_execution_and_hashes_nothing(name, monkeypatch):
     code, how = RUNS[name]
-    trace = execute(code, **how)
+    trace = execute(NETWORK, code, **how)
     with monkeypatch.context() as patch:
-        patch.setattr(VmState, "canonical", lambda self: pytest.fail("the state was hashed"))
+        patch.setattr(VmState, "to_dict", lambda self: pytest.fail("the state was hashed"))
         last = kern.evm.run(code, **how)
-    assert last.commitment() == trace.commitments[-1]
+    assert last.commitment(NETWORK) == trace.commitments[-1]
     assert last.last_error == trace.states[-1].last_error
     assert last.halted == (name not in ("is cut by the step limit", "takes no step"))
 
@@ -756,7 +763,7 @@ def cut_after(patch, steps: int) -> None:
 
 
 def test_control_the_program_that_loops_is_still_running_after_50_steps():
-    last = execute(WRITES_THEN_LOOPS, gas=1_000_000, max_steps=50).states[-1]
+    last = execute(NETWORK, WRITES_THEN_LOOPS, gas=1_000_000, max_steps=50).states[-1]
     assert not last.halted and not last.reverted and last.storage == {7: 9} and last.gas == 979_810
 
 
@@ -765,7 +772,7 @@ def test_a_call_that_the_step_limit_cuts_fails_and_leaves_the_world_as_it_was(mo
     value it had been sent."""
     w = world(WRITES_THEN_LOOPS)
     cut_after(monkeypatch, 50)
-    result = call_contract(w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=10, calldata=b"",
+    result = call_contract(NETWORK, w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=10, calldata=b"",
                            gas=1_000_000)
     assert (result.success, result.return_data, result.gas_remaining) == (False, b"", 979_810)
     assert w.get(CONTRACT).storage == {}
@@ -775,7 +782,7 @@ def test_a_call_that_the_step_limit_cuts_fails_and_leaves_the_world_as_it_was(mo
 def test_control_the_same_call_succeeds_when_its_program_halts_in_time(monkeypatch):
     w = world(write(7, 9) + bytes([Op.STOP]))
     cut_after(monkeypatch, 50)
-    result = call_contract(w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=10, calldata=b"",
+    result = call_contract(NETWORK, w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=10, calldata=b"",
                            gas=1_000_000)
     assert result.success and w.get(CONTRACT).storage == {7: 9} and balances(w) == {CALLER: 990, CONTRACT: 10}
 
@@ -783,7 +790,7 @@ def test_control_the_same_call_succeeds_when_its_program_halts_in_time(monkeypat
 def test_a_creation_that_the_step_limit_cuts_creates_nothing(monkeypatch):
     w = world()
     cut_after(monkeypatch, 50)
-    address, result = create_contract(w, creator=CALLER, init_code=WRITES_THEN_LOOPS, value=10, gas=1_000_000)
+    address, result = create_contract(NETWORK, w, creator=CALLER, init_code=WRITES_THEN_LOOPS, value=10, gas=1_000_000)
     assert address is None and not result.success and result.gas_remaining == 979_810
     assert balances(w) == {CALLER: 1_000}
     assert [account.code for account in w.accounts.values() if account.code] == [bytes([Op.STOP])]
@@ -798,6 +805,13 @@ def too_large_a_storage() -> dict:
     return {slot: 1 for slot in range(1, STORAGE + 2)}
 
 
+def door_of(name: str):
+    """`execute`, on the network of the vectors, or `run`, which hashes
+    nothing: the function of `kern.evm` that a test goes through."""
+    whole = getattr(kern.evm, name)
+    return functools.partial(whole, NETWORK) if name == "execute" else whole
+
+
 @pytest.mark.parametrize("door", ["execute", "run"])
 def test_an_initial_storage_beyond_the_limit_is_refused_before_it_is_copied(door):
     """It was refused after two copies of it."""
@@ -805,7 +819,7 @@ def test_an_initial_storage_beyond_the_limit_is_refused_before_it_is_copied(door
 
     def start():
         with pytest.raises(ValueError, match=f"^{NOT_A_STATE}: its storage is beyond the limit$"):
-            getattr(kern.evm, door)(bytes([Op.STOP]), gas=1_000, initial_storage=storage)
+            door_of(door)(bytes([Op.STOP]), gas=1_000, initial_storage=storage)
 
     assert peak_of(start) < sys.getsizeof(storage) // 4
 
@@ -818,7 +832,7 @@ def test_a_call_copies_nothing_of_a_storage_beyond_the_limit():
 
     def call():
         with pytest.raises(ValueError, match=f"^{NOT_A_STATE}: its storage is beyond the limit$"):
-            call_contract(w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=10, calldata=b"",
+            call_contract(NETWORK, w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=10, calldata=b"",
                           gas=100_000)
 
     assert peak_of(call) < sys.getsizeof(w.get(CONTRACT).storage) // 4
@@ -833,7 +847,8 @@ def test_a_delegated_call_copies_nothing_of_the_storage_of_its_caller_when_it_is
 
     def call():
         with pytest.raises(ValueError, match=f"^{NOT_A_STATE}: its storage is beyond the limit$"):
-            call_contract(w, kind=FrameKind.DELEGATECALL, caller=CALLER, address=CONTRACT, value=0, calldata=b"",
+            call_contract(NETWORK, w, kind=FrameKind.DELEGATECALL, caller=CALLER, address=CONTRACT, value=0,
+                          calldata=b"",
                           gas=100_000)
 
     assert peak_of(call) < sys.getsizeof(w.get(CALLER).storage) // 4
@@ -844,7 +859,8 @@ def test_control_a_delegated_call_runs_on_the_storage_of_its_caller():
     w = world(write(1, 2) + bytes([Op.STOP]))
     w.get(CALLER).storage = {slot: 1 for slot in range(1, STORAGE + 1)}
     w.get(CONTRACT).storage = {9: 9}
-    result = call_contract(w, kind=FrameKind.DELEGATECALL, caller=CALLER, address=CONTRACT, value=0, calldata=b"",
+    result = call_contract(NETWORK, w, kind=FrameKind.DELEGATECALL, caller=CALLER, address=CONTRACT, value=0,
+                           calldata=b"",
                            gas=100_000)
     assert result.success and w.get(CALLER).storage[1] == 2 and w.get(CONTRACT).storage == {9: 9}
 
@@ -852,7 +868,7 @@ def test_control_a_delegated_call_runs_on_the_storage_of_its_caller():
 def test_control_a_call_runs_on_a_storage_at_the_limit():
     w = world(write(1, 2) + bytes([Op.STOP]))
     w.get(CONTRACT).storage = {slot: 1 for slot in range(1, STORAGE + 1)}
-    result = call_contract(w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=0, calldata=b"",
+    result = call_contract(NETWORK, w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=0, calldata=b"",
                            gas=100_000)
     assert result.success and w.get(CONTRACT).storage[1] == 2 and len(w.get(CONTRACT).storage) == STORAGE
 
@@ -868,9 +884,9 @@ def test_the_limit_of_a_program_is_public_and_is_this_number():
 
 STARTS = {
     "step": lambda code: step(VmState(gas=1_000), code),
-    "execute": lambda code: execute(code, gas=1_000),
+    "execute": lambda code: execute(NETWORK, code, gas=1_000),
     "run": lambda code: kern.evm.run(code, gas=1_000),
-    "single_step_verify": lambda code: single_step_verify(code, VmState(gas=1_000), "aa" * 32, "bb" * 32, 1),
+    "single_step_verify": lambda code: single_step_verify(NETWORK, code, VmState(gas=1_000), "aa" * 48, "bb" * 48, 1),
 }
 
 
@@ -903,7 +919,7 @@ def test_a_rollup_turns_away_a_program_beyond_the_limit_before_it_hashes_it(monk
     state, honest, _ = an_honest_sequencer_is_challenged_on_step(ORDINARY, 2)
     agreed = honest.states[2]
     with monkeypatch.context() as patch:
-        patch.setattr(kern.rollup, "program_hash", lambda code: pytest.fail("the program was hashed"))
+        patch.setattr(kern.rollup, "program_hash", lambda network_id, code: pytest.fail("the program was hashed"))
         neither_copied_nor_hashed(patch)
         assert state.resolve_challenge(0, bytes(CODE + 1), agreed) == \
             (False, "code is beyond the limit of the Mini-EVM")
@@ -922,7 +938,8 @@ def test_a_call_runs_no_code_beyond_the_limit_and_moves_nothing():
     w = world(bytes(CODE + 1))
     before = copy.deepcopy(w.accounts)
     with pytest.raises(ValueError, match=f"^{NOT_A_PROGRAM}: it is beyond the limit$"):
-        call_contract(w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=10, calldata=b"", gas=100_000)
+        call_contract(NETWORK, w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=10, calldata=b"",
+                      gas=100_000)
     assert w.accounts == before
 
 
@@ -930,7 +947,7 @@ def test_a_creation_runs_no_code_beyond_the_limit_and_moves_nothing():
     w = world()
     before = copy.deepcopy(w.accounts)
     with pytest.raises(ValueError, match=f"^{NOT_A_PROGRAM}: it is beyond the limit$"):
-        create_contract(w, creator=CALLER, init_code=bytes(CODE + 1), value=10, gas=100_000)
+        create_contract(NETWORK, w, creator=CALLER, init_code=bytes(CODE + 1), value=10, gas=100_000)
     assert w.accounts == before
 
 
@@ -966,13 +983,14 @@ def test_an_execution_does_not_start_on_what_makes_no_state(name, door, monkeypa
     given, answer = NO_START[name]
     neither_copied_nor_hashed(monkeypatch)
     with pytest.raises(ValueError, match=f"^{NOT_A_STATE}: {answer}$"):
-        getattr(kern.evm, door)(bytes([Op.STOP]), **{"gas": 1_000, **given})
+        door_of(door)(bytes([Op.STOP]), **{"gas": 1_000, **given})
 
 
 def test_control_an_execution_starts_on_the_largest_numbers_a_state_holds():
     context = ExecContext(address=ADDRESS_MAX, caller=ADDRESS_MAX, value=WORD_MAX, calldata=b"\x01",
                           block_number=INT_MAX, block_timestamp=INT_MAX)
-    final = execute(bytes([Op.STOP]), gas=INT_MAX, context=context, initial_storage={WORD_MAX: WORD_MAX}).states[-1]
+    final = execute(NETWORK, bytes([Op.STOP]), gas=INT_MAX, context=context,
+                    initial_storage={WORD_MAX: WORD_MAX}).states[-1]
     assert final.halted and not final.reverted and final.gas == INT_MAX
 
 
@@ -997,7 +1015,7 @@ def test_a_call_does_not_start_on_a_context_that_makes_no_state_and_moves_nothin
     call = dict(kind=FrameKind.CALL, caller=CALLER, address=target, value=10, calldata=b"", gas=100_000)
     call.update(NO_CALL[name])
     with pytest.raises(ValueError, match=f"^{NOT_A_STATE}: "):
-        call_contract(w, **call)
+        call_contract(NETWORK, w, **call)
     assert w.accounts == before
 
 
@@ -1007,7 +1025,8 @@ def test_a_call_carries_bytes(calldata, target):
     w = world()
     before = copy.deepcopy(w.accounts)
     with pytest.raises(ValueError, match="^calldata is not bytes$"):
-        call_contract(w, kind=FrameKind.CALL, caller=CALLER, address=target, value=10, calldata=calldata, gas=100_000)
+        call_contract(NETWORK, w, kind=FrameKind.CALL, caller=CALLER, address=target, value=10, calldata=calldata,
+                      gas=100_000)
     assert w.accounts == before
 
 
@@ -1016,7 +1035,8 @@ def test_a_call_does_not_run_on_a_storage_that_makes_no_state_and_gives_the_valu
     w.get(CONTRACT).storage = {7: 0}
     before = copy.deepcopy(w.accounts)
     with pytest.raises(ValueError, match=f"^{NOT_A_STATE}: a slot of its storage holds zero$"):
-        call_contract(w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=10, calldata=b"", gas=100_000)
+        call_contract(NETWORK, w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=10, calldata=b"",
+                      gas=100_000)
     assert w.accounts == before
 
 
@@ -1036,7 +1056,7 @@ def test_a_creation_does_not_start_on_what_makes_no_state_and_moves_nothing(name
     creation = dict(creator=CALLER, init_code=bytes([Op.STOP]), value=10, gas=100_000)
     creation.update(NO_CREATION[name])
     with pytest.raises(ValueError, match=f"^{NOT_A_STATE}: "):
-        create_contract(w, **creation)
+        create_contract(NETWORK, w, **creation)
     assert w.accounts == before
 
 
@@ -1046,14 +1066,14 @@ def test_a_creation_runs_bytes(init_code):
     w = world()
     before = copy.deepcopy(w.accounts)
     with pytest.raises(ValueError, match=f"^{NOT_A_PROGRAM}: it is not bytes$"):
-        create_contract(w, creator=CALLER, init_code=init_code, value=10, gas=100_000)
+        create_contract(NETWORK, w, creator=CALLER, init_code=init_code, value=10, gas=100_000)
     assert w.accounts == before
 
 
 def test_control_a_creation_in_order_creates_a_contract():
     w = world()
     returns_one_byte = push(Op.STOP) + push(0) + bytes([Op.MSTORE8]) + push(1) + push(0) + bytes([Op.RETURN])
-    address, result = create_contract(w, creator=CALLER, init_code=returns_one_byte, value=10, gas=100_000)
+    address, result = create_contract(NETWORK, w, creator=CALLER, init_code=returns_one_byte, value=10, gas=100_000)
     assert result.success and w.get(address).code == bytes([Op.STOP]) and balances(w) == {CALLER: 990, address: 10}
 
 

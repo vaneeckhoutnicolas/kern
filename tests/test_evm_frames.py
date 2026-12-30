@@ -25,6 +25,10 @@ from kern.evm import (
     is_precompile,
 )
 
+import identities_v1  # noqa: E402
+
+NETWORK = identities_v1.NETWORK                 # the network identifier of the vectors
+
 
 # ---------------------------------------------------------------------------
 # World state
@@ -77,32 +81,35 @@ def test_is_precompile_recognizes_known_addresses():
 
 
 def test_precompile_sha256():
-    r = execute_precompile(0x02, b"hello world", gas=10_000)
+    r = execute_precompile(NETWORK, 0x02, b"hello world", gas=10_000)
     assert r.success
     assert r.return_data == hashlib.sha256(b"hello world").digest()
 
 
 def test_precompile_identity():
     payload = b"\xde\xad\xbe\xef" * 8
-    r = execute_precompile(0x04, payload, gas=10_000)
+    r = execute_precompile(NETWORK, 0x04, payload, gas=10_000)
     assert r.success
     assert r.return_data == payload
 
 
 def test_precompile_out_of_gas():
-    r = execute_precompile(0x02, b"x", gas=10)  # need 1000
+    r = execute_precompile(NETWORK, 0x02, b"x", gas=10)  # need 1000
     assert not r.success
 
 
 def test_precompile_ecrecover_valid_ed25519():
-    from kern.crypto import KernKeypair
-    kp = KernKeypair.generate()
+    from nacl.signing import SigningKey
+
+    from kern import keys
+    # The Ed25519 key an identity has for contracts, which is no part of its account key (note, section 3.2).
+    kp = SigningKey(keys.contract_key(identities_v1.seed(40), NETWORK))
     msg = b"\x42" * 32
-    sig = kp.sign(msg)
-    pubkey = kp.public_key
+    sig = kp.sign(msg).signature
+    pubkey = bytes(kp.verify_key)
     # Calldata layout: 32-byte hash + 32-byte pubkey + 64-byte sig.
     calldata = msg + pubkey + sig
-    r = execute_precompile(0x01, calldata, gas=10_000)
+    r = execute_precompile(NETWORK, 0x01, calldata, gas=10_000)
     assert r.success
     # Expect non-zero address bytes
     assert r.return_data[-20:] != b"\x00" * 20
@@ -110,10 +117,61 @@ def test_precompile_ecrecover_valid_ed25519():
 
 def test_precompile_ecrecover_bad_signature():
     calldata = b"\x00" * 128
-    r = execute_precompile(0x01, calldata, gas=10_000)
+    r = execute_precompile(NETWORK, 0x01, calldata, gas=10_000)
     assert r.success  # the call itself succeeds
     # but returns zeros (signature didn't verify)
     assert r.return_data == b"\x00" * 32
+
+
+def test_modexp_simple_case():
+    # base=3, exp=4, mod=5: 3^4 mod 5 = 81 mod 5 = 1
+    calldata = (
+        (1).to_bytes(32, "big") +   # base_len
+        (1).to_bytes(32, "big") +   # exp_len
+        (1).to_bytes(32, "big") +   # mod_len
+        (3).to_bytes(1, "big") +
+        (4).to_bytes(1, "big") +
+        (5).to_bytes(1, "big")
+    )
+    r = execute_precompile(NETWORK, 0x05, calldata, gas=10_000)
+    assert r.success
+    assert r.return_data == bytes([1])
+
+
+def test_modexp_zero_modulus():
+    """MODEXP with modulus 0 returns mod_len zero bytes."""
+    calldata = (
+        (1).to_bytes(32, "big") +
+        (1).to_bytes(32, "big") +
+        (4).to_bytes(32, "big") +
+        bytes([2, 3, 0, 0, 0, 0])
+    )
+    r = execute_precompile(NETWORK, 0x05, calldata, gas=10_000)
+    assert r.success
+    assert r.return_data == b"\x00\x00\x00\x00"
+
+
+def test_modexp_oversized_input_returns_empty():
+    """Pathologically large size fields are rejected."""
+    calldata = (10_000).to_bytes(32, "big") * 3 + b"\x00" * 100
+    r = execute_precompile(NETWORK, 0x05, calldata, gas=10_000)
+    assert r.success
+    assert r.return_data == b""
+
+
+def test_blake2f_returns_64_bytes_for_valid_input():
+    calldata = b"\x00" * 213
+    r = execute_precompile(NETWORK, 0x09, calldata, gas=10_000)
+    assert r.success
+    assert len(r.return_data) == 64
+
+
+def test_blake2f_rejects_wrong_size():
+    """BLAKE2F requires exactly 213 bytes of input."""
+    calldata = b"\x00" * 100  # wrong size
+    r = execute_precompile(NETWORK, 0x09, calldata, gas=10_000)
+    assert r.success  # the call frame succeeds...
+    assert r.return_data == b""  # ...but the function returns empty.
 
 
 # ---------------------------------------------------------------------------
@@ -130,7 +188,7 @@ def test_call_returns_value_from_contract():
     w = WorldState()
     w.accounts[0x100] = Account(code=code)
 
-    result = call_contract(
+    result = call_contract(NETWORK,
         w, kind=FrameKind.CALL, caller=0x10, address=0x100,
         value=0, calldata=b"", gas=10_000,
     )
@@ -146,7 +204,7 @@ def test_call_transfers_value():
     w.accounts[0x10] = Account(balance=10_000)
     w.accounts[0x100] = Account(code=code)
 
-    result = call_contract(
+    result = call_contract(NETWORK,
         w, kind=FrameKind.CALL, caller=0x10, address=0x100,
         value=3000, calldata=b"", gas=10_000,
     )
@@ -161,7 +219,7 @@ def test_call_insufficient_balance_fails():
     w.accounts[0x10] = Account(balance=100)
     w.accounts[0x100] = Account(code=code)
 
-    result = call_contract(
+    result = call_contract(NETWORK,
         w, kind=FrameKind.CALL, caller=0x10, address=0x100,
         value=999_999, calldata=b"", gas=10_000,
     )
@@ -177,7 +235,7 @@ def test_call_to_non_contract_succeeds():
     w.accounts[0x10] = Account(balance=1000)
     w.accounts[0x20] = Account(balance=0)  # EOA, no code
 
-    result = call_contract(
+    result = call_contract(NETWORK,
         w, kind=FrameKind.CALL, caller=0x10, address=0x20,
         value=500, calldata=b"", gas=10_000,
     )
@@ -197,7 +255,7 @@ def test_call_reverts_rolls_back_state():
     w.accounts[0x10] = Account(balance=1000)
     w.accounts[0x100] = Account(code=code)
 
-    result = call_contract(
+    result = call_contract(NETWORK,
         w, kind=FrameKind.CALL, caller=0x10, address=0x100,
         value=200, calldata=b"", gas=100_000,
     )
@@ -217,7 +275,7 @@ def test_call_persists_storage_on_success():
     w = WorldState()
     w.accounts[0x100] = Account(code=code)
 
-    result = call_contract(
+    result = call_contract(NETWORK,
         w, kind=FrameKind.CALL, caller=0x10, address=0x100,
         value=0, calldata=b"", gas=100_000,
     )
@@ -239,7 +297,7 @@ def test_staticcall_succeeds_on_pure_view():
     w = WorldState()
     w.accounts[0x100] = Account(code=code)
 
-    result = call_contract(
+    result = call_contract(NETWORK,
         w, kind=FrameKind.STATICCALL, caller=0x10, address=0x100,
         value=0, calldata=b"", gas=10_000,
     )
@@ -254,7 +312,7 @@ def test_staticcall_with_value_fails():
     w.accounts[0x10] = Account(balance=10_000)
     w.accounts[0x100] = Account(code=code)
 
-    result = call_contract(
+    result = call_contract(NETWORK,
         w, kind=FrameKind.STATICCALL, caller=0x10, address=0x100,
         value=100, calldata=b"", gas=10_000,
     )
@@ -280,7 +338,7 @@ def test_delegatecall_mutates_callers_storage():
     # 0x10 is the caller (a contract using the library via DELEGATECALL).
     w.accounts[0x10] = Account(code=b"")  # not a real contract for this test
 
-    result = call_contract(
+    result = call_contract(NETWORK,
         w, kind=FrameKind.DELEGATECALL,
         caller=0x10,           # caller's storage will be modified
         address=0x100,         # library code
@@ -298,19 +356,19 @@ def test_delegatecall_mutates_callers_storage():
 # ---------------------------------------------------------------------------
 
 def test_derive_create_address_is_deterministic():
-    a1 = derive_create_address(0xabc, 0)
-    a2 = derive_create_address(0xabc, 0)
+    a1 = derive_create_address(NETWORK, 0xabc, 0)
+    a2 = derive_create_address(NETWORK, 0xabc, 0)
     assert a1 == a2
-    a3 = derive_create_address(0xabc, 1)
+    a3 = derive_create_address(NETWORK, 0xabc, 1)
     assert a3 != a1
 
 
 def test_derive_create2_address_is_deterministic():
     code = b"\x60\x42\x60\x00\xf3"
-    a1 = derive_create2_address(0xabc, 0xdef, code)
-    a2 = derive_create2_address(0xabc, 0xdef, code)
+    a1 = derive_create2_address(NETWORK, 0xabc, 0xdef, code)
+    a2 = derive_create2_address(NETWORK, 0xabc, 0xdef, code)
     assert a1 == a2
-    a3 = derive_create2_address(0xabc, 0xdef + 1, code)
+    a3 = derive_create2_address(NETWORK, 0xabc, 0xdef + 1, code)
     assert a3 != a1
 
 
@@ -337,7 +395,7 @@ def test_create_deploys_returned_code():
     w = WorldState()
     w.accounts[0xabc] = Account(balance=100_000, nonce=0)
 
-    addr, result = create_contract(
+    addr, result = create_contract(NETWORK,
         w, creator=0xabc, init_code=init_code, value=0, gas=100_000,
     )
     assert addr is not None
@@ -357,7 +415,7 @@ def test_create_with_value_funds_new_contract():
     w = WorldState()
     w.accounts[0xabc] = Account(balance=10_000, nonce=0)
 
-    addr, result = create_contract(
+    addr, result = create_contract(NETWORK,
         w, creator=0xabc, init_code=init_code, value=3000, gas=100_000,
     )
     assert addr is not None
@@ -374,7 +432,7 @@ def test_create_nonce_bumps_even_on_revert():
     w = WorldState()
     w.accounts[0xabc] = Account(balance=10_000, nonce=5)
 
-    addr, result = create_contract(
+    addr, result = create_contract(NETWORK,
         w, creator=0xabc, init_code=init_code, value=0, gas=100_000,
     )
     assert addr is None or not result.success
@@ -394,8 +452,8 @@ def test_create2_is_address_predictable():
     w.accounts[0xabc] = Account(balance=100_000)
 
     # Predict the address before deploying.
-    predicted = derive_create2_address(0xabc, salt=42, init_code=init_code)
-    addr, result = create_contract(
+    predicted = derive_create2_address(NETWORK, 0xabc, salt=42, init_code=init_code)
+    addr, result = create_contract(NETWORK,
         w, creator=0xabc, init_code=init_code, value=0, gas=100_000, salt=42,
     )
     assert result.success

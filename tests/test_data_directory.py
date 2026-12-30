@@ -3,24 +3,19 @@
 """A data directory holds one running node, and a node runs on a data
 directory it can write.
 
-Three things were missing.
+Two nodes on one data directory would write one database and, with the key
+of a validator, sign from one signing journal, each without the record of
+what the other has just signed: `start` and `init` hold the directory for
+as long as they run, and a second one is refused at once.
 
-Two nodes started on one data directory both ran: they wrote one database
-and, with the key of a validator, signed from one signing journal, each
-without the record of what the other had just signed. `start` and `init`
-now hold the directory for as long as they run, and a second one is
-refused at once.
+`start` writes once in the database before the node runs on it, so that a
+database file the node may read and may not write is refused there; and a
+node that can no longer store a block it finalised stops, and says why on
+one line.
 
-A node started on a database file it may not write, and went on: it
-finalised blocks, signed them, and stored none. `start` now writes once
-in the database before the node runs on it, and a node that can no longer
-store a block it finalised stops, and says why on one line.
-
-The signing journal was decoded without being measured: a line nested
-without end stopped `start` by an error of the interpreter, or took the
-process down. Its lines are now measured first, as the rows of the
-database are, and so are the four readings of the storage that still
-decoded a row as it came.
+The lines of the signing journal are measured before they are decoded, as
+the rows of the database are, and so are the four readings of the
+storage.
 """
 from __future__ import annotations
 
@@ -40,6 +35,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import chain_v1
+import identities_v1
 import kern.node
 import kern.storage
 from kern.consensus import BakerConfig
@@ -60,6 +57,7 @@ STOPS_END = ("): the node can no longer store its chain, and stops. It repairs n
              "chain as far as it was stored, and the node starts again from there. Free the disk, or give the node "
              "the right to write its database, then start it again.")
 READ_ONLY = "attempt to write a readonly database"
+NETWORK = identities_v1.NETWORK.hex()
 
 
 def _free_port():
@@ -207,7 +205,7 @@ def test_start_and_init_free_the_directory_when_they_end(tmp_path, capsys):
     node, genesis, key = _initialised(tmp_path)
     assert (node / LOCK).read_bytes() == b""             # `init` held it, and left the file
     assert _init(genesis, node) == 1                     # already initialised: it says so as before
-    assert capsys.readouterr().err == "data-dir already initialized at level 0\n"
+    assert capsys.readouterr().err == "error: data-dir already initialized at level 0\n"
     Storage(str(node), hold=True).close()                # and the directory is free
 
 
@@ -294,8 +292,8 @@ def _ended(process, seconds=30.0):
 
 def test_a_second_node_process_on_the_directory_of_a_running_one_ends_with_one_line_and_the_code_1(tmp_path):
     """With the key of the validator and other ports, as a command copied
-    with one word left unchanged. The second node ran, and the two signed
-    for different blocks at one level and one round."""
+    with one word left unchanged: the second process is refused, and the
+    first one signs for one block at each level and round."""
     node, _, key = _initialised(tmp_path)
     rpc = _free_port()
     with open(tmp_path / "first.log", "w", encoding="utf-8") as log:
@@ -351,8 +349,8 @@ class _ReadOnly(Storage):
 
 
 def test_start_refuses_on_one_line_a_database_it_cannot_write(tmp_path, capsys, monkeypatch):
-    """The node started, proposed, signed and stored nothing: each block
-    it could not store was one more error in its log."""
+    """No node is built on such a database: it would propose and sign, and
+    store nothing."""
     node, _, key = _initialised(tmp_path)
     before = sorted(path.name for path in node.iterdir())
     built = []
@@ -403,14 +401,28 @@ def test_control_start_on_a_database_it_can_write_goes_on_to_build_the_node(tmp_
     assert built[0]["chain"].height == 0
 
 
+_STARTED = time.monotonic()
+
+
+def _fast_clock():
+    """A clock that reads twenty seconds for each second that passes, from
+    the moment of the genesis and the moment this file was read: a block a
+    second, the least a chain whose `min_block_seconds` is 1 takes (section
+    9.7), is twenty in a second. The nodes of one run of the tests share
+    it, so that a node started again on a data directory finds its clock
+    where the one before left it."""
+    return lambda: chain_v1.MOMENT + 1 + int((time.monotonic() - _STARTED) * 20)
+
+
 def _validator(directory, key, block_time=0.2):
     """A node that runs the validator of `_initialised` alone, on its
-    data directory."""
+    data directory, with a clock of its own."""
     storage = Storage(str(directory))
-    pair = kern.node._key_pair(str(key))
-    return Node(str(directory), load_chain(storage), storage,
-                BakerConfig(keypair=pair, pubkey_b58=pair.public_key_b58, block_time=block_time),
-                rpc_port=_free_port(), p2p_port=_free_port(), peers=[], block_time=block_time, p2p_host="127.0.0.1")
+    chain = load_chain(storage)
+    keyring = kern.node._keyring([str(key)], chain.network_id)
+    return Node(str(directory), chain, storage, BakerConfig(keyring, block_time=block_time),
+                rpc_port=_free_port(), p2p_port=_free_port(), peers=[], block_time=block_time, p2p_host="127.0.0.1",
+                clock=_fast_clock())
 
 
 async def _until(reached, seconds=30.0):
@@ -438,9 +450,8 @@ def _run(node, during):
 
 
 def test_a_node_that_can_no_longer_write_its_database_stops_and_says_why(tmp_path, caplog):
-    """SQLite refuses every write from a moment on, in its own words. The
-    node went on: the chain it held in memory moved, the stored one did
-    not, and it signed on."""
+    """SQLite refuses every write from a moment on, in its own words: the
+    node stops, and says why."""
     directory, _, key = _initialised(tmp_path)
     node = _validator(directory, key)
 
@@ -538,8 +549,9 @@ def test_control_a_node_that_is_stopped_writes_its_last_snapshot_as_before(tmp_p
 
 
 def test_a_journal_that_cannot_be_compacted_does_not_leave_a_block_half_taken(tmp_path, monkeypatch, caplog):
-    """The error left the node between two levels: the block was stored,
-    and the round, the proposals and the counters of its level stayed."""
+    """A journal that cannot be compacted keeps its records, and the node
+    goes on to the next level: the block is stored, and nothing of its
+    level is left behind."""
     directory, _, key = _initialised(tmp_path)
     node = _validator(directory, key)
     real = SigningJournal.compact
@@ -571,10 +583,10 @@ from kern import node, storage
 store = storage.Storage.save_block
 
 
-def save(self, block):
-    if block.header.level == 3:
+def save(self, level, block_hash, value):
+    if level == 3:
         self.conn.execute("PRAGMA query_only = ON")
-    return store(self, block)
+    return store(self, level, block_hash, value)
 
 
 storage.Storage.save_block = save
@@ -614,35 +626,34 @@ def _record(depth):
     for _ in range(depth - 2):
         certificate = {"inner": certificate}
     return json.dumps({
-        "v": 2, "chain_id": None, "kind": "endorse", "level": 4, "round": 0, "block_hash": "ab" * 32,
-        "signed_valid_round": -1, "locked_round": 0, "locked_hash": "ab" * 32, "valid_round": 0,
-        "valid_hash": "ab" * 32, "valid_qc": certificate}).encode("utf-8") + b"\n"
+        "v": 3, "network_id": NETWORK, "kind": "endorse", "level": 4, "round": 0, "block_hash": "ab" * 48,
+        "signed_valid_round": -1, "locked_round": 0, "locked_hash": "ab" * 48, "valid_round": 0,
+        "valid_hash": "ab" * 48, "valid_qc": certificate}).encode("utf-8") + b"\n"
 
 
 def test_a_journal_line_nested_without_end_makes_an_unreadable_journal(tmp_path):
-    """Decoding it stopped the node by an error of the interpreter, or
-    took the process down."""
+    """Decoding it could take the process down: it is measured first."""
     (tmp_path / JOURNAL_FILE).write_bytes(_record(3) + DEEP.encode("utf-8") + b"\n")
     with pytest.raises(JournalError) as error:
-        SigningJournal(str(tmp_path / JOURNAL_FILE))
+        SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK)
     assert str(error.value).endswith("line 2: arrays and objects nested more than 64 deep")
 
 
 def test_a_journal_line_nests_as_deep_as_a_frame_and_no_deeper(tmp_path):
     (tmp_path / JOURNAL_FILE).write_bytes(_record(64))
-    assert len(SigningJournal(str(tmp_path / JOURNAL_FILE)).records) == 1
+    assert len(SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK).records) == 1
     (tmp_path / JOURNAL_FILE).write_bytes(_record(65))
     with pytest.raises(JournalError) as error:
-        SigningJournal(str(tmp_path / JOURNAL_FILE))
+        SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK)
     assert str(error.value).endswith("line 1: arrays and objects nested more than 64 deep")
 
 
 def test_a_kept_block_nested_without_end_is_skipped_and_the_others_are_kept(tmp_path, caplog):
-    kept = [json.dumps({"level": level, "block_hash": f"{level:064x}", "block": {"header": {}}}) for level in (3, 4)]
+    kept = [json.dumps({"level": level, "block_hash": f"{level:096x}", "block": {"header": {}}}) for level in (3, 4)]
     (tmp_path / BLOCKS_FILE).write_bytes(
         kept[0].encode("utf-8") + b"\n" + DEEP.encode("utf-8") + b"\n" + kept[1].encode("utf-8") + b"\n")
     with caplog.at_level(logging.WARNING):
-        journal = SigningJournal(str(tmp_path / JOURNAL_FILE))
+        journal = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK)
     assert [record["level"] for record in journal.block_records] == [3, 4]
     assert caplog.text.count("signing journal: skipping a damaged kept block") == 1
 
@@ -676,19 +687,17 @@ READINGS = [
     ("blocks", lambda storage, block_hash: storage.get_block_by_level(0)),
     ("blocks", lambda storage, block_hash: storage.get_block_by_hash(block_hash)),
     ("blocks", lambda storage, block_hash: list(storage.iter_blocks())),
-    ("mempool", lambda storage, block_hash: storage.drain_mempool()),
 ]
 
 
-@pytest.mark.parametrize("table, reading", READINGS,
-                         ids=["get_block_by_level", "get_block_by_hash", "iter_blocks", "drain_mempool"])
+@pytest.mark.parametrize("table, reading", READINGS, ids=["get_block_by_level", "get_block_by_hash", "iter_blocks"])
 def test_the_storage_measures_a_row_nested_without_end_before_it_decodes_it(tmp_path, table, reading):
-    """The four readings that still decoded a row as it came: what a peer
-    asks of the stored blocks, and what the interface of the node shows."""
+    """The readings of the storage that decode a row: what a peer asks of
+    the stored blocks, and what the interface of the node shows."""
     directory, _, _ = _initialised(tmp_path)
     storage = Storage(str(directory))
     try:
-        block_hash = storage.get_block_by_level(0).hash_hex()
+        block_hash = storage.stored_hash(0)
         _deep_row(directory, table)
         with pytest.raises(ValueError) as error:
             reading(storage, block_hash)
@@ -697,14 +706,30 @@ def test_the_storage_measures_a_row_nested_without_end_before_it_decodes_it(tmp_
         storage.close()
 
 
+def test_a_row_of_the_mempool_nested_without_end_is_no_transaction_and_raises_nothing(tmp_path):
+    """The rows of the mempool are read by their four facts, and the text of
+    a transaction only when a proposer takes it, as a text received from
+    outside (kern.ledger.Waiting): a text nested without end is measured
+    first, and gives no transaction."""
+    directory, _, _ = _initialised(tmp_path)
+    storage = Storage(str(directory))
+    try:
+        _deep_row(directory, "mempool")
+        rows = storage.drain_mempool()
+        assert [row.hash_hex for row in rows] == ["aa"]
+        assert rows[0].transaction(identities_v1.NETWORK) is None
+    finally:
+        storage.close()
+
+
 def test_control_the_four_readings_read_what_the_node_stores(tmp_path):
     directory, _, _ = _initialised(tmp_path)
     storage = Storage(str(directory))
     try:
-        block = storage.get_block_by_level(0)
-        assert storage.get_block_by_hash(block.hash_hex()).hash_hex() == block.hash_hex()
-        assert [stored.hash_hex() for stored in storage.iter_blocks()] == [block.hash_hex()]
-        assert storage.get_block_by_level(1) is None and storage.get_block_by_hash("00" * 32) is None
+        genesis, block_hash = storage.get_block_by_level(0), storage.stored_hash(0)
+        assert storage.get_block_by_hash(block_hash) == genesis and genesis["network_id"] == NETWORK
+        assert list(storage.iter_blocks()) == [genesis]
+        assert storage.get_block_by_level(1) is None and storage.get_block_by_hash("00" * 48) is None
         assert storage.drain_mempool() == []
     finally:
         storage.close()

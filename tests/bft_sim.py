@@ -9,11 +9,14 @@ honest simulated node follows the rules of `kern.node.Node` (Phase E):
 - every level starts at round 0; a round timer of `timeout(r) = base +
   r * base / 2` moves the node to the next round; the node also moves to
   a later round when validators holding more than a third of the stake
-  already vote there, or when it accepts a valid proposal for it;
-- the proposer of a round is `kern.consensus.select_proposer(parent hash,
-  validators, round)`; it proposes the engine's valid block again (with
-  its valid round and the pre-endorsement certificate as proof) when
-  there is one, otherwise a new payload;
+  already vote there; a valid proposal of a later round is kept and
+  judged, and moves it to no round;
+- the proposer of a round is the validator the draw names on the entry of
+  the level, the seed of the epoch with that level
+  (`kern.transition.draw_entry`, note, section 4.1); it proposes a block
+  again, with the pre-endorsement certificate as proof, when the engine
+  says which (`BftEngine.proposes_again`: the block of its valid round, or
+  else of its lock, that it holds), otherwise a new payload;
 - a proposal is accepted when the signed PROPOSE message comes from the
   proposer of its round, the payload was produced by the proposer of its
   payload round, and a re-proposal carries a verified certificate for
@@ -26,7 +29,15 @@ honest simulated node follows the rules of `kern.node.Node` (Phase E):
   catch-up sync).
 
 The block hash is derived from (level, parent, payload round, producer):
-a payload keeps its hash when it is proposed again in a later round.
+a payload keeps its hash when it is proposed again in a later round. It
+is 48 bytes, as the hash of a block of structure version 1 is.
+
+The validators are identities of structure version 1 (tests/identities_v1.py),
+with their keys in the registry of a state (tests/chain_v1.py): every
+message is signed and verified as the node does it, each with the key of
+its level, and every certificate is checked on the state before its
+block. No block is applied: the state of a level is the first state at
+the level before it.
 
 Adversaries: a byzantine node can be "silent" (sends nothing) or
 "equivocate": as proposer it sends two different payloads to the two
@@ -35,7 +46,8 @@ hears of, in every round, ignoring all lock rules.
 
 A node can crash and restart: while it is down it receives nothing; on
 restart its engine is rebuilt from scratch and restored from its signing
-journal, as `kern.node.Node.__init__` does.
+journal, as `kern.node.Node.__init__` does, and it holds the proposals it
+gave to its engine, as the node keeps on disk every block it may sign for.
 
 Nothing here is used by the node; it exists to judge consensus changes.
 """
@@ -45,22 +57,35 @@ from __future__ import annotations
 import hashlib
 import heapq
 import random
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from kern.bft import (BftEngine, ConsensusMessage, MAX_ROUND_DISTANCE, MsgKind,
-                      QuorumCertificate)
-from kern.consensus import round_timeout, select_proposer
-from kern.crypto import KernKeypair
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import chain_v1
+import identities_v1
+from kern import keys, transition
+from kern.bft import BftEngine, ConsensusMessage, Keyring, MsgKind, QuorumCertificate
+from kern.consensus import round_timeout
 from kern.signing_journal import SigningJournal
 
-GENESIS_HASH = "00" * 32
+NETWORK = identities_v1.NETWORK
+GENESIS_HASH = "00" * 48
 PARENT_HASH = GENESIS_HASH          # parent of level 1 (kept for older tests)
+# The first numbered identity of the validators of a simulation: seed_base 0x70 gives 0 to n - 1.
+FIRST_IDENTITY = 200
 
 
 def block_hash(level: int, parent: str, payload_round: int, producer: str, salt: str = "") -> str:
-    return hashlib.blake2b(f"{level}|{parent}|{payload_round}|{producer}|{salt}".encode(),
-                           digest_size=32).hexdigest()
+    return hashlib.sha3_384(f"{level}|{parent}|{payload_round}|{producer}|{salt}".encode()).hexdigest()
+
+
+def proposer_of(state: dict, round_: int) -> str:
+    """The validator the draw names for a round of the level after a state (note, section 4.1): on the seed of
+    the epoch the state holds and that level, as the chain draws it (kern.transition.draw_entry)."""
+    return transition.proposer(NETWORK, state, transition.draw_entry(state), round_)
 
 
 @dataclass(frozen=True)
@@ -106,7 +131,7 @@ class _Envelope:
 
 
 class SimNode:
-    def __init__(self, sim: "Simulation", idx: int, kp: KernKeypair, validators: List[dict],
+    def __init__(self, sim: "Simulation", idx: int, kp: keys.Keypair, validators: List[dict],
                  *, journal_path: Optional[str] = None):
         self.sim = sim
         self.idx = idx
@@ -119,26 +144,32 @@ class SimNode:
         self.decisions: Dict[int, Decided] = {}
         self.future: Dict[int, Decided] = {}
         self.next_announce = 0.0
+        self.kept: Dict[str, Proposal] = {}     # on its disk, with the journal: the blocks it may have signed for
         self._boot(now=0.0)
 
     # ------------------------------------------------------------ lifecycle
+    @property
+    def state(self) -> dict:
+        """The state before the block of the level this node is at."""
+        return self.sim.state_before(self.level)
+
     def _boot(self, now: float) -> None:
-        self.engine = BftEngine(own_keypair=self.kp, own_pubkey_b58=self.kp.public_key_b58,
-                                validator_set=[dict(v) for v in self.validators])
+        self.engine = BftEngine(network_id=NETWORK, keyring=Keyring(self.kp.address, [self.kp]),
+                                state=self.state)
         self.engine.min_level = self.level
         self.round = 0
         if self.journal_path is not None:
-            j = SigningJournal(self.journal_path, "sim")
+            j = SigningJournal(self.journal_path, NETWORK.hex())
             rec = j.restore(self.level)
             self.engine.restore_lock(self.level, rec.locked_round, rec.locked_hash,
-                                     rec.valid_round, rec.valid_hash, rec.valid_qc)
+                                     rec.valid_round, rec.valid_hash, rec.valid_qc, rec.locked_qc)
             self.round = max(0, rec.max_round)
             self.engine.journal = j
         self.engine.current_round = self.round
         self.deadline = now + self.timeout()
         self.proposed: Set[Tuple[int, int]] = set()
         self.seen: Set[Tuple[int, int, str, str, int]] = set()
-        self.pending: Dict[str, Proposal] = {}
+        self.pending: Dict[str, Proposal] = dict(self.kept) if self.journal_path is not None else {}
 
     def crash(self) -> None:
         self.down = True
@@ -190,22 +221,19 @@ class SimNode:
                 self._set_round(skip, now)
         if self.done:
             return
-        proposer = select_proposer(self.parent, self.validators, self.round)
-        if proposer["address"] == self.kp.address and (self.level, self.round) not in self.proposed:
+        if proposer_of(self.state, self.round) == self.kp.address \
+                and (self.level, self.round) not in self.proposed:
             self.proposed.add((self.level, self.round))
             self._propose(now)
 
     def _propose(self, now: float) -> None:
-        lv = self.engine.level_state(self.level)
-        p_round, producer, salt = self.round, self.kp.address, ""
-        valid_round, proof, h = -1, None, None
-        if lv.valid_round >= 0 and lv.valid_hash in self.pending:
-            qc = self.engine.find_preendorse_qc(self.level, lv.valid_round, lv.valid_hash)
-            if qc is not None:
-                old = self.pending[lv.valid_hash]
-                h, p_round, producer, salt = old.block_hash, old.payload_round, old.producer, old.salt
-                valid_round, proof = lv.valid_round, qc
-        if h is None:
+        p_round, producer, salt, valid_round = self.round, self.kp.address, "", -1
+        proof = self.engine.proposes_again(self.level, self.round, self.pending.__contains__)
+        if proof is not None:
+            old = self.pending[proof.block_hash]
+            h, p_round, producer, salt = old.block_hash, old.payload_round, old.producer, old.salt
+            valid_round = proof.round
+        else:
             h = block_hash(self.level, self.parent, self.round, self.kp.address)
         msg = self.engine.make_proposal(self.level, self.round, h, valid_round)
         if msg is None:
@@ -229,11 +257,12 @@ class SimNode:
     def _valid_proposal(self, p: Proposal) -> bool:
         if p.level != self.level or p.parent != self.parent or p.msg.block_hash != p.block_hash:
             return False
-        if p.msg.round != p.round or p.msg.valid_round != p.valid_round or not p.msg.verify_signature():
+        if p.msg.round != p.round or p.msg.valid_round != p.valid_round \
+                or not p.msg.signed_by(NETWORK, self.state):
             return False
-        if select_proposer(self.parent, self.validators, p.round)["address"] != p.msg.validator:
+        if proposer_of(self.state, p.round) != p.msg.validator:
             return False
-        if select_proposer(self.parent, self.validators, p.payload_round)["address"] != p.producer:
+        if proposer_of(self.state, p.payload_round) != p.producer:
             return False
         if p.block_hash != block_hash(p.level, p.parent, p.payload_round, p.producer, p.salt):
             return False
@@ -243,7 +272,7 @@ class SimNode:
         return (p.payload_round <= p.valid_round < p.round and q is not None
                 and q.kind == MsgKind.PREENDORSE and q.level == p.level
                 and q.round == p.valid_round and q.block_hash == p.block_hash
-                and q.verify(self.validators)[0])
+                and q.verify(NETWORK, self.state)[0])
 
     def _on_proposal(self, p: Proposal, now: float) -> None:
         if self.done:
@@ -255,10 +284,10 @@ class SimNode:
             return
         self.seen.add(key)
         self.pending.setdefault(p.block_hash, p)
+        self.kept.setdefault(p.block_hash, p)
         if p.msg.validator != self.kp.address:
             self.sim.broadcast(self.idx, p)       # the node re-gossips proposals
-        if self.round < p.round <= self.round + MAX_ROUND_DISTANCE:
-            self._set_round(p.round, now)
+        # As kern.node: a proposal of a later round is kept and judged, and moves the validator to no round.
         self._emit(self.engine.on_proposal(p.level, p.round, p.block_hash,
                                            valid_round=p.valid_round, proof=p.proof,
                                            proposal_msg=p.msg))
@@ -281,7 +310,7 @@ class SimNode:
             return
         q = d.qc
         if (q.kind == MsgKind.ENDORSE and q.level == d.level and q.block_hash == d.block_hash
-                and q.round == d.round and q.verify(self.validators)[0]):
+                and q.round == d.round and q.verify(NETWORK, self.state)[0]):
             self._decide(d, rebroadcast=False)
 
     def _decide(self, d: Decided, *, rebroadcast: bool) -> None:
@@ -291,8 +320,9 @@ class SimNode:
             self.sim.broadcast(self.idx, d)
         self.level += 1
         self.parent = d.block_hash
-        self.pending = {}
+        self.pending, self.kept = {}, {}
         self.engine.prune_below(self.level)
+        self.engine.state = self.state
         self.round = 0
         self.engine.current_round = 0
         self.deadline = self.sim.now + self.timeout()
@@ -320,8 +350,7 @@ class ByzantineNode(SimNode):
         if key in self.voted:
             return
         self.voted.add(key)
-        m = ConsensusMessage(kind=kind, level=level, round=round_, block_hash=h,
-                             validator=self.kp.address, validator_pubkey=self.kp.public_key_b58)
+        m = ConsensusMessage(kind=kind, level=level, round=round_, block_hash=h, validator=self.kp.address)
         m.sign(self.kp)
         self.sim.broadcast(self.idx, m)
 
@@ -337,15 +366,14 @@ class ByzantineNode(SimNode):
         if now >= self.deadline:
             self.round += 1
             self.deadline = now + self.timeout()
-        proposer = select_proposer(self.parent, self.validators, self.round)
-        if proposer["address"] == self.kp.address and (self.level, self.round) not in self.proposed:
+        if proposer_of(self.state, self.round) == self.kp.address \
+                and (self.level, self.round) not in self.proposed:
             self.proposed.add((self.level, self.round))
             n = len(self.sim.nodes)
             for salt, targets in (("a", range(0, n, 2)), ("b", range(1, n, 2))):
                 h = block_hash(self.level, self.parent, self.round, self.kp.address, salt)
                 msg = ConsensusMessage(kind=MsgKind.PROPOSE, level=self.level, round=self.round,
-                                       block_hash=h, validator=self.kp.address,
-                                       validator_pubkey=self.kp.public_key_b58, valid_round=-1)
+                                       block_hash=h, validator=self.kp.address, valid_round=-1)
                 msg.sign(self.kp)
                 p = Proposal(self.level, self.round, h, self.round, self.kp.address,
                              self.parent, -1, None, msg, salt)
@@ -390,19 +418,28 @@ class Simulation:
         self.proposals_sent: List[Tuple[int, int, int, int]] = []
         self.messages_sent = 0
         self.events: List[Tuple[float, Callable[[], None]]] = []
-        keys = [KernKeypair.from_seed(bytes([seed_base + i]) * 32) for i in range(n)]
+        pairs = [identities_v1.identity(FIRST_IDENTITY + seed_base - 0x70 + i) for i in range(n)]
         stakes = stakes or [1] * n
-        self.validators = [{"address": k.address, "pubkey": k.public_key_b58, "stake": s}
-                           for k, s in zip(keys, stakes)]
+        self.first = chain_v1.first_state(list(zip(pairs, stakes)))
+        self.validators = [dict(entry) for entry in self.first["validators"]]
+        self._states: Dict[int, dict] = {}
         self.byzantine = dict(byzantine or {})
         self.nodes: List[SimNode] = []
-        for i, k in enumerate(keys):
+        for i, k in enumerate(pairs):
             jp = f"{journal_dir}/node{i}.jsonl" if journal_dir else None
             if i in self.byzantine:
                 self.nodes.append(ByzantineNode(self, i, k, self.validators,
                                                 mode=self.byzantine[i]))
             else:
                 self.nodes.append(SimNode(self, i, k, self.validators, journal_path=jp))
+
+    def state_before(self, level: int) -> dict:
+        """The state before the block of `level`: the first state, at the
+        level before it. Its validators, their weights and their keys are
+        those of the first state."""
+        if level not in self._states:
+            self._states[level] = {**self.first, "level": level - 1}
+        return self._states[level]
 
     @property
     def honest(self) -> List[SimNode]:
@@ -411,8 +448,9 @@ class Simulation:
     def index_of(self, address: str) -> int:
         return next(i for i, v in enumerate(self.validators) if v["address"] == address)
 
-    def proposer_of(self, round_: int, parent: str = GENESIS_HASH) -> int:
-        return self.index_of(select_proposer(parent, self.validators, round_)["address"])
+    def proposer_of(self, round_: int, level: Optional[int] = None) -> int:
+        state = self.state_before(self.first_level if level is None else level)
+        return self.index_of(proposer_of(state, round_))
 
     def at(self, t: float, action: Callable[[], None]) -> "Simulation":
         """Schedule an action (for instance a crash or a restart) at time t."""

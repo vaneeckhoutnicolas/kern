@@ -36,8 +36,9 @@ and so can their lengths (kern.composite). The identifier of a
 transaction and the hash of a block do not read a signature, but the
 witness root of a block does, and the hash of that block with it. From
 one run of the tests to the next, a block that holds a transaction has
-another hash, its transactions other sizes, and the draw on that block
-can name another proposer for the level after it. A test compares none
+another hash, its transactions other sizes, and when that block is the
+parent of the one that takes a snapshot, the draws of the epoch after it
+another seed. A test compares none
 of these with a constant: it computes what it expects from the objects
 it holds.
 
@@ -48,7 +49,7 @@ first state of the vectors, and `FEE` is above the floor of any
 transaction: this is a choice of these helpers, and says nothing of what
 a network sets. A test turns it off by name.
 
-A first state and its genesis are built by tests/genesis_v1.py, the
+A first state and its genesis are built by scripts/genesis_v1.py, the
 program that writes a genesis: there is one builder, and these helpers
 give it the values of the tests.
 
@@ -64,6 +65,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import genesis_v1
 import identities_v1
@@ -73,6 +75,10 @@ from kern import state as kern_state
 CHAIN = "kern-devnet"                           # the `chain_id` of the states and the transactions built here
 MOMENT = 1_794_000_000                          # the `timestamp` of a genesis, in seconds since 1 January 1970
 NO_ROOT = "00" * keys.HASH_BYTES                # the `state_root` of a block that leads to no state
+# What stands for the signature of a header while the root it commits to is computed: a text of the form of a
+# signature (3,309 bytes of ML-DSA, then a DER sequence of six bytes), which no key made. `transition` checks the
+# form of a block and reads no signature of its header.
+UNSIGNED = keys.signature_text(bytes(3_309) + bytes([0x30, 6]) + bytes(6))
 
 # The nine parameters of a first state when a test names none: those of the first state of the vectors, with
 # the fee floor on.
@@ -81,8 +87,9 @@ PARAMETERS = {
     "treasury_share_ppm": 50_000, "fee_floor_enabled": True, "fee_floor_base": 100,
     "fee_floor_per_byte": 2, "max_block_bytes": 1_048_576,
 }
-# The fifteen constants of a first state when a test names none: those of the vectors, with periods of a few
-# hundred blocks.
+# The twenty one constants of a first state when a test names none: those of the vectors, with periods of a few
+# hundred blocks, and bounds of the creations and the calls of a block, and of what they add to the state, that a test
+# reaches only when it names them.
 CONSTANTS = {
     "epoch_blocks": 120, "delegation_unbonding_blocks": 300, "attestation_unbonding_blocks": 150,
     "protocol_proposal_blocks": 100, "protocol_exploration_blocks": 100, "protocol_cooldown_blocks": 100,
@@ -90,6 +97,8 @@ CONSTANTS = {
     "guardian_delay_blocks": 50, "treasury_release_blocks": 150,
     "protocol_bond": 100_000_000, "treasury_bond": 10_000_000,
     "backup_key_delay_blocks": 400, "min_block_seconds": 1,
+    "behind_seconds": 30, "declaration_blocks": 400, "emergency_round_ms": 5_000,
+    "creations_per_block": 1_024, "calls_per_block": 1_024, "contract_bytes_per_block": 1_073_741_824,
 }
 # The fee of a transaction built here: above the floor of the largest transaction there is, at the parameters
 # above (100 + 2 * 131,072), so that a block is charged whatever it holds.
@@ -194,7 +203,8 @@ def block(state: Mapping[str, Any], parent: Mapping[str, Any], proposer: keys.Ke
         "witness_root": schemas.witness_root(network_id, transactions).hex(),
         "proposer": proposer.address,
     }
-    led = transition.transition(network_id, state, {"header": header, "transactions": list(transactions)})
+    led = transition.transition(network_id, state, {"header": {**header, "signature": UNSIGNED},
+                                                    "transactions": list(transactions)})
     if led["valid"]:
         header["state_root"] = kern_state.state_root(network_id, led["state"]).hex()
     return {"header": {**header, "signature": schemas.sign_header(signer or proposer, header)},
@@ -250,7 +260,7 @@ def chain(levels: int, validators: int = 4, weight: int = STAKE, funded: Mapping
     blocks are empty.
 
     `start` is a genesis to start from instead, written by
-    tests/genesis_v1.py for instance: the chain is then on its network,
+    scripts/genesis_v1.py for instance: the chain is then on its network,
     and its validators are the first numbered identities of that network,
     in their order. Everything else is that of the genesis, and an
     argument that would say otherwise raises ValueError.
@@ -285,7 +295,7 @@ def chain(levels: int, validators: int = 4, weight: int = STAKE, funded: Mapping
     by_address = {pair.address: pair for pair in pairs}
     links = []
     for _ in range(levels):
-        named = by_address[transition.proposer(network_id, state, schemas.block_hash(network_id, parent), 0)]
+        named = by_address[transition.proposer(network_id, state, transition.draw_entry(state), 0)]
         made = block(state, parent, named, transactions(state) if transactions else [])
         answer = transition.apply(network_id, state, made)
         if not answer["valid"]:

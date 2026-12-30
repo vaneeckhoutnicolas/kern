@@ -1,6 +1,8 @@
 # Forced Inclusion — censorship resistance for Kern rollups
 
-This document specifies Kern's forced-inclusion mechanism, implemented in [`kern/forced_inclusion.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/forced_inclusion.py). It guarantees that any user can transact on any Kern rollup eventually, even if the rollup's sequencer is malicious or unresponsive.
+This document specifies a forced-inclusion mechanism for rollups on Kern, modelled in [`kern/forced_inclusion.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/forced_inclusion.py). Its aim: any user of a rollup gets a transaction included in the end, even if the sequencer is malicious or unresponsive.
+
+**What runs today.** The model is a library, outside the blocks: no transaction of a chain posts to a mailbox or proves an omission, the node calls none of it, and no rollup runs on Kern ([`rollups.md`](rollups.md)). Where this page says L1, it says what a chain that settles rollups would do.
 
 ---
 
@@ -12,33 +14,26 @@ Without a counter-mechanism, a censored user has no recourse: their transaction 
 
 ## The mechanism
 
-Kern's L1 hosts a **Forced Inclusion Mailbox** for each rollup. The mailbox is a Skald contract conceptually; the state-machine model is implemented in [`kern/forced_inclusion.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/forced_inclusion.py).
+Each rollup has a **Forced Inclusion Mailbox** (`Mailbox`). Any user can post an L2 transaction to it, as a request of [section 9.21](api-stability.md#921-forced-inclusion-requests) of the stability page: the rollup, the sender, the transaction, the level and the moment of the block that holds it, and how many blocks the sequencer has.
 
-Any user can post an L2 transaction directly to the mailbox by calling an L1 operation:
-
-```
-post_to_mailbox(rollup_id, l2_tx_payload)
-```
-
-Once a transaction is posted, the protocol gives the sequencer a deadline — by default **6 L1 hours** (21 600 L1 blocks at 1 s/block) — to include the transaction in a normal L2 batch. After the deadline, the user has **two escape paths**:
+The request states its own delay, for example **6 L1 hours** (21 600 blocks at 1 s/block, `DEFAULT_INCLUSION_DEADLINE_BLOCKS`). The sequencer has until then to include the transaction in a normal L2 batch. After the deadline, the user has **two escape paths**:
 
 ### Path 1: Prove omission (slash the sequencer)
 
-Anyone can call `prove_omission(mailbox_entry_hash)` on the L1 mailbox contract. If the entry is past its deadline and still `PENDING`:
+Anyone can call `prove_omission` with the hash of the entry. If the entry is past its deadline and still `PENDING`:
 
 1. The entry's status flips to `OMITTED`.
-2. A fraction of the sequencer's bond (default 10%) is slashed.
-3. Half the slashed amount is burned; half goes to the caller as bounty.
+2. The call says how much of the bond of the sequencer is to be slashed, a tenth by default. The model moves no bond, and says nothing of who receives what.
 
 This is the **deterrence** path: it punishes the sequencer financially for each unjustified omission.
 
 ### Path 2: Self-include (force the transaction)
 
-Anyone can call `force_include([mailbox_entry_hash, ...])` on L1. The rollup state machine accepts the batch unconditionally (no sequencer signature required); the L2 execution layer must re-execute the listed forced-inclusion transactions in the next L2 block.
+Anyone can call `force_include` with a list of overdue entries. They become `FORCE_INCLUDED`, and the call returns their transactions, for the rollup to execute without a signature of the sequencer. `RollupState` has no way to take such a batch yet.
 
 This is the **liveness** path: it gets the transaction included regardless of sequencer cooperation.
 
-Both paths are **permissionless**: anyone can trigger them, not just the originally-censored user. This means a single watchful third party can defend everyone.
+Both paths are **permissionless**: anyone can trigger them, not just the originally-censored user. An entry takes one of the two: once omitted it is not force-included, and the other way round.
 
 ## State machine
 
@@ -61,32 +56,28 @@ A mailbox entry transitions through these states:
                                           └─────────────────┘
 ```
 
-## What this guarantees
+## What the design aims at
 
-| Property | Guaranteed? | Notes |
+| Property | Aimed at? | Notes |
 |---|---|---|
 | Any user can transact eventually | ✅ | Bounded by the deadline window |
-| Sequencer pays for censorship | ✅ | 10% bond slash per proven omission |
+| Sequencer pays for censorship | ✅ | A tenth of the bond by default for each proven omission, once a chain holds the bond |
 | Permissionless enforcement | ✅ | Anyone can trigger both paths |
 | Real-time fairness within the window | ❌ | Sequencer can delay up to deadline |
 | Order fairness within a batch | ❌ | Sequencer can still re-order tx within their batch |
 | Inclusion of malformed transactions | ❌ | Invalid forced-include payloads are dropped by L2 (without slashing the sequencer) |
 
-## Parameters and governance
+## Parameters
 
-All three parameters are amendable through on-chain governance:
+| Parameter | Default | Where it is | Effect of increasing |
+|---|---:|---|---|
+| `deadline_blocks` | 21 600 (~6h) | In each request | More leeway for sequencer; longer max-censorship window |
+| `slash_pct` | 10% | Given to `prove_omission` | Stronger deterrence; risk of over-slashing on legitimate delays |
+| `sequencer_bond` | (per-rollup) | Given to `prove_omission` | Higher slash absolute amount; higher capital requirement on sequencer |
 
-| Parameter | Default | Effect of increasing |
-|---|---:|---|
-| `deadline_blocks` | 21 600 (~6h) | More leeway for sequencer; longer max-censorship window |
-| `slash_pct` | 10% | Stronger deterrence; risk of over-slashing on legitimate delays |
-| `sequencer_bond` | (per-rollup) | Higher slash absolute amount; higher capital requirement on sequencer |
+## The contract template
 
-The defaults are tuned for an L1 block time of 1 second. Rollups with their own L2 block times may adjust `deadline_blocks` accordingly.
-
-## On-chain contract
-
-The mailbox is a Skald contract. The relevant excerpts:
+A Skald template keeps the accounts of a mailbox: the bond, what was slashed, how many omissions. It holds no request, and an execution of Skald pays nobody. The relevant excerpts:
 
 ```skald
 contract Mailbox {
@@ -119,34 +110,26 @@ contract Mailbox {
 }
 ```
 
-The `solvent_bond` invariant is the protocol-level guarantee that the sequencer cannot be slashed more than they bonded. This is enforced by the runtime — there is no implementation bug that can violate it. The contract is in [`kern/forced_inclusion.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/forced_inclusion.py) as `MAILBOX_SKALD`.
+On a chain, a call that would break `solvent_bond` fails: the contract never records more slashed than bonded. The contract is in [`kern/forced_inclusion.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/forced_inclusion.py) as `MAILBOX_SKALD`.
 
 ## Workflow examples
+
+They follow the design, on a chain that would settle the rollup.
 
 ### Example 1: A censored user posts to L1
 
 Alice wants to swap on a rollup-hosted DEX. The sequencer is censoring her (perhaps because of a regulatory takedown, perhaps because of a market-maker conflict of interest). Alice:
 
-1. Posts her swap to the L1 mailbox: `mailbox.post(MailboxEntry(rollup_id="kern-evm-1", sender=alice, l2_tx_payload=<her swap bytes>))`.
+1. Posts her swap to the mailbox: `mailbox.post(MailboxEntry(...))`, with the bytes of her swap.
 2. Waits up to 6 hours.
 3. If the sequencer doesn't include her swap by then, Alice (or anyone watching the mailbox) calls `force_include([alice_entry_hash])`.
-4. The rollup processes Alice's swap in the next L2 block. The sequencer's bond is also slashed via `prove_omission`.
+4. The rollup processes Alice's swap in the next L2 block.
 
 Worst-case cost to Alice: 1 L1 transaction to post + 1 L1 transaction to force-include + the L2 gas of her swap.
 
-### Example 2: A watchdog earns bounties
+### Example 2: A watchdog reports an omission
 
-A watchdog service monitors the mailbox. Every L1 block, it scans for entries that have just become overdue. For each one, it calls `prove_omission` to slash the sequencer and claim the bounty.
-
-If a rollup has frequent censorship, watchdog services become a profitable business. Their existence raises the cost of sustained censorship for the sequencer to be greater than any reasonable benefit, which makes censorship economically infeasible in equilibrium.
-
-### Example 3: Mass censorship attack
-
-A nation-state coerces a sequencer into censoring an entire class of users (e.g., a particular DApp's users). The sequencer rolls over.
-
-Within hours, watchdog services have force-included all the censored transactions and slashed the sequencer's entire bond. The rollup's L1 record shows the omissions; on-chain governance can rotate the sequencer (via the standard sequencer-rotation operation, see [`rollups.md`](rollups.md)) to a new operator who is not coerced.
-
-The attack doesn't censor users — it just bankrupts the sequencer.
+A watchdog service monitors the mailbox. Every L1 block, it scans for entries that have just become overdue. For each one, it calls `prove_omission`, and the bond of the sequencer pays for the omission. Whether that makes censorship unprofitable depends on the bond and on what the sequencer gains.
 
 ## Limitations
 
@@ -154,13 +137,13 @@ The attack doesn't censor users — it just bankrupts the sequencer.
 - **Cost.** Posting to L1 is more expensive than posting to L2. Forced inclusion is for users who would otherwise be censored — not a routine path.
 - **L2 throughput.** Forced inclusion is gated by L1 throughput. A mass-censorship attack can be countered, but a sufficiently large coordinated attack could fill L1 blocks and slow forced-inclusion processing.
 
-These are inherent trade-offs in the rollup model. Forced inclusion brings censorship resistance to the level of L1's censorship resistance — which is the best a rollup can possibly achieve.
+These are trade-offs of the rollup model.
 
 ## Reference implementation
 
-[`kern/forced_inclusion.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/forced_inclusion.py) (~250 lines) provides:
+[`kern/forced_inclusion.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/forced_inclusion.py) provides:
 
-- `MailboxEntry` — a posted entry with hashing and deadline checking
+- `MailboxEntry` — a request, with its hash and its deadline
 - `Mailbox` — the per-rollup state machine with `post`, `mark_included`, `overdue_entries`, `prove_omission`, `force_include` operations
 - `MAILBOX_SKALD` — the L1 Skald contract template
 - `get_mailbox_skald_source()` — accessor

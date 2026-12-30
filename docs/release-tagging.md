@@ -4,6 +4,8 @@ This document explains how to tag releases of Kern. It is the canonical referenc
 
 **Owner**: Nicolas Van Eeckhout (founder), and any successor maintainer designated by the Foundation.
 
+The commands below are written for a Unix shell: PowerShell does not read them as they are.
+
 ---
 
 ## Tagging conventions
@@ -38,11 +40,11 @@ git status   # should be "nothing to commit, working tree clean"
 
 # 2. Confirm pyproject.toml version matches intended tag
 grep '^version' pyproject.toml
-# Expected for v1.0.0rc1 release: version = "1.0.0rc1"
+# Expected for the tag v1.1.0-rc2: version = "1.1.0rc2"
 
 # 3. Run the full test suite
 pytest tests/
-# Expected: 4642 passed, none skipped (v1.1-rc)
+# Expected: 5178 passed, none skipped
 
 # 3b. Recompute the reference vectors of the signature profile with the Go
 #     standard library (Go 1.27 or later; the CI does it on every pull request)
@@ -58,7 +60,7 @@ pytest tests/
 # 3d. Compare the official vectors kept in tests/vectors with the head of their
 #     repositories (it downloads them, and changes nothing)
 python scripts/check_vectors_upstream.py
-# Expected last line: The 7 official files are those at the head of their repositories.
+# Expected last line: The 11 official files are those at the head of their repositories.
 # A file that differs is read before it is taken (tests/vectors/README.md, Updating):
 # decide before tagging whether the release takes it.
 
@@ -82,7 +84,7 @@ python tests/test_vectors.py
 # Expected: two lines, ending with "as the Python reference" and "byte for byte"
 
 # 4. Run the originality audit
-grep -rni "copied from\|adapted from\|fork of" --include="*.py" . | \
+grep -rni "copied from\|adapted from\|forked from\|borrowed from" --include="*.py" . | \
     grep -v ".pytest_cache" | grep -v ".venv" | wc -l
 # Expected: 0
 
@@ -217,11 +219,11 @@ Then, in a follow-up commit (signed, through a pull request):
 
 ## Step 6 — Update the documentation site
 
-If `docs.kern.protocol` is set up:
+No documentation site is published today. Once there is one:
 
 ```bash
-# Builds the new site from the v1.0.0-rc1 docs/ directory
-mkdocs gh-deploy --force --message "Deploy v1.0.0-rc1 documentation"
+# Builds the new site from the docs/ directory of the tag
+mkdocs gh-deploy --force --message "Deploy the documentation of <tag>"
 ```
 
 This pushes the built site to the `gh-pages` branch. GitHub Pages serves it within ~1 minute.
@@ -241,73 +243,27 @@ Keep announcements factual: what's in the release, where to find it, what's next
 
 ---
 
-## Subsequent releases
+## What a release promises
 
-### Patch release (v1.0.0-rc2, v1.0.1, etc.)
+- **Before the first stable release**, nothing is frozen: a release candidate can change any format and any rule, and says so in its notes ([api-stability.md](api-stability.md)).
+- **The first stable release** comes after the first audit and its fixes, whatever its number. From it on, what [api-stability.md](api-stability.md) calls *Frozen* holds.
+- **After it**, a release that changes no rule of the chain can be installed by each operator when it wants. A change of a rule takes another structure version, and every node must run it before the level at which it applies.
 
-When fixing bugs in an existing major.minor:
-
-```bash
-# Bump version
-sed -i 's/^version = "1.0.0rc1"$/version = "1.0.0rc2"/' pyproject.toml
-git add pyproject.toml
-git commit -m "Bump version to 1.0.0rc2"
-
-# Tag and push
-git tag -a v1.0.0-rc2 -m "..."
-git push origin main v1.0.0-rc2
-```
-
-### Stable release (v1.0.0)
-
-After audit cycle 1 is complete and fixes are applied:
+### Another release candidate, or a fix
 
 ```bash
-# Bump version
-sed -i 's/^version = "1.0.0rc[0-9]*"$/version = "1.0.0"/' pyproject.toml
-git add pyproject.toml
-git commit -S -m "Release Kern v1.0.0"
-
-# Tag (signed!) and push
-git tag -s v1.0.0 -m "Kern v1.0.0 — First stable release
-
-This is the first stable release of Kern. Audit cycle 1 complete.
-All Critical and High findings remediated.
-
-[Include audit report links here.]
-
-Per the API stability spec, the surfaces declared 'Frozen' will not
-change in v1.x without a protocol amendment. The 'Stable' surfaces
-will only be extended additively.
-
-Founder: Nicolas Van Eeckhout
-License: Apache-2.0"
-
-git push origin main v1.0.0
+# Bump the version, in pyproject.toml and in CITATION.cff, on a branch
+sed -i 's/^version = ".*"$/version = "<version>"/' pyproject.toml
+# A signed commit, a pull request, then Steps 2 to 5 on main
 ```
 
-### Minor release (v1.1.0, v1.2.0, ...)
+### The first stable release
 
-Additive new features (no breaking changes to Frozen surfaces):
+The same steps, once the audit is over and its Critical and High findings are fixed. The message of the tag links the report, and says that the surfaces declared Frozen are frozen from this release on.
 
-```bash
-sed -i 's/^version = "1.0.[0-9]*"$/version = "1.1.0"/' pyproject.toml
-git commit -S -m "Release Kern v1.1.0"
-git tag -s v1.1.0 -m "Kern v1.1.0 — <summary of new features>"
-git push origin main v1.1.0
-```
+### A change of the rules
 
-### Major release (v2.0.0)
-
-Breaking changes via on-chain governance amendment. This is a coordinated event involving the validator network:
-
-1. **Submit protocol amendment** via GOVERNANCE_PROPOSE specifying v2.0 activation
-2. **Wait for 25-day governance cycle** to complete (Exploration → Cooldown → Adoption → Activated)
-3. **Confirm 80% supermajority approval** and 25% quorum
-4. **At the activation block**, the v2.0 code path activates
-5. **Tag the release** AFTER the on-chain activation
-
-Critically: v2.0 tagging happens AFTER governance activation, not before. The git tag is documentation of what's running; the on-chain state is the truth.
+What a protocol vote changes, nine parameters and the function of the state root, takes no release ([governance.md](governance.md)). Any other rule is in the code: its change is a release that says from which level it applies, and an operator who does not run it by then follows another chain.
 
 ---
 
@@ -326,7 +282,7 @@ Tags are immutable from the user's perspective. The Git protocol allows deletion
 
 ## Reference
 
-- [api-stability.md](api-stability.md) — what's frozen vs extensible per version
+- [api-stability.md](api-stability.md) — what will be frozen, and from when
 - [v10rc-changes.md](v10rc-changes.md) — content of the v1.0-rc release
-- [pre-mainnet-checklist.md](pre-mainnet-checklist.md) — completeness gating before v1.0
+- [pre-mainnet-checklist.md](pre-mainnet-checklist.md) — completeness gating before a main network
 - [originality-and-attribution.md](originality-and-attribution.md) — why signed tags matter

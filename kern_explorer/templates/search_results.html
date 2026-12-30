@@ -6,8 +6,9 @@
 <h1 class="text-2xl font-bold mb-4">Search results for "<span class="font-mono">{{ q }}</span>"</h1>
 {% if no_results %}
   <div class="bg-white dark:bg-kern-800 rounded-lg border border-gray-200 dark:border-kern-700 p-6 text-center text-gray-500">
-    No matches found.<br>
-    <span class="text-xs">Search supports: block level (integer), tx hash, kn1 address, attestation id.</span>
+    Nothing in the index matches.<br>
+    <span class="text-xs">The search reads the level of a block, the hash of a block, the identifier of a
+      transaction, and an address of the network of the index. The identifiers of attestations are not kept.</span>
   </div>
 {% else %}
   <ul class="space-y-2">

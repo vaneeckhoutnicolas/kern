@@ -15,7 +15,7 @@ What these tests hold, beside those of tests/test_keys.py:
 - kern.keys takes one thing from kern.slhdsa, the key generation: nothing
   signs with a backup key, and no key of an emergency is derived.
 
-Nothing in the node uses these modules yet.
+The node uses these modules.
 """
 
 from __future__ import annotations

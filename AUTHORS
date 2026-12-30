@@ -59,7 +59,7 @@ For a more detailed account of originality and attribution policy, see [docs/ori
 Kern's design draws design inspiration — not code — from several earlier protocols. These are acknowledged with gratitude:
 
 - **Bitcoin** (Satoshi Nakamoto, 2008) — for the original proof-of-work blockchain design and the address encoding patterns Kern reuses.
-- **Ethereum** (Vitalik Buterin et al., 2014) — for the EVM architecture, the gas market, the EIP standards process, and the public-sale-led genesis distribution model that Kern follows.
+- **Ethereum** (Vitalik Buterin et al., 2014) — for the EVM architecture, the gas market, the EIP standards process, and a genesis distribution whose largest share goes to the public.
 - **Tezos** (L.M. Goodman / Arthur Breitman / Kathleen Breitman, 2014) — for Liquid Proof-of-Stake, baking delegation without LSTs, and on-chain self-amending governance, all of which Kern adopts.
 - **Cosmos** — for the validator set / unbonding / slashing patterns that informed Kern's specifics.
 - **Optimism Collective** — for the optimistic rollup model and the Retroactive Public Goods Funding mechanism that Kern plans to adopt in Year 2.

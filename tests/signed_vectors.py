@@ -5,21 +5,24 @@
 Not a test file and not the node. The vectors of tests/vectors/kern/schemas.json
 hold fillers where signatures stand: a schema verifies none, so no vector
 there says what a signature makes of a block. This file holds states, whole
-blocks, headers, propose messages, votes, certificates and final blocks whose
-signatures are real, made by two programs: this one signs half of them with
-kern.keys, and the Go program kept next to the file signs the other half, in
-its deterministic mode. Each vector is a valid object, or one change away
-from one, and says the verdict that change gives (docs/api-stability.md,
-sections 9.6, 9.7, 9.14, 9.16 and 9.17).
+blocks, headers, propose messages, votes, certificates, final blocks and
+rollup batches whose signatures are real, made by two programs: this one
+signs half of them with kern.keys, and the Go program kept next to the file
+signs the other half, in its deterministic mode. Each vector is a valid
+object, or one change away from one, two where it holds the order of the
+rules, and says the verdict that gives (docs/api-stability.md, sections 9.6,
+9.7, 9.14, 9.16, 9.17 and 9.20).
 
-What this program swears, it writes by construction, asks kern.transition
-and kern.state for while it builds, and stops on a verdict of theirs that
-is not the one it wrote: whether each whole block is valid, or the rule and
-the transaction that make it invalid; what each report of an offence does;
-the first rule each header, propose message, vote, certificate and final
-block breaks, or none; what a certificate of a block that changes the
-weights gives on the state before that block and on the state after it;
-and whether each set of weights holds the quorum. What it takes from the
+What this program swears, it writes by construction, asks kern.transition,
+kern.state and kern.schemas for while it builds, and stops on a verdict of
+theirs that is not the one it wrote: whether each whole block is valid, or
+the rule and the transaction that make it invalid; what each report of an
+offence does; the first rule each header, propose message, vote,
+certificate and final block breaks, or none; what a certificate of a block
+that changes the weights gives on the state before that block and on the
+state after it; whether each set of weights holds the quorum; and whether
+each rollup batch is signed by the key the registry holds for its
+sequencer at the level of its vector. What it takes from the
 two modules and writes as they give it: the state a valid block leads to,
 its root and the operations that fail, the number of each draw and the
 validator it names, the backup key of each level, and the certificate a
@@ -72,6 +75,7 @@ import chain_v1  # noqa: E402
 import identities_v1  # noqa: E402
 from kern import keys, schemas, transition  # noqa: E402
 from kern import state as kern_state  # noqa: E402
+from kern.evm import Op, execute  # noqa: E402
 
 FILE = Path(__file__).resolve().parent / "vectors" / "kern" / "signed.json"
 NETWORK = identities_v1.NETWORK
@@ -85,11 +89,13 @@ LONGEST = "ksig1." + "A" * (keys.SIGNATURE_TEXT_MAX_CHARACTERS - len("ksig1.")) 
 PROGRAMS = ("python", "go")
 JUDGE = ["run", "profile_check.go", "-signed", FILE.name]   # what reads the file once it is written, as the CI does
 FAMILIES = ("blocks", "headers", "proposals", "votes", "certificates", "final_blocks", "state_before", "kept", "draws",
-            "quorums", "backup_keys")
+            "quorums", "backup_keys", "batches")
 VALIDATORS = (0, 1, 2, 3)                        # the numbered identities of the validators
 ACCOUNT, RECIPIENT, ROTATED, ROTATED_VALIDATOR = 20, 21, 22, 23
 LATER_KEYS = (24, 25)                            # the keys of two rotations in a registry built by hand
 ROTATING = 26                                    # the new key of a validator that rotates its key in a block
+# The program a rollup batch of the file executed, on the Mini-EVM: five plus seven, times two.
+PROGRAM = bytes([Op.PUSH1, 5, Op.PUSH1, 7, Op.ADD, Op.PUSH1, 2, Op.MUL, Op.STOP])
 
 Sign = Callable[[int, str, bytes, bytes], bytes]  # identity, purpose, network of the context, message: a signature
 
@@ -376,8 +382,9 @@ def _hash(header: dict) -> str:
 
 
 def _drawn(pairs: list, value: dict, parent: dict, round_: int = 0) -> Identity:
-    """The validator the draw names for a round on a state and its parent."""
-    named = transition.proposer(NETWORK, value, schemas.block_hash(NETWORK, parent), round_)
+    """The validator the draw names for a round of the level after a state, on the seed of its epoch. `parent`,
+    the header that left the state, is given and is not read: the draw reads the state alone."""
+    named = transition.proposer(NETWORK, value, transition.draw_entry(value), round_)
     return next(pair for pair in pairs if pair.address == named)
 
 
@@ -529,6 +536,33 @@ def _certified(build: Build, program: str, pairs: list, block: dict, signing: li
     return chain_v1.certificate(block, [pair for pair in pairs if pair.number in signing], kind, round_)
 
 
+def _certified_hash(pairs: list, level: int, block_hash: str) -> dict:
+    """The endorsements of round 0 of a level that each of these identities signs for a hash."""
+    votes = [chain_v1.vote(pair, "endorse", level, 0, block_hash) for pair in pairs]
+    return {"kind": "endorse", "level": level, "round": 0, "block_hash": block_hash,
+            "signatures": {vote["validator"]: vote["signature"] for vote in votes}}
+
+
+def _parting_round(pairs: list, value: dict, parent: dict, transactions: list) -> int:
+    """The first round of a level, among the first sixteen, at which the
+    draw names one validator with `draw_weights` of the state before the
+    block that holds these transactions, and another with a list of weights
+    that it does not read: `draw_weights` of the state the block leads to,
+    when the block takes the snapshot of an epoch, and otherwise
+    `consensus_set` of the state before it. The header of that round says
+    which list is read. Round 0 when the two lists are the same."""
+    building = transition.begin(NETWORK, value, _drawn(pairs, value, parent).address, parent_hash=_hash(parent))
+    for tx in transactions:
+        building.offer(tx)
+    after = building.finish()["state"]["draw_weights"]
+    other = after if after != value["draw_weights"] else value["consensus_set"]
+    if other == value["draw_weights"]:
+        return 0
+    return next(round_ for round_ in range(16)
+                if _drawn(pairs, value, parent, round_) != _drawn(pairs, {**value, "draw_weights": other}, parent,
+                                                                  round_))
+
+
 def _weights_of_a_level(build: Build, program: str, name: str, weights: list, epoch: bool,
                         holds_before: list[int], holds_after: list[int]) -> dict:
     """Section 9.6, read with docs/consensus-wire.md: a certificate of the
@@ -545,8 +579,12 @@ def _weights_of_a_level(build: Build, program: str, name: str, weights: list, ep
     hundred of one validator leaves one way only for each choice of
     weights. The epoch is two blocks long: the delegation made in the
     block of level 1 weighs from the snapshot the block of level 2 takes,
-    and the block of level 3 ends it. Returns the block that changes the
-    weights by a snapshot or a slash."""
+    and the block of level 3 ends it. The draw reads the weights the epoch
+    opened with: the header of the block that takes the snapshot, and the
+    one of the block that follows a slash or the end of the delegation, are
+    each of a round at which another list of weights names another validator
+    (`_parting_round`). Returns the block that changes the weights by a
+    snapshot or a slash."""
     validators = [build.identity(number, program) for number in VALIDATORS]
     account = build.identity(ACCOUNT, program)
     funded = {**{pair.address: FUNDS for pair in validators}, account.address: FUNDS}
@@ -565,10 +603,12 @@ def _weights_of_a_level(build: Build, program: str, name: str, weights: list, ep
                               params={"msg_a": votes[0], "msg_b": votes[1]})
     held = {1: [first_tx], 3: [build.sent(account, "undelegate_stake", 1)] if epoch else []}
     chain, blocks = [(start, parent)], {}
-    for level in range(1, 4 if epoch else 2):
+    for level in range(1, 5 if epoch else 3):
         before, parent = chain[-1]
         value = build.states[before]
-        block = chain_v1.block(value, parent, _drawn(validators, value, parent), held.get(level, []))
+        round_ = _parting_round(validators, value, parent, held.get(level, []))
+        block = chain_v1.block(value, parent, _drawn(validators, value, parent, round_), held.get(level, []),
+                               round_=round_)
         blocks[level] = block
         build.whole(f"{name}: the block of level {level}", program, before, block, after=f"{name}_{level}",
                     did=None if epoch or level > 1 else {"0": "slashed"})
@@ -583,7 +623,8 @@ def _weights_of_a_level(build: Build, program: str, name: str, weights: list, ep
     for signing, holds in ((holds_before, True), (holds_after, False)):
         if not signing:
             continue
-        certificate = _certified(build, program, validators, closing, signing)
+        certificate = _certified(build, program, validators, closing, signing,
+                                 round_=closing["header"]["payload_round"])
         rule = None if holds else "no_quorum"
         assert transition.certificate_rule(NETWORK, build.states[before], certificate) == rule
         after_holds = transition.two_thirds(build.states[after], certificate["signatures"])
@@ -597,14 +638,16 @@ def _weights_of_a_level(build: Build, program: str, name: str, weights: list, ep
         if epoch:
             # The level the epoch opens is weighed with the new weights.
             following = chain[closed + 1][1]
-            later = _certified(build, program, validators, {"header": following}, signing)
+            later = _certified(build, program, validators, {"header": following}, signing,
+                               round_=following["payload_round"])
             build.judged("certificates", f"{name}: the same signers certify the block of level {closed + 1}, which "
                          "is weighed with the weights of the new epoch", program, "no_quorum" if holds else None,
                          state=after, certificate=later)
     if epoch:
         # The block of level 3 ends the delegation, and the weight of its validator comes down in that block.
         before, after = chain[2][0], chain[3][0]
-        certificate = _certified(build, program, validators, blocks[3], [0, 1])
+        certificate = _certified(build, program, validators, blocks[3], [0, 1],
+                                 round_=blocks[3]["header"]["payload_round"])
         if transition.certificate_rule(NETWORK, build.states[before], certificate) is not None or \
                 transition.two_thirds(build.states[after], certificate["signatures"]):
             raise ValueError(f"{name}: the end of a delegation does not part the two readings")
@@ -692,7 +735,6 @@ def _consensus_by_python(build: Build) -> None:
         build.judged("final_blocks", why, program, rule, **on, final_block=given)
 
     every = _certified(build, program, validators, block, [0, 1, 2, 3])
-    higher = {**block, "header": {**block["header"], "level": 2}}
     # Another block of the same level, dated a second later: its certificate is all the file holds of it.
     other_block = {"header": {**unsigned, "timestamp": unsigned["timestamp"] + 1}}
     finals("a block and the endorsements of the four validators", None, {"block": block, "certificate": every})
@@ -701,8 +743,7 @@ def _consensus_by_python(build: Build) -> None:
     finals("a block and the endorsements of another block of its level", "not_the_certificate_of_the_block",
            {"block": block, "certificate": _certified(build, program, validators, other_block, [0, 1, 2, 3])})
     finals("a block and endorsements of the hash of the block for another level", "not_the_certificate_of_the_block",
-           {"block": block, "certificate": {**_certified(build, program, validators, higher, [0, 1, 2, 3]),
-                                            "block_hash": block_hash}})
+           {"block": block, "certificate": _certified_hash(validators, 2, block_hash)})
     late = chain_v1.block(value, parent, later, [], round_=again)
     finals(f"a block first proposed at round {again} and endorsements of round 0", "not_the_certificate_of_the_block",
            {"block": late, "certificate": _certified(build, program, validators, late, [0, 1, 2, 3], round_=0)})
@@ -753,6 +794,9 @@ def _consensus_by_go(build: Build, block: dict) -> None:
                  program, "not_this_level", ["not_this_level", "signer_not_a_validator"],
                  {"vote": chain_v1.vote(account, "endorse", 1, 0, block_hash)}, **on,
                  vote=chain_v1.vote(account, "endorse", 2, 0, block_hash))
+    build.judged("votes", "an endorsement of level 2 by an account that is no validator and that has a key at that "
+                 "level, whose signature verifies with it: a key makes no validator", program, "signer_not_a_validator",
+                 state="first_1", vote=chain_v1.vote(account, "endorse", 2, 0, "ab" * 48))
     as_preendorsement = {**{name: item for name, item in vote.items() if name != "signature"}, "kind": "preendorse"}
     voting("an endorsement whose signature is the one of a pre-endorsement of the same block",
            "wrong_message_signature", {**vote, "signature": schemas.sign_message(validators[1], as_preendorsement)})
@@ -780,6 +824,10 @@ def _consensus_by_go(build: Build, block: dict) -> None:
     stranger = chain_v1.vote(account, "endorse", 1, 0, block_hash)["signature"]
     certifying("the four endorsements and one of an account that is no validator", "signer_not_a_validator",
                {**every, "signatures": {**every["signatures"], account.address: stranger}})
+    build.judged("certificates", "the endorsements of level 2 of the four validators, and one of an account that is no "
+                 "validator and that has a key at that level: every signature verifies with the key of its address",
+                 program, "signer_not_a_validator", state="first_1",
+                 certificate=_certified_hash([*validators, account], 2, "ab" * 48))
     last = sorted(every["signatures"])[-1]
     certifying("the four endorsements, the ML-DSA part of one of them damaged", "wrong_message_signature",
                {**every, "signatures": {**every["signatures"],
@@ -893,17 +941,20 @@ def _pure(build: Build) -> None:
     """What reads no signature: the validator a draw names, the quorum of a
     set of weights at the edge of 64 bits, and the backup key that is
     current at a level, at both ends of its wait."""
-    draws = [([1], range(3)), ([1, 1, 1], range(12)), ([5, 3, 2], range(6)), ([1] * 7 + [INT_MAX - 7], range(4)),
-             ([2**62, 2**62 - 1], range(4))]
-    parent = hashlib.sha3_384(b"kern signed vectors, a parent block").digest()
-    for weights, rounds in draws:
+    # Each set of weights at a level of its own: the first of a network, the one after it, one past an epoch of
+    # 120 levels, one past 2^32, and the last there is. The seed is the hash of a block.
+    draws = [([1], range(3), 1), ([1, 1, 1], range(12), 2), ([5, 3, 2], range(6), 121),
+             ([1] * 7 + [INT_MAX - 7], range(4), 2**32 + 1), ([2**62, 2**62 - 1], range(4), INT_MAX)]
+    seed = hashlib.sha3_384(b"kern signed vectors, a parent block").digest()
+    for weights, rounds, level in draws:
         snapshot = [{"address": chain_v1.address(f"validator {place}"), "stake": weight}
                     for place, weight in enumerate(weights)]
+        entry = transition.draw_entry({"draw_hash": seed.hex(), "level": level - 1})
         for round_ in rounds:
             build.file["draws"].append({
-                "consensus_set": snapshot, "parent_hash": parent.hex(), "round": round_,
-                "number": str(transition.proposer_draw(NETWORK, parent, round_)),
-                "proposer": transition.proposer(NETWORK, {"consensus_set": snapshot}, parent, round_)})
+                "draw_weights": snapshot, "draw_hash": seed.hex(), "level": level, "round": round_,
+                "entry": entry.hex(), "number": str(transition.proposer_draw(NETWORK, entry, round_)),
+                "proposer": transition.proposer(NETWORK, {"draw_weights": snapshot}, entry, round_)})
     # Whether each set holds the quorum is written here, and kern.transition must say the same.
     quorums = [([1, 1, 1], [0, 1], False, "two of three of the same weight hold two thirds, and no more"),
                ([1, 1, 1], [0, 1, 2], True, "three of three"), ([1, 1, 1, 1], [0, 1, 2], True, "three of four"),
@@ -942,6 +993,47 @@ def _pure(build: Build) -> None:
                                               "backup_key": None if current is None else keys.backup_key_text(current)})
 
 
+def _batches(build: Build) -> None:
+    """Section 9.20, read with section 9.14: a rollup batch, signed by its
+    sequencer in the context `kern.batch`, is verified with the key the
+    registry of a state holds for the address of the sequencer at a level:
+    a batch carries no key. The sequencer is the account of the state
+    `backups`, whose keys two rotations replace: the key that signs is the
+    one of level 4, and at level 5 the registry holds another one. Each
+    program signs the batch; each vector is valid, or one change away from
+    a valid one: a part of the signature turned over, or another level. Its
+    two roots are commitments of the Mini-EVM before and after its program,
+    and `tx_data_hash` is the hash of that program."""
+    state = build.states["backups"]
+    trace = execute(NETWORK, PROGRAM, gas=100_000)
+    batch = {"rollup_id": "rollup-1", "batch_index": 0, "parent_state_root": trace.commitments[0].hex(),
+             "state_root": trace.commitments[-1].hex(),
+             "tx_hashes": [hashlib.sha3_384(f"kern signed vectors, transaction {n} of a rollup".encode()).hexdigest()
+                           for n in (1, 2)],
+             "tx_data_hash": schemas.program_hash(NETWORK, PROGRAM).hex(), "timestamp": chain_v1.MOMENT,
+             "sequencer": identities_v1.identity(ACCOUNT).address}
+    level = state["level"]
+    for program in PROGRAMS:
+        signer = build.identity(LATER_KEYS[0], program)
+        text = keys.signature_text(signer.sign(schemas.signed_batch(batch), "kern.batch"))
+        for why, at, signature, valid in (
+                (f"a batch signed by its sequencer with the key of level {level}, by {program}", level, text, True),
+                ("the same batch, the ML-DSA part of its signature damaged", level, build.damaged(text, "mldsa"),
+                 False),
+                ("the same batch, the ECDSA part of its signature damaged", level, build.damaged(text, "ecdsa"),
+                 False),
+                (f"the same batch read at level {level + 1}, where the registry holds another key of its "
+                 "sequencer", level + 1, text, False)):
+            signed = {**batch, "signature": signature}
+            schemas.check("rollup batch", signed, NETWORK)
+            key = kern_state.current_key(state, batch["sequencer"], at)
+            if key is None or schemas.verify_batch(NETWORK, signed, key) is not valid:
+                raise ValueError(f"{why}: kern.schemas does not say {'valid' if valid else 'invalid'}")
+            build.file["batches"].append({"why": why, "signed_by": program, "state": "backups", "level": at,
+                                          "batch": signed, "hash": schemas.batch_hash(NETWORK, signed).hex(),
+                                          "valid": valid})
+
+
 DESCRIPTION = (
     "Vectors of structure version 1 whose signatures are real (docs/api-stability.md, section 9.11). Every state is "
     "under `states`, by its name. `blocks`: whole blocks on a state, valid with the state they lead to and its root, "
@@ -952,7 +1044,9 @@ DESCRIPTION = (
     "9.6). `state_before`: a certificate of a block that changes weights, judged on the state before it, with what "
     "the weights of the state after it would say. `kept`: a certificate and the certificate a node keeps of it, of "
     "which a reader checks the property and not the choice. `draws`, `quorums`, `backup_keys`: the validator a "
-    "draw names, whether a set of weights holds the quorum, the backup key current at a level. `signatures`: every "
+    "draw names, whether a set of weights holds the quorum, the backup key current at a level. `batches`: a rollup "
+    "batch with its hash, verified with the key the registry of a state holds for its sequencer at the level given, "
+    "valid or not (section 9.20). `signatures`: every "
     "signature of the file, where it stands, the identity that made it, its purpose, the network of its context, "
     "the bytes signed, the program that signed (`python` with kern.keys, randomized; `go` with profile_check.go, "
     "deterministic) and, for a signature damaged on purpose, the byte turned over. `identities`: the seeds, which "
@@ -972,12 +1066,13 @@ def build(floor: dict = FLOOR, programs: Optional[dict[str, Sign]] = None) -> di
     _consensus_by_python(made)
     _kept(made, "python", "the endorsements of a level whose first validator weighs four times each other one",
           "slashing_4", _certified(made, "python", [made.identity(number, "python") for number in VALIDATORS], heavy,
-                                   [0, 1, 2, 3]))
+                                   [0, 1, 2, 3], round_=heavy["header"]["payload_round"]))
     _consensus_by_go(made, first_by_go)
     for program in PROGRAMS:
         _rotating_validator(made, program)
     _at_the_edge_of_64_bits(made, "python")
     _pure(made)
+    _batches(made)
     document: dict[str, Any] = {"description": DESCRIPTION, "network_id": NETWORK.hex(),
                                 "other_network_id": OTHER.hex(), "fee_floor": dict(floor)}
     document["identities"] = [{"number": number, "seed": identities_v1.seed(number).hex(),

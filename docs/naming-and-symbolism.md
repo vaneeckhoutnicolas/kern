@@ -42,7 +42,7 @@ The tagline — *"the grain of state that endures"* — is a direct translation 
 
 **Etymology.** Heimdallr in Old Norse mythology — the god who guards Bifröst (the rainbow bridge connecting Midgard, the human world, to Asgard, the world of the gods). His attributes are surveillance: he can see for a hundred leagues by day or night, hears the grass growing on hillsides, needs less sleep than a bird. When something dangerous approaches the bridge, he sounds the Gjallarhorn — the horn that warns the gods.
 
-**Why this name.** Heimdall is Kern's block explorer + monitoring stack. Its job is not just to display blocks (a generic block explorer does that). Its job is to **surface what the chain enforces** — live securities-compliance state of each STO, oracle feed health, the active attestation registry, the slashing economy, and the alerting infrastructure that wakes someone up when something is going wrong. The mythological Heimdall watches and sounds the alarm; Kern's Heimdall watches and emits Prometheus alerts.
+**Why this name.** Heimdall is Kern's block explorer + monitoring stack. Its job is not just to display blocks (a generic block explorer does that). Its job is to **show what the chain holds, and to say what its node does not give it**, with the alerting that wakes someone up when something is going wrong. The mythological Heimdall watches and sounds the alarm; Kern's Heimdall watches and emits Prometheus alerts.
 
 ---
 
@@ -66,13 +66,13 @@ Kern's network progression follows a Norse-cosmology arc, where each name reflec
 
 **Etymology.** Old Norse *Yggdrasill* — the world tree, the immense ash whose roots and branches connect the nine worlds of Norse cosmology. Yggdrasil is the axis around which everything exists; it is the structure that makes the world possible.
 
-**Why this name.** The public testnet is where everything comes together for the first time at scale: validators across multiple operators, real contracts deployed by external teams, security firms running their final audits, regulators observing live. Like the world tree, Yggdrasil-the-testnet is what *holds together* the connections that will, later, become the mainnet — but it is not yet the mainnet. It is the rehearsal that proves the structure works before humans depend on it.
+**Why this name.** The public testnet is where everything comes together for the first time outside one team: validators run by several operators, and contracts originated by people who did not write the protocol. Like the world tree, Yggdrasil-the-testnet is what *holds together* the connections that will, later, become the mainnet — but it is not yet the mainnet. It is the rehearsal that proves the structure works before humans depend on it.
 
 ### Midgard — the mainnet
 
 **Etymology.** Old Norse *Miðgarðr* — literally "the middle enclosure," the world of humans, the inhabited realm. Distinct from Asgard (the world of the gods) and Jötunheim (the world of giants), Midgard is where mortals live and act and where value changes hands.
 
-**Why this name.** The mainnet is where Kern stops being a simulation and starts being real. STOs hold actual value, attestations carry actual bond, regulators interact with actual deployments, public-goods funding moves actual money. Midgard is named for this distinction: it is the inhabited world, the one that matters because mortals live in it.
+**Why this name.** The mainnet is where Kern stops being a simulation: a stake, a bond and a vote have consequences there. Midgard is named for this distinction: it is the inhabited world, the one that matters because mortals live in it.
 
 ---
 
@@ -82,7 +82,7 @@ Kern's network progression follows a Norse-cosmology arc, where each name reflec
 
 **Etymology.** Simply Kern, contracted to a three-letter ticker following exchange and accounting conventions (BTC, ETH, XTZ, SOL). Kept short and pronounceable in any language.
 
-**Function.** The native token of the protocol. Used for gas, staking, attestation bonds, governance participation, and storage rent. See [`tokenomics.md`](tokenomics.md) for the full role.
+**Function.** The native token of the protocol. Used for fees, staking, the bonds of attestations and of proposals, and governance. See [`tokenomics.md`](tokenomics.md) for the full role.
 
 ### mukrn — the atomic accounting unit
 

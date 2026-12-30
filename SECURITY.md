@@ -8,12 +8,13 @@ and we appreciate responsible disclosure.
 
 | Version    | Status                    | Security updates |
 | ---------- | ------------------------- | ---------------- |
-| v1.1-rc    | Current release candidate | Best-effort      |
-| < v1.1-rc  | Superseded                | No               |
+| Latest     | The branch `main` and the last release candidate | Best-effort |
+| Earlier    | Superseded                | No               |
 
-Kern has **not yet undergone an independent security audit** — a professional audit
-is a gating item before the Yggdrasil testnet (see the roadmap). The software is
-provided "as is", without warranty. Do not deploy it with real value.
+Kern has **not yet undergone an independent security audit** — one professional audit
+is a gating item before the Yggdrasil testnet, and a second one before the
+Midgard mainnet (see the roadmap). The software is provided "as is", without
+warranty. Do not deploy it with real value.
 
 ## Reporting a vulnerability
 
@@ -51,7 +52,7 @@ This is a small, independently maintained project. We aim to:
 ## Scope
 
 **In scope:** the protocol design, the Python reference implementation (`kern/`), the
-Skald compiler and type checker, the Heimdall explorer (`kern_explorer/`), and the
+Skald interpreter and type checker, the Heimdall explorer (`kern_explorer/`), and the
 deployment tooling (`docker/`, `scripts/`).
 
 **Out of scope:** marketing-site content (`kern_site/`), third-party dependencies

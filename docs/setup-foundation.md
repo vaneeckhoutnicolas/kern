@@ -8,11 +8,12 @@
 - Identity documents (passport, proof of address)
 - Initial capital: 30 000 – 80 000 EUR for incorporation and first-year operating costs (varies by jurisdiction)
 - Legal counsel familiar with non-profit / foundation law in the chosen jurisdiction
+- A Unix shell for the commands of the genesis ceremony: PowerShell does not read them as they are
 - Long-term commitment (5+ years) — the Foundation outlives any single product release
 
-**What this guide covers**: Choose the right legal jurisdiction, incorporate the Foundation, set up multisig wallets for the 15M KRN Foundation pool and the on-chain genesis ceremony, establish bylaws and governance, run the genesis ceremony.
+**What this guide covers**: Choose the right legal jurisdiction, incorporate the Foundation, organise the custody of the pools the Foundation holds, establish bylaws and governance, run the genesis ceremony.
 
-**Critical**: The Foundation is the gating item for almost every other milestone. Without it: no audits can be contracted, no bug bounties can be paid, no Foundation pool can be held, no public sale can be conducted, no mainnet genesis can be signed.
+**Critical**: The Foundation is the gating item for almost every other milestone. Without it: no audits can be contracted, no bug bounties can be paid, no Foundation pool can be held, nothing can be decided on the public allocation, no mainnet genesis can be signed.
 
 **Estimated time**: 4–6 months from decision to operational Foundation.
 
@@ -133,7 +134,7 @@ Before proceeding to Step 1, confirm:
 - [ ] Initial capital available: at least 50 000 EUR (covers incorporation + 6 months operating)
 - [ ] Three board members identified (you + 2 others; Estonia has no nationality requirement for board members)
 - [ ] e-Residency obtained or in progress (https://www.e-resident.gov.ee/) — required for remote operation by a non-Estonian resident
-- [ ] Legal counsel engaged (Estonia: e.g., COBALT, Sorainen, Triniti, or smaller boutique with blockchain/foundation experience)
+- [ ] Legal counsel engaged (in Estonia, with experience of foundations)
 - [ ] Auditor engaged (Estonia: a member of the Estonian Auditors Association)
 
 If any box is unchecked, address it before incorporation begins.
@@ -158,7 +159,7 @@ Working with your engaged legal counsel, and with e-Residency obtained:
 
 3. **Register with the Estonian Business Register (Äriregister)** through the e-Business Register portal. Once registered, the Foundation receives an Estonian registry code (e.g., 90123456). Registration is usually completed within 1 – 5 business days.
 
-4. **Open a bank account** in the Foundation's name. Estonian banks accepting foundation accounts: LHV Pank (most crypto-experienced), SEB, Swedbank. Non-Estonian alternatives accepting e-Residency entities: Wise Business, Revolut Business (operational), Bilderlings, Bank of Georgia (BoG). Crypto-friendly Swiss-style banks: SEBA, Sygnum (Switzerland) — can hold EUR but specialise in crypto.
+4. **Open a bank account** in the Foundation's name. Ask first whether the bank accepts accounts of foundations, and of entities run through e-Residency. No bank is chosen.
 
 **Verification**:
 
@@ -194,8 +195,8 @@ Recommended: 5 board members total, with terms of 3 years, renewable. Conflict-o
 | Expenditure > 50 000 EUR | 2/3 majority |
 | Expenditure > 250 000 EUR | Unanimous board approval |
 | Bylaws amendment | 2/3 majority |
-| Statutes amendment | Notarized + Moniteur publication |
-| Foundation pool spend | Multisig (Step 4) AND board approval per above thresholds |
+| Statutes amendment | Notarized + entry in the Estonian Business Register |
+| Foundation pool spend | Custody rule (Step 4) AND board approval per above thresholds |
 | Foundation dissolution | Unanimous + per statutes |
 
 ### Operational policies
@@ -216,54 +217,40 @@ Document explicitly that:
 
 ---
 
-## Step 3 — Set up the founder allocation multisig
+## Step 3 — Set up the custody rule of the founder allocation
 
-The 10M KRN founder pool (10% of genesis) needs to be held in a multisig that vests according to the schedule (1-year cliff + 4-year linear).
+**What the protocol gives, and what it does not.** An account of Kern has one key, and there is no account that several keys sign for together. A Skald contract pays nobody, so no contract can hold a pool and release it. The structures of steps 3 to 6 are therefore rules that the Foundation keeps outside the chain: they say who agrees before the one key of an account signs. The protocol does not enforce a vesting schedule either.
 
-**Recommended structure**: 2-of-3 multisig with:
-1. Nicolas's primary key (held by Nicolas)
-2. Nicolas's backup key (held by Nicolas in a separate secure location, e.g., hardware wallet in safe deposit box)
-3. Foundation treasurer's key (for emergency recovery if Nicolas is incapacitated)
+The 10M KRN founder pool (10% of genesis) is held under a 2-of-3 rule and vests according to the schedule (4 years: a 1-year cliff, then 3-year linear).
 
-**Why 2-of-3, not 1-of-1**: prevents catastrophic loss if Nicolas's primary key is compromised or lost. Why not 3-of-3: any single failure paralyzes vesting unlocks.
+**Recommended structure**: 2-of-3, among:
+1. Nicolas, who holds the key
+2. The backup of the key (held by Nicolas in a separate secure location, e.g., a safe deposit box)
+3. The Foundation treasurer (for emergency recovery if Nicolas is incapacitated)
+
+**Why 2-of-3, not 1-of-1**: prevents catastrophic loss if one copy of the key is lost. Why not 3-of-3: any single failure paralyzes vesting unlocks.
 
 **Setup steps**:
 
-1. Generate three keypairs:
+1. On a machine that is never connected to a network, make the key of the account, for the network of the genesis ceremony (Step 8 draws its identifier):
 
 ```bash
-mkdir -p ~/.kern/founder-multisig
-chmod 700 ~/.kern/founder-multisig
-
-for n in 1 2 3; do
-    python /path/to/kern/scripts/generate_keys.py \
-        --out ~/.kern/founder-multisig/sig$n.json
-    chmod 600 ~/.kern/founder-multisig/sig$n.json
-done
-
-# Inspect
-for n in 1 2 3; do
-    echo "=== sig$n.json ==="
-    jq '{address: .address, public_key: .public_key}' ~/.kern/founder-multisig/sig$n.json
-done
+python /path/to/kern/scripts/generate_keys.py \
+    --out founder.json --network-id <network identifier>
+jq '.address' founder.json
 ```
 
-2. Secure each key:
-   - sig1.json (Nicolas primary): hardware wallet (e.g., Ledger Nano X), seed phrase written on metal plate in home safe
-   - sig2.json (Nicolas backup): hardware wallet stored at a bank safe deposit box, different city if possible
-   - sig3.json (Foundation treasurer): hardware wallet held by the treasurer at the Foundation premises
-
-3. Originate the multisig Skald contract on Kern. The reference template will be provided in `kern/skald/examples/multisig.skald` for the genesis ceremony (TODO in v1.x). For v1.0-rc, the multisig is enforced off-chain by the Foundation custody policy (the 10M KRN is held at an address derived from sig1, with sig2 and sig3 capable of recovery via Foundation governance).
-
-4. Test the multisig with a small amount (100 mukrn) BEFORE depositing the real 10M KRN. Confirm 2-of-3 signatures correctly authorize a transfer.
+2. The file holds the seed of the key in clear text. Keep it encrypted, on two media in two places, and write down who can open each.
+3. Write the custody rule: who must agree, how the agreement is recorded, and who operates the machine that signs.
+4. Rehearse it on a test network, with a key of that network: a transfer, the loss of one medium, and the replacement of the key with `kern_wallet.py rotate_key`.
 
 ---
 
-## Step 4 — Set up the Foundation pool multisig
+## Step 4 — Set up the custody rule of the Foundation pool
 
-The 15M KRN Foundation pool needs a more conservative multisig — this is operating capital for audits, partnerships, grants, hires.
+The Foundation pool needs a more conservative rule — this is operating capital for audits, partnerships, grants, hires.
 
-**Recommended structure**: 3-of-5 multisig with:
+**Recommended structure**: 3-of-5, among:
 1. Nicolas (founder)
 2. Foundation Chair (may be Nicolas, may rotate)
 3. Treasurer
@@ -272,20 +259,20 @@ The 15M KRN Foundation pool needs a more conservative multisig — this is opera
 
 **Why 3-of-5**: balances security (no single party can drain) with operational agility (don't need everyone for routine spends).
 
-**Spending limits** (enforced by board policy, not the multisig itself):
+**Spending limits** (board policy):
 
 | Spend size | Process |
 |---|---|
-| < 10 000 KRN (~$1k at $0.1/KRN) | Treasurer alone, post-hoc reported to board |
+| < 10 000 KRN | Treasurer alone, post-hoc reported to board |
 | 10 000 – 100 000 KRN | 2 board signers + chair approval |
 | 100 000 – 1 000 000 KRN | 3 board signers + full board approval at meeting |
 | > 1 000 000 KRN | Unanimous board + 30-day notice to community |
 
-Setup is mechanically the same as Step 3 — generate 5 keypairs, secure each, originate the multisig contract.
+Setup is the same as Step 3: one account, its key, and a written rule of custody.
 
 ---
 
-## Step 5 — Set up the contributors pool multisig
+## Step 5 — Set up the custody rule of the contributors pool
 
 The 3M KRN early contributors pool needs to release individual grants over time (per [contributors-program.md](contributors-program.md) §1).
 
@@ -296,11 +283,11 @@ The 3M KRN early contributors pool needs to release individual grants over time 
 1. A board member or Nicolas proposes: "X mukrn to address Y for contribution Z, vesting 3 years with 6-month cliff"
 2. Public comment period: 14 days (post in community channels, e.g., forum)
 3. Board vote (at next meeting): 3/5 in favor
-4. Multisig releases the KRN to the recipient (cliff-and-vest enforced off-chain by holding back the locked portion)
+4. The Foundation releases the KRN to the recipient (cliff-and-vest enforced off-chain by holding back the locked portion)
 
 ---
 
-## Step 6 — Set up the validator bootstrap pool multisig
+## Step 6 — Set up the custody rule of the validator bootstrap pool
 
 The 2M KRN validator bootstrap pool releases over 1 year to seed initial validators (per [tokenomics.md](tokenomics.md) §4).
 
@@ -308,9 +295,9 @@ The 2M KRN validator bootstrap pool releases over 1 year to seed initial validat
 
 ---
 
-## Step 7 — Plan the public sale (70M KRN)
+## Step 7 — If the public allocation (70M KRN) is sold
 
-This is the largest single decision and warrants extensive Foundation deliberation. Options:
+Whether and how the public allocation is sold is not decided. This step takes place only if a sale is decided. It is the largest single decision, warrants extensive Foundation deliberation, and starts with securities counsel (below). Options:
 
 ### Option A — Time-bounded ICO (Ethereum 2014 style)
 
@@ -331,7 +318,7 @@ This is the largest single decision and warrants extensive Foundation deliberati
 
 ### Option C — Liquidity Bootstrapping Pool (LBP)
 
-- Use Balancer (or equivalent) on an existing chain (Ethereum) with Kern denominated by a wrapped token
+- Use a weighted pool on an existing chain, with Kern denominated by a wrapped token
 - Price starts high, weight rebalances over time
 - 3-day window typical
 
@@ -345,13 +332,11 @@ This is the largest single decision and warrants extensive Foundation deliberati
 
 **Pros**: smoother price curve, more chances for retail; aligns with project milestones. **Cons**: extends fundraising window; risk of market fatigue.
 
-### Recommendation
+### What each would give
 
-**Pre-mainnet recommendation: Option D (staged release)** — gives the Foundation operational runway across 6 months without dumping 70M KRN at once, and allows price to adjust to delivered milestones.
+No option is chosen. Option D (staged release) would give the Foundation operational runway across 6 months without releasing 70M KRN at once, and let the price adjust to delivered milestones. Option A (simple ICO) would bring all the capital up-front.
 
-If Foundation needs all capital up-front for audit/development: Option A (simple ICO) at a moderately conservative price.
-
-**Regulatory review required**: Engage securities counsel in EU (MiCA), Switzerland (FINMA), and US (SEC posture) before finalizing. The Foundation must NOT offer the public sale to US persons without specific exemption analysis.
+**Regulatory review required**: Engage securities counsel in EU (MiCA), Switzerland (FINMA), and US (SEC posture) before deciding. The Foundation must NOT offer a sale to US persons without specific exemption analysis.
 
 ---
 
@@ -359,44 +344,41 @@ If Foundation needs all capital up-front for audit/development: Option A (simple
 
 The genesis ceremony is the formal event where:
 1. All five pool addresses are confirmed and final
-2. The canonical `genesis.json` is generated using `scripts/build_v1_genesis.py`
+2. The genesis is written by `scripts/genesis_v1.py`
 3. The file is signed by multiple Foundation parties for attestation
 4. The signed file is published to multiple persistent locations (IPFS, GitHub release, Foundation website, archived in Foundation records)
 5. Mainnet validators bootstrap from this file
 
 ### Pre-ceremony preparation
 
+The identifier of the network is drawn first, since every key and every address is made for it. Each validator, each guardian of the treasury and each holder of a pool makes its key for that identifier. Then the genesis is written on a machine that is never connected:
+
 ```bash
-# Generate the final pool addresses using the deterministic seeds
-# from the build script, OR use the real Foundation multisig addresses.
-# For production, REPLACE the placeholder seeds in scripts/build_v1_genesis.py
-# with the actual multisig contract addresses generated in Steps 3-6.
-
 cd /path/to/kern
-python scripts/build_v1_genesis.py \
-    --out /tmp/genesis_candidate.json \
-    --vesting-out /tmp/vesting_candidate.json
-
-# Review the output carefully:
-jq '.balances' /tmp/genesis_candidate.json
-jq '.validators' /tmp/genesis_candidate.json
-jq '.pool_addresses' /tmp/genesis_candidate.json
+python scripts/genesis_v1.py --holds-value --out candidate.json \
+    --network-id <network identifier> --timestamp <start, in seconds> --chain-id <name> \
+    --validator <key file> <stake in mukrn> --guardian <address> --fund <address> <amount in mukrn> \
+    ...
 ```
 
+[running-a-node.md](running-a-node.md), "Build a genesis", gives a whole command. `--holds-value` writes in the genesis that the network holds value: the program and every node then ask for the fee floor on, for the full wait of the backup key, for bounds on the contracts of a block, for epochs of 14,400 levels at least and for a `behind_seconds` of 10 to 300, and refuse a validator whose key is made from one of the public seeds that section 9.15 of [api-stability.md](api-stability.md) names, and a backup key of a validator, a funded account or a guardian made from a seed of the placeholder accounts or of a devnet of four validators. The program reads a validator by its key file, which holds a seed: how the validators bring theirs to the ceremony is to be decided with them.
+
+The `genesis.json` and `genesis_vesting.json` at the root of the repository are tables of the planned distribution. No node starts from them.
+
 Confirm with the entire Foundation board that:
-- Total supply: 100 000 000 KRN ✓
-- Pool addresses match the actual multisig addresses controlled by the Foundation ✓
-- Bootstrap baker address has 1M KRN of stake ✓
-- Vesting schedules in the side document are accurate ✓
+- The supply the program says is 100 000 000 KRN
+- Each address is the one its holder reads in its own key file
+- Each stake and each amount is the one that was decided
+- The vesting schedules of the side document are accurate
 
 ### Day-of ceremony
 
 1. **All board members convene** (in person or via secure video conference)
-2. **Run `build_v1_genesis.py` live** with the final pool addresses
-3. **Compute SHA-256 of the resulting genesis.json**: `sha256sum genesis.json`
+2. **Run `genesis_v1.py` live** with the final values
+3. **Record the hash of the block of level 0**, which the program says and which commits to the whole first state, and the SHA-256 of the file: `sha256sum candidate.json`
 4. **Each board member signs the hash** with their personal GPG key
-5. **Sign the file itself with the Foundation's GPG key**: `gpg --detach-sign --armor genesis.json`
-6. **Pin to IPFS**: `ipfs add genesis.json` → record the CID
+5. **Sign the file itself with the Foundation's GPG key**: `gpg --detach-sign --armor candidate.json`
+6. **Pin to IPFS**: `ipfs add candidate.json` → record the CID
 7. **Publish**:
    - Tagged GitHub release at `github.com/vaneeckhoutnicolas/kern/releases/tag/midgard-genesis`
    - Foundation website (with SHA-256 + IPFS CID + Foundation signature)
@@ -406,7 +388,7 @@ Confirm with the entire Foundation board that:
 ### Post-ceremony
 
 8. **Wait 7 days** before launching mainnet — community verification window
-9. **Validators bootstrap from the published genesis.json** at the agreed launch time
+9. **Validators bootstrap from the published `candidate.json`** at the agreed launch time
 10. **Foundation announces mainnet live** at the first block produced
 
 The first block produced from the agreed genesis IS the start of Midgard.
@@ -432,19 +414,19 @@ The first block produced from the agreed genesis IS the start of Midgard.
 | Symptom | Cause | Fix |
 |---|---|---|
 | Notary appointment delayed | Estonian notary processes are fast (digital signatures via e-Residency), but Belgian/Swiss notaries are slower in summer | If using Estonian path, schedule notary appointment via e-Notary system; if using alternative path, schedule outside July-August |
-| Bank refuses to open Foundation account | Crypto-related entity | Use a crypto-friendly bank: SEBA, Sygnum, or specialized providers; otherwise an EU neobank (Bunq, Wise Business) until a primary bank accepts |
-| Initial capital depleted before mainnet | Underestimated audit costs ($150-300k for cycle 1) | Bridge with founder capital or a small private round; budget more conservatively |
-| US person tries to participate in public sale | Geographic restrictions | Implement KYC + IP geofencing on the sale platform; document |
+| Bank refuses to open Foundation account | Crypto-related entity | Ask another bank; an account at a payment institution of the EU can serve until one accepts |
+| Initial capital depleted before mainnet | Underestimated audit costs ($150-300k for cycle 1) | Bridge with founder capital; budget more conservatively |
+| US person tries to participate in a sale, if one is decided | Geographic restrictions | Implement KYC + IP geofencing on the sale platform; document |
 | Conflict-of-interest concerns about Nicolas being founder + board chair | Governance optics | Document a recusal policy: Nicolas recuses on any decision that directly benefits him or his vesting |
 
 ---
 
 ## Critical reminders
 
-1. **Don't sign genesis until you're sure.** The genesis.json is the immutable starting state; mistakes are not fixable without a hard fork.
-2. **Don't deposit 10M KRN into a multisig you haven't tested.** Always test with 100 mukrn first.
+1. **Don't sign genesis until you're sure.** The validators and the constants of a network are fixed there, and no transaction changes them.
+2. **Don't put a pool on an account whose custody you haven't rehearsed** on a test network (Step 3).
 3. **Don't store all signing keys in the same physical location.** Geographic dispersion is the only protection against fire/theft/seizure.
-4. **Don't underestimate the calendar time.** Foundation setup → audit cycle 1 → audit findings remediation → audit cycle 2 → genesis ceremony is realistically 9-15 months even with focus.
+4. **Don't underestimate the calendar time.** Foundation setup → audit cycle 1 → audit findings remediation → testnet and its fixes → audit cycle 2 → genesis ceremony is realistically 12-18 months even with focus.
 5. **Document everything.** Belgian moral rights law protects you, but only if you can prove the authorship and the timeline. Sign your commits, archive your decisions, retain meeting minutes.
 
 ---
@@ -456,6 +438,6 @@ After Foundation is operational:
 1. **Engage audit firms** — see [setup-auditor.md](setup-auditor.md)
 2. **Onboard initial validators** — coordinate via [setup-validator.md](setup-validator.md)
 3. **Run Yggdrasil public testnet** — feedback cycle before mainnet. The Foundation should operate at least one official Heimdall instance per network (devnet, Yggdrasil, Midgard); see [setup-heimdall-operator.md](setup-heimdall-operator.md).
-4. **Plan public sale and genesis ceremony** — Steps 7-8 above
+4. **Plan the genesis ceremony**, and a sale only if one is decided — Steps 7-8 above
 
 The Foundation is the institutional embodiment of Kern. Treat it as the long-term home of the protocol.

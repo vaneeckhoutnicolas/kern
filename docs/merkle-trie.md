@@ -1,203 +1,65 @@
-# Merkle-Patricia Trie — state commitments with proofs
+# State trie — the function `trie` of the state root
 
-This document describes Kern's binary Merkle trie, implemented in [`kern/trie.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/trie.py). It is the v0.4 piece that commits to the accounts with a root against which an account can be proved. A node hashes its state with the function `json` by default; with the function `trie`, which a governance amendment activates, the state root covers the root of this trie. The part "Proofs" says what a proof is checked against, and what a block header carries.
+This page describes the binary trie of Kern. It is one of the two functions a state can name for its root, `json` and `trie`: the genesis of a network gives the first one, and a protocol vote can change it. The rule is in section 4.6 of [`hybrid-signatures.md`](hybrid-signatures.md) and in section 9.13 of [`api-stability.md`](api-stability.md), with test vectors. The code is in [`kern/state.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/state.py).
+
+**No proof of an account exists today.** No format of proof is defined, and the node serves none. A header commits to the state through one hash: whoever has the whole state can compute it, and a client that follows headers alone checks nothing of an account.
 
 ---
 
-## The problem
-
-A blockchain's `state_root` is a hash that commits to every account balance, every contract storage slot, every validator, at a given block. The simplest implementation — `hash(canonical_json(state))` — works in the sense that all honest nodes converge on the same root, but it has two limitations:
-
-1. **No proofs.** A light client (a wallet, an explorer, an oracle) that only follows block headers has no way to *verify* "account A has balance B at state root R" without downloading the entire state.
-2. **No incremental updates.** Every block rebuilds the root from scratch by re-canonicalizing and re-hashing the full state.
-
-Real blockchains solve this with a Merkle trie keyed by account. Ethereum's hex-Patricia trie is the canonical reference; Kern's design is a deliberately simpler binary variant.
-
-## Why a binary trie
-
-Ethereum's Merkle-Patricia trie is **hex** (4-bit nibbles, 17-element branch nodes) for historical compatibility with RLP encoding. The simpler choice is a **binary** radix trie (1-bit branching, 2-element branch nodes). Properties:
-
-| Property | Binary trie | Hex Patricia |
-|---|---|---|
-| Implementation complexity | ~300 lines | ~1500 lines |
-| Proof size | ~30% larger | smaller |
-| Cryptographic safety | identical (both use blake2b/keccak) | identical |
-| Lookup time | O(log₂ n) | O(log₁₆ n) |
-| Insertion logic | clean (binary tree) | complex (path compression + nibble alignment) |
-
-Kern picks the binary variant: the protocol's value is in the *property* (an account can be proved against a root), not in matching Ethereum's specific layout. The 30% size difference is a cheap price for a much simpler implementation and audit surface.
-
-## Design
-
-### Keys
-
-Account addresses are arbitrary-length strings. The trie keys are uniformly 32 bytes (256 bits), derived by hashing:
+## What the two functions hash
 
 ```
-trie_key = blake2b256("kern.trie.key", address.encode("utf-8"))
+json:  state_root = H("kern.state", the state)
+trie:  state_root = H("kern.state", the state, in which balances, nonces and contracts
+                                    are replaced by one field: accounts_root)
 ```
 
-Uniformly-distributed keys mean the trie stays roughly balanced — no adversary can craft an address that creates a degenerate deep path. Lookup time is `O(log n)` where n is the number of accounts.
+`H` is the one hash function of Kern, SHA3-384 over a domain, the identifier of the network and the data (section 4.1 of the note). In both cases the data is the canonical JSON of an object, and every field of the state is under the root: the validators, the registry of keys, the proposals, the parameters and the constants are hashed as they are, whichever function computes it.
 
-### Node structure
+With `trie`, the three tables keyed by address leave the object, and `accounts_root`, the root of the trie of the accounts, stands for them.
 
-A node is one of two kinds:
+## The accounts
 
-- **Leaf.** Holds the *residual key bits* (the part of the 256-bit key not absorbed by the path from root) and the *value* (the canonical account state encoding).
-- **Branch.** Holds two child pointers, `left` (bit 0) and `right` (bit 1). Either or both may be empty (None), which hashes to `0x00...00`.
+An account is an address that is in `balances`, in `nonces` or in `contracts`. The value of its leaf is the canonical JSON of:
 
-### Hashing
-
-Domain-separated blake2b-256:
-
-```
-leaf_hash(key_bits, value)     = blake2b256(key="kern.trie.leaf",
-                                            len(key_bits) || key_bits ||
-                                            len(value) || value)
-
-branch_hash(left, right)        = blake2b256(key="kern.trie.branch", left || right)
-
-empty subtree hash              = 0x00...00 (32 zero bytes)
-```
-
-Domain separation prevents a leaf from being confused with a branch — without it, an adversary might construct a leaf whose hash equals a branch hash, creating proof ambiguity. The keyed-blake2b approach is structurally similar to BLAKE2's tree hashing mode.
-
-### Account encoding
-
-A leaf's value is the canonical JSON encoding of an account state dict:
-
-```json
-{
-  "balance":      <int>,
-  "nonce":        <int>,
-  "code_hash":    <hex string or null>,
-  "storage_root": <hex string or null>
-}
-```
-
-Sorted keys, no whitespace, UTF-8. Deterministic across implementations.
-
-For contract accounts, `code_hash` is the blake2b-256 of the canonical Skald source, and `storage_root` is (currently) a hash of the contract's storage dict. A future version will replace `storage_root` with a per-contract Merkle trie root, giving proofs of individual storage slots — the same architecture, one level down.
-
-## API
-
-```python
-from kern.trie import (
-    MerkleTrie, Proof,
-    address_to_key, make_account, encode_account, decode_account,
-    verify_proof, trie_from_state, state_root_trie_hex,
-)
-
-# Build a trie from scratch
-trie = MerkleTrie()
-trie.set_account("kn1alice", make_account(balance=1000, nonce=3))
-trie.set_account("kn1bob",   make_account(balance=2000))
-root = trie.root_hex()
-
-# Generate a proof
-proof, account = trie.prove_account("kn1alice")
-assert account["balance"] == 1000
-
-# Verify independently
-assert verify_proof(root, proof)
-
-# Build from a chain state dict
-state = {"balances": {...}, "nonces": {...}, "contracts": {...}}
-root = state_root_trie_hex(state)
-```
-
-## Proofs
-
-An inclusion proof for an account is:
-
-```python
-@dataclass
-class Proof:
-    key:                bytes           # 32-byte trie key
-    value:              bytes           # account leaf value
-    leaf_residual_bits: List[int]       # bits of the key not in branch path
-    siblings:           List[bytes]     # sibling hash at each branch level
-    bits_taken:         List[int]       # 0=went left, 1=went right at each level
-```
-
-Verification:
-
-```python
-def verify_proof(root_hex, proof):
-    # 1. Check that bits_taken + leaf_residual_bits reconstitute the full key.
-    # 2. Hash the leaf with leaf_residual_bits and value.
-    # 3. Walk up the tree, combining with each sibling per the recorded direction.
-    # 4. Compare reconstructed root to root_hex.
-```
-
-The verifier needs:
-- The root of the accounts, `root_hex`
-- The `Proof` object
-
-That is enough to verify "the accounts under this root hold an account at this address with this balance and nonce", without trusting the node that produced the proof and without the other accounts.
-
-A block header does not carry that root. With the function `trie`, the `state_root` of a header is the hash of the state in which the root of the accounts stands for the three tables of accounts: to tie a proof to a header, a verifier also needs every other field of that state, hashes them with the root of the accounts as `kern/chain.py::state_root_hex` does, and compares the result with `state_root`. With the function `json`, the default, a header commits to no trie, and a proof of an account cannot be tied to it. No light client exists today.
-
-### Proof sizes
-
-For a chain with N accounts, a proof contains:
-- 32-byte key
-- ~50-byte value (typical account)
-- ~256 leaf residual bits (32 bytes)
-- ~log₂(N) sibling hashes (32 bytes each)
-
-For 100 accounts: ~7 siblings × 32 bytes = ~224 bytes of siblings, plus the leaf + key ≈ 350 bytes raw. Serialized as JSON-hex: ~1.5 KB.
-
-For 1 million accounts: ~20 siblings × 32 bytes = ~640 bytes of siblings, similar overhead. The proof grows logarithmically — even at billion-account scale, proofs stay under 2 KB.
-
-## Performance characteristics
-
-| Operation | Cost |
+| Field | Meaning |
 |---|---|
-| `set(key, value)` | O(log n) hash operations |
-| `get(key)` | O(log n) lookups |
-| `root_hex()` | O(n) if recomputed from scratch (TODO: incremental hashing in v0.5) |
-| `prove(key)` | O(log n) |
-| `verify_proof(root, proof)` | O(log n) hashes |
+| `balance` | What the address holds, 0 when it is not in `balances` |
+| `nonce` | Its nonce, 0 when it is not in `nonces` |
+| `code_hash` | For a contract, `H("kern.code", ...)` of its code |
+| `storage_root` | For a contract, `H("kern.storage", ...)` of the canonical JSON of its storage |
 
-The current implementation rebuilds the trie from scratch on each call (immutable persistent structure). A v0.5 optimization will cache subtree hashes and only re-hash the path from the modified leaf to the root.
+The storage of a contract is one hash, not a trie of its own. The keys of an account are not in the trie: they are in the registry, which is under the state root beside `accounts_root`.
 
-## Why not wire it into chain.py yet?
+## The trie
 
-The v0.4 release ships the trie as an importable module with full tests, but does **not** swap it into `chain.py::state_root_hex()`. The reason is that the state_root commitment is part of the block header signed by the proposer; changing the function changes the state_root values, which is a backward-incompatible network change.
+A binary trie: each node has two children, and the account of an address is reached by following the bits of its position, from the most significant bit of the first byte.
 
-The swap is staged for v0.5, alongside the launch of on-chain governance, so that the migration itself can be governed: the protocol-amendment cycle votes on the trie swap before it activates. This is what governance is for.
+```
+position      = H("kern.trie.key", address)                                 384 bits
+node(S, d)    = 48 zero bytes                                               if S is empty
+              = H("kern.trie.leaf", count || bits || length || value)       if S holds one account
+              = H("kern.trie.branch", node(S0, d + 1) || node(S1, d + 1))   otherwise
+accounts_root = node(every account, 0)
+```
 
-`kern/trie.py::state_root_trie_hex(state)` is the root of the accounts: it holds `balances`, `nonces` and `contracts`, and nothing else of the state. With the function `trie`, `kern/chain.py::state_root_hex(state)` hashes the state with that root in the place of the three tables, so that every other field stays under the state root. A proof of an account is checked against the root of the accounts.
+`S` is the set of the accounts whose positions share their first `d` bits; `S0` holds those whose next bit is 0, and `S1` those whose next bit is 1. In a leaf:
 
-## Comparison with other chains
+- `count` is how many bits of the position the path has not used, 384 - d, on 2 bytes;
+- `bits` are those bits, the first one in the top of the first byte, completed with zero bits to a whole number of bytes;
+- `length` is the number of bytes of the value, on 4 bytes.
 
-| Chain | State commitment | Proof type | Proof size for typical chain state |
-|---|---|---|---|
-| Bitcoin | UTXO set (no Merkle proofs for state) | — | n/a |
-| Ethereum | Merkle-Patricia (hex) | Branch + leaf | ~1.5 KB |
-| Cosmos / Tendermint | IAVL+ tree | AVL-style | ~1 KB |
-| Tezos | Skiplist / Sparse Merkle | Sparse Merkle | ~1 KB |
-| **Kern (v0.4)** | **Binary Merkle radix** | **Binary inclusion** | **~1.5 KB** |
+What follows from that:
 
-Kern's binary Merkle trie has the same security and verifiability properties as Ethereum's hex Patricia, with substantially smaller implementation complexity. It is in the same family as Cosmos's IAVL+ and Tezos's sparse Merkle, with the difference being the specific tree shape and hashing scheme.
+- **One shape.** The root depends on the set of accounts alone, not on the order in which they came. A leaf sits at the first depth where no other position shares its path.
+- **No confusion between a leaf and a branch.** They are hashed under two domains.
+- **Positions are spread by a hash.** An address does not choose where it sits: two addresses at one position would take a collision of `H`.
+- **A root holds for one network.** Its identifier is in every hash.
+
+## What it costs
+
+A node computes a root from the state, for every block: with `json` it hashes the whole state, and with `trie` it hashes each account, then the branches, then the rest of the state. Nothing is kept from one block to the next. Both grow with the state.
 
 ## Reference
 
-[`kern/trie.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/trie.py) (~300 lines) provides the full implementation. [`tests/test_trie.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/tests/test_trie.py) (21 tests) covers:
-
-- Empty trie root determinism
-- Set/get round-trips, single and at scale
-- Get of missing keys returns None
-- Overwrite replaces value
-- Root depends on contents
-- Root is independent of insertion order (a critical invariant)
-- 100-entry insertion + lookup correctness
-- Proof generation + verification, single and at scale
-- Proof rejects tampered values and tampered siblings
-- Proof serialization round-trip (for off-chain use)
-- Proof for missing key raises
-- Account-helper convenience API
-- `trie_from_state` builds a trie from a chain state dict
-- End-to-end light-client verification scenario
-- 32-byte root length sanity
+In [`kern/state.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/state.py): `account` and `accounts`, `trie_key`, `trie_leaf`, `trie_root`, `accounts_root`, `hashed_state` and `state_root`. [`tests/test_state.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/tests/test_state.py) compares them with the vectors of the note (`tests/vectors/kern/profile.json`), and with those of whole states (`tests/vectors/kern/schemas.json`), which a program written in Go computes too.

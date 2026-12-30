@@ -1,5 +1,7 @@
 # Kern v1.1-rc — Compliance, Public Goods, and Oracles
 
+> This page keeps its text as it was written, with the names and the formats of its date: some of the files it names are not in the repository today. [api-stability.md](api-stability.md), section 9, gives the formats and the rules of a node today.
+
 This document consolidates the four verticals introduced in Kern v1.1-rc:
 
 1. **Slashable attestations** (the protocol primitive)
@@ -47,8 +49,8 @@ These four dimensions are not addressable on Ethereum (Solidity doesn't support 
 **API surface added to v1.1**: 3 new OpKinds (ATTEST, REVOKE_ATTESTATION, SLASH_ATTESTATION_EQUIVOCATION), declared as additive in [api-stability.md](api-stability.md).
 
 **Spec**: [`attestations.md`](attestations.md)
-**Code**: [`kern/attestation.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/attestation.py)
-**Tests**: [`tests/test_attestations.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/tests/test_attestations.py) — 25 tests
+**Code**: [`kern/attestation.py`](https://github.com/vaneeckhoutnicolas/kern/blob/82dc740d57979581cf8589f741d126d50f766ef6/kern/attestation.py)
+**Tests**: [`tests/test_attestations.py`](https://github.com/vaneeckhoutnicolas/kern/blob/82dc740d57979581cf8589f741d126d50f766ef6/tests/test_attestations.py) — 25 tests
 
 ### 2.2 STO securities compliance
 

@@ -7,22 +7,34 @@
   <a href="/txs" class="text-xs text-kern-accent hover:underline">← Transactions</a>
   <h1 class="text-2xl font-bold mt-1">Transaction <span class="font-mono text-base">{{ tx.hash[:24] }}…</span></h1>
   <div class="mt-2">
-    <span class="text-xs px-2 py-1 rounded {{ 'bg-emerald-100 text-emerald-800' if tx.success else 'bg-red-100 text-red-800' }}">{{ 'SUCCESS' if tx.success else 'FAILED' }}</span>
-    <span class="text-xs px-2 py-1 rounded bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-300 ml-2">{{ tx.kind }}</span>
+    <span class="text-xs px-2 py-1 rounded bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-300">
+      {{- tx.kind }}</span>
   </div>
+  <p class="text-sm text-gray-600 dark:text-gray-400 mt-3">The node does not say whether the operation of this
+    transaction succeeded.{% if tx.amount is not none %} The amount is the one the transaction asks for, whether it
+    moved or not.{% endif %}{% if tx.code is not none %} The code and the initial storage are those the transaction
+    carries, whether the contract exists or not.{% endif %}</p>
 </section>
 <div class="bg-white dark:bg-kern-800 rounded-lg border border-gray-200 dark:border-kern-700 overflow-hidden mb-6">
   <table class="w-full text-sm">
     <tbody>
       <tr><td class="p-2 bg-gray-50 dark:bg-kern-700 w-1/4 text-xs uppercase text-gray-500">Hash</td><td class="p-2 hash">{{ tx.hash }}</td></tr>
       <tr><td class="p-2 bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500">Block</td><td class="p-2"><a href="/block/{{ tx.block_level }}" class="text-kern-accent hover:underline">#{{ tx.block_level }}</a></td></tr>
+      <tr><td class="p-2 bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500">Position</td>
+        <td class="p-2 font-mono">{{ tx.position }}</td></tr>
       <tr><td class="p-2 bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500">Sender</td><td class="p-2 hash"><a href="/account/{{ tx.sender }}" class="text-kern-accent hover:underline">{{ tx.sender }}</a></td></tr>
       {% if tx.recipient %}<tr><td class="p-2 bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500">Recipient</td><td class="p-2 hash"><a href="/account/{{ tx.recipient }}" class="text-kern-accent hover:underline">{{ tx.recipient }}</a></td></tr>{% endif %}
-      <tr><td class="p-2 bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500">Amount</td><td class="p-2 font-mono">{{ tx.amount_krn }} KRN <span class="text-xs text-gray-500">({{ tx.amount }} mukrn)</span></td></tr>
+      {% if tx.amount is not none %}
+      <tr><td class="p-2 bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500">Amount asked for</td>
+        <td class="p-2 font-mono">{{ tx.amount_krn }} KRN
+          <span class="text-xs text-gray-500">({{ tx.amount }} mukrn)</span></td></tr>
+      {% endif %}
+      {% if tx.entry %}<tr><td class="p-2 bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500">Entry</td>
+        <td class="p-2 font-mono">{{ tx.entry }}</td></tr>{% endif %}
       <tr><td class="p-2 bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500">Fee</td><td class="p-2 font-mono">{{ tx.fee }} mukrn</td></tr>
       <tr><td class="p-2 bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500">Nonce</td><td class="p-2 font-mono">{{ tx.nonce }}</td></tr>
-      <tr><td class="p-2 bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500">Gas used</td><td class="p-2 font-mono">{{ tx.gas_used }}</td></tr>
-      {% if tx.error %}<tr><td class="p-2 bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500">Error</td><td class="p-2 text-red-700 dark:text-red-300">{{ tx.error }}</td></tr>{% endif %}
+      <tr><td class="p-2 bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500">Gas limit</td>
+        <td class="p-2 font-mono">{{ tx.gas_limit }}</td></tr>
     </tbody>
   </table>
 </div>
@@ -32,10 +44,18 @@
   <pre class="bg-white dark:bg-kern-800 rounded border border-gray-200 dark:border-kern-700 p-3 text-xs overflow-x-auto">{{ tx.params | tojson(indent=2) }}</pre>
 </section>
 {% endif %}
-{% if tx.extra %}
-<section>
-  <h2 class="text-sm font-semibold uppercase text-gray-500 mb-2">Handler result</h2>
-  <pre class="bg-white dark:bg-kern-800 rounded border border-gray-200 dark:border-kern-700 p-3 text-xs overflow-x-auto">{{ tx.extra | tojson(indent=2) }}</pre>
+{% if tx.initial_storage is defined %}
+<section class="mb-6">
+  <h2 class="text-sm font-semibold uppercase text-gray-500 mb-2">Initial storage</h2>
+  <pre class="bg-white dark:bg-kern-800 rounded border border-gray-200 dark:border-kern-700 p-3 text-xs
+              overflow-x-auto">{{ tx.initial_storage | tojson(indent=2) }}</pre>
+</section>
+{% endif %}
+{% if tx.code %}
+<section class="mb-6">
+  <h2 class="text-sm font-semibold uppercase text-gray-500 mb-2">Code (Skald)</h2>
+  <pre class="bg-white dark:bg-kern-800 rounded border border-gray-200 dark:border-kern-700 p-3 text-xs
+              overflow-x-auto">{{ tx.code }}</pre>
 </section>
 {% endif %}
 {% endblock %}

@@ -17,7 +17,8 @@ that declares a type returns. It features:
   and `internal` (private helper) functions.
 - Built-ins for the chain context: `sender`, `amount`, `self`, `balance`.
 
-This module exposes two functions used by `kern.chain`:
+This module exposes two functions, which the rules of a block call
+(docs/api-stability.md, section 9.16):
 
     interpret_origination(code, initial_storage, *, sender, self_addr, balance)
         -> storage_dict
@@ -82,6 +83,7 @@ Example contract
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -166,6 +168,21 @@ def _bounded(value: Any) -> Any:
         if size > MAX_TEXT_BYTES:
             raise SkaldError(f"a text is {MAX_TEXT_BYTES} bytes at most, counted in UTF-8")
     return value
+
+
+# How deep the calls of the process that runs a node may go. The depth of a contract is a rule of the language, which
+# the reader and the interpreter hold: a code at that bound takes fewer than 250 frames above the call that runs it,
+# and a node calls it from a few dozen frames. The limit of Python is a guard of the process and never the reason of
+# an answer. A library can set its own when it is imported: the node sets this one once its imports are done, and the
+# interpreter reads it again each time it is asked.
+RECURSION_LIMIT = 1_000
+
+
+def hold_the_recursion_limit() -> None:
+    """Puts the recursion limit of the process at RECURSION_LIMIT, when
+    something set another."""
+    if sys.getrecursionlimit() != RECURSION_LIMIT:
+        sys.setrecursionlimit(RECURSION_LIMIT)
 
 
 # ---------------------------------------------------------------------------
@@ -747,6 +764,10 @@ class _Interp:
         self.storage = storage  # mutated in place
         self.ctx = ctx
         self.locals: Dict[str, Any] = {}
+        # The fields the code declares, by name: the first of each name.
+        self.fields: Dict[str, Param] = {}
+        for p in contract.storage_schema:
+            self.fields.setdefault(p.name, p)
         self.steps = 0  # statements executed and expressions evaluated so far
         self.depth = 0  # statements and expressions in progress
         # What is in progress that reads storage and writes nothing to it:
@@ -848,8 +869,10 @@ class _Interp:
                 # code whose types they do not check.
                 if self.read_only is not None:
                     raise SkaldError(f"{self.read_only} cannot mutate storage field {name!r}")
-                # Storage assignment: type-check against schema.
-                schema = next(p for p in self.contract.storage_schema if p.name == name)
+                # Storage assignment: type-check against schema. A storage that
+                # holds a name its code does not declare has no field for it,
+                # and `next` raises: an origination makes no such storage.
+                schema = next(p for p in (self.fields.get(name),) if p is not None)
                 _typecheck(v, schema.type_, where=f"storage.{name}")
                 self.storage[name] = v
             return None
@@ -1019,9 +1042,11 @@ def interpret_origination(
     sender: Optional[str] = None,
     self_addr: Optional[str] = None,
     balance: int = 0,
+    contract: Optional[Contract] = None,
 ) -> Dict[str, Any]:
     """Parse `code`, type-check it, validate against `initial_storage`, and
-    return the initial storage dict.
+    return the initial storage dict. `contract` is the code already read,
+    by `parse`, when the caller holds it: it is not read again.
 
     Type-checking is mandatory at origination — a contract that fails to
     type-check cannot be deployed.
@@ -1042,12 +1067,12 @@ def interpret_origination(
     _given(sender, 0, self_addr, balance)
     # Import here to avoid circular import (typecheck imports from this module).
     from .typecheck import type_check as _type_check
-    errors = _type_check(code)
+    contract = parse(code) if contract is None else contract
+    errors = _type_check(code, contract)
     if errors:
         lines = [f"  - {e}" for e in errors]
         raise SkaldError("type errors in contract:\n" + "\n".join(lines))
 
-    contract = parse(code)
     storage: Dict[str, Any] = {}
     initial_storage = initial_storage or {}
     for p in contract.storage_schema:
@@ -1078,10 +1103,12 @@ def interpret_call(
     amount: int,
     self_addr: str,
     balance: int = 0,
+    contract: Optional[Contract] = None,
 ) -> Dict[str, Any]:
     """Execute `entry(params)` against a deep-copy of `storage`, check
     invariants, and return the new storage. Raises SkaldError on any
-    Skald-level failure.
+    Skald-level failure. `contract` is the code already read, by `parse`,
+    when the caller holds it: it is not read again.
 
     `balance` is what the contract holds while the entry runs, with the
     `amount` of the call. What is given is of its type, or the call is
@@ -1092,7 +1119,7 @@ def interpret_call(
     reached while the invariants are checked."""
     import copy
     _given(sender, amount, self_addr, balance)
-    contract = parse(code)
+    contract = parse(code) if contract is None else contract
     new_storage = copy.deepcopy(storage)
     if not isinstance(entry, str) or entry not in contract.functions:
         raise SkaldError(f"no such entry: {_named(entry)}")

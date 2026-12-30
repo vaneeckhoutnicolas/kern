@@ -1,163 +1,139 @@
 # State-machine invariants
 
-These are the equations the Kern state machine must preserve after every
-transaction and every block. Each one is enforced by code and pinned by
-an adversarial test; a change that breaks a test below has reintroduced
-the corresponding defect.
+What stays true of the state of a Kern chain, from one block to the next.
+Each of these is a rule of [`api-stability.md`](api-stability.md), sections
+9.12 to 9.18, held by the code and by the tests named here. The blocks of the
+vectors, and blocks drawn at random, lead `kern/transition.py` and a reference
+written apart to the same state:
+`tests/test_transition.py::test_a_whole_block_leads_to_the_state_and_to_the_root_the_vectors_give`
+and
+`tests/test_transition.py::test_blocks_drawn_at_random_lead_the_module_and_the_reference_to_the_same_state_or_the_same_refusal`.
 
-Notation: `B` = `state["balances"]`, `A` = `state["attestations"]`,
-`S` = `state["total_supply"]`, all amounts in mukrn.
+Amounts are in mukrn.
 
 ## 1. Supply conservation
 
 ```
-S == sum(B.values())
-   + sum(a["bond"] for a in A.values())
-   + sum(escrowed governance bonds)
-   + sum(v["stake"] for v in validators)            # bonded own stake (Phase D)
-   + sum(d["amount"] for d in delegations)          # bonded delegations (Phase D)
-   + sum(e["amount"] for e in delegation_unbonding) # unbonding delegations (Phase D)
+total_supply == sum of the balances
+              + sum of the stakes of the validators
+              + sum of the delegations
+              + sum of the delegations that are unbonding
+              + sum of the bonds of the attestations
+              + sum of the bonds of the proposals
 ```
 
-Every mukrn is in exactly one place: a balance, a locked attestation bond,
-a governance proposal bond, a bonded stake or a bonded delegation, live or
-unbonding. Issuance adds to `S` what it credits, in the same step; burns
-(slashing, rejected proposals) subtract from `S` and from the place the
-funds were taken.
+Every mukrn is in exactly one place. A block adds to `total_supply` what it
+mints, and takes from it what it burns: a part of what a slash takes, and half
+the bond of a proposal that is rejected. A state whose sum is not that is not
+a state: `_supply`, in `kern/state.py`, is one of the rules every state is held
+to, and
+`tests/test_state.py::test_every_rule_of_the_module_is_held_by_a_refused_vector`
+holds each of them.
 
-- A block mints what it credits. On a chain whose genesis names no
-  treasury, the treasury share of a reward is not minted, and the half of
-  a rejected proposal's bond that a treasury keeps is burned with the
-  other half. A proposer without a stake of its own receives everything
-  the treasury does not, and shares it with its delegators like any reward.
+The balance of a contract is a balance like another. No KRN leaves it: an
+execution pays nobody.
 
-- Attestation bonds have a single economic owner at any time: the record
-  while locked (including during the unbonding period after revocation),
-  the issuer once released, the slash otherwise. A slash resolves both
-  bonds of the contradicting pair.
-- Pinned by `tests/test_phase_b_bond_lifecycle.py`, including the audit
-  sequence "revoke both halves, then get slashed", and by
-  `tests/test_treasury_and_supply.py`, which checks the equation after
-  every block of a chain that puts something in each of its terms: with a
-  treasury, without one, and with a proposer whose weight is all delegated.
+## 2. Nonces
 
-## 2. Nonce monotonicity
+For each sender, the nonce goes up by exactly one for each transaction that a
+block holds, whether its operation then succeeds or fails. A block that holds
+a transaction under another nonce is invalid.
+`tests/test_transition.py::test_what_a_block_charges_is_what_the_vectors_say`.
 
-For every sender, `state["nonces"][sender]` increases by exactly one for
-each transaction that passes the signature, chain_id, nonce and fee
-checks, whether the operation then succeeds or fails. A transaction that
-fails before the fee debit changes nothing.
+## 3. An operation that fails changes nothing else
 
-Pinned by `tests/test_phase_b_exception_boundary.py::test_every_poison_tx_is_rejected_not_raised`.
+A transaction that a block can charge pays its fee, moves its nonce, and
+records its keys if it is the first of its account. Then its operation
+succeeds, or it fails and changes nothing more. A transaction that a block
+cannot charge makes the block invalid, and a proposer leaves it out.
+`tests/test_transition.py::test_a_refusal_of_the_language_fails_the_operation_and_its_block_stays_valid`
+and
+`tests/test_proposer_selection.py::test_whatever_the_mempool_holds_the_block_is_valid_and_charges_all_it_holds`.
 
-## 3. Exception boundary
+## 4. The same block, the same state
 
-`apply_transaction` never raises. Any failure after the fee debit rolls
-the state back to the post-fee, post-nonce snapshot and returns
-`ok=False`. `propose_block` never raises because of a transaction.
+Applying one block to one state gives one state root on every node. What could
+differ between nodes is not read: no rule of the state reads the clock of the
+machine, a setting of the node or a library that may be absent. Arithmetic is
+on whole numbers, and rounds as section 9.17 says.
+`tests/test_transition.py::test_the_arithmetic_of_a_block_is_what_the_vectors_say`.
 
-Pinned by `tests/test_phase_b_exception_boundary.py`.
+The clock of a node decides when it applies a block and whether its validator
+votes for it (section 9.7), and never what the block does.
 
-## 4. Determinism of the state root
+## 5. Two uses of the stake
 
-Applying the same block to the same state yields the same state root on
-every node. Inputs that could differ between nodes are excluded from
-consensus code: wall-clock time (only header timestamps), local
-configuration (fee rules come from state), optional libraries (RIPEMD-160
-has a portable implementation; BN254 pairings refuse to run without
-py_ecc instead of guessing).
+What backs a validator is its stake and the delegations to it that stand.
 
-Pinned by `tests/test_phase_b_exception_boundary.py::test_block_containing_poison_tx_validates_deterministically`
-and `tests/test_phase_b_precompiles.py`.
+- The reward of a block reads it as the transactions of the block leave it.
+- The votes of the consensus and of the governance read `consensus_set`, the
+  weights of the last snapshot. Inside an epoch a weight only goes down, at
+  once, when a slash or the end of a delegation lowers what backs it.
+- The draw of the proposer reads `draw_weights`, which nothing moves before the
+  next snapshot.
 
-## 5. One view of stake
+`tests/test_the_draw_reads_the_weights_of_its_epoch.py` and
+`tests/test_consensus_rules.py::test_a_slash_lowers_a_weight_at_once_and_its_block_is_certified_with_the_weight_before`.
 
-```
-effective_stake(v) = v.stake + sum(bond.amount for bond in delegations if bond.validator == v)
-staked             = sum(effective_stake(v) for v in validators)
-```
+## 6. One network
 
-The same `effective_stake` drives the issuance staking ratio, reward
-splitting, slashing exposure, and the vote weight on both governance
-tracks. `state["delegations"]` is the only delegation record.
+Every hash holds the identifier of the network, and a transaction names its
+chain. A signature made for another network is no signature here.
+`tests/test_transition.py::test_a_signature_made_for_another_network_is_no_signature_in_a_block`.
 
-Pinned by `tests/test_phase_b_state_rules.py`.
+## 7. The key of a level
 
-## 6. Level
-
-Every transaction in block `N` observes `_current_level == N`.
-
-Pinned by `tests/test_phase_b_state_rules.py::test_transactions_see_the_level_of_their_block`.
-
-## 7. Network binding
-
-If `state["chain_id"]` is set, every applied transaction carries exactly
-that `chain_id` in its signed payload.
-
-Pinned by `tests/test_phase_b_state_rules.py`.
+A signature is verified with the key that the registry holds for its signer at
+its level. A public key is recorded for one address, once, and never again.
+`tests/test_state.py::test_the_key_of_an_address_at_a_level_is_the_last_one_not_above_it`
+and
+`tests/test_consensus_rules.py::test_a_vote_and_a_certificate_are_signed_with_the_key_of_their_level`.
 
 ## 8. Quorum
 
-With `require_quorum=True`, a block at level > 0 is accepted only if
-validators holding more than two thirds of stake produced verified
-ENDORSE signatures over its hash (see [consensus-wire.md](consensus-wire.md)).
-Rewards never depend on unverified signature lists.
+A block is final with a certificate: endorsements of that block, by validators
+that hold more than two thirds of the weight of the state before it, every
+signature verified.
+`tests/test_consensus_rules.py::test_a_certificate_holds_more_than_two_thirds_of_the_stake`
+and
+`tests/test_consensus_rules.py::test_every_signature_of_a_certificate_is_the_one_of_its_validator`.
+No reward depends on a certificate.
 
-Pinned by `tests/test_consensus_wire.py` and
-`tests/test_phase_b_exception_boundary.py::test_extra_commit_entries_do_not_change_rewards`.
+## 9. Weight is collateral
 
-## 9. One consensus validator set
+Every unit of weight is backed by KRN that are held and that a slash can take:
+the stake of a validator, which no transaction withdraws, and the delegations.
+A balance has no weight. KRN that leave a delegation can be slashed for
+`delegation_unbonding_blocks` more levels, never fewer than an epoch, and an
+offence of the consensus can be reported for as long.
 
-The validator set used for block N (proposer selection, vote weights,
-quorum, validation) is `consensus_validator_set(state after N-1)`. It
-changes only at epoch boundaries or, downwards only, when a validator is
-slashed or a bond to it is undelegated (Phase E). A quorum certificate only ever contains verified votes for the
-block it certifies.
+A slash for an offence at level `L` reaches what backed the validator at `L`:
+its stake, and each tranche of a delegation bonded at `L` or before whose
+delegation had not ended before `L`. The amount of a delegation is the sum of
+its tranches.
+`tests/test_transition.py::test_the_arithmetic_of_a_block_is_what_the_vectors_say`.
 
-Pinned by `tests/test_phase_c_bft_quorum.py` and
-`tests/test_phase_c_slashing_and_validator_set.py`.
+## 10. The treasury sends nothing
 
-## 10. Weight is collateral
+The treasury address has no key. What it holds leaves it when guardians release
+a payment that was voted, and in no other way. A block that holds a transaction
+whose sender is the treasury is invalid.
+`tests/test_transition.py::test_what_a_guardian_does_is_what_the_vectors_say`.
 
-Every unit of consensus weight is backed by funds that are locked and
-slashable: bonded own stake and bonded delegations. Liquid balances carry
-no weight. Funds that leave a bond stay slashable for the unbonding
-period, which is never shorter than an epoch, and slashing evidence is
-accepted for that same period.
-
-A slash for an offence at level `L` reaches exactly the stake exposed at
-`L` (Phase E): the validator's own stake, and every delegated tranche
-bonded at or before `L` whose bond had not started unbonding before `L`.
-For every delegation and unbonding record,
-`amount == sum(t["amount"] for t in tranches)`.
-
-Pinned by `tests/test_phase_d_bonded_stake.py` and
-`tests/test_phase_e_bond_timing.py`.
-
-## 11. The treasury sends nothing
-
-A transaction whose sender is `state["treasury_address"]` is refused before
-the fee debit, whatever its kind, its nonce and its fee: it changes
-nothing. A mempool refuses it at its door and removes it when it goes
-through what waits, and a proposer leaves it out of its block
-(`chain.mempool_verdict`). What the treasury holds leaves it when a
-treasury proposal is executed, and in no other way. A genesis whose
-treasury address is the address of one of its validators is refused.
-
-A block that carries such a transaction is still valid, like any block
-that carries a transaction it cannot charge. Structure version 1 makes it
-invalid ([api-stability.md](api-stability.md), section 9.16).
-
-Pinned by `tests/test_treasury_and_supply.py`.
-
-## 12. A double vote is kept
+## 11. A double vote is kept
 
 On the protocol track the first vote of a validator in a phase stands. A
-later vote of that validator in that phase that says something else is
-refused, pays its fee, and stays in the state as a double vote, once for
-that validator and that phase, with the level of its block.
-`SLASH_EQUIVOCATION` punishes a double vote once, as an offence of that
-level (invariant 10). A later vote that says the same thing is a vote like
-the first. On the treasury track a later vote replaces the earlier one.
+different one, later in that phase, pays its fee and is recorded as a double
+vote, once for that validator and that phase, with the level of its block. A
+`slash_equivocation` punishes it once, as an offence of that level. On the
+treasury track a later vote replaces the earlier one.
+`tests/test_transition.py::test_proposals_and_votes_are_what_the_vectors_say`.
 
-Pinned by `tests/test_treasury_and_supply.py`.
+## 12. What a contract holds
+
+The storage of a contract has the fields its code declares, each of its type,
+and its invariants hold after every call that succeeds. What a block adds to the
+contracts of the state is at most `contract_bytes_per_block`, and it holds at
+most `creations_per_block` creations and `calls_per_block` calls.
+`tests/test_transition.py::test_what_a_contract_does_is_what_the_vectors_say_and_the_interpreter_of_the_node_says_the_same`
+and `tests/test_contract_growth.py`.

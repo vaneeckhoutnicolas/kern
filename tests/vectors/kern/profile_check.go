@@ -5,10 +5,10 @@
 // (docs/hybrid-signatures.md), written with the Go standard library alone
 // and independently of tests/profile_reference.py. It recomputes every
 // value of profile.json, every verdict of ed25519_edge_cases.json and of
-// p384_edge_cases.json, which it reads next to the first, verifies the
-// composite signatures of composite_signatures.json, those made in Python
-// and those it made itself, refuses what must be refused, and fails on
-// the first difference.
+// p384_edge_cases.json, and every answer of precompile_0x01.json, two files
+// it reads next to the first, verifies the composite signatures of
+// composite_signatures.json, those made in Python and those it made itself,
+// refuses what must be refused, and fails on the first difference.
 //
 //	go run profile_check.go profile.json ed25519_edge_cases.json composite_signatures.json
 //
@@ -525,11 +525,24 @@ func decodeSignatureText(text string) ([]byte, error) {
 
 // ---------------------------------------------------------------- section 4.1: the other byte layouts
 
-// proposerDraw is the first 8 bytes of the hash of the parent hash and of
-// the round on 4 bytes, read as an integer.
-func proposerDraw(network, parentHash []byte, round uint32) uint64 {
-	data := binary.BigEndian.AppendUint32(append([]byte{}, parentHash...), round)
+// proposerDraw is the first 8 bytes of the hash of the entry of a level and
+// of the round on 4 bytes, read as an integer.
+func proposerDraw(network, entry []byte, round uint32) uint64 {
+	data := binary.BigEndian.AppendUint32(append([]byte{}, entry...), round)
 	return binary.BigEndian.Uint64(h("kern.proposer", network, data)[:8])
+}
+
+// drawEntry is what the draw of the level after a state reads: the seed of
+// the epoch the state holds, its last 8 bytes XORed with that level on 8
+// bytes, most significant byte first.
+func drawEntry(seed []byte, level uint64) []byte {
+	entry := append([]byte{}, seed...)
+	var written [8]byte
+	binary.BigEndian.PutUint64(written[:], level)
+	for i := range written {
+		entry[len(entry)-8+i] ^= written[i]
+	}
+	return entry
 }
 
 func evmCreate(network, creator []byte, nonce uint64) []byte {
@@ -544,6 +557,17 @@ func evmCreate2(network, creator, salt, creationCode []byte) []byte {
 // Ed25519 public key whose signature it has verified.
 func evmSigner(network, publicKey []byte) []byte {
 	return h("kern.evm.signer", network, publicKey)[:20]
+}
+
+// precompile01 is what precompile 0x01 returns for an input: a message of
+// 32 bytes, a public key of 32 and a signature of 64, and nothing after
+// them. An input of another length is refused on its length alone, as a
+// signature the rule of section 2.5 refuses: 32 zero bytes.
+func precompile01(network, input []byte) []byte {
+	if len(input) != 128 || !strictVerify(input[32:64], input[:32], input[64:]) {
+		return make([]byte, 32)
+	}
+	return join(make([]byte, 12), evmSigner(network, input[32:64]))
 }
 
 // ---------------------------------------------------------------- section 4.6: the state trie and the state root
@@ -1572,6 +1596,17 @@ func boolean(v any) string {
 	return ""
 }
 
+// onlyTrue is true and no other value: what an object says by a member it
+// may leave out, so that one meaning has one sequence of bytes.
+func onlyTrue(v any) string {
+	if said, ok := v.(bool); !ok {
+		return "wrong_type"
+	} else if !said {
+		return "out_of_range"
+	}
+	return ""
+}
+
 func oneOf(values ...string) schema {
 	return func(v any) string {
 		s, ok := v.(string)
@@ -2541,6 +2576,24 @@ var theGovernance = ruled(map[string]field{
 
 // The nine parameters of a proposal, each with the range it has there, and
 // all of them present.
+// feeFloorCap is the most a transaction pays to the fee floor, in mukrn: 100 KRN.
+const feeFloorCap = 100000000
+
+// largestFloor is the floor of the largest transaction a block can carry, by
+// the two values of the floor that values holds, 0 for one it does not hold.
+// The largest transaction has maxTransactionBytes bytes: max_block_bytes is
+// never lower. The two ranges keep the sum within 64 bits.
+func largestFloor(values map[string]any) int64 {
+	floor := int64(0)
+	if hasMember(values, "fee_floor_base") {
+		floor += number(values["fee_floor_base"])
+	}
+	if hasMember(values, "fee_floor_per_byte") {
+		floor += number(values["fee_floor_per_byte"]) * maxTransactionBytes
+	}
+	return floor
+}
+
 var theParameters = ruled(map[string]field{
 	"i_min_ppm": required(integer(0, 1000000)), "i_max_ppm": required(integer(0, 1000000)),
 	"target_staking_ratio_ppm": required(integer(0, 1000000)), "target_block_time_ms": required(integer(1, 3600000)),
@@ -2550,6 +2603,9 @@ var theParameters = ruled(map[string]field{
 	"max_block_bytes":    required(integer(maxTransactionBytes, maxBlockBytes)),
 }, rule("`i_min_ppm` is not above `i_max_ppm`.", func(o map[string]any) bool {
 	return number(o["i_min_ppm"]) <= number(o["i_max_ppm"])
+}), rule("`fee_floor_base` plus 131,072 times `fee_floor_per_byte`, the floor of the largest transaction, is not "+
+	"above 100,000,000.", func(o map[string]any) bool {
+	return largestFloor(o) <= feeFloorCap
 }))
 
 var theConstants = ruled(map[string]field{
@@ -2563,6 +2619,13 @@ var theConstants = ruled(map[string]field{
 	"backup_key_delay_blocks": required(aPeriod),
 	// The least time between two blocks, in seconds: 1 at least, so that no two carry the same moment.
 	"min_block_seconds": required(integer(1, maxRound)),
+	// How far behind its clock a validator lets the block of a first proposal be dated, in seconds.
+	"behind_seconds":     required(integer(1, maxRound)),
+	"declaration_blocks": required(aPeriod), "emergency_round_ms": required(integer(1, maxRound)),
+	// The most creations and the most calls of a contract a block holds: 1 at least.
+	"creations_per_block": required(integer(1, maxRound)), "calls_per_block": required(integer(1, maxRound)),
+	// The most bytes the creations and the calls of a block add to the contracts of a state: 1 at least.
+	"contract_bytes_per_block": required(integer(1, maxRound)),
 },
 	// Past the delay the other guardians can release a payment: the delay ends with the wait at the latest.
 	rule("`guardian_delay_blocks` is not above `treasury_release_blocks`.", func(o map[string]any) bool {
@@ -2651,6 +2714,8 @@ var aState = ruled(map[string]field{
 	"contracts":  required(tableOf(anAddress, aContract, 0, -1)),
 	"keys":       required(tableOf(anAddress, someOf(aKeyEntry, 1, -1), 0, -1)),
 	"validators": required(someOf(aValidator, 1, maxValidators)), "consensus_set": required(someOf(aValidator, 1, maxValidators)),
+	"draw_hash":            required(aHash),
+	"draw_weights":         required(someOf(aValidator, 1, maxValidators)),
 	"delegations":          required(tableOf(anAddress, aDelegation, 0, -1)),
 	"delegation_unbonding": required(someOf(anUnbonding, 0, -1)),
 	"attestations":         required(tableOf(aHash, anAttestation, 0, -1)),
@@ -2986,15 +3051,22 @@ var aState = ruled(map[string]field{
 			}
 			return true
 		}),
-	rule("`validators` holds an address once, and `consensus_set` holds the same addresses in the same order.",
+	rule("`validators` holds an address once, and `consensus_set` and `draw_weights` hold the same addresses in the same "+
+		"order.",
 		func(s map[string]any) bool {
-			listed, weighed := objectsOf(listAt(s, "validators")), objectsOf(listAt(s, "consensus_set"))
-			if len(listed) != len(weighed) || len(validatorsOf(s)) != len(listed) {
+			listed := objectsOf(listAt(s, "validators"))
+			if len(validatorsOf(s)) != len(listed) {
 				return false
 			}
-			for i := range listed {
-				if textAt(listed[i], "address") != textAt(weighed[i], "address") {
+			for _, name := range []string{"consensus_set", "draw_weights"} {
+				weighed := objectsOf(listAt(s, name))
+				if len(listed) != len(weighed) {
 					return false
+				}
+				for i := range listed {
+					if textAt(listed[i], "address") != textAt(weighed[i], "address") {
+						return false
+					}
 				}
 			}
 			return true
@@ -3009,8 +3081,15 @@ var anAccount = ruled(map[string]field{
 
 var theGenesis = ruled(map[string]field{
 	"version": required(integer(1, 1)), "scheme": required(integer(1, 1)), "network_id": required(aNetwork),
-	"timestamp": required(integer(0, maxInt)), "state": required(aState),
+	"timestamp": required(integer(0, maxInt)), "state": required(aState), "holds_value": optional(onlyTrue),
 },
+	rule("`draw_weights` is `consensus_set`.", func(g map[string]any) bool {
+		return bytes.Equal(without(map[string]any{"is": mapAt(g, "state")["draw_weights"]}),
+			without(map[string]any{"is": mapAt(g, "state")["consensus_set"]}))
+	}),
+	rule("The `draw_hash` of `state` is 48 bytes of zeros.", func(g map[string]any) bool {
+		return textAt(mapAt(g, "state"), "draw_hash") == strings.Repeat("0", 96)
+	}),
 	rule("`consensus_set` is `validators`.", func(g map[string]any) bool {
 		return bytes.Equal(without(map[string]any{"is": mapAt(g, "state")["consensus_set"]}),
 			without(map[string]any{"is": mapAt(g, "state")["validators"]}))
@@ -3192,7 +3271,14 @@ func decideAll(before map[string]any, protocol, treasury []any) map[string]any {
 		if set, ok := mapAt(payload, "params")["i_max_ppm"]; ok {
 			highest = set
 		}
-		if proposal["passes"] != true || number(lowest) > number(highest) {
+		changed := map[string]any{}
+		for name, value := range parameters {
+			changed[name] = value
+		}
+		for name, value := range mapAt(payload, "params") {
+			changed[name] = value
+		}
+		if proposal["passes"] != true || number(lowest) > number(highest) || largestFloor(changed) > feeFloorCap {
 			lose(amountAt(before, "protocol_bond"))
 			phases["protocol"] = append(phases["protocol"], "rejected")
 			continue
@@ -3640,13 +3726,13 @@ var (
 	keyRules        = []string{"key_missing", "key_carried_again", "key_of_another", "not_a_key", "key_known"}
 	delegatingRules = []string{"no_such_validator", "own_validator", "other_validator", "stake_not_held",
 		"no_delegation", "release_out_of_range"}
-	proposingRules = []string{"not_by_a_validator", "known_proposal", "crossed_rates", "bond_not_held",
-		"voter_not_a_validator", "unknown_proposal", "vote_not_open"}
+	proposingRules = []string{"not_by_a_validator", "known_proposal", "crossed_rates", "floor_above_its_cap",
+		"bond_not_held", "voter_not_a_validator", "unknown_proposal", "vote_not_open"}
 	attestingRules = []string{"amount_not_held", "unknown_attestation", "not_the_issuer", "revoked_already",
 		"slashed_attestation"}
 	contractRules = []string{"code_refused", "fields_out_of_bounds", "undeclared_field", "wrong_value",
 		"address_not_named", "invariant_refused", "not_a_contract", "payment_not_held", "wrong_parameters",
-		"execution_refused"}
+		"execution_refused", "adds_too_much"}
 	rotatingRules = []string{"key_recorded", "earlier_part", "earlier_backup_key", "rotated_already",
 		"level_out_of_range"}
 )
@@ -3861,6 +3947,7 @@ func governOperation(tables map[string]any, book credits, bonds map[string]any, 
 		if rates := mapAt(payload, "params"); hasMember(rates, "i_min_ppm") && hasMember(rates, "i_max_ppm") {
 			breaks["crossed_rates"] = number(rates["i_min_ppm"]) > number(rates["i_max_ppm"])
 		}
+		breaks["floor_above_its_cap"] = largestFloor(mapAt(payload, "params")) > feeFloorCap
 		for _, proposal := range objectsOf(listAt(governance, track)) {
 			breaks["known_proposal"] = breaks["known_proposal"] || textAt(proposal, "proposal_id") == identifier
 		}
@@ -4011,7 +4098,8 @@ func ofType(v any, name string) bool {
 }
 
 // contractOperation applies an originate or a call, around the language.
-func contractOperation(tables map[string]any, book credits, tx map[string]any, language *spoken, position int) string {
+func contractOperation(tables map[string]any, book credits, bound int64, tx map[string]any,
+	language *spoken, position int) string {
 	sender, contracts := textAt(tx, "sender"), mapAt(tables, "contracts")
 	if textAt(tx, "kind") == "originate" {
 		named := mapAt(tx, "initial_storage")
@@ -4051,7 +4139,11 @@ func contractOperation(tables map[string]any, book credits, tx map[string]any, l
 		if holds != true {
 			return "invariant_refused"
 		}
-		contracts[address] = map[string]any{"code": tx["code"], "storage": deepCopy(storage)}
+		created := map[string]any{"code": tx["code"], "storage": deepCopy(storage)}
+		if weightOf(created) > bound {
+			return "adds_too_much"
+		}
+		contracts[address] = created
 		return "originated"
 	}
 	recipient, amount := textAt(tx, "recipient"), amountAt(tx, "amount")
@@ -4077,6 +4169,9 @@ func contractOperation(tables map[string]any, book credits, tx map[string]any, l
 	if !succeeded {
 		return "execution_refused"
 	}
+	if weightOf(left)-weightOf(contract["storage"]) > bound { // the code stays: a call adds what its storage grows by
+		return "adds_too_much"
+	}
 	book.add(sender, new(big.Int).Neg(amount)) // the amount moves only when the execution succeeds
 	book.add(recipient, amount)
 	contract["storage"] = deepCopy(left)
@@ -4101,7 +4196,7 @@ func operateBlock(before map[string]any, operations []any, tables []string, lang
 		case "attest", "revoke_attestation":
 			did = append(did, attestOperation(after, book, levelAt(before, "level"), tx))
 		case "originate", "call":
-			did = append(did, contractOperation(after, book, tx, language, i))
+			did = append(did, contractOperation(after, book, number(before["contract_bytes_per_block"]), tx, language, i))
 		default:
 			panic("an operation that these families do not hold")
 		}
@@ -4199,6 +4294,25 @@ func messageSigned(state, message map[string]any) bool {
 // an offence of consensus did, by position.
 type verifying struct{ reports map[string]any }
 
+// weightOfContracts gives what the contracts of a state weigh: the bytes of
+// the canonical JSON of the entry of each, its code and its storage.
+func weightOfContracts(state map[string]any) int64 {
+	total := int64(0)
+	for _, entry := range mapAt(state, "contracts") {
+		total += weightOf(entry)
+	}
+	return total
+}
+
+// weightOf gives the bytes of the canonical JSON of a value of a state.
+func weightOf(value any) int64 {
+	text, err := canonicalJSON(value)
+	if err != nil {
+		panic(err)
+	}
+	return int64(len(text))
+}
+
 // ------------------------------------------------- a whole block
 
 // applyBlock takes a whole state through a block, by the eight steps of
@@ -4219,11 +4333,33 @@ func applyBlock(state, block map[string]any, language *spoken,
 	if level != levelAt(state, "level")+1 {
 		return nil, nil, "wrong_level", -1
 	}
+	// The rules on the block as a whole that its transactions alone tell come before any of them is looked at, in the
+	// order of section 9.18: the size of the block, then its creations and its calls, counted by their kind.
+	size := 0
+	for _, raw := range transactions {
+		size += transactionSize(raw.(map[string]any))
+	}
+	if int64(size) > number(mapAt(state, "parameters")["max_block_bytes"]) {
+		return nil, nil, "block_too_large", -1
+	}
+	executed := map[string]int64{}
+	for _, raw := range transactions {
+		executed[textAt(raw.(map[string]any), "kind")]++
+	}
+	bounds := mapAt(state, "constants")
+	if executed["originate"] > number(bounds["creations_per_block"]) ||
+		executed["call"] > number(bounds["calls_per_block"]) {
+		return nil, nil, "too_many_executions", -1
+	}
 	after := deepCopy(state).(map[string]any)
 	after["level"] = header["level"] // step 1
 	constants, parameters, nonces := mapAt(after, "constants"), mapAt(after, "parameters"), mapAt(after, "nonces")
 	treasury, governance := textAt(after, "treasury_address"), mapAt(after, "governance")
 	period := levelAt(constants, "delegation_unbonding_blocks")
+	opens := level%levelAt(constants, "epoch_blocks") == 0
+	if opens { // the weights of the draws of the epoch: what stood before the first transaction of the block
+		after["draw_weights"] = backingsOf(state)
+	}
 	supply := amountAt(after, "total_supply")
 	book := credits{} // what every address holds
 	for address, balance := range mapAt(after, "balances") {
@@ -4251,11 +4387,10 @@ func applyBlock(state, block map[string]any, language *spoken,
 		proposal["ended_at"] = header["level"]
 		return bond
 	}
-	failed, size := []any{}, 0
+	failed := []any{}
 	for i, raw := range transactions { // step 2
 		tx := raw.(map[string]any)
 		sender, fee := textAt(tx, "sender"), amountAt(tx, "fee")
-		size += transactionSize(tx)
 		floor := number(parameters["fee_floor_base"]) + number(parameters["fee_floor_per_byte"])*int64(transactionSize(tx))
 		taken := uint64(0)
 		if nonce, sent := nonces[sender]; sent {
@@ -4335,7 +4470,8 @@ func applyBlock(state, block map[string]any, language *spoken,
 		case "attest", "revoke_attestation":
 			done = !has(attestingRules, attestOperation(after, book, level, tx))
 		case "originate", "call":
-			done = !has(contractRules, contractOperation(after, book, tx, language, i))
+			bound := number(constants["contract_bytes_per_block"])
+			done = !has(contractRules, contractOperation(after, book, bound, tx, language, i))
 		case "rotate_key":
 			done = !has(rotatingRules, rotateOperation(mapAt(after, "keys"), level, tx))
 		default:
@@ -4359,8 +4495,8 @@ func applyBlock(state, block map[string]any, language *spoken,
 			failed = append(failed, json.Number(strconv.Itoa(i))) // it stays in the block, and has paid
 		}
 	}
-	if int64(size) > number(parameters["max_block_bytes"]) {
-		return nil, nil, "block_too_large", -1
+	if weightOfContracts(after)-weightOfContracts(state) > number(constants["contract_bytes_per_block"]) {
+		return nil, nil, "contracts_grow_too_much", -1
 	}
 	if !validatorsOf(after)[proposer] {
 		panic("the proposer of a whole block of the vectors is a validator")
@@ -4453,18 +4589,9 @@ func applyBlock(state, block map[string]any, language *spoken,
 		}
 	}
 	after["consensus_slashes"] = recent
-	if level%levelAt(constants, "epoch_blocks") == 0 { // step 8
-		snapshot := []any{}
-		for _, validator := range objectsOf(listAt(after, "validators")) {
-			weight := amountAt(validator, "stake")
-			for _, raw := range mapAt(after, "delegations") {
-				if delegation := raw.(map[string]any); textAt(delegation, "validator") == textAt(validator, "address") {
-					weight.Add(weight, amountAt(delegation, "amount"))
-				}
-			}
-			snapshot = append(snapshot, map[string]any{"address": validator["address"], "stake": asNumber(weight)})
-		}
-		after["consensus_set"] = snapshot
+	if opens { // step 8
+		after["consensus_set"] = backingsOf(after)
+		after["draw_hash"] = header["parent_hash"] // the seed of the draws of the next epoch
 	}
 	balances := map[string]any{}
 	for address, balance := range book {
@@ -4474,6 +4601,22 @@ func applyBlock(state, block map[string]any, language *spoken,
 	}
 	after["balances"], after["total_supply"] = balances, asNumber(supply)
 	return after, failed, "", -1
+}
+
+// backingsOf is what stands behind each validator of a state, in the order of
+// `validators`: its stake, and the delegations to it that have not ended.
+func backingsOf(state map[string]any) []any {
+	backings := []any{}
+	for _, validator := range objectsOf(listAt(state, "validators")) {
+		weight := amountAt(validator, "stake")
+		for _, raw := range mapAt(state, "delegations") {
+			if delegation := raw.(map[string]any); textAt(delegation, "validator") == textAt(validator, "address") {
+				weight.Add(weight, amountAt(delegation, "amount"))
+			}
+		}
+		backings = append(backings, map[string]any{"address": validator["address"], "stake": asNumber(weight)})
+	}
+	return backings
 }
 
 // ------------------------------------------------- the moment of a block
@@ -4505,6 +4648,16 @@ func aheadOf(header map[string]any, clock int64) bool {
 	return dated > clock && dated-clock > clockSeconds
 }
 
+// behindOf says whether a block is dated more than behind_seconds, a
+// constant of the network, behind a clock: a validator does not vote for
+// such a block when it is the block of a first proposal. A block proposed
+// again keeps the moment of its first proposal, and is not judged so. The
+// moment of the block is taken from the clock, as in aheadOf.
+func behindOf(constants, header map[string]any, clock int64) bool {
+	dated := number(header["timestamp"])
+	return clock > dated && clock-dated > number(constants["behind_seconds"])
+}
+
 // ------------------------------------------------- what the consensus checks
 
 // The rules of what the consensus checks of a header, a propose message, a
@@ -4515,24 +4668,24 @@ func aheadOf(header map[string]any, clock int64) bool {
 var consensusRules = []string{"not_this_level", "wrong_parent", "not_the_proposer", "wrong_header_signature",
 	"signer_not_a_validator", "no_quorum", "wrong_message_signature", "not_the_certificate_of_the_block"}
 
-// proposerOf is the validator the draw names for a round on a parent block
-// (note, section 4.1): the number of the draw modulo the total of the
-// weights of the snapshot, then the first validator, in the order of the
-// snapshot, at which the running total exceeds it. The total is counted
-// without a bound.
-func proposerOf(state map[string]any, parentHash []byte, round uint32) string {
-	snapshot := objectsOf(listAt(state, "consensus_set"))
+// proposerOf is the validator the draw names for a round on the entry of a
+// level (note, section 4.1): the number of the draw modulo the total of the
+// weights of `draw_weights`, then the first validator, in the order of that
+// list, at which the running total exceeds it. No other rule reads that list.
+// The total is counted without a bound.
+func proposerOf(state map[string]any, entry []byte, round uint32) string {
+	drawn := objectsOf(listAt(state, "draw_weights"))
 	total := new(big.Int)
-	for _, entry := range snapshot {
+	for _, entry := range drawn {
 		total.Add(total, amountAt(entry, "stake"))
 	}
 	if total.Sign() <= 0 {
-		panic("weights that add up to nothing are not the snapshot of a state: the draw names nobody")
+		panic("weights that add up to nothing are not those of a state: the draw names nobody")
 	}
-	drawn := new(big.Int).Mod(new(big.Int).SetUint64(proposerDraw(schemaNetwork, parentHash, round)), total)
+	number := new(big.Int).Mod(new(big.Int).SetUint64(proposerDraw(schemaNetwork, entry, round)), total)
 	running := new(big.Int)
-	for _, entry := range snapshot {
-		if running.Add(running, amountAt(entry, "stake")).Cmp(drawn) > 0 {
+	for _, entry := range drawn {
+		if running.Add(running, amountAt(entry, "stake")).Cmp(number) > 0 {
 			return textAt(entry, "address")
 		}
 	}
@@ -4576,8 +4729,9 @@ func holdsQuorum(state map[string]any, signers []string) bool {
 // state before it and the header of its parent, which for the block of
 // level 1 is the block of level 0 of the genesis: the level after the
 // state, the hash of the parent, the proposer the draw names for the round
-// `payload_round` on that parent, then its signature in the context
-// kern.header, with the key of the proposer at the level of the header.
+// `payload_round` at that level on the seed of the epoch, then its signature
+// in the context kern.header, with the key of the proposer at the level of
+// the header.
 func headerRule(state, parent, header map[string]any) string {
 	if levelAt(header, "level") != levelAt(state, "level")+1 {
 		return "not_this_level"
@@ -4586,7 +4740,8 @@ func headerRule(state, parent, header map[string]any) string {
 	if textAt(header, "parent_hash") != parentHash {
 		return "wrong_parent"
 	}
-	if textAt(header, "proposer") != proposerOf(state, unhex(parentHash), uint32(levelAt(header, "payload_round"))) {
+	entry := drawEntry(unhex(textAt(state, "draw_hash")), uint64(levelAt(state, "level")+1))
+	if textAt(header, "proposer") != proposerOf(state, entry, uint32(levelAt(header, "payload_round"))) {
 		return "not_the_proposer"
 	}
 	if !verifies(currentKey(state, textAt(header, "proposer"), levelAt(header, "level")), without(header, "signature"),
@@ -4597,13 +4752,14 @@ func headerRule(state, parent, header map[string]any) string {
 }
 
 // proposeRule is what the consensus checks of a propose message: the level
-// after the state, the validator the draw names for its round on the parent,
-// then its signature.
+// after the state, the validator the draw names for its round at that level
+// on the seed of the epoch, then its signature. The parent is not read.
 func proposeRule(state, parent, message map[string]any) string {
 	if levelAt(message, "level") != levelAt(state, "level")+1 {
 		return "not_this_level"
 	}
-	if textAt(message, "validator") != proposerOf(state, unhex(blockHash(parent)), uint32(levelAt(message, "round"))) {
+	entry := drawEntry(unhex(textAt(state, "draw_hash")), uint64(levelAt(state, "level")+1))
+	if textAt(message, "validator") != proposerOf(state, entry, uint32(levelAt(message, "round"))) {
 		return "not_the_proposer"
 	}
 	if !messageSigned(state, message) {
@@ -5368,10 +5524,12 @@ func checkSchemas(path string) {
 			Rule      string          `json:"rule"`
 		} `json:"cadences"`
 		Clocks []struct {
-			Why    string          `json:"why"`
-			Header json.RawMessage `json:"header"`
-			Clock  *int64          `json:"clock"`
-			Ahead  *bool           `json:"ahead"`
+			Why       string          `json:"why"`
+			Header    json.RawMessage `json:"header"`
+			Clock     *int64          `json:"clock"`
+			Constants json.RawMessage `json:"constants"`
+			Ahead     *bool           `json:"ahead"`
+			Behind    *bool           `json:"behind"`
 		} `json:"clocks"`
 		WholeBlockRules map[string]string `json:"whole_block_rules"`
 		Transitions     []struct {
@@ -5694,7 +5852,7 @@ func checkSchemas(path string) {
 		theirs, _ := canonicalJSON(vectors.expand(mustParse(v.Then), 0))
 		check("rotation, "+v.Why, bytes.Equal(mine, theirs))
 	}
-	wholeBlockRules := []string{"wrong_level", "wrong_state_root"}
+	wholeBlockRules := []string{"wrong_level", "too_many_executions", "contracts_grow_too_much", "wrong_state_root"}
 	check("the rules of a whole block are those of this program", fmt.Sprint(sortedNames(asAny(file.WholeBlockRules))) == fmt.Sprint(sortedCopy(wholeBlockRules)))
 	for _, v := range file.Transitions {
 		state, known := vectors.objects[v.From].(map[string]any)
@@ -5774,6 +5932,11 @@ func checkSchemas(path string) {
 		header := vectors.expand(mustParse(v.Header), 0).(map[string]any)
 		form, _ := judge("header", header)
 		check("clock, "+v.Why, form == "" && v.Clock != nil && v.Ahead != nil && *v.Clock >= 0 && aheadOf(header, *v.Clock) == *v.Ahead)
+		constants, _ := mustParse(v.Constants).(map[string]any)
+		known := len(constants) == 1 && integer(1, maxRound)(constants["behind_seconds"]) == ""
+		check("clock, "+v.Why+": the constant", known)
+		check("clock, "+v.Why+": behind",
+			known && v.Behind != nil && v.Clock != nil && behindOf(constants, header, *v.Clock) == *v.Behind)
 	}
 	for _, v := range file.Exchanges {
 		verdicts := exchangeOn(mustParse(v.Steps).([]any))
@@ -5856,7 +6019,7 @@ func signRequests() {
 // signedFamilies are the lists of signed.json that hold vectors, in the
 // order the file gives them.
 var signedFamilies = []string{"blocks", "headers", "proposals", "votes", "certificates", "final_blocks", "state_before",
-	"kept", "draws", "quorums", "backup_keys"}
+	"kept", "draws", "quorums", "backup_keys", "batches"}
 
 // valueAt is what stands at a path of a file: names and positions,
 // separated by dots.
@@ -5933,8 +6096,10 @@ func checkSigned(path string) {
 		}
 	}
 
-	blockRulesHere := append([]string{"wrong_level", "wrong_state_root", "block_too_large", "fee_under_floor",
-		"wrong_chain", "wrong_nonce", "unpaid_fee", "sent_by_treasury", "wrong_signature"}, keyRules...)
+	blockRulesHere := append([]string{"wrong_level", "too_many_executions", "contracts_grow_too_much",
+		"wrong_state_root", "block_too_large",
+		"fee_under_floor", "wrong_chain", "wrong_nonce", "unpaid_fee", "sent_by_treasury", "wrong_signature"},
+		keyRules...)
 	for _, v := range objectsOf(listAt(file, "blocks")) {
 		why := "signed, whole block, " + textAt(v, "why")
 		before, block := stateOf(textAt(v, "from")), mapAt(v, "block")
@@ -6075,11 +6240,14 @@ func checkSigned(path string) {
 		}
 	}
 	for i, v := range objectsOf(listAt(file, "draws")) {
-		parentHash, round := unhex(textAt(v, "parent_hash")), uint32(levelAt(v, "round"))
+		entry := drawEntry(unhex(textAt(v, "draw_hash")), uint64(levelAt(v, "level")))
+		round := uint32(levelAt(v, "round"))
+		check(fmt.Sprintf("signed, draw %d: its entry, the seed and the level", i),
+			hex.EncodeToString(entry) == textAt(v, "entry"))
 		check(fmt.Sprintf("signed, draw %d: its number", i),
-			strconv.FormatUint(proposerDraw(schemaNetwork, parentHash, round), 10) == textAt(v, "number"))
+			strconv.FormatUint(proposerDraw(schemaNetwork, entry, round), 10) == textAt(v, "number"))
 		check(fmt.Sprintf("signed, draw %d: the validator it names", i),
-			proposerOf(v, parentHash, round) == textAt(v, "proposer"))
+			proposerOf(v, entry, round) == textAt(v, "proposer"))
 	}
 	for _, v := range objectsOf(listAt(file, "quorums")) {
 		var signers []string
@@ -6095,6 +6263,20 @@ func checkSigned(path string) {
 		}
 		check(fmt.Sprintf("signed, backup key of %s at level %d", textAt(v, "address"), levelAt(v, "level")),
 			written == textAt(v, "backup_key") && (key == nil) == (v["backup_key"] == nil))
+	}
+	// A rollup batch (section 9.20) is verified with the key the registry of a state holds for its sequencer at
+	// the level of the vector, in the context kern.batch: a batch carries no key. What is signed, and what is
+	// hashed, is the batch without its signature.
+	for _, v := range objectsOf(listAt(file, "batches")) {
+		why := "signed, rollup batch, " + textAt(v, "why")
+		batch := mapAt(v, "batch")
+		form, _ := judge("rollup batch", batch)
+		check(why+": a rollup batch", form == "")
+		check(why+": its hash", same(h("kern.batch", schemaNetwork, without(batch, "signature")), textAt(v, "hash")))
+		key := currentKey(stateOf(textAt(v, "state")), textAt(batch, "sequencer"), levelAt(v, "level"))
+		valid := verifies(key, without(batch, "signature"), batch["signature"], "kern.batch")
+		check(fmt.Sprintf("%s: signed by its sequencer %t, expected %t", why, valid, v["valid"] == true),
+			valid == (v["valid"] == true))
 	}
 
 	// The identities, from their seeds; then every signature, against its record.
@@ -6176,11 +6358,12 @@ func checkSigned(path string) {
 		len(standing) == 0)
 	if failures == 0 {
 		fmt.Printf("signed: %d states, %d whole blocks, %d headers, %d propose messages, %d votes, %d certificates, "+
-			"%d final blocks, %d certificates on the state before their block and %d kept certificates, "+
+			"%d final blocks, %d certificates on the state before their block, %d kept certificates and "+
+			"%d rollup batches, "+
 			"every signature verified, as the Python reference\n",
 			len(states), len(listAt(file, "blocks")), len(listAt(file, "headers")), len(listAt(file, "proposals")),
 			len(listAt(file, "votes")), len(listAt(file, "certificates")), len(listAt(file, "final_blocks")),
-			len(listAt(file, "state_before")), len(listAt(file, "kept")))
+			len(listAt(file, "state_before")), len(listAt(file, "kept")), len(listAt(file, "batches")))
 		fmt.Printf("signed: %d draws, %d quorums, %d backup keys of a level; %d identities from their seeds; "+
 			"%d signatures made in Python verified, %d made here made again byte for byte\n",
 			len(listAt(file, "draws")), len(listAt(file, "quorums")), len(listAt(file, "backup_keys")), len(seeds),
@@ -6607,6 +6790,66 @@ func main() {
 	}
 	check("public keys are in the vectors", len(edge.PublicKeys) > 0)
 
+	// What precompile 0x01 answers, read next to those cases: the twin of each case its input can hold, with
+	// the two verdicts of that case, and inputs of another length.
+	raw, err = os.ReadFile(filepath.Join(filepath.Dir(os.Args[2]), "precompile_0x01.json"))
+	if err != nil {
+		panic(err)
+	}
+	var precompile struct {
+		NetworkID string `json:"network_id"`
+		Twins     []struct {
+			Name      string `json:"name"`
+			PublicKey string `json:"public_key"`
+			Message   string `json:"message"`
+			Signature string `json:"signature"`
+			Valid     bool   `json:"valid"`
+			Lenient   bool   `json:"lenient"`
+			Answer    string `json:"answer"`
+		} `json:"twins"`
+		Lengths []struct {
+			Name   string `json:"name"`
+			Input  string `json:"input"`
+			Answer string `json:"answer"`
+		} `json:"lengths"`
+	}
+	if err := json.Unmarshal(raw, &precompile); err != nil {
+		panic(err)
+	}
+	check("precompile 0x01: the network of the profile", precompile.NetworkID == v.NetworkID)
+	twinsLenientOnly, twinsAnswered, held := 0, 0, 0
+	for _, c := range edge.Cases {
+		if len(unhex(c.PublicKey)) != 32 || len(unhex(c.Signature)) != 64 {
+			continue
+		}
+		if held < len(precompile.Twins) {
+			twin := precompile.Twins[held]
+			check("twin of "+c.Name, twin.Name == c.Name && twin.PublicKey == c.PublicKey &&
+				twin.Valid == c.Valid && twin.Lenient == c.Lenient)
+		}
+		held++
+	}
+	check("a twin for each case the input can hold", held > 0 && held == len(precompile.Twins))
+	refusal := strings.Repeat("0", 64) // 32 zero bytes
+	for _, c := range precompile.Twins {
+		pk, msg, sig := unhex(c.PublicKey), unhex(c.Message), unhex(c.Signature)
+		check("Ed25519 rule, twin: "+c.Name, len(msg) == 32 && strictVerify(pk, msg, sig) == c.Valid)
+		check("Ed25519 standard library alone, twin: "+c.Name, lenientVerify(pk, msg, sig) == c.Lenient)
+		check("precompile 0x01, twin: "+c.Name, same(precompile01(network, join(msg, pk, sig)), c.Answer))
+		if c.Lenient && !c.Valid {
+			twinsLenientOnly++
+		}
+		if c.Answer != refusal {
+			twinsAnswered++
+		}
+	}
+	for _, c := range precompile.Lengths {
+		input := unhex(c.Input)
+		check("precompile 0x01, "+c.Name,
+			len(input) != 128 && c.Answer == refusal && same(precompile01(network, input), c.Answer))
+	}
+	check("inputs of another length are in the vectors", len(precompile.Lengths) > 0)
+
 	// The cases of the rule of section 2.6, read next to those of Ed25519.
 	raw, err = os.ReadFile(filepath.Join(filepath.Dir(os.Args[2]), "p384_edge_cases.json"))
 	if err != nil {
@@ -6659,6 +6902,9 @@ func main() {
 	fmt.Printf("1 contract address, %d proposer draws, 3 Mini-EVM addresses, %d objects, %d trie leaves, %d trie roots, %d state roots\n",
 		len(v.Proposer), len(v.Objects), len(v.Trie.Leaves), len(v.Trie.Roots), len(v.State))
 	fmt.Printf("%d Ed25519 cases, %d of them accepted by the standard library alone and refused by the rule\n", len(edge.Cases), lenientOnly)
+	fmt.Printf("%d twins of these cases through precompile 0x01: %d answered with an address, %d refused that the "+
+		"standard library alone accepts; %d inputs of another length refused\n",
+		len(precompile.Twins), twinsAnswered, twinsLenientOnly, len(precompile.Lengths))
 	fmt.Printf("%d Ed25519 public keys under rule 2 alone, %d of them refused; %d text forms accepted, %d spellings refused\n",
 		len(edge.PublicKeys), keysRefused, len(v.TextForms.Accepted), len(v.TextForms.Refused))
 	fmt.Printf("%d cases of the rule of P-384: %d valid, %d more valid for the RFC, which accepts a high s, %d through rules 1 to 4\n",

@@ -1,5 +1,7 @@
 # Kern v0.6 — what changed
 
+> This page keeps its text as it was written, with the names and the formats of its date: some of the files it names are not in the repository today. [api-stability.md](api-stability.md), section 9, gives the formats and the rules of a node today.
+
 This document summarizes the v0.6 changes made on top of v0.5. The headline change is **governance now runs through chain transactions, not Python calls**. The v0.5 release shipped governance as a working state machine that was *invoked manually* by tests; v0.6 makes it the chain's normal operation.
 
 Three pieces:
@@ -167,7 +169,7 @@ The not-yet-implemented BN254 ops (point addition, scalar multiplication, pairin
 
 ## End-to-end demonstration
 
-The integration test [`tests/test_governance_integration.py::test_e2e_state_root_function_swap_via_tx`](https://github.com/vaneeckhoutnicolas/kern/blob/main/tests/test_governance_integration.py) drives the full v0.6 flow:
+The integration test [`tests/test_governance_integration.py::test_e2e_state_root_function_swap_via_tx`](https://github.com/vaneeckhoutnicolas/kern/blob/82dc740d57979581cf8589f741d126d50f766ef6/tests/test_governance_integration.py) drives the full v0.6 flow:
 
 1. A validator injects a `GOVERNANCE_PROPOSE` transaction with payload `{"swap": "state_root_function", "to": "trie"}`.
 2. The next block includes the transaction; the proposal appears in `state["governance"]["protocol"]["proposals"]`. The submitter's bond is escrowed.

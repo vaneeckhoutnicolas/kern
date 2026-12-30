@@ -9,11 +9,11 @@
 
 ## Why an RFP
 
-Heimdall (kern_explorer in this repo) is the reference explorer and monitoring stack shipped with the Kern v1.1-rc reference implementation. It is intentionally minimal: a 4-session build delivering a FastAPI app, a SQLite indexer, Jinja2 + Tailwind UI, and Prometheus instrumentation, totalling ~2,200 lines of Python and 18 HTML templates.
+Heimdall (kern_explorer in this repo) is the reference explorer and monitoring stack shipped with the Kern reference implementation. It is intentionally minimal: a FastAPI app, a SQLite indexer, Jinja2 + Tailwind UI, and Prometheus instrumentation. Heimdall shows the blocks, the transactions, the accounts and the validators, as its node gives them. It keeps no contracts, no attestations and no slashings on a network of structure version 1: the answer of the node for a block does not say whether the operation of a transaction succeeded, nor what it creates.
 
 Heimdall is **enough for**: devnet, Yggdrasil testnet operations, the Foundation's own monitoring of Midgard mainnet, and any organization that wants self-hosted chain introspection.
 
-Heimdall is **not enough for**: the public-facing canonical explorer at `explorer.kern.protocol` that a token holder, dApp developer, or regulator would visit. That product needs the polish, performance, and feature breadth of an Etherscan or a Tzkt — built and operated by a dedicated team with a multi-year mandate.
+Heimdall is **not enough for**: the public-facing canonical explorer that a token holder, dApp developer, or regulator would visit. That product needs the polish, performance, and feature breadth of a mature public explorer — built and operated by a dedicated team with a multi-year mandate.
 
 This RFP defines what the Foundation will eventually solicit for that next-generation explorer.
 
@@ -31,12 +31,10 @@ Before then, Heimdall covers the gap. Public visibility on Yggdrasil traffic via
 
 Vendors should expect to reuse — or interoperate with — these existing artefacts :
 
-- **The indexer schema** (SQLite or Postgres per [`heimdall-postgres-migration.md`](heimdall-postgres-migration.md)) is documented and stable. A next-gen explorer can either re-index from RPC or read directly from the same Postgres.
-- **The Skald template detection rules** (`kern_explorer/indexer.py:TEMPLATE_PATTERNS`) classify originated contracts as STO / PGF / oracle / other. These have to be maintained as new templates ship; today there are 10.
-- **The vertical summary heuristics** (`compute_vertical_summary()`) derive securities compliance, oracle health, etc. from storage. The same logic applies to a next-gen UI.
+- **The indexer schema** (SQLite or Postgres per [`heimdall-postgres-migration.md`](heimdall-postgres-migration.md)) is documented. A next-gen explorer can either re-index from RPC or read directly from the same Postgres.
 - **The Prometheus metrics surface** (`kern_explorer/metrics.py`) is the canonical source for Heimdall operational telemetry. A next-gen explorer should emit at least a superset, never a strict subset.
 - **The Grafana dashboards** (`kern_explorer/monitoring/grafana/`) are reusable as-is by any system using the same metrics.
-- **The alerting rules and ops runbook** define what "abnormal" looks like across the chain.
+- **The alerting rules and ops runbook** say what to look at when the chain or the index stops.
 - **The API surface** documented in [`setup-heimdall-operator.md`](setup-heimdall-operator.md) section "Programmatic access". A next-gen explorer should provide at least an equivalent set.
 
 ---
@@ -48,7 +46,7 @@ The next-generation explorer should provide all of the following.
 ### Must have
 
 1. **Real-time chain inspection** — blocks, transactions, accounts, validators, contracts. Refresh latency ≤ 5 seconds from RPC.
-2. **All Heimdall vertical dashboards, at parity or better** — attestations, STO compliance, public goods, oracles. The dashboards should be at least as informative as Heimdall's, ideally with richer drill-downs (e.g. per-issuer reputation across schemas, per-feeder anomaly history with confidence intervals).
+2. **Views of what contracts and attestations hold** — attestations, tokenized securities, public goods, oracles. They wait for a node that says what became of each operation, which the interface of a node does not give today ([`api.md`](api.md)).
 3. **Search**: by block level, block hash, transaction hash, account address, attestation ID, schema ID, contract address, contract name. Fuzzy match where appropriate.
 4. **API**: public REST and/or GraphQL, documented with OpenAPI/GraphQL schema, with rate-limited free tier and authenticated paid tier.
 5. **Wallet integrations**: show holdings, delegations, attestations for any kn1 address. "What does this address do?" should answer in one click.
@@ -96,7 +94,7 @@ The next-generation explorer should provide all of the following.
 
 - **Open source**: the explorer software must be open-source under a permissive license (Apache-2.0 like Kern itself is preferred). The Foundation will fund development; the community gets the artifact.
 - **Self-hostable**: any third party should be able to run their own instance from public source + a Kern RPC endpoint. Vendor lock-in to the SaaS instance is a disqualifying property.
-- **Cloud-portable**: deployable on at least 3 of {AWS, GCP, Azure, Hetzner, OVH, on-prem k8s}. No proprietary BaaS dependencies.
+- **Cloud-portable**: deployable on at least three clouds of different providers, and on-prem (k8s). No proprietary BaaS dependencies.
 - **Reproducible builds**: deployment artifacts produced from a tagged source revision with verifiable checksums.
 
 ### Security
@@ -116,7 +114,7 @@ The next-generation explorer should provide all of the following.
 
 Bids will be evaluated on :
 
-1. **Demonstrated capability**: prior delivery of an explorer for an analogous chain (Etherscan, Tzkt, Blockscout, Subscan teams are exemplars)
+1. **Demonstrated capability**: prior delivery of an explorer for an analogous chain
 2. **Architecture clarity**: how does the proposed system scale to mainnet load; what are the bottlenecks; what's the indexing pipeline
 3. **Open-source commitment**: license terms, governance of the codebase, contribution model
 4. **Team continuity**: not just for v1 build but for years of operation
@@ -159,7 +157,5 @@ Submission via the Foundation's email (TBD). The Foundation will publish a short
 - [`setup-foundation.md`](setup-foundation.md) — the entity that will issue this RFP
 
 ---
-
-*This RFP draft is part of the Heimdall delivery (Session 4/4). It defines what success looks like beyond the reference implementation, so the community has a north star.*
 
 *Founder: Nicolas Van Eeckhout. License: Apache-2.0.*

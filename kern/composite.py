@@ -22,8 +22,8 @@ It also keeps the rule of Kern for Ed25519 (section 2.5 of the note). No
 composite signature uses Ed25519 any more: that rule is the one of
 precompile 0x01.
 
-Nothing in the node uses this module yet: every signature the chain checks
-is still Ed25519 (docs/cryptographic-inventory.md).
+The node uses this module through kern.keys: every signature it makes or
+verifies is one of this composite.
 
 What a caller must keep in mind (RFC 10073, sections 9.2 and 9.3):
 - both components are randomized: two signatures of one message have

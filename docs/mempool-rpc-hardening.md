@@ -1,99 +1,122 @@
 # Mempool bounds & RPC rate limiting (node-local DoS hardening)
 
-The Kern node accepts unconfirmed transactions on two surfaces: the
-write-facing RPC endpoint `POST /chain/inject_transaction`, and the P2P
-gossip channel (`Node._on_tx_msg`). Both feed the same SQLite-backed
-mempool. Before this change the mempool grew without bound and the RPC
-endpoint applied no per-client throttling, so a single peer could exhaust
-a node's memory with cheap, never-includable transactions — a purely
-**local** denial-of-service vector (it degrades an individual node; it is
-not a consensus-safety issue and so, unlike the
-[fee floor](fee-floor.md), it is *not* a chain rule).
+A Kern node accepts unconfirmed transactions on two surfaces: the
+write-facing RPC endpoint `POST /chain/inject_transaction`, and the
+transactions its peers relay. Both go through one door and feed the same
+SQLite-backed mempool. This page says what bounds them. These bounds are
+**local**: they protect one node, they are not rules of the chain, and,
+unlike the [fee floor](fee-floor.md), another node may take others.
 
-## What changed
+## What bounds a node
 
 ### 1. Bounded mempool (`kern/storage.py`)
 
-`Storage.add_to_mempool` now enforces two caps and returns a boolean
-admission result:
+`Storage.add_to_mempool` holds two caps and returns a boolean admission
+result:
 
 - **Per-sender cap** (`max_mempool_per_sender`, default `256`): one
-  sender cannot hold more than this many pending transactions. This is
-  the cap that matters against a flood, because signing volume from a
-  single key is the cheap-to-produce resource.
+  sender cannot hold more than this many pending transactions.
 - **Global cap** (`max_mempool_size`, default `50_000`): a hard ceiling
-  on total pending transactions regardless of sender, bounding worst-case
-  memory across many senders.
+  on total pending transactions regardless of sender.
+
+- **A queue for the creations of contracts and one for the calls**
+  (`EXECUTION_QUEUE_BLOCKS`, 64 blocks): a block holds few of them, by the
+  constants `creations_per_block` and `calls_per_block`
+  ([api-stability.md](api-stability.md), section 9.18), so few wait. Of each
+  kind a node holds as many as 64 blocks take. Of one sender it holds as many
+  as one block takes, and 4 at least (`LEAST_EXECUTIONS_OF_A_SENDER`): the
+  places of a sender share the queue between the senders. The door of the
+  node (`Node.admit_transaction`) refuses what comes beyond, with its own
+  reason, and `429` for a client; it refuses no transfer for it. In a full
+  queue a creation or a call that the next
+  block can charge takes the place of one that waits for its nonce, by the
+  rule of a full mempool (section 4).
 
 A re-submission of a transaction already in the mempool (same hash) keeps
 its row and its place, and **never** counts against either cap, so honest
 resubmission and gossip duplication are always allowed.
 
-Because both caps live in `add_to_mempool`, they protect **every** intake
-route — the RPC path and the gossip path both go through this method, so
-neither can bypass the bound.
-
-The mempool table gains a `sender` column to make the per-sender count an
-indexed `COUNT(*)` rather than a full scan + JSON parse. Databases created
-before this change are migrated transparently on open (an idempotent
-`ALTER TABLE ... ADD COLUMN`).
-
-Both limits are constructor parameters, so a deployment can tune them
-(for example, a permissioned validator may want a tighter per-sender cap).
+Both caps are constructor parameters of the storage, so a deployment can
+tune them (for example, a permissioned validator may want a tighter
+per-sender cap).
 
 ### 2. RPC rate limiter (`kern/rpc.py`)
 
-`POST /chain/inject_transaction` is now guarded by an in-process
+`POST /chain/inject_transaction` is guarded by an in-process
 sliding-window `RateLimiter` keyed by client identity (`req.remote`):
 at most `rate_limit_max` injections (default `100`) per
 `rate_limit_window_s` (default `10s`). Over-budget requests get
-`429 Too Many Requests` with a `Retry-After` header. When admission fails
-for a mempool-cap reason, the endpoint also returns `429` with an
-explanatory body. A transaction is broadcast to peers only *after* it is
-accepted locally, so a rejected transaction is not gossiped.
+`429 Too Many Requests` with a `Retry-After` header, before their body is
+read. When a transaction finds no room in the mempool or in its queue, the
+endpoint also returns `429` with an explanatory body. A transaction is
+broadcast to peers only *after* it is accepted locally, so a rejected
+transaction is not gossiped.
 
 ### 3. Read throttling (`kern/rpc.py`)
 
-Every `GET` endpoint is wrapped by a middleware (`make_read_throttle`) that
-applies a **separate, more generous** per-client budget
-(`read_rate_limit_max`, default `600` per window). Reads are far cheaper to
-issue than the write path, so a GET flood — of `/metrics`, `/chain/head`,
-`/chain/mempool` — was the larger residual exposure once injection was
-throttled. The read budget is high enough that legitimate polling (block
-explorers, Prometheus scrapes) is never affected, while a flood is shed
-with `429 + Retry-After`. The liveness endpoint `/chain/health` is
-**exempt**, so a `429` can never be misread as an unhealthy node by a load
-balancer or monitor. Non-`GET` requests pass through untouched (the write
-path does its own, stricter limiting).
+Every other request is counted by a middleware (`make_read_throttle`) with a
+**separate, more generous** per-client budget (`read_rate_limit_max`, default
+`600` per window), which leaves room for block explorers and Prometheus
+scrapes, and a flood is shed with `429 + Retry-After`. The liveness endpoint
+`/chain/health` is **exempt**, so a `429` can never be misread as an unhealthy
+node by a load balancer or monitor.
 
-`/chain/mempool` is additionally bounded: it now reports the true mempool
-size but serialises only a capped slice of hashes (1,000), where it
-previously drained up to 10,000 rows per call — removing a cheap
-amplification vector.
+`/chain/mempool` gives the true mempool size and the hashes of the 1,000
+oldest transactions at most.
 
-### 4. What a node takes, and what a proposer takes from it (`kern/chain.py`)
+What one client can hold open is bounded too: 256 connections in all and 32
+from one host, 30 seconds for the head of a request, 10 seconds and 1 MiB for
+its body, 10 seconds to take an answer. Past one of these, the connection
+ends.
 
-A block charges a transaction as soon as its chain, its signature, its
-nonce and its fee are right; from there the fee is paid, whatever the
+### 4. What a node takes, and what a proposer takes from it (`kern/ledger.py`)
+
+A block charges a transaction as soon as its chain, its keys, its signature,
+its nonce and its fee are right; from there the fee is paid, whatever the
 operation does next. For the block that is built next, a transaction is
 therefore in one of three cases, and four facts tell which: its sender, its
-nonce, its fee and its size (`chain.mempool_verdict`).
+nonce, its fee and its size (`verdict`, in `kern/ledger.py`).
 
 | Verdict | When | At the door of the mempool | In front of a proposer |
 |---|---|---|---|
 | take | Its nonce is the nonce of its account, and the sender holds the fee | Taken | In the block, whether its operation then succeeds or fails |
-| wait | Its nonce is ahead of its account, by 256 at most, and the sender holds the fee | Taken | Left in the mempool |
-| drop | Its nonce is consumed, or more than 256 ahead; the sender does not hold the fee; the fee is under the [fee floor](fee-floor.md), when the floor is on; it is more than 131,072 bytes; it is signed for another chain; its sender is the treasury address, which sends nothing | Refused | Removed from the mempool |
+| wait | Its nonce is ahead of its account, by 256 at most, and the sender holds the fee | Taken; a creation or a call, only behind an unbroken run (below) | Left in the mempool |
+| drop | Its nonce is consumed, or more than 256 ahead; the sender does not hold the fee; the fee is under the [fee floor](fee-floor.md), when the floor is on; it is more than 131,072 bytes; its sender is the treasury address, which sends nothing | Refused | Removed from the mempool |
 
 **At the door.** `Node.admit_transaction` is the one way in, for a
-transaction that a peer sends and for one that a client posts. It applies
-the table to the head of the chain (`chain.admission_error`), then verifies
-the signature, then applies the two caps of section 1: the checks that cost
-least come first. A transaction that is refused is neither stored nor
-passed on to peers, and it is not remembered either: it is looked at again
-when it comes again, since its account may have moved. A client is answered
-`400` with the reason. A full mempool is the one refusal that says nothing
-against the transaction, and is answered `429`.
+transaction that a peer sends and for one that a client posts. It checks the
+schema of the transaction, then its chain, then applies the table to the head
+of the chain, then verifies its keys and its signature (`door`, in
+`kern/ledger.py`), then applies the caps of section 1: the checks that cost
+least come first. The first transaction of an account carries its two keys,
+and one of its later transactions can wait beside it. A transaction that is
+refused is neither stored nor passed on to peers, and it is not remembered
+either: it is looked at again when it comes again, since its account may have
+moved. A client is answered `400` with the reason, and `429` for a lack of
+room: the same transaction can be taken later.
+
+A transaction whose signature does not hold closes no connection, since two
+honest nodes whose heads differ can disagree on the key of an account. When one
+connection brings more than 16 of them within 60 seconds, the node looks at none
+of its transactions for 60 seconds, and takes its blocks, its proposals and its
+votes meanwhile ([`consensus-wire.md`](consensus-wire.md), "Message kinds").
+Nothing brings back a transaction that was relayed by that connection meanwhile:
+whoever sent it sends it again, and the node that holds it relays it once more.
+
+**A creation or a call waits behind an unbroken run.** Each nonce from the
+one of its account to the one before its own is held by a transaction that
+waits too, of whatever kind. Otherwise it is refused, `400` for a client,
+with the first nonce that is missing. When a transaction of the run leaves without
+being in a block, the creations and the calls behind it leave with it, and
+what is of another kind stays. When a block makes one of them the next of its
+account, the node sends it to its peers once more. Whoever sends several
+sends them in the order of their nonces.
+
+**One first transaction for each public key.** The first transaction of an
+account carries its two keys, and its address commits to both: one public key
+gives another account with each backup key. A block records a public key for
+one account. Of the accounts that one public key gives, the first transaction
+of one waits at a time, and none once an account has had that key.
 
 **One transaction of a sender for each nonce.** A block takes one
 transaction of a sender for a nonce, so a mempool keeps one. A second
@@ -108,9 +131,8 @@ refused for want of room while something else can give way
 more. If the mempool is still full, the transaction takes the place of one
 that waits: the one farthest ahead of its account and, among those as far
 ahead, the one that came last. A transaction that waits takes the place of
-none, and is answered `429` as before. Going through a mempool of 50,000
-rows takes about a fifth of a second, so a node does it once for a head at
-most, and only when its mempool is full: what gives way until the head
+none, and is answered `429`. A node goes through its mempool once for a head at
+most, and only when it is full: what gives way until the head
 moves is taken from what it found then. A sender that holds its 256 places
 makes room among its own transactions, by the same rule. What gave way is
 forgotten, and is taken again if it comes again when there is room.
@@ -118,27 +140,31 @@ forgotten, and is taken again if it comes again when there is room.
 **After each block.** Every node removes from its mempool what the block
 consumed: any transaction of a sender of the block under a nonce that its
 account has passed. A peer can have sent this node another transaction than
-the one the proposer took, for the same nonce.
+the one the proposer took, for the same nonce. The node then looks again at
+the creations and the calls that wait, and at the start of the run each waits
+behind: what the table now drops leaves with the creations and the calls
+behind it. So does a first transaction whose public key the block recorded for
+another account. When a block changes the key of an account, all that waited
+of that account leaves: it is signed with the key that is replaced, and its
+sender signs it again with the new one. This look costs what waits in the two
+queues, whose length follows the bounds of the genesis.
 
-**In front of a proposer.** `propose_block` reads the mempool in the order
+**In front of a proposer.** `Ledger.build` reads the mempool in the order
 of arrival and stops when its block is full: 5,000 transactions
-(`BakerConfig.max_txs_per_block`), or the bytes that
-`chain.proposed_block_bytes` gives, which are `max_block_bytes` when the
-fee floor is on and 8,388,608 otherwise, so that a block always travels in
-one frame. A transaction that does not fit in what is left ends the block:
-what came after it waits for its turn. The table is applied to the state as
+(`BakerConfig.max_txs_per_block`), or the `max_block_bytes` of the state. A
+transaction that does not fit in what is left ends the block: what came after
+it waits for its turn. A creation or a call for which the block has no room,
+by their number or by what they would add to the contracts, waits, and the
+block goes on with what follows. The table is applied to the state as
 the block has made it so far, so a transaction paid for by an earlier one
-of the same block is taken. What the block takes is applied once, on one
-copy of the state. A transaction that pays its fee and then fails is in the
-block, as every validator applies it (`apply_block`), and leaves the
+of the same block is taken. A transaction that pays its fee and then fails is
+in the block, as every validator applies it, and leaves the
 mempool with it. What is dropped is removed from the mempool.
 
-**The rows.** Each row of the mempool carries the nonce, the fee and the
-size of its transaction next to its sender. A proposer reads these rows,
-and decodes only the transactions its block takes: a transaction that waits
-costs it one row. The three columns are added on open to a database written
-by an older node, and filled from the transactions it holds; a row that is
-not a transaction is removed.
+**The rows.** Each row of the mempool carries the nonce, the fee, the
+size and the kind of its transaction next to its sender, and the public key
+it carries, if any. A proposer reads these rows, and decodes only the
+transactions its block takes: a transaction that waits costs it one row.
 
 **The reports of a validator.** The slashing reports a validator files
 itself go through the same door. A report takes the first nonce that
@@ -148,28 +174,6 @@ waiting, keeps the evidence and files it when it can. It keeps it too when
 the mempool has no room for the report: a mempool without room says
 nothing against a transaction.
 
-These are the choices of a node, not rules of consensus: a block that holds
-a transaction of more than 131,072 bytes is a valid block today. Structure
-version 1 makes these sizes rules of the chain
-([`api-stability.md`](api-stability.md), section 9.3).
-
-Before this rule a node took any transaction that was well formed and well
-signed. A proposer tried the 5,000 oldest ones, each on a full copy of the
-state, and left out every one whose operation failed, although the block
-would have charged it. Transactions that could only fail stayed in the
-mempool for ever, were tried again at every block, and hid those that came
-after them. The proposer did not look at the fee floor either: with the
-floor on, it built blocks that every validator refused.
-
-Three ways were then left to keep a mempool full for next to nothing, so
-that a node refused every transaction that came after. Transactions parked
-ahead of their account, without the nonce that would let a block take them,
-waited for ever. A sender could have 256 transactions wait for one nonce,
-of which a block takes one. And only a proposer removed what no block could
-charge any more, when its turn came: a node that does not propose kept it.
-A slashing report that found the mempool full was lost with its evidence.
-The three rules above close them.
-
 ## Scope and limitations
 
 This is a **first line of defence**, not a complete anti-DoS posture:
@@ -178,37 +182,28 @@ This is a **first line of defence**, not a complete anti-DoS posture:
   immediate peer address, so they do not by themselves defend against a
   distributed flood from many source addresses, nor against many clients
   sharing one NAT/proxy address. Production deployments should still front
-  the RPC with an edge proxy / WAF and, where applicable, authentication —
-  see the operator runbook.
+  the RPC with an edge proxy / WAF and, where applicable, authentication.
 - The mempool caps bound *memory*, not *bandwidth*: gossip validation
   still costs CPU per received transaction, a signature check for each
-  one that a block could charge. Peer scoring and gossip-layer throttling
-  remain future work and are tracked alongside the broader network
-  hardening in the security review.
+  one that a block could charge. A connection that brings more than 16 refused
+  frames is closed. Peer scoring remains future work.
 - The order of the mempool is the order of arrival. Ordering by fee is
   future work.
 - A mempool that holds only transactions the next block can charge is full
   for the one that comes next, until a block takes some of them. What
-  prices that room is the fee, and the [fee floor](fee-floor.md) is off by
-  default.
+  prices that room is the fee, and the [fee floor](fee-floor.md).
 
 ## Tests
 
 `tests/test_mempool_rpc_hardening.py` covers the per-sender cap, the
-global cap, resubmission not consuming budget, the rate-limiter window
-behaviour, and the legacy-database migration.
+global cap, resubmission not consuming budget and the rate-limiter window.
 `tests/test_mempool_admission.py` covers the door (each refusal, from a
-peer and from a client), the rows and their migration, and the reports of
-a validator. `tests/test_proposer_selection.py` covers what a proposer
-takes, leaves and removes, the full block, and the validity of the block
-whatever the mempool holds. `tests/test_mempool_full.py` covers the one
+peer and from a client), the rows, and the reports of
+a validator. `tests/test_the_door_and_the_block_refuse_alike.py` plays each
+rule by which a block refuses a transaction, at the door and in a block.
+`tests/test_queue_of_executions.py` covers the two queues, and
+`tests/test_block_building.py` and `tests/test_block_budget.py` what a proposer
+takes, leaves and removes. `tests/test_mempool_full.py` covers the one
 transaction of a sender for each nonce, what every node removes after a
-block, and what gives way in a mempool that is full.
-
-## Reference
-
-External review surfacing these two surfaces as unbounded:
-the v1.1-rc post-release vulnerability pass (mempool "no per-sender
-limit" and RPC "verify rate-limiting" items). See also
-[`security-review-v11rc.md`](security-review-v11rc.md) §4.6 (RPC) and the
-deferred-audit areas.
+block, and what gives way in a mempool that is full. `tests/test_rpc_paths.py`
+covers the bounds of a client.

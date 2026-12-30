@@ -31,8 +31,8 @@ and of tests/vectors/kern/profile.json, and compared with the section as
 executable text, a reference that is kept with the tests and that this
 module does not read.
 
-Nothing in the node uses this module yet: it still keeps the state of
-section 2.4 of that document, and builds its genesis block from it.
+The node uses this module: it reads its genesis with it, computes the
+block of level 0 from it, and keeps the state of section 9.12.
 """
 
 from __future__ import annotations
@@ -54,6 +54,10 @@ LIMITS = {
 PERIOD = integer(1, ROUND_MAX)                       # a number of blocks
 STILL_HELD = integer(0, ROUND_MAX)                   # a number of blocks that can be none at all
 SPACING = integer(1, ROUND_MAX)                      # a number of seconds between two blocks: never none at all
+LATENESS = integer(1, ROUND_MAX)                     # a number of seconds a block may be dated behind a clock
+LENGTH_MS = integer(1, ROUND_MAX)                    # a length of time in milliseconds: never none at all
+EXECUTIONS = integer(1, ROUND_MAX)                   # a number of executions of the language: never none at all
+ADDED_BYTES = integer(1, ROUND_MAX)                  # a number of bytes contracts add to a state: never none at all
 BALLOTS = map_of(address, choice("yes", "no", "abstain"), 0, LIMITS["validators"])
 
 # ---------------------------------------------------------------------------
@@ -197,10 +201,28 @@ def _rates_in_order(parameters: dict, network_id: bytes) -> None:
         raise Refused("inconsistent", "i_min_ppm", "above i_max_ppm")
 
 
+# The most a transaction pays to the fee floor, on any network, in mukrn: 100 KRN. The largest transaction a block
+# can carry has LIMITS["transaction_bytes"] bytes, since `max_block_bytes` is never lower.
+FEE_FLOOR_CAP = 100_000_000
+
+
+def largest_floor(values: Mapping[str, Any]) -> int:
+    """The floor of the largest transaction a block can carry, by the two
+    values of the floor that `values` holds, 0 for one it does not hold:
+    the parameters of a state hold both, the `params` of a proposal maybe
+    neither. Whether the floor is on is not read."""
+    return values.get("fee_floor_base", 0) + values.get("fee_floor_per_byte", 0) * schemas.LIMITS["transaction_bytes"]
+
+
+def _floor_within_its_cap(parameters: dict, network_id: bytes) -> None:
+    if largest_floor(parameters) > FEE_FLOOR_CAP:
+        raise Refused("inconsistent", "fee_floor_per_byte", "a floor above 100,000,000 for the largest transaction")
+
+
 # The parameters a protocol proposal can change, each with the range it has
 # there. A proposal names some of them; a state has a value for every one.
 _EACH_PARAMETER = [(name, type_, True) for name, type_, _ in schemas.PARAMETERS.fields]    # type: ignore[attr-defined]
-STATE_PARAMETERS = obj("state parameters", _EACH_PARAMETER, [_rates_in_order])
+STATE_PARAMETERS = obj("state parameters", _EACH_PARAMETER, [_rates_in_order, _floor_within_its_cap])
 
 
 def _unbonding_covers_an_epoch(constants: dict, network_id: bytes) -> None:
@@ -229,6 +251,12 @@ CONSTANTS = obj("constants", [
     ("treasury_bond", AMOUNT, True),
     ("backup_key_delay_blocks", PERIOD, True),
     ("min_block_seconds", SPACING, True),
+    ("behind_seconds", LATENESS, True),
+    ("declaration_blocks", PERIOD, True),
+    ("emergency_round_ms", LENGTH_MS, True),
+    ("creations_per_block", EXECUTIONS, True),
+    ("calls_per_block", EXECUTIONS, True),
+    ("contract_bytes_per_block", ADDED_BYTES, True),
 ], [_unbonding_covers_an_epoch, _delay_within_the_wait])
 
 # ---------------------------------------------------------------------------
@@ -287,8 +315,9 @@ def _validators_once(state: dict, network_id: bytes) -> None:
     validating = _validating(state)
     if len(set(validating)) != len(validating):
         raise Refused("inconsistent", "validators", "an address twice")
-    if [entry["address"] for entry in state["consensus_set"]] != validating:
-        raise Refused("inconsistent", "consensus_set", "not the addresses of validators, in their order")
+    for weights in ("consensus_set", "draw_weights"):
+        if [entry["address"] for entry in state[weights]] != validating:
+            raise Refused("inconsistent", weights, "not the addresses of validators, in their order")
 
 
 def _weights_are_backed(state: dict, network_id: bytes) -> None:
@@ -566,6 +595,8 @@ STATE = obj("state", [
     ("keys", map_of(address, list_of(KEY_ENTRY, 1, None), 0, None), True),
     ("validators", list_of(VALIDATOR, 1, LIMITS["validators"]), True),
     ("consensus_set", list_of(VALIDATOR, 1, LIMITS["validators"]), True),
+    ("draw_hash", HASH, True),
+    ("draw_weights", list_of(VALIDATOR, 1, LIMITS["validators"]), True),
     ("delegations", map_of(address, DELEGATION, 0, None), True),
     ("delegation_unbonding", list_of(UNBONDING, 0, None), True),
     ("attestations", map_of(HASH, ATTESTATION, 0, None), True),
@@ -758,6 +789,18 @@ def unusable_keys(state: Mapping[str, Any]) -> list[str]:
 EMPTY_AT_FIRST = ("nonces", "contracts", "delegations", "delegation_unbonding", "attestations", "consensus_slashes")
 
 
+def only_true(value: Any, network_id: bytes) -> None:
+    """`true`, and no other value: what a genesis says of its network by a
+    member it may leave out, so that one meaning has one sequence of bytes."""
+    boolean(value, network_id)
+    if value is not True:
+        raise Refused("out_of_range", detail="true")
+
+
+# The seed of the draws in a first state (section 9.6): 48 bytes of zeros.
+FIRST_DRAW_HASH = "00" * keys.HASH_BYTES
+
+
 def _starts_at_zero(genesis: dict, network_id: bytes) -> None:
     if genesis["state"]["level"] != 0:
         raise Refused("inconsistent", "state.level", "not 0")
@@ -785,13 +828,27 @@ def _snapshot_is_the_set(genesis: dict, network_id: bytes) -> None:
         raise Refused("inconsistent", "state.consensus_set", "not validators")
 
 
+def _draws_read_the_snapshot(genesis: dict, network_id: bytes) -> None:
+    if genesis["state"]["draw_weights"] != genesis["state"]["consensus_set"]:
+        raise Refused("inconsistent", "state.draw_weights", "not consensus_set")
+
+
+def _seed_of_zeros(genesis: dict, network_id: bytes) -> None:
+    """The seed of the draws of the first epoch: no block is before it, and
+    whoever writes a genesis chooses none."""
+    if genesis["state"]["draw_hash"] != FIRST_DRAW_HASH:
+        raise Refused("inconsistent", "state.draw_hash", "not 48 bytes of zeros")
+
+
 _GENESIS = obj("genesis", [
     ("version", integer(1, 1), True),
     ("scheme", integer(1, 1), True),
     ("network_id", NETWORK, True),
     ("timestamp", TIME, True),
     ("state", STATE, True),
-], [_starts_at_zero, _nothing_yet, _keys_of_validators, _snapshot_is_the_set])
+    ("holds_value", only_true, False),
+], [_starts_at_zero, _nothing_yet, _keys_of_validators, _snapshot_is_the_set, _seed_of_zeros,
+    _draws_read_the_snapshot])
 
 
 def GENESIS(value: Any, network_id: bytes) -> None:

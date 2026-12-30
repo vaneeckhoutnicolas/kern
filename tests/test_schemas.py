@@ -25,7 +25,7 @@ read it. Four things hold the two together here:
   and the same hash;
 - signatures made here with a key: what verifies, and what does not.
 
-Nothing in the node uses the module (tests/test_crypto_inventory.py).
+The node uses the module (tests/test_crypto_inventory.py).
 """
 
 from __future__ import annotations
@@ -1161,6 +1161,26 @@ def test_a_word_a_field_element_and_bytes_have_one_text_each(outside):
         assert said("Mini-EVM state", changed) == reference("Mini-EVM state", changed), slot[:20]
 
 
+def test_bytes_are_measured_before_their_characters_are_read(monkeypatch):
+    """A text of bytes is measured, its length and the step of its bytes,
+    before its characters are read: a text beyond its bound is refused by
+    the rule `bad_text` without the expression of the hexadecimal being
+    asked, however long it is. A text within its bound is read."""
+    asked = []
+    read = schemas._HEXADECIMAL
+    monkeypatch.setattr(schemas, "_HEXADECIMAL", lambda text: asked.append(len(text)) or read(text))
+    within, by_words = schemas.hex_bytes(0, 32), schemas.hex_bytes(0, 64, 32)
+    for check, written in ((within, "00" * 33), (within, "zz" * 100_000), (within, "0" * 63), (by_words, "00" * 33)):
+        with pytest.raises(schemas.Refused) as refused:
+            check(written, NETWORK)
+        assert refused.value.rule == "bad_text", written[:8]
+    assert asked == []
+    within("ab" * 32, NETWORK)
+    with pytest.raises(schemas.Refused) as refused:
+        within("zz" * 32, NETWORK)
+    assert refused.value.rule == "bad_text" and asked == [64, 64]
+
+
 def test_an_object_of_chapter_3_is_read_on_its_network_where_it_holds_an_address(outside):
     """A batch names its sequencer and a request its sender: addresses of
     the network, which fail their checksum on another. A state of the
@@ -1285,22 +1305,22 @@ def test_the_addresses_of_the_mini_evm_are_those_of_the_vectors_of_the_note():
 # The pages
 # ---------------------------------------------------------------------------
 
-def test_the_pages_say_that_the_module_is_written_and_that_the_node_does_not_use_it():
+def test_the_pages_say_what_the_module_holds_and_that_the_node_uses_it():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     lines = readme.splitlines()
     position = next(i for i, line in enumerate(lines) if " schemas.py " in line)
-    assert lines[position].endswith("not used by the node yet") and "structure version 1" in lines[position]
+    assert "not used by the node" not in readme and "structure version 1" in lines[position]
     assert " keys.py " in lines[position - 1] and " state.py " in lines[position + 1]
     inventory = (ROOT / "docs" / "cryptographic-inventory.md").read_text(encoding="utf-8")
     section = inventory[inventory.index("\n### 1.7 "):inventory.index("\n## 2. ")]
-    assert "Five modules of the release in preparation are in the repository." in section
+    assert "The node runs on them" in section
     assert "- [`kern/schemas.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/schemas.py)" in section
     # Each page names the two chapters the module holds.
     assert "and for what is hashed outside blocks (sections 9.19 to 9.23): rollup batches," in section
     assert "chapters 1 and 3" in lines[position]
     document = (ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8")
     status = next(line for line in document.splitlines() if line.startswith("> **Status.** Draft for review, in three"))
-    assert "`kern/schemas.py`" in status and "Nothing in this section is used by the node" in status
+    assert "`kern/schemas.py`" in status and "The node runs on this structure version" in status
     vectors = (ROOT / "tests" / "vectors" / "README.md").read_text(encoding="utf-8")
     assert "`tests/test_schemas.py`" in vectors and "`kern.schemas`" in vectors
     said = " ".join(vectors.split())
@@ -1310,6 +1330,6 @@ def test_the_pages_say_that_the_module_is_written_and_that_the_node_does_not_use
     assert ("from `kern/profile.json`, the Mini-EVM entry, the four objects of the third chapter and the two hashes "
             "under `kern.rollup.program` and `kern.evm.code`, through `kern.schemas`") in said
     # The module says it of itself, and the profile it relies on no longer announces it.
-    assert "Nothing in the node uses this module yet" in (schemas.__doc__ or "")
+    assert "The node uses this module" in (schemas.__doc__ or "")
     source = (ROOT / "kern" / "keys.py").read_text(encoding="utf-8")
     assert "until the schemas give each object its bound" not in source and "`json_nesting`" in source

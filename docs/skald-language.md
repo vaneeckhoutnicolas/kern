@@ -2,14 +2,14 @@
 
 > *Skald (Old Norse): a court poet, charged with composing sagas that outlive the kings they served.*
 
-Skald is the smart contract language of Kern. It is small, statically reasoned about, and designed to make formal verification approachable rather than aspirational. The reference compiler and interpreter live in [`kern/skald/`](https://github.com/vaneeckhoutnicolas/kern/tree/main/kern/skald).
+Skald is the smart contract language of Kern. It is small and statically typed, and a contract declares invariants that the chain checks. The reference compiler and interpreter live in [`kern/skald/`](https://github.com/vaneeckhoutnicolas/kern/tree/main/kern/skald).
 
 ## Design principles
 
 - **Small surface area.** Skald has a few primitive types, no inheritance, no implicit conversions, no dynamic dispatch, no recursion at all (the static call graph must be acyclic, rejected at deploy time). The grammar fits on one page.
 - **Declarative invariants.** Every contract declares the conditions that must hold across all state transitions. The runtime enforces them. Invariants are not comments.
 - **Resource-typed storage.** Storage is a typed schema; no dynamic field names. Updates are atomic — either the whole entry call succeeds and the new state passes all invariants, or the call reverts and storage is unchanged.
-- **Clean separation between read and write.** `entry` mutates; `view` reads; `internal` is a private helper. The protocol can call `view` functions cheaply, off-chain, with no fees.
+- **Clean separation between read and write.** `entry` mutates; `view` reads; `internal` is a private helper. A `view` runs outside a transaction and pays no fee.
 
 ## Comparison with other contract languages
 
@@ -57,18 +57,18 @@ contract Vault {
 }
 ```
 
-After *every* `entry` call, the interpreter evaluates `solvency` and `non_negative` over the post-call storage. If either is false, the entire transaction reverts. The author cannot forget to check; the reviewer cannot miss the check; the regulator reads the two `invariant` lines and knows the contract can never become insolvent or go negative — without reading a single line of the function bodies.
+After *every* `entry` call, the interpreter evaluates `solvency` and `non_negative` over the post-call storage. If either is false, the entire transaction reverts. The author cannot forget to check; the reviewer cannot miss the check; whoever reads the two `invariant` lines knows what the contract never records: a balance that is not the deposits less the withdrawals, or one below zero. The invariants hold for what the contract records; an execution pays nobody.
 
-This is the property that matters for institutional legibility: **the guarantees are stated separately from the logic, in a form a non-programmer can verify.** For an STO that must satisfy the Prospectus Regulation, or a fund that must satisfy AIFMD, the invariant block *is* the compliance statement, enforced by the protocol rather than asserted in a prospectus.
+**The guarantees are stated apart from the logic.** An invariant block can state a part of the conditions of an offer; no supervisor has approved one, and it is not a statement of compliance.
 
 ### Skald's limitations — stated honestly
 
 In keeping with the project's refusal to oversell:
 
-- **Runtime enforcement is not formal proof.** Move's Prover and Michelson's Coq models can prove properties hold for *all* inputs at compile time. Skald checks invariants at *runtime* for the inputs that actually occur. This catches violations and reverts them, but it does not mathematically prove they can never arise. A formal-methods layer for Skald is a candidate for a future version, not a v1.1-rc feature.
+- **Runtime enforcement is not formal proof.** Move's Prover and Michelson's Coq models can prove properties hold for *all* inputs at compile time. Skald checks invariants at *runtime* for the inputs that actually occur. This catches violations and reverts them, but it does not mathematically prove they can never arise. A formal-methods layer for Skald is a candidate for a future version.
 - **Bounded expressiveness is a real cost.** No recursion (statically rejected by the type checker) and no loop construct means some algorithms cannot be expressed in Skald directly. This is deliberate — those belong in rollups or off-chain — but it is a genuine limitation for some use cases.
 - **No ecosystem yet.** Solidity has a decade of tooling, libraries, and audited patterns. Skald has a reference implementation and ten example contracts. This gap closes only with time and adoption.
-- **Invariant evaluation has a gas cost.** Checking all invariants after every entry call is not free. For contracts with many invariants over large storage, this is a measurable overhead — the price of the guarantee.
+- **Invariant evaluation takes steps.** Checking all invariants after every entry call counts in the 10,000 steps of the execution ("Bounds", below): a contract with many invariants has fewer steps left for its entries — the price of the guarantee.
 
 The honest summary: Skald trades raw power and ecosystem maturity for legibility and a class of guarantees enforced by the protocol itself. For Kern's institutional thesis, that is the right trade. For a high-frequency DeFi protocol that needs maximum expressiveness, it may not be — and that is what the EVM rollup layer is for.
 
@@ -143,6 +143,8 @@ A contract declares its storage once at most, and no two of its functions bear o
 
 A comma stands between two fields of the storage, and one more may follow the last. An expression that is a statement ends with a semicolon. Only the last statement of a function may do without it, and not in a block of an `if`.
 
+A name that a `let` declares in a branch of an `if` can be read until the end of that branch, and nowhere after it: the other branch, the code that follows the `if` and another `if` may each declare the same name again, with another type. A `let` never takes a name that is already in reach, nor the name of a storage field.
+
 A minus sign that stands right before a number, where a value is expected, is the sign of that number: `-5` and `- 5` are the number minus five, and the lowest integer is written `-9223372036854775808`. A number with its sign is one expression: one level of nesting and one step of an execution. After a value, a minus sign subtracts: `n-1` is `n - 1`.
 
 ## Operators (lowest to highest precedence)
@@ -190,7 +192,7 @@ These are available in every entry/view body:
 | Name      | Type      | Meaning                                           |
 |-----------|-----------|---------------------------------------------------|
 | `sender`  | `address` | The account that signed the calling transaction.  |
-| `amount`  | `int`     | The value (in mukrn) attached to this call.       |
+| `amount`  | `int`     | The value (in mukrn) attached to this call. It goes to the address of the contract when the call succeeds, and nothing takes it out. |
 | `self`    | `address` | The address of the contract being executed.       |
 | `balance` | `int`     | What `self` holds (in mukrn), with the `amount` of this call. |
 
@@ -214,20 +216,22 @@ What a view or an internal function returns is of the type it declares. The type
 
 ## Storage rules
 
-Storage is declared once per contract. Each storage field has a name and a type. At origination, the caller provides the initial values (in the `params`/`initial_storage` field of the origination transaction). Any field omitted from the initial storage is given a type-specific default:
+Storage is declared once per contract. Each storage field has a name and a type. At origination, the caller provides the initial values (in the `params`/`initial_storage` field of the origination transaction). A field omitted from the initial storage is given the default of its type:
 
 | Type      | Default          |
 |-----------|------------------|
 | `int`     | `0`              |
 | `bool`    | `false`          |
 | `string`  | `""`             |
-| `address` | `kn1` + 33 zeros |
+| `address` | none: on a chain, an origination names every field of the type `address`, or fails |
+
+A caller of the interpreter outside a chain that leaves an address out gets `kn1` followed by 33 zeros, which is no address of a network.
 
 Storage assignments are type-checked twice: by the static type checker before a contract is originated ([typecheck.md](typecheck.md)), and at runtime, value by value. A value given from outside, an initial value or a parameter, is checked the same way, and a type takes nothing else: `true` and `false` are not integers, and `1` is not a boolean.
 
 ## Invariants
 
-Each invariant is a Boolean expression over storage fields. After every entry call, the interpreter evaluates all invariants over the post-call storage. If any returns `false`, the entire transaction is reverted (storage unchanged, fee still debited per the spec).
+Each invariant is a Boolean expression over storage fields. After every entry call, the interpreter evaluates all invariants over the post-call storage. If any returns `false`, the call fails: the storage and the amount are as before, and the fee is paid.
 
 Invariants are also evaluated at origination, against the initial storage. A contract that cannot be originated with valid invariants is rejected before it is deployed.
 
@@ -255,6 +259,23 @@ The bound on names bounds what the language says of a code that it refuses: an e
 A text and a number are as long as the code that writes them. The reader names a word that it does not expect by its first 64 characters, and by how many it has when it has more. An execution names the same way a text that it is given where an address is expected, and the name of an entry point or of a view that the contract does not have. Both write these characters in ASCII, a character outside it by its code: how Python prints a character depends on its version, and what the language says of a word or of such a text does not. Where an address is expected and the value is not a text, the error says what the value is, as it does for the three other types, and does not write it.
 
 The parser, the type checker and the interpreter walk the code recursively. Without a bound on its nesting, a code nested deeply enough was read or refused according to the Python stack of the node that applied it, and a proposer could build a block that the nodes validating it refused. At the bound, reading, checking and running a code takes fewer than 250 frames of that stack, where Python allows 1,000 by default.
+
+### What a block carries
+
+How many executions a block carries, and how much it may add to the contracts of the state, are bounded by three constants of the genesis of the network ([api-stability.md](api-stability.md), sections 9.12 and 9.18):
+
+| Constant | What it bounds | In a genesis of the program, unless a run gives others |
+|---|---|---|
+| `creations_per_block` | The contracts a block creates | 1 |
+| `calls_per_block` | The calls a block holds | 1 |
+| `contract_bytes_per_block` | The bytes a block adds to the contracts of the state, their code and their storage in canonical JSON | 81,920 |
+
+A creation or a call that finds no room in a block waits for another one. One that adds more than `contract_bytes_per_block` by itself fails. With 81,920, a code of 65,536 bytes fits with its storage when it is written as code usually is. Some characters count for two bytes: a quotation mark, a backslash, a tab, a line feed, a carriage return, a backspace and a form feed. Every other character below U+0020 counts for six. A code of that length of which more than about one character in four counts for two does not fit. A code indented with tabs, or whose lines end with a carriage return and a line feed, holds more of these characters than one of the same length indented with spaces, whose lines end with a line feed. A network that holds value has no higher bounds than these. No vote changes a constant: read those of a network in its genesis, or ask a node of that network:
+
+```bash
+python -c "import json; print(json.load(open('my-genesis.json'))['state']['constants'])"
+curl -s http://127.0.0.1:8732/chain/block/0 | jq .state.constants
+```
 
 ## Example: Counter
 
@@ -321,18 +342,20 @@ contract Vault {
 }
 ```
 
+On a chain, the `amount` of a call to `deposit` goes to the address of the contract and stays there: `withdraw` counts, and no KRN leaves the contract. No transaction takes them out. Try this contract on a test network, or call with an `amount` of 0.
+
 ## What's not in v0.1
 
-These features are part of the Skald design but are deliberately left out of the reference implementation, to keep the v0.1 spec stable while the protocol matures:
+These features are deliberately left out of the reference implementation:
 
 - **Compound types** — `map<K, V>`, `list<T>`, `option<T>`, `(a, b)` tuples. Currently storage fields must be primitive.
-- **Cross-contract calls** — Skald can only mutate `self`'s storage in v0.1. Inter-contract messages will arrive via an explicit `emit` statement that produces internal transactions.
-- **Gas metering** — a fixed gas cost is charged per entry call, whatever the call computes within the bounds above. The bounds limit what a call can ask of a node; they are not a price. Per-operation metering is not implemented.
-- **Cryptographic primitives** — `blake2b`, `ed25519_verify`, etc., as Skald built-ins.
+- **Cross-contract calls** — Skald can only mutate `self`'s storage in v0.1. A contract sends nothing either: an execution leaves a storage, and pays nobody.
+- **Gas metering** — a transaction carries a `gas_limit`, and no rule reads it. A call pays the fee of its transaction, whatever it computes within the bounds above. The bounds limit what a call can ask of a node; they are not a price. Per-operation metering is not implemented.
+- **Cryptographic primitives** — a contract has no hash function and verifies no signature.
 
 ## Implementation notes
 
-The reference implementation in `kern/skald/__init__.py` is a tree-walking interpreter — sufficient for correctness, not for production performance. The eventual KVM is a register-based bytecode VM with explicit gas accounting and the same observable semantics as the interpreter.
+The reference implementation in `kern/skald/__init__.py` is a tree-walking interpreter — written to be read, not for speed.
 
 The interpreter exposes three entry points to the rest of the node:
 
@@ -346,6 +369,6 @@ The chain gives an origination its `sender`, the address of the contract and wha
 
 What an execution is given is of its type: `sender` and `self_addr` are texts that start with `kn1`, which is what the type `address` asks of a value, and `amount` and `balance` are integers, which `true` and `false` are not. A caller that gives anything else is refused before the code is read, whether the code reads the value or not. The bounds are checked as before, where an expression reads the value.
 
-`entry` and `view` name a function that the contract has, of that class, and `params` gives its parameters: a value for each one under its name, a list of the values, one value alone, or nothing. A name that the function does not declare is not read. A name that the contract does not have fails with `no such entry: 'name'` or `no such view: 'name'`, and a parameter that is not named with `add(by): parameter not given`, for the first that is missing. Both are errors of the language (`SkaldError`).
+`entry` and `view` name a function that the contract has, of that class, and `params` gives its parameters: a value for each one under its name, a list of the values, one value alone, or nothing. A name that the function does not declare is not read. A chain asks for more: the `params` of a `call` name every parameter of its entry and nothing else, or the call fails. A name that the contract does not have fails with `no such entry: 'name'` or `no such view: 'name'`, and a parameter that is not named with `add(by): parameter not given`, for the first that is missing. Both are errors of the language (`SkaldError`).
 
-Each call parses the source from scratch (no caching yet); a production node will store compiled KVM bytecode in the contract's state and skip re-parsing.
+The state of the chain holds the source of a contract, and each call reads it again.

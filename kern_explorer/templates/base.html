@@ -56,19 +56,12 @@
       <a href="/blocks" class="hover:text-kern-accent">Blocks</a>
       <a href="/txs" class="hover:text-kern-accent">Transactions</a>
       <a href="/validators" class="hover:text-kern-accent">Validators</a>
-      <a href="/contracts" class="hover:text-kern-accent">Contracts</a>
-      <span class="text-gray-400" aria-hidden="true">|</span>
-      <a href="/attestations" class="hover:text-kern-accent" title="v1.1-rc primitive">Attestations</a>
-      <a href="/sto-dashboard" class="hover:text-kern-accent" title="securities compliance">STO</a>
-      <a href="/public-goods" class="hover:text-kern-accent" title="QF + RPGF">Public goods</a>
-      <a href="/oracle-health" class="hover:text-kern-accent" title="Oracle networks">Oracles</a>
-      <span class="text-gray-400" aria-hidden="true">|</span>
       <a href="/governance" class="hover:text-kern-accent">Governance</a>
     </nav>
     <form action="/search" method="get" class="flex-1 max-w-md ml-auto" role="search">
-      <label for="global-search" class="sr-only">Search blocks, transactions, accounts, or attestations</label>
+      <label for="global-search" class="sr-only">Search blocks, transactions or accounts</label>
       <input id="global-search" type="text" name="q"
-             placeholder="Search by block level, tx hash, address, attestation id…"
+             placeholder="Search by block level, block hash, tx hash, address..."
              class="w-full px-3 py-1.5 text-sm rounded border border-gray-300 dark:border-kern-600 bg-white dark:bg-kern-700 focus:outline-none focus:ring-2 focus:ring-kern-accent"
              autocomplete="off">
     </form>
@@ -87,7 +80,7 @@
   <div class="flex justify-between items-center flex-wrap gap-2">
     <div>
       Heimdall <span class="font-mono">v{{ heimdall_version }}</span> ·
-      Connected to <span class="font-mono">{{ rpc_url }}</span> ·
+      Node: <span class="font-mono">{{ rpc_url }}</span> ·
       Indexed head: <span class="font-mono">{{ indexed_head if indexed_head is not none else '—' }}</span>
     </div>
     <div>

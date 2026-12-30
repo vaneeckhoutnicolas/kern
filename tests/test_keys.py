@@ -12,7 +12,7 @@ tests/vectors/kern, which two reference programs already reproduce
 library), and to what the note says in words: what is refused, and that no
 component key is ever handed out.
 
-Nothing in the node uses the module yet.
+The node uses the module.
 """
 
 from __future__ import annotations
@@ -604,6 +604,18 @@ def test_what_is_not_an_address_of_this_network_is_refused():
             keys.address_from_hash(NETWORK, bad)                                    # type: ignore[arg-type]
     with pytest.raises(ValueError):
         keys.hash_from_address(bytes(31), address)
+
+
+def test_a_text_that_is_not_an_address_costs_nothing_to_refuse():
+    """Reading 131,072 characters as a number in base 58 takes seconds: the
+    count of the characters is looked at first (note, section 5), and a
+    text of the length of the largest transaction is refused at once, two
+    hundred times well within a second."""
+    import time
+    start = time.perf_counter()
+    for _ in range(200):
+        assert _refuses(keys.hash_from_address, NETWORK, "k" * 131_072)
+        assert time.perf_counter() - start < 1
 
 
 def test_a_seed_gives_no_value_it_gave_under_the_first_label():

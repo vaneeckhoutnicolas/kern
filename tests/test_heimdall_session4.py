@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
-"""Tests for Heimdall Session 4 — UI polish, pagination, full-text search.
+"""Tests for the pagination and the marks of the pages of Heimdall.
 
 Covers:
 - Pagination math helper (_make_pagination)
-- Pagination on /blocks, /txs, /contracts
-- Contract full-text search (?q=...)
+- Pagination on /blocks, /txs
 - ARIA accessibility markers (skip link, role=main, aria-sort, role=search)
 - Sortable table markup (data-sort attributes, Alpine helper present)
 - RFP doc structure
@@ -22,8 +21,12 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import chain_v1
 from kern_explorer.db import init_schema, open_db, transaction, upsert_account
+
+PROPOSER, RECIPIENT = chain_v1.address("the proposer"), chain_v1.address("the recipient")
 
 
 # ===========================================================================
@@ -81,7 +84,7 @@ class TestPaginationHelper:
 
 @pytest.fixture
 def app_with_pages(tmp_path):
-    """An app pointing at a DB with 75 blocks, 75 txs, and 30 contracts.
+    """An app pointing at a DB with 75 blocks and 75 txs.
 
     Just enough rows to exercise multi-page navigation.
     """
@@ -99,40 +102,21 @@ def app_with_pages(tmp_path):
     with transaction(conn):
         for level in range(1, 76):
             conn.execute(
-                "INSERT INTO blocks(level, hash, parent_hash, timestamp, baker, tx_count, indexed_at) "
+                "INSERT INTO blocks(level, hash, parent_hash, timestamp, proposer, tx_count, indexed_at) "
                 "VALUES(?, ?, ?, ?, ?, ?, ?)",
-                (level, f"hash_{level:04d}", f"hash_{level-1:04d}" if level > 1 else None,
-                 now - (75 - level), "kn1baker", 1, now),
+                (level, f"{level:096x}", f"{level - 1:096x}" if level > 1 else None,
+                 now - (75 - level), PROPOSER, 1, now),
             )
             conn.execute(
-                "INSERT INTO txs(hash, block_level, block_ts, kind, sender, recipient, "
-                "amount, fee, gas_used, nonce, success, error, params_json, extra_json) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (f"tx_{level}", level, now - (75 - level),
+                "INSERT INTO txs(hash, block_level, position, block_ts, kind, sender, recipient, "
+                "amount, fee, nonce, gas_limit) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (f"{0xA << 380 | level:096x}", level, 0, now - (75 - level),
                  "transfer" if level % 2 == 0 else "attest",
-                 f"kn1sender_{level}", "kn1recipient", 1_000_000, 1000, 1000, 0, 1,
-                 None, None, None),
+                 chain_v1.address(f"sender {level}"), RECIPIENT if level % 2 == 0 else None, 1_000_000, 1000, 0,
+                 10_000),
             )
-        upsert_account(conn, address="kn1baker", is_validator=1, balance=10_000_000)
-
-        # 30 contracts: 10 STO, 10 QF, 10 oracle. Mix of source containing
-        # specific substrings for the full-text search test.
-        templates = [
-            ("sto-startup-equity",
-             "contract StoStartupEquity { storage { whitepaper_registered: bool, kyc_required: bool, } }"),
-            ("quadratic-funding",
-             "contract QuadraticFundingProject { storage { contributors_count: int, sum_of_sqrt_contributions: int, } }"),
-            ("generic-data-oracle",
-             "contract GenericDataOracle { storage { feeders: list[address], circuit_breaker_tripped: bool, } }"),
-        ]
-        for i in range(30):
-            t, src = templates[i % 3]
-            conn.execute(
-                "INSERT INTO contracts(address, code, skald_template, originated_at_level, "
-                "originated_by, last_refreshed_at_level) "
-                "VALUES(?, ?, ?, ?, ?, ?)",
-                (f"kn1c_{i:03d}", src, t, i + 1, "kn1deployer", i + 1),
-            )
+        upsert_account(conn, address=PROPOSER, is_validator=1, balance=10_000_000)
     conn.close()
 
     from fastapi.testclient import TestClient
@@ -177,44 +161,6 @@ class TestTxsPagination:
         assert r.status_code == 200
         # Pagination should show the kind in the qs links
         assert "kind=attest" in r.text
-
-
-class TestContractsSearchAndPagination:
-    def test_full_text_search_finds_keyword(self, app_with_pages):
-        # 10 STO contracts have "whitepaper_registered" in source
-        r = app_with_pages.get("/contracts?q=whitepaper_registered")
-        assert r.status_code == 200
-        # Should not find oracle or QF contracts in this filter
-        assert "kn1c_000" in r.text   # STO 0
-        # Some oracle contracts have circuit_breaker_tripped, not whitepaper
-        r2 = app_with_pages.get("/contracts?q=circuit_breaker_tripped")
-        assert r2.status_code == 200
-        # Should find the oracle contract IDs (i % 3 == 2 → kn1c_002, 005, 008, ...)
-        assert "kn1c_002" in r2.text
-        # ...but NOT the STO whitepaper contracts (which don't have circuit_breaker_tripped)
-        # (Caveat: their addresses do contain "0" so just check the search-result indicator)
-
-    def test_search_no_match_renders(self, app_with_pages):
-        r = app_with_pages.get("/contracts?q=nonexistent_keyword_xyz")
-        assert r.status_code == 200
-        assert "No contracts match" in r.text
-
-    def test_search_combined_with_template_filter(self, app_with_pages):
-        # Searching for "QuadraticFunding" while restricting to QF template
-        r = app_with_pages.get("/contracts?template=quadratic-funding&q=QuadraticFunding")
-        assert r.status_code == 200
-        # All 10 QF contracts should match
-        for i in (1, 4, 7, 10, 13):    # i % 3 == 1
-            assert f"kn1c_{i:03d}" in r.text
-
-    def test_search_resilient_to_special_chars(self, app_with_pages):
-        # Won't match but shouldn't crash
-        r = app_with_pages.get("/contracts?q=%25")    # URL-encoded %
-        assert r.status_code == 200
-
-    def test_pagination_works_with_filter_combinations(self, app_with_pages):
-        r = app_with_pages.get("/contracts?template=sto-startup-equity&page=1")
-        assert r.status_code == 200
 
 
 # ===========================================================================

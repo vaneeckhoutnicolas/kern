@@ -1,6 +1,6 @@
 {
   "_comment": "SPDX-License-Identifier: Apache-2.0  Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors",
-  "description": "Governance state: dual-track (protocol + treasury), governance equivocation tracking.",
+  "description": "Governance state: dual-track (protocol + treasury). Every panel counts the transactions of a kind that the blocks hold, whether their operation succeeded or not.",
   "editable": true,
   "graphTooltip": 1,
   "id": null,
@@ -11,7 +11,7 @@
       "id": 1,
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "textMode": "auto"},
       "targets": [{"expr": "kern_indexed_transactions_by_kind_total{kind=\"governance_propose\"}", "refId": "A"}],
-      "title": "Governance proposals (lifetime)",
+      "title": "Governance proposals (transactions)",
       "type": "stat"
     },
     {
@@ -20,7 +20,7 @@
       "id": 2,
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "textMode": "auto"},
       "targets": [{"expr": "kern_indexed_transactions_by_kind_total{kind=\"governance_vote\"}", "refId": "A"}],
-      "title": "Governance votes (lifetime)",
+      "title": "Governance votes (transactions)",
       "type": "stat"
     },
     {
@@ -30,7 +30,8 @@
       "id": 3,
       "options": {"colorMode": "background", "reduceOptions": {"calcs": ["lastNotNull"]}, "textMode": "auto"},
       "targets": [{"expr": "kern_indexed_transactions_by_kind_total{kind=\"slash_equivocation\"}", "refId": "A"}],
-      "title": "Validator equivocation slashings",
+      "description": "The transactions of the kind slash_equivocation that the blocks hold. A report whose operation failed is counted too.",
+      "title": "Reports of a double governance vote (transactions)",
       "type": "stat"
     },
     {

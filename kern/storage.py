@@ -8,22 +8,31 @@ SQLite-backed persistence for blocks and the latest state snapshot.
 
 The schema is deliberately simple:
 
-    blocks(level INTEGER PRIMARY KEY, hash TEXT UNIQUE, json TEXT)
+    blocks(level INTEGER PRIMARY KEY, hash TEXT UNIQUE, json TEXT, size INTEGER)
     state(key TEXT PRIMARY KEY, json TEXT)
     mempool(hash TEXT PRIMARY KEY, json TEXT, received_at INTEGER, sender TEXT,
-            nonce INTEGER, fee INTEGER, size INTEGER)
+            nonce INTEGER, fee INTEGER, size INTEGER, kind TEXT, public_key TEXT)
+
+A database of format 2 holds the objects of structure version 1
+(docs/api-stability.md, section 9), each as its canonical JSON (note,
+section 4.3): at level 0 the genesis the node was initialised from, whose
+block of level 0 is computed from it (section 9.15), and above it each
+final block the node appended, the block and the certificate it keeps
+(sections 9.6 and 9.7), with its size, the bytes of that encoding, which
+the answer to a request for blocks counts (section 9.8). The snapshot is
+the canonical JSON of a state (section 9.12). What the node reads back
+from its database is read as a text received from outside (section 9.4),
+by kern.node.load_chain.
 
 State snapshots are stored as a single JSON blob keyed by "head",
 alongside the level it was taken at ("head_level"). Snapshots are
 periodic, not per-block: `maybe_save_state` persists every
 `snapshot_interval` blocks (default 16) and the node writes a final
 snapshot on clean shutdown. On startup the node loads the latest
-snapshot and deterministically replays the stored blocks above it
-(see kern.node.load_chain), so crash recovery costs at most
-`snapshot_interval` block applications. This bounds the per-block
-persistence cost, which previously serialized the full state every
-block — O(state) per block. A trie-backed store with incremental
-node flushing remains the production design.
+snapshot and replays the stored blocks above it (see
+kern.node.load_chain), so crash recovery costs at most
+`snapshot_interval` block applications. A trie-backed store with
+incremental node flushing remains the production design.
 
 The mempool is bounded. ``add_to_mempool`` enforces both a global size
 cap and a per-sender cap so that a single sender cannot exhaust node
@@ -32,8 +41,12 @@ injection path and the P2P gossip path go through ``add_to_mempool``, so
 the caps protect every intake route. See ``docs/mempool-rpc-hardening.md``.
 
 Each row of the mempool also carries the nonce, the fee and the size of its
-transaction. A proposer reads these rows, oldest first, to decide what its
-block takes (``waiting``), and decodes only the transactions it takes.
+transaction, its witness included (section 9.5), and its kind. A proposer reads these
+rows, oldest first, to decide what its block takes (``waiting``), and
+decodes only the transactions it takes: a creation or a call that its block
+has no room for is passed by the kind its row says. A row whose transaction
+carries the keys of its sender, the first one of an account, says the public
+key: a node takes one of them for a public key at a time (``first_with``).
 """
 
 from __future__ import annotations
@@ -46,18 +59,18 @@ import time
 import urllib.parse
 from contextlib import contextmanager
 from functools import partial
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
-from . import nesting
-from .block import Block
-from .transaction import Transaction, Waiting
+from . import keys, nesting
+from .ledger import Waiting
 
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS blocks (
     level INTEGER PRIMARY KEY,
     hash  TEXT NOT NULL UNIQUE,
-    json  TEXT NOT NULL
+    json  TEXT NOT NULL,
+    size  INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS state (
     key   TEXT PRIMARY KEY,
@@ -70,7 +83,9 @@ CREATE TABLE IF NOT EXISTS mempool (
     sender TEXT NOT NULL DEFAULT '',
     nonce INTEGER NOT NULL DEFAULT 0,
     fee   INTEGER NOT NULL DEFAULT 0,
-    size  INTEGER NOT NULL DEFAULT 0
+    size  INTEGER NOT NULL DEFAULT 0,
+    kind  TEXT NOT NULL DEFAULT '',
+    public_key TEXT NOT NULL DEFAULT ''
 );
 CREATE TRIGGER IF NOT EXISTS note_chain_head AFTER INSERT ON blocks
 WHEN NEW.level = (SELECT MAX(level) FROM blocks)
@@ -91,40 +106,60 @@ MAX_MEMPOOL_PER_SENDER = 256
 # that says nothing against the transaction, which may come again later.
 MEMPOOL_FULL = "mempool full or per-sender limit reached"
 
+# A block holds few creations and few calls of a contract (section 9.18), so
+# few wait for one: for each of the two kinds, as many as the blocks of
+# EXECUTION_QUEUE_BLOCKS levels hold, and, for one sender, as many as one
+# block holds, and LEAST_EXECUTIONS_OF_A_SENDER at least: the places of a
+# sender share the queue between the senders. The door of the node
+# (kern.node.Node.admit_transaction) holds both bounds, which it computes from
+# the constants of the state, and refuses by one of these reasons what comes
+# beyond them. A transaction of another kind is refused by neither. As a full
+# mempool, they say nothing against the transaction.
+EXECUTION_QUEUE_BLOCKS = 64
+LEAST_EXECUTIONS_OF_A_SENDER = 4
+EXECUTIONS_FULL = {"originate": "the queue of the creations of contracts is full",
+                   "call": "the queue of the calls of contracts is full"}
+OWN_EXECUTIONS_FULL = {"originate": "this sender has as many creations of contracts waiting as one sender can",
+                       "call": "this sender has as many calls of contracts waiting as one sender can"}
+NO_ROOM = frozenset({MEMPOOL_FULL, *EXECUTIONS_FULL.values(), *OWN_EXECUTIONS_FULL.values()})
+
 # The columns added to the mempool since its first form, in the order they
 # came. SQLite has no "ADD COLUMN IF NOT EXISTS": each is added to a database
 # that lacks it. A size of zero marks a row written before the column
-# existed; no transaction is zero bytes.
+# existed; no transaction is zero bytes. An empty kind marks a row written
+# before that column: it waits as it did, and a proposer that comes to it
+# reads its transaction to know its kind (kern.ledger.Ledger.build). An empty
+# public key marks a transaction that carries no key.
 _MEMPOOL_COLUMNS = (
     ("sender", "TEXT NOT NULL DEFAULT ''"),
     ("nonce", "INTEGER NOT NULL DEFAULT 0"),
     ("fee", "INTEGER NOT NULL DEFAULT 0"),
     ("size", "INTEGER NOT NULL DEFAULT 0"),
+    ("kind", "TEXT NOT NULL DEFAULT ''"),
+    ("public_key", "TEXT NOT NULL DEFAULT ''"),
 )
 _MEMPOOL_INDEXES = """
 CREATE INDEX IF NOT EXISTS mempool_arrival ON mempool(received_at);
 CREATE INDEX IF NOT EXISTS mempool_sender ON mempool(sender);
+CREATE INDEX IF NOT EXISTS mempool_kind ON mempool(kind);
+CREATE INDEX IF NOT EXISTS mempool_public_key ON mempool(public_key) WHERE public_key <> '';
 """
 _SQLITE_INTEGER_MAX = 2**63 - 1
 
 # The format number of a database: an integer that SQLite keeps in the header
 # of the file, outside every table (PRAGMA user_version). A database no node
 # wrote a number in has the number 0. `init` writes this one before anything
-# else. Format 1 is a database that holds three notes in its table `state`,
-# from `init` on: the level of its snapshot, the state root of its first
-# state, and the head of its stored chain.
-STORAGE_FORMAT = 1
+# else. Format 2 is a database of structure version 1: what each level holds
+# is the canonical JSON of its object, the genesis at level 0 and final blocks
+# above it, each with its size, and the snapshot is a state of section 9.12.
+# It holds three notes in its table `state`, from `init` on: the level of its
+# snapshot, the state root of its first state, and the head of its stored
+# chain. A database of format 1 holds the formats of before structure version
+# 1 (section 9), which no node of this version reads.
+STORAGE_FORMAT = 2
 
-# How deep the stored snapshot of a state may nest: four times what a frame
-# may. A state holds what its genesis gave it, a file that nests as deep as
-# a frame at most (kern.node.load_genesis), what transactions carried, which
-# nest 32 deep at most (kern.transaction), and what contracts computed: the
-# integers, texts and truth values of Skald. The rows of the database are
-# measured before they are decoded, as frames are (kern.nesting): decoding a
-# text nested without end takes the process down under an interpreter whose
-# recursion limit a library has raised, and a node loads one that raises it.
-MAX_SNAPSHOT_DEPTH = 4 * nesting.MAX_JSON_DEPTH
-
+# The file of the database, in a data directory.
+DATABASE_FILE = "kern.sqlite"
 # The file through which a process holds a data directory (Storage, `hold`).
 # It holds nothing: SQLite locks it for the process, and the system frees
 # that lock when the process ends, however it ends.
@@ -246,12 +281,18 @@ def _refuse_another_format(path: str) -> None:
     version wrote must receive neither, since that version is what runs it
     afterwards. The look is made by a connection that cannot write: the
     file stays as it is, and so does the write-ahead log that a node
-    stopped dead left beside it. A file that does not exist yet, or a
+    stopped dead left beside it. Where no log is beside it, no node runs
+    on it and the file is all there is: SQLite is told so, and does not
+    make the two files it reads a log through, which a connection that
+    cannot write leaves behind it. A file that does not exist yet, or a
     database that holds no block, is not an initialised directory: it is
     opened."""
     if not os.path.exists(path):
         return
-    conn = sqlite3.connect(_read_only_uri(pathlib.Path(path).resolve()), uri=True)
+    address = _read_only_uri(pathlib.Path(path).resolve())
+    if not os.path.exists(path + "-wal") and not os.path.exists(path + "-journal"):
+        address += "&immutable=1"
+    conn = sqlite3.connect(address, uri=True)
     try:
         number = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if number == STORAGE_FORMAT:
@@ -302,6 +343,13 @@ def _hold(data_dir: str) -> sqlite3.Connection:
     return conn
 
 
+def _an_object(value: Any) -> dict:
+    """What a row of blocks holds: an object, or ValueError."""
+    if not isinstance(value, dict):
+        raise ValueError("a stored block is an object")
+    return value
+
+
 class Storage:
     def __init__(
         self,
@@ -319,7 +367,7 @@ class Storage:
             os.makedirs(data_dir, exist_ok=True)
         except OSError as error:
             raise Refusal(no_directory(data_dir, error)) from None
-        self.path = os.path.join(data_dir, "kern.sqlite")
+        self.path = os.path.join(data_dir, DATABASE_FILE)
         self.max_mempool_size = max_mempool_size
         self.max_mempool_per_sender = max_mempool_per_sender
         self.snapshot_interval = max(1, snapshot_interval)
@@ -339,6 +387,7 @@ class Storage:
                 self.conn.execute("PRAGMA synchronous=NORMAL")
                 self.conn.executescript(_SCHEMA)
                 self._migrate_mempool()
+                self._migrate_blocks()
             except sqlite3.Error:
                 self.conn.close()
                 raise
@@ -354,26 +403,17 @@ class Storage:
             if name not in present:
                 self.conn.execute(f"ALTER TABLE mempool ADD COLUMN {name} {definition}")
         self.conn.executescript(_MEMPOOL_INDEXES)
-        for h, blob in self.conn.execute("SELECT hash, json FROM mempool WHERE size = 0").fetchall():
-            try:
-                tx = self._read_row(blob)
-                if max(tx.nonce, tx.fee) > _SQLITE_INTEGER_MAX:
-                    raise ValueError("a nonce or a fee no row can hold")
-            except ValueError:
-                # Not JSON, not a transaction, or nested without end: nothing a block could take.
-                self.conn.execute("DELETE FROM mempool WHERE hash = ?", (h,))
-                continue
-            self.conn.execute("UPDATE mempool SET sender = ?, nonce = ?, fee = ?, size = ? WHERE hash = ?",
-                              (tx.sender, tx.nonce, tx.fee, tx.encoded_size(), h))
+        # A row written before its four facts were kept holds a transaction of before structure version 1:
+        # nothing a block of this node could take.
+        self.conn.execute("DELETE FROM mempool WHERE size = 0")
 
-    @staticmethod
-    def _read_row(text: str) -> Transaction:
-        """The transaction a row holds. Raises ValueError when the text is
-        not JSON, is not a transaction, or nests deeper than any frame: the
-        depth is measured before anything is decoded (kern.nesting), as for
-        what comes from a peer, since decoding a text nested without end
-        can take the process down."""
-        return Transaction.from_dict(nesting.decode(text.encode("utf-8")))
+    def _migrate_blocks(self) -> None:
+        """Give the table of the blocks the column of their size, on a
+        database that lacks it and holds no block: one that holds a block
+        under another format number is refused before its schema is applied
+        (_refuse_another_format)."""
+        if "size" not in {row[1] for row in self.conn.execute("PRAGMA table_info(blocks)")}:
+            self.conn.execute("ALTER TABLE blocks ADD COLUMN size INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         self.conn.close()
@@ -425,46 +465,72 @@ class Storage:
 
     # --- Blocks --------------------------------------------------------------
 
-    def save_block(self, block: Block) -> None:
+    def save_block(self, level: int, block_hash: str, value: dict) -> None:
+        """Store what a level holds under the hash of its block, as its
+        canonical JSON, with its size: the genesis at level 0, whose block is
+        computed from it, and above it the final block, the block and the
+        certificate a node keeps (section 9.7)."""
+        text = keys.canonical_json(value)
         self.conn.execute(
-            "INSERT OR REPLACE INTO blocks(level, hash, json) VALUES (?, ?, ?)",
-            (block.header.level, block.hash_hex(), json.dumps(block.to_dict())),
+            "INSERT OR REPLACE INTO blocks(level, hash, json, size) VALUES (?, ?, ?, ?)",
+            (level, block_hash, text.decode("utf-8"), len(text)),
         )
 
-    def get_block_by_level(self, level: int) -> Optional[Block]:
-        """The stored block of a level, or None. As every reading of a
-        stored block, it measures the row before it decodes it
-        (row_value), and raises ValueError for a row that is not a block."""
+    def get_block_by_level(self, level: int) -> Optional[dict]:
+        """What is stored for a level, or None. As every reading of a stored
+        block, it measures the row before it decodes it (row_value), and
+        raises ValueError for a row that is not an object."""
         row = self.conn.execute(
             "SELECT json FROM blocks WHERE level = ?", (level,)
         ).fetchone()
         if not row:
             return None
-        return Block.from_dict(row_value(row[0]))
+        return _an_object(row_value(row[0]))
 
-    def get_block_by_hash(self, h: str) -> Optional[Block]:
+    def get_block_by_hash(self, h: str) -> Optional[dict]:
         row = self.conn.execute(
             "SELECT json FROM blocks WHERE hash = ?", (h,)
         ).fetchone()
         if not row:
             return None
-        return Block.from_dict(row_value(row[0]))
+        return _an_object(row_value(row[0]))
+
+    def block_text(self, level: int) -> Optional[bytes]:
+        """The bytes stored for a level, as they were written: the canonical
+        JSON of its final block, which a node sends as it is. None when the
+        level holds nothing."""
+        row = self.conn.execute("SELECT json FROM blocks WHERE level = ?", (level,)).fetchone()
+        if row is None or not isinstance(row[0], str):
+            return None
+        return row[0].encode("utf-8")
+
+    def block_size(self, level: int) -> Optional[int]:
+        """The size noted for the block stored at a level, or None when the
+        level holds nothing."""
+        row = self.conn.execute("SELECT size FROM blocks WHERE level = ?", (level,)).fetchone()
+        return None if row is None else int(row[0])
+
+    def stored_hash(self, level: int) -> Optional[str]:
+        """The hash a level is stored under, or None."""
+        row = self.conn.execute("SELECT hash FROM blocks WHERE level = ?", (level,)).fetchone()
+        return None if row is None else row[0]
 
     def head_level(self) -> int:
         row = self.conn.execute("SELECT MAX(level) FROM blocks").fetchone()
         return row[0] if row and row[0] is not None else -1
 
-    def iter_block_rows(self) -> Iterator[Tuple[int, str, str]]:
-        """Every stored block as it is stored, in the order of the levels:
-        the level and the hash it is stored under, and its text. Nothing is
-        decoded here, so that the caller can say which row it cannot read."""
+    def iter_block_rows(self, first: int = 0) -> Iterator[Tuple[int, str, str]]:
+        """Every stored block from the level `first` up, as it is stored, in
+        the order of the levels and one row at a time: the level and the
+        hash it is stored under, and its text. Nothing is decoded here, so
+        that the caller can say which row it cannot read."""
         for level, block_hash, text in self.conn.execute(
-                "SELECT level, hash, json FROM blocks ORDER BY level"):
+                "SELECT level, hash, json FROM blocks WHERE level >= ? ORDER BY level", (first,)):
             yield level, block_hash, text
 
-    def iter_blocks(self) -> Iterator[Block]:
+    def iter_blocks(self) -> Iterator[dict]:
         for row in self.conn.execute("SELECT json FROM blocks ORDER BY level"):
-            yield Block.from_dict(row_value(row[0]))
+            yield _an_object(row_value(row[0]))
 
     # --- State ---------------------------------------------------------------
 
@@ -480,8 +546,10 @@ class Storage:
 
         `init` gives `first_root`, the state root of the state it writes:
         it is noted by the same request, and a restart compares a snapshot
-        of level 0 with it (load_first_state_root)."""
-        rows = [("head", json.dumps(state)), ("head_level", json.dumps(level))]
+        of level 0 with it (load_first_state_root). The state is written as
+        its canonical JSON (note, section 4.3), and read back as a text
+        received from outside (state_text)."""
+        rows = [("head", keys.canonical_json(state).decode("utf-8")), ("head_level", json.dumps(level))]
         if first_root is not None:
             rows.append(("first_state_root", json.dumps(first_root)))
         self.conn.execute(
@@ -500,16 +568,25 @@ class Storage:
 
     def load_state(self) -> Optional[dict]:
         """The stored snapshot, or None when the database holds none. A
-        row that is not JSON, or that nests more than MAX_SNAPSHOT_DEPTH
-        deep, raises ValueError, and a value that is not an object raises
-        TypeError: load_chain refuses that database."""
+        row that is not JSON, or that nests deeper than a text a node
+        receives (section 9.4), raises ValueError, and a value that is not
+        an object raises TypeError. What a node starts from is read by
+        kern.node.load_chain, from `state_text`, as a state of its schema."""
         row = self.conn.execute("SELECT json FROM state WHERE key = 'head'").fetchone()
         if not row:
             return None
-        state = row_value(row[0], MAX_SNAPSHOT_DEPTH)
+        state = row_value(row[0])
         if not isinstance(state, dict):
             raise TypeError("a state is an object")
         return state
+
+    def state_text(self) -> Optional[bytes]:
+        """The bytes of the stored snapshot as they were written, or None
+        when the database holds none."""
+        row = self.conn.execute("SELECT json FROM state WHERE key = 'head'").fetchone()
+        if not row:
+            return None
+        return row[0].encode("utf-8") if isinstance(row[0], str) else bytes(row[0])
 
     def load_state_level(self) -> int:
         """Level at which the persisted snapshot was taken, or -1 when the
@@ -564,7 +641,7 @@ class Storage:
 
     # --- Mempool -------------------------------------------------------------
 
-    def add_to_mempool(self, tx: Transaction) -> bool:
+    def add_to_mempool(self, tx: Waiting) -> bool:
         """Admit ``tx`` to the mempool, subject to size caps.
 
         Returns ``True`` if the transaction was admitted, or was already
@@ -579,7 +656,7 @@ class Storage:
         """
         if not self.has_a_row_for(tx):
             return False
-        h = tx.hash_hex()
+        h = tx.hash_hex
         if self.holds(h):
             return True
         if self.mempool_size() >= self.max_mempool_size:
@@ -587,14 +664,14 @@ class Storage:
         if self._mempool_count_for_sender(tx.sender) >= self.max_mempool_per_sender:
             return False
         self.conn.execute(
-            "INSERT INTO mempool(hash, json, received_at, sender, nonce, fee, size) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (h, json.dumps(tx.to_dict()), int(time.time()), tx.sender, tx.nonce, tx.fee, tx.encoded_size()),
+            "INSERT INTO mempool(hash, json, received_at, sender, nonce, fee, size, kind, public_key) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (h, tx.text(), int(time.time()), tx.sender, tx.nonce, tx.fee, tx.size, tx.kind, tx.public_key),
         )
         return True
 
     @staticmethod
-    def has_a_row_for(tx: Transaction) -> bool:
+    def has_a_row_for(tx: Waiting) -> bool:
         """Whether the nonce and the fee of `tx` are numbers a row can hold."""
         return max(tx.nonce, tx.fee) <= _SQLITE_INTEGER_MAX
 
@@ -611,12 +688,48 @@ class Storage:
     def waiting_of(self, sender: str, nonce: Optional[int] = None) -> List[Waiting]:
         """The transactions of `sender` that wait here, oldest first, as
         rows; with `nonce`, those that hold this nonce."""
-        query = "SELECT hash, sender, nonce, fee, size FROM mempool WHERE sender = ?"
+        query = "SELECT hash, sender, nonce, fee, size, kind FROM mempool WHERE sender = ?"
         values: Tuple[Any, ...] = (sender,)
         if nonce is not None:
             query, values = query + " AND nonce = ?", (sender, nonce)
         rows = self.conn.execute(query + " ORDER BY received_at, rowid", values).fetchall()
-        return [Waiting(h, who, at, fee, size, partial(self.get_from_mempool, h)) for h, who, at, fee, size in rows]
+        return [self._row(*row) for row in rows]
+
+    def first_with(self, public_key: str) -> List[Waiting]:
+        """The transactions that wait here and carry this public key, given
+        by its text, oldest first, as rows: each is the first one of an
+        account."""
+        rows = self.conn.execute(
+            "SELECT hash, sender, nonce, fee, size, kind FROM mempool WHERE public_key = ? AND public_key <> '' "
+            "ORDER BY received_at, rowid", (public_key,)
+        ).fetchall()
+        return [self._row(*row) for row in rows]
+
+    def waiting_of_kind(self, kind: str) -> List[Waiting]:
+        """The transactions of one kind that wait here, oldest first, as
+        rows. A node holds few creations and few calls
+        (EXECUTION_QUEUE_BLOCKS)."""
+        rows = self.conn.execute(
+            "SELECT hash, sender, nonce, fee, size, kind FROM mempool WHERE kind = ? ORDER BY received_at, rowid",
+            (kind,)
+        ).fetchall()
+        return [self._row(*row) for row in rows]
+
+    def starts_of_runs(self, kinds: Tuple[str, ...]) -> List[Waiting]:
+        """For each sender of a transaction of these kinds that waits here,
+        the one of its transactions of the lowest nonce, whatever its kind,
+        as a row: where its run starts. One query, however many senders."""
+        # Beside MIN, SQLite gives the other columns of the row that holds the least.
+        qmarks = ",".join("?" for _ in kinds)
+        rows = self.conn.execute(
+            "SELECT hash, sender, MIN(nonce), fee, size, kind FROM mempool WHERE sender IN "
+            f"(SELECT sender FROM mempool WHERE kind IN ({qmarks})) GROUP BY sender", kinds
+        ).fetchall()
+        return [self._row(*row) for row in rows]
+
+    def count_of_kind(self, kind: str) -> int:
+        """How many transactions of one kind wait here."""
+        return int(self.conn.execute("SELECT COUNT(*) FROM mempool WHERE kind = ?", (kind,)).fetchone()[0])
 
     def waiting_fees(self, sender: str) -> int:
         """What the transactions of `sender` that wait here will pay in
@@ -637,44 +750,54 @@ class Storage:
             nonce += 1
         return nonce
 
-    def drain_mempool(self, max_n: int = 1000) -> List[Transaction]:
-        """The `max_n` oldest transactions, decoded. Arrival is recorded to
-        the second; within a second, the order is that of insertion. Raises
-        ValueError for a row that is not a transaction (_read_row)."""
+    def drain_mempool(self, max_n: int = 1000) -> List[Waiting]:
+        """The `max_n` oldest rows. Arrival is recorded to the second;
+        within a second, the order is that of insertion."""
         rows = self.conn.execute(
-            "SELECT json FROM mempool ORDER BY received_at, rowid LIMIT ?", (max_n,)
+            "SELECT hash, sender, nonce, fee, size, kind FROM mempool ORDER BY received_at, rowid LIMIT ?", (max_n,)
         ).fetchall()
-        txs = [self._read_row(r[0]) for r in rows]
-        return txs
+        return [self._row(*row) for row in rows]
 
     def waiting(self, page: int = 2_000) -> Iterator[Waiting]:
-        """Everything that waits, oldest first, as rows: sender, nonce, fee
-        and size, without the text of the transaction, which `transaction()`
+        """Everything that waits, oldest first, as rows: sender, nonce, fee,
+        size and kind, without the text of the transaction, which `transaction()`
         reads when a proposer takes it. Read a page at a time, so that a
         proposer whose block is full stops reading."""
         last = (-1, -1)
         while True:
             rows = self.conn.execute(
-                "SELECT received_at, rowid, hash, sender, nonce, fee, size FROM mempool "
+                "SELECT received_at, rowid, hash, sender, nonce, fee, size, kind FROM mempool "
                 "WHERE (received_at, rowid) > (?, ?) ORDER BY received_at, rowid LIMIT ?",
                 (last[0], last[1], page),
             ).fetchall()
-            for _at, _row, h, sender, nonce, fee, size in rows:
-                yield Waiting(h, sender, nonce, fee, size, partial(self.get_from_mempool, h))
+            for _at, _rowid, *facts in rows:
+                yield self._row(*facts)
             if len(rows) < page:
                 return
             last = (rows[-1][0], rows[-1][1])
 
-    def get_from_mempool(self, tx_hash: str) -> Optional[Transaction]:
-        """The transaction that waits under this identifier, or None when
-        there is none or when its text can no longer be read."""
+    def _row(self, h: str, sender: str, nonce: int, fee: int, size: int, kind: str) -> Waiting:
+        """A row of the mempool as it is offered: its text is read only when it is asked."""
+        return Waiting(h, sender, nonce, fee, size, kind, partial(self.get_from_mempool, h))
+
+    def get_from_mempool(self, tx_hash: str) -> Optional[str]:
+        """The text of the transaction that waits under this identifier, or
+        None when there is none. What it holds is read by the row
+        (kern.ledger.Waiting.transaction)."""
         row = self.conn.execute("SELECT json FROM mempool WHERE hash = ?", (tx_hash,)).fetchone()
-        if row is None:
+        if row is None or not isinstance(row[0], str):
             return None
-        try:
-            return self._read_row(row[0])
-        except ValueError:
-            return None
+        return row[0]
+
+    def senders_of(self, hashes: List[str]) -> Set[str]:
+        """The senders of the transactions that wait under these identifiers."""
+        senders: Set[str] = set()
+        for start in range(0, len(hashes), 500):           # as remove_from_mempool: few values for a statement
+            some = hashes[start:start + 500]
+            qmarks = ",".join("?" for _ in some)
+            senders.update(row[0] for row in self.conn.execute(
+                f"SELECT DISTINCT sender FROM mempool WHERE hash IN ({qmarks})", some))
+        return senders
 
     def remove_from_mempool(self, hashes: List[str]) -> int:
         """Remove the transactions that wait under these identifiers.

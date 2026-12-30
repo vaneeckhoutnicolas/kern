@@ -47,7 +47,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import kern.evm
-from kern.crypto import KernKeypair
 from kern.evm import (
     ExecContext,
     FrameKind,
@@ -61,6 +60,12 @@ from kern.evm import (
 )
 from kern.evm import dynamic_gas, vm
 from kern.rollup import Batch, BatchStatus, FraudProof, Rollup, RollupState, program_hash
+
+import chain_v1  # noqa: E402
+import identities_v1  # noqa: E402
+
+NETWORK = identities_v1.NETWORK                 # the network identifier of the vectors
+SEQUENCER = 30                                  # the numbered identity of the sequencer of a rollup
 
 # The limits, written here as numbers: a test that read them from the code
 # would follow the code wherever it went.
@@ -151,7 +156,7 @@ def price(op: int, end: int) -> int:
 
 def last_step(code: bytes, gas: int, **more):
     """The last two states of the execution of `code`: before and after its last step."""
-    trace = execute(code, gas=gas, **more)
+    trace = execute(NETWORK, code, gas=gas, **more)
     return trace.states[-2], trace.states[-1]
 
 
@@ -212,7 +217,7 @@ def test_an_empty_range_beyond_the_memory_limit_halts_too(op, offset, gas, watch
 
 @pytest.mark.parametrize("op", MEMORY_OPS)
 def test_control_the_memory_reaches_its_limit(op):
-    trace = execute(reach(op, MEMORY), gas=10**8)
+    trace = execute(NETWORK, reach(op, MEMORY), gas=10**8)
     final = trace.states[-1]
     assert len(final.memory) == MEMORY
     assert "limit" not in (final.last_error or "")
@@ -334,20 +339,20 @@ def test_a_full_storage_takes_no_slot_more():
 
 
 def test_control_a_full_storage_still_writes_the_slots_it_holds():
-    final = execute(write(5, 7), gas=10**6, initial_storage=full_storage()).states[-1]
+    final = execute(NETWORK, write(5, 7), gas=10**6, initial_storage=full_storage()).states[-1]
     assert final.halted and not final.reverted
     assert len(final.storage) == STORAGE and final.storage[5] == 7
 
 
 def test_control_a_slot_set_to_zero_makes_room_for_another():
     code = write(5, 0) + write(STORAGE + 1, 7)
-    final = execute(code, gas=10**6, initial_storage=full_storage()).states[-1]
+    final = execute(NETWORK, code, gas=10**6, initial_storage=full_storage()).states[-1]
     assert final.halted and not final.reverted
     assert len(final.storage) == STORAGE and 5 not in final.storage and final.storage[STORAGE + 1] == 7
 
 
 def test_control_a_zero_written_to_a_new_slot_of_a_full_storage_takes_no_room():
-    final = execute(write(STORAGE + 1, 0), gas=10**6, initial_storage=full_storage()).states[-1]
+    final = execute(NETWORK, write(STORAGE + 1, 0), gas=10**6, initial_storage=full_storage()).states[-1]
     assert final.halted and not final.reverted
     assert len(final.storage) == STORAGE
 
@@ -388,9 +393,10 @@ PARTS = [
 
 
 def neither_copied_nor_hashed(patch) -> None:
-    """From here on, copying a state or hashing one fails the test."""
+    """From here on, copying a state or hashing one fails the test: a state
+    is hashed as the object `to_dict` writes."""
     patch.setattr(VmState, "clone", lambda self: pytest.fail("the state was copied"))
-    patch.setattr(VmState, "canonical", lambda self: pytest.fail("the state was hashed"))
+    patch.setattr(VmState, "to_dict", lambda self: pytest.fail("the state was hashed"))
 
 
 @pytest.mark.parametrize("part, named", PARTS)
@@ -406,7 +412,7 @@ def test_the_referee_of_a_step_gives_no_verdict_on_a_state_beyond_a_limit(part, 
     state = beyond(part)
     neither_copied_nor_hashed(monkeypatch)
     with pytest.raises(ValueError, match=f"its {named} is beyond the limit"):
-        single_step_verify(bytes([Op.STOP]), state, "00" * 32, "11" * 32, 1)
+        single_step_verify(NETWORK, bytes([Op.STOP]), state, "00" * 48, "11" * 48, 1)
 
 
 def test_control_a_state_at_the_limits_is_a_state():
@@ -435,19 +441,19 @@ def test_the_limits_are_public_and_are_these_numbers():
 
 
 def test_an_execution_does_not_start_on_calldata_beyond_the_limit(monkeypatch):
-    monkeypatch.setattr(VmState, "canonical", lambda self: pytest.fail("the state was hashed"))
+    monkeypatch.setattr(VmState, "to_dict", lambda self: pytest.fail("the state was hashed"))
     with pytest.raises(ValueError, match="its calldata is beyond the limit"):
-        execute(bytes([Op.STOP]), gas=1_000, context=ExecContext(calldata=bytes(CALLDATA + 1)))
+        execute(NETWORK, bytes([Op.STOP]), gas=1_000, context=ExecContext(calldata=bytes(CALLDATA + 1)))
 
 
 def test_an_execution_does_not_start_on_a_storage_beyond_the_limit(monkeypatch):
-    monkeypatch.setattr(VmState, "canonical", lambda self: pytest.fail("the state was hashed"))
+    monkeypatch.setattr(VmState, "to_dict", lambda self: pytest.fail("the state was hashed"))
     with pytest.raises(ValueError, match="its storage is beyond the limit"):
-        execute(bytes([Op.STOP]), gas=1_000, initial_storage={key: 1 for key in range(1, STORAGE + 2)})
+        execute(NETWORK, bytes([Op.STOP]), gas=1_000, initial_storage={key: 1 for key in range(1, STORAGE + 2)})
 
 
 def test_control_an_execution_starts_at_the_limits():
-    final = execute(
+    final = execute(NETWORK,
         bytes([Op.STOP]), gas=1_000, context=ExecContext(calldata=bytes(CALLDATA)), initial_storage=full_storage(),
     ).states[-1]
     assert final.halted and not final.reverted
@@ -471,11 +477,11 @@ def test_the_referee_of_a_step_gives_a_verdict_on_an_instruction_beyond_the_memo
     pre_state = before_the_last_instruction(code, LARGEST_GAS)
     truth = step(pre_state, code)
     assert halted_at(truth, "memory")
-    honest, false = truth.commitment_hex(), "ee" * 32
+    honest, false = truth.commitment_hex(NETWORK), "ee" * 48
 
-    kept = single_step_verify(code, pre_state, honest, false, 3)
+    kept = single_step_verify(NETWORK, code, pre_state, honest, false, 3)
     assert kept.sequencer_wins and kept.verified_commitment == honest
-    refuted = single_step_verify(code, pre_state, false, honest, 3)
+    refuted = single_step_verify(NETWORK, code, pre_state, false, honest, 3)
     assert refuted.challenger_wins and refuted.verified_commitment == honest
     assert watch == []
 
@@ -485,33 +491,32 @@ def test_the_referee_of_a_step_gives_a_verdict_on_an_instruction_beyond_the_stac
     pre_state = full_stack()
     truth = step(pre_state, code)
     assert halted_at(truth, "stack")
-    honest = truth.commitment_hex()
-    assert single_step_verify(code, pre_state, honest, "ee" * 32, 1).sequencer_wins
-    assert single_step_verify(code, pre_state, "ee" * 32, honest, 1).challenger_wins
+    honest = truth.commitment_hex(NETWORK)
+    assert single_step_verify(NETWORK, code, pre_state, honest, "ee" * 48, 1).sequencer_wins
+    assert single_step_verify(NETWORK, code, pre_state, "ee" * 48, honest, 1).challenger_wins
 
 
 def challenge(code: bytes, honest, seq, chal):
     """A rollup whose only batch runs `code`, challenged and bisected down
     to one step. `seq` and `chal` are the commitments each side reveals."""
-    sequencer = KernKeypair.from_seed(bytes([0x71]) * 32)
+    sequencer = identities_v1.identity(SEQUENCER)
     rollup = Rollup(
         rollup_id="kern-evm-test",
-        bridge_address=KernKeypair.from_seed(bytes([0x72]) * 32).address,
+        bridge_address=chain_v1.address("the bridge"),
         sequencer_address=sequencer.address,
-        sequencer_pubkey=sequencer.public_key_b58,
         sequencer_bond=1,
         challenge_window_seconds=600,
         genesis_state_root=honest.commitments[0].hex(),
     )
-    state = RollupState(rollup=rollup)
+    state = RollupState(rollup=rollup, network_id=NETWORK)
     batch = Batch(
         rollup_id=rollup.rollup_id, batch_index=0,
         parent_state_root=honest.commitments[0].hex(), state_root=seq[-1],
-        tx_hashes=[], tx_data_hash=program_hash(code), timestamp=int(time.time()),
-        sequencer=sequencer.address, sequencer_pubkey=sequencer.public_key_b58,
+        tx_hashes=[], tx_data_hash=program_hash(NETWORK, code), timestamp=int(time.time()),
+        sequencer=sequencer.address,
     )
     batch.sign(sequencer)
-    assert state.post_batch(batch, 1, int(time.time()))[0]
+    assert state.post_batch(batch, 1, int(time.time()), sequencer.public_key)[0]
     proof = FraudProof("kern-evm-test", 0, "kn1challenger", chal[-1], seq[-1], {"n_steps": honest.n_steps})
     assert state.open_challenge(proof, int(time.time()))[0]
     bis = state.bisections[0]
@@ -530,16 +535,16 @@ def test_a_rollup_settles_a_challenge_on_an_instruction_beyond_the_limit(op, wat
     posts that halted state keeps its batch; one that posts anything else
     loses it."""
     code = reach(op, TIB)
-    honest = execute(code, gas=LARGEST_GAS)
+    honest = execute(NETWORK, code, gas=LARGEST_GAS)
     assert halted_at(honest.states[-1], "memory")
     truth = [c.hex() for c in honest.commitments]
     last = honest.n_steps
 
-    state, bis = challenge(code, honest, seq=truth, chal=lying_from(truth, last, "dd" * 32))
+    state, bis = challenge(code, honest, seq=truth, chal=lying_from(truth, last, "dd" * 48))
     assert state.resolve_challenge(0, code, honest.states[bis.lo]) == (True, "sequencer")
     assert state.batches[0].status == BatchStatus.PENDING
 
-    state, bis = challenge(code, honest, seq=lying_from(truth, last, "ee" * 32), chal=truth)
+    state, bis = challenge(code, honest, seq=lying_from(truth, last, "ee" * 48), chal=truth)
     assert state.resolve_challenge(0, code, honest.states[bis.lo]) == (True, "challenger")
     assert state.batches[0].status == BatchStatus.REVERTED
     assert watch == []
@@ -550,9 +555,9 @@ ORDINARY = bytes([Op.PUSH1, 1, Op.PUSH1, 2, Op.ADD, Op.PUSH1, 3, Op.ADD, Op.STOP
 
 @pytest.mark.parametrize("part, named", PARTS)
 def test_a_rollup_turns_away_a_pre_state_beyond_the_limits_before_it_hashes_it(part, named, monkeypatch):
-    honest = execute(ORDINARY)
+    honest = execute(NETWORK, ORDINARY)
     truth = [c.hex() for c in honest.commitments]
-    state, bis = challenge(ORDINARY, honest, seq=lying_from(truth, 3, "ee" * 32), chal=truth)
+    state, bis = challenge(ORDINARY, honest, seq=lying_from(truth, 3, "ee" * 48), chal=truth)
 
     too_large = beyond(part)
     with monkeypatch.context() as patch:
@@ -589,7 +594,7 @@ def balances(w: WorldState) -> dict:
 def test_a_call_does_not_start_on_calldata_beyond_the_limit(target):
     w = world()
     with pytest.raises(ValueError, match="calldata is beyond the limit"):
-        call_contract(w, kind=FrameKind.CALL, caller=CALLER, address=target, value=10,
+        call_contract(NETWORK, w, kind=FrameKind.CALL, caller=CALLER, address=target, value=10,
                       calldata=bytes(CALLDATA + 1), gas=100_000)
     assert balances(w) == {CALLER: 1_000}
 
@@ -597,7 +602,7 @@ def test_a_call_does_not_start_on_calldata_beyond_the_limit(target):
 @pytest.mark.parametrize("target", [CONTRACT, IDENTITY], ids=["contract", "precompile"])
 def test_control_a_call_carries_calldata_up_to_the_limit(target):
     w = world()
-    result = call_contract(w, kind=FrameKind.CALL, caller=CALLER, address=target, value=10,
+    result = call_contract(NETWORK, w, kind=FrameKind.CALL, caller=CALLER, address=target, value=10,
                            calldata=bytes(CALLDATA), gas=100_000)
     assert result.success
     assert balances(w) == {CALLER: 990, target: 10}
@@ -607,7 +612,8 @@ def test_a_call_does_not_start_on_a_storage_beyond_the_limit_and_gives_the_value
     w = world()
     w.get(CONTRACT).storage = {key: 1 for key in range(1, STORAGE + 2)}
     with pytest.raises(ValueError, match="its storage is beyond the limit"):
-        call_contract(w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=10, calldata=b"", gas=100_000)
+        call_contract(NETWORK, w, kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=10, calldata=b"",
+                      gas=100_000)
     assert balances(w) == {CALLER: 1_000}
     assert len(w.get(CONTRACT).storage) == STORAGE + 1
 

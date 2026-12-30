@@ -22,21 +22,18 @@ the contract holds.
 import copy
 import inspect
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 
-from kern.block import Block, BlockHeader, txs_merkle_root_hex  # noqa: E402
-from kern.chain import Chain, apply_transaction, derive_contract_address, state_root_hex  # noqa: E402
-from kern.consensus import propose_block  # noqa: E402
-from kern.crypto import KernKeypair  # noqa: E402
+import skald_v1 as v1  # noqa: E402
+from kern import keys, state as kern_state  # noqa: E402
 from kern.skald import SkaldError, interpret_call, interpret_origination, interpret_view  # noqa: E402
 from kern.skald.typecheck import type_check  # noqa: E402
-from kern.transaction import make_call, make_origination  # noqa: E402
 
 INT_MIN, INT_MAX = -(2 ** 63), 2 ** 63 - 1
 ZERO = "kn1" + "0" * 33
@@ -188,85 +185,61 @@ def test_control_an_integer_is_written_back(entry):
 # In a block
 # ---------------------------------------------------------------------------
 
-KRN = 1_000_000
-BAKER, ALICE, BOB = (KernKeypair.from_seed(bytes([seed]) * 32) for seed in (1, 3, 4))
-
-
-def new_chain() -> Chain:
-    state = {
-        "balances": {ALICE.address: 500 * KRN, BOB.address: 500 * KRN},
-        "nonces": {},
-        "contracts": {},
-        "validators": [{"address": BAKER.address, "pubkey": BAKER.public_key_b58, "stake": 1000 * KRN}],
-    }
-    header = BlockHeader(level=0, payload_round=0, timestamp=int(time.time()), parent_hash="0" * 64,
-                         state_root=state_root_hex(state), txs_root=txs_merkle_root_hex([]),
-                         proposer=BAKER.address, proposer_pubkey=BAKER.public_key_b58)
-    header.sign(BAKER)
-    return Chain(Block(header=header, transactions=[], commits=[]), state["validators"], initial_state=state)
-
-
-def next_block(chain: Chain, transactions) -> Block:
-    block = propose_block(parent=chain.head, mempool=list(transactions), proposer_keypair=BAKER,
-                          proposer_pubkey_b58=BAKER.public_key_b58, state_before=chain.state, round_=1)
-    assert [tx.hash() for tx in block.transactions] == [tx.hash() for tx in transactions]
-    chain.append(block)
-    return block
-
-
-def charged(state: dict, tx) -> dict:
-    """`state` once `tx` has paid its fee and taken its nonce, and nothing else."""
-    after = copy.deepcopy(state)
-    after["balances"][tx.sender] -= tx.fee
-    after["balances"][BAKER.address] = after["balances"].get(BAKER.address, 0) + tx.fee
-    after["nonces"][tx.sender] = tx.nonce + 1
-    return after
+KRN = v1.KRN
+ALICE, BOB = v1.ALICE, v1.BOB
+HELD = {**START, "owner": v1.NOBODY}     # an address field names an address of the network (section 9.16)
 
 
 @pytest.mark.parametrize("value", BOOLEANS)
 def test_a_creation_that_gives_a_boolean_to_an_integer_fails_and_pays_its_fee(value):
-    chain = new_chain()
-    origination = make_origination(ALICE, TYPED, {"count": value}, 0)
-    state = copy.deepcopy(chain.state)
-    result = apply_transaction(state, origination, baker=BAKER.address)
-    assert not result.ok and result.error == "initial_storage.count: expected int, got bool"
-    assert state == charged(chain.state, origination) and state["contracts"] == {}
+    chain = v1.Chain()
+    origination = v1.originate(ALICE, TYPED, {"count": value, "owner": v1.NOBODY}, 0)
+    address = v1.contract_address(origination)
+    assert v1.rule(origination, chain.state) == "wrong_value"
+    with pytest.raises(SkaldError, match=r"^initial_storage\.count: expected int, got bool$"):
+        interpret_origination(TYPED, {"count": value, "owner": v1.NOBODY}, sender=ALICE.address, self_addr=address)
+    building = chain.offered(origination)
+    assert building.failed == [0] and v1.tables(building.state) == v1.charged(chain.state, origination)
 
-    next_block(chain, [origination])
-    assert chain.height == 1 and chain.state["contracts"] == {}
-    assert derive_contract_address(origination.hash()) not in chain.state["balances"]
+    chain.next_block([origination])
+    assert chain.height == 1 and chain.failed == [0] and chain.state["contracts"] == {}
+    assert address not in chain.state["balances"]
 
 
 @pytest.mark.parametrize("value", BOOLEANS)
 def test_a_call_that_gives_a_boolean_to_an_integer_fails_pays_its_fee_and_changes_nothing_else(value):
-    chain = new_chain()
-    origination = make_origination(ALICE, TYPED, {"count": 5}, 0)
-    next_block(chain, [origination])
-    address = derive_contract_address(origination.hash())
-    assert chain.state["contracts"][address]["storage"] == START
+    chain = v1.Chain()
+    origination = v1.originate(ALICE, TYPED, {"count": 5, "owner": v1.NOBODY}, 0)
+    chain.next_block([origination])
+    address = v1.contract_address(origination)
+    assert chain.state["contracts"][address]["storage"] == HELD
 
-    refused = make_call(ALICE, address, "set", {"by": value}, amount=3 * KRN, nonce=1)
-    state = copy.deepcopy(chain.state)
-    result = apply_transaction(state, refused, baker=BAKER.address)
-    assert not result.ok and result.error == "set(by): expected int, got bool"
-    assert state == charged(chain.state, refused)                  # the amount of the call has not moved
+    refused = v1.call(ALICE, address, "set", {"by": value}, nonce=1, amount=3 * KRN)
+    assert v1.rule(refused, chain.state) == "wrong_parameters"
+    with pytest.raises(SkaldError, match=r"^set\(by\): expected int, got bool$"):
+        interpret_call(TYPED, HELD, "set", {"by": value}, sender=ALICE.address, amount=3 * KRN, self_addr=address,
+                       balance=3 * KRN)
+    building = chain.offered(refused)
+    assert building.failed == [0]
+    assert v1.tables(building.state) == v1.charged(chain.state, refused)      # the amount of the call has not moved
 
     # The proposer and the node that validates agree, and the next call finds the integer it left.
-    next_block(chain, [refused, make_call(ALICE, address, "add", {"by": 2}, amount=1 * KRN, nonce=2)])
-    assert chain.height == 2
-    assert chain.state["contracts"][address]["storage"] == {**START, "count": 7}
+    final = chain.next_block([refused, v1.call(ALICE, address, "add", {"by": 2}, nonce=2, amount=1 * KRN)])
+    assert chain.height == 2 and chain.failed == [0]
+    assert chain.state["contracts"][address]["storage"] == {**HELD, "count": 7}
     assert chain.state["balances"][address] == 1 * KRN
-    assert len(state_root_hex(chain.state)) == 64
+    root = kern_state.state_root(v1.NETWORK, chain.state)
+    assert len(root) == keys.HASH_BYTES and final["block"]["header"]["state_root"] == root.hex()
 
 
 def test_control_a_call_that_gives_an_integer_passes_in_a_block():
-    chain = new_chain()
-    origination = make_origination(ALICE, TYPED, {"count": 5, "flag": True}, 0)
-    next_block(chain, [origination])
-    address = derive_contract_address(origination.hash())
-    next_block(chain, [make_call(BOB, address, "set", {"by": 1}, nonce=0),
-                       make_call(BOB, address, "turn", {"on": False}, nonce=1)])
-    assert chain.state["contracts"][address]["storage"] == {**START, "count": 1}
+    chain = v1.Chain()
+    origination = v1.originate(ALICE, TYPED, {"count": 5, "flag": True, "owner": v1.NOBODY}, 0)
+    chain.next_block([origination])
+    address = v1.contract_address(origination)
+    chain.next_block([v1.call(BOB, address, "set", {"by": 1}, nonce=0),
+                      v1.call(BOB, address, "turn", {"on": False}, nonce=1)])
+    assert chain.failed == [] and chain.state["contracts"][address]["storage"] == {**HELD, "count": 1}
 
 
 # ---------------------------------------------------------------------------
@@ -532,20 +505,23 @@ def test_control_a_bound_is_still_checked_where_an_expression_reads_the_value():
         interpret_view(SEEN, BLANK, "at", None, self_addr=long)
 
 
+NAMED = {**BLANK, "who": v1.NOBODY, "here": v1.NOBODY}       # what a creation in a chain names (section 9.16)
+
+
 def test_control_in_a_block_an_execution_is_given_addresses_and_integers():
     """What the chain gives: the sender and the amount of a transaction, the
     address of the contract and a balance of its state. The proposer and
     the node that validates agree, as before."""
-    chain = new_chain()
+    chain = v1.Chain()
     watched = SEEN.replace("view idle", "invariant kept { sender != self }\n    view idle")
-    origination = make_origination(ALICE, watched, dict(BLANK), 0)
-    next_block(chain, [origination])
-    address = derive_contract_address(origination.hash())
-    assert chain.state["contracts"][address]["storage"] == BLANK
+    origination = v1.originate(ALICE, watched, NAMED, 0)
+    chain.next_block([origination])
+    address = v1.contract_address(origination)
+    assert chain.failed == [] and chain.state["contracts"][address]["storage"] == NAMED
 
-    next_block(chain, [make_call(BOB, address, "look", {}, amount=3 * KRN, nonce=0),
-                       make_call(ALICE, address, "rest", {}, nonce=1)])
-    assert chain.height == 2
+    chain.next_block([v1.call(BOB, address, "look", {}, nonce=0, amount=3 * KRN),
+                      v1.call(ALICE, address, "rest", {}, nonce=1)])
+    assert chain.height == 2 and chain.failed == []
     storage = chain.state["contracts"][address]["storage"]
     assert storage == {"who": BOB.address, "here": address, "paid": 3 * KRN, "held": 3 * KRN, "n": 1}
     assert all(type(storage[name]) is int for name in ("paid", "held", "n"))
@@ -556,27 +532,26 @@ def test_in_the_chain_an_execution_refused_at_its_entry_fails_like_any_other():
     """The chain reads a balance in its state, and it writes only integers
     there. This state is one it never writes, with `True` for what a
     contract holds: it is here to show what the chain does with the
-    refusal. The operation fails like one whose `require` refuses: it pays
-    its fee, its nonce is taken, and nothing else changes."""
-    chain = new_chain()
-    first = make_origination(ALICE, SEEN, dict(BLANK), 0)
-    next_block(chain, [first])
-    address = derive_contract_address(first.hash())
-    before = copy.deepcopy(chain.state)
-    before["balances"][address] = True
+    refusal. The operation fails like one whose invariant refuses: it pays
+    its fee, its nonce is taken, and nothing else changes. A creation is
+    given the balance as the state holds it; a call is given that balance
+    and its amount added together (section 9.16), which is no boolean."""
+    chain = v1.Chain()
+    first = v1.originate(ALICE, SEEN, NAMED, 0)
+    chain.next_block([first])
+    address = v1.contract_address(first)
+    before = copy.deepcopy(dict(chain.state))
 
-    resting = make_call(BOB, address, "rest", {}, nonce=0)
-    state = copy.deepcopy(before)
-    result = apply_transaction(state, resting, baker=BAKER.address)
-    assert not result.ok and result.error == "balance: expected int, got bool"
-    assert state == charged(before, resting) and state["contracts"][address]["storage"] == BLANK
-
-    second = make_origination(ALICE, SEEN, dict(BLANK), 1)
-    before["balances"][derive_contract_address(second.hash())] = True
-    state = copy.deepcopy(before)
-    result = apply_transaction(state, second, baker=BAKER.address)
-    assert not result.ok and result.error == "balance: expected int, got bool"
-    assert state == charged(before, second) and list(state["contracts"]) == [address]
+    second = v1.originate(ALICE, SEEN, NAMED, 1)
+    place = v1.contract_address(second)
+    before["balances"][place] = True
+    assert v1.rule(second, before) == "invariant_refused"
+    with pytest.raises(SkaldError) as refusal:
+        interpret_origination(SEEN, dict(NAMED), sender=ALICE.address, self_addr=place, balance=True)
+    assert str(refusal.value) == "balance: expected int, got bool"
+    building = chain.offered(second, before)
+    assert building.failed == [0]
+    assert v1.tables(building.state) == v1.charged(before, second) and list(building.state["contracts"]) == [address]
 
 
 # ---------------------------------------------------------------------------

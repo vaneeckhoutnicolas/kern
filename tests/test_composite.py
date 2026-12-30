@@ -19,7 +19,7 @@ signature a fault changed never leaves the module, and that the module
 refuses to load over a library that would give another verdict, another
 signature for a known nonce, or the same nonce twice.
 
-Nothing in the node uses the module yet.
+The node uses the module.
 """
 
 from __future__ import annotations
@@ -766,10 +766,10 @@ def test_the_module_does_not_load_over_a_library_that_cannot_sign_deterministica
     monkeypatch.setattr(ec, "ECDSA", before_3_2)
     with pytest.raises(ImportError, match="cannot sign deterministically"):
         _a_fresh_copy_of_the_module()
-    # The pages that set up an environment say the version the module needs.
-    for page in ("setup-developer.md", "setup-auditor.md"):
+    # The pages that set up an environment say the version the module needs: ML-DSA is in OpenSSL from version 3.5.
+    for page in ("setup-developer.md", "setup-auditor.md", "running-a-node.md", "setup-validator.md"):
         text = (Path(__file__).resolve().parent.parent / "docs" / page).read_text(encoding="utf-8")
-        assert "OpenSSL 3.2 or later" in text, page
+        assert "OpenSSL 3.5 or later" in text, page
 
 
 def test_the_module_does_not_load_over_a_library_whose_nonce_does_not_change(monkeypatch):

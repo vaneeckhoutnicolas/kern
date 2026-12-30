@@ -273,7 +273,7 @@ def test_one_fixture_is_set_on_every_test_and_it_opens_the_reserve():
 def test_the_table_of_identities_is_in_the_tests_and_not_in_the_product():
     """A node builds one identity: the table that keeps each identity once
     is a helper of the tests. What this reads is the modules of `kern/`
-    that derive a key from a seed, `keys`, `crypto` and `slhdsa`: none of
+    that derive a key from a seed, `keys` and `slhdsa`: none of
     them takes a cache of `functools`, under its own name or under the
     name a module gives to `functools`. A table written by hand is not
     seen by such a reading."""
@@ -288,7 +288,7 @@ def test_the_table_of_identities_is_in_the_tests_and_not_in_the_product():
                  and isinstance(node.value, ast.Name) and node.value.id in modules}
         return (taken | named) & tables
 
-    for name in ("keys", "crypto", "slhdsa"):
+    for name in ("keys", "slhdsa"):
         tree = ast.parse((ROOT / "kern" / f"{name}.py").read_text(encoding="utf-8"))
         # A module that derives a key: one of its functions is given a seed.
         assert [argument.arg for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
@@ -601,7 +601,7 @@ def test_a_small_chain_of_the_helper_is_made_of_blocks_that_follow_one_another()
         block_hash = schemas.block_hash(NETWORK, header).hex()
         assert value["level"] == level - 1 and header["level"] == level == link["after"]["level"]
         assert header["parent_hash"] == schemas.block_hash(NETWORK, parent).hex() and header["payload_round"] == 0
-        assert header["proposer"] == transition.proposer(NETWORK, value, schemas.block_hash(NETWORK, parent), 0)
+        assert header["proposer"] == transition.proposer(NETWORK, value, transition.draw_entry(value), 0)
         assert transition.cadence(value["constants"], parent, header) is None and made["transactions"] == []
         assert transition.apply(NETWORK, value, made) == {"valid": True, "state": link["after"], "failed": []}
         state.check("state", link["after"], NETWORK)

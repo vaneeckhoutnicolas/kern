@@ -131,3 +131,9 @@ if __name__ == "__main__":
                 print(f"  ✓ {name}")
             except Exception as e:
                 print(f"  ✗ {name}: {e}")
+
+
+@pytest.mark.parametrize("page", ["docs/manifesto.md", "kern_site/manifesto.html"])
+def test_the_manifesto_says_that_the_templates_are_not_audited(page):
+    text = (EXAMPLES_DIR.parent.parent.parent / page).read_text(encoding="utf-8")
+    assert "The Skald templates are there to be read, and they are not audited." in text

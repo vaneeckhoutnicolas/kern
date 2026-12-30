@@ -3,14 +3,14 @@
 """The functions of the signature profile, written with the standard library.
 
 Not a test file and not the node. docs/hybrid-signatures.md specifies, byte
-for byte, how the release in preparation encodes, hashes, derives keys and
-builds addresses. This file is that specification as executable text: it
+for byte, how structure version 1 encodes, hashes, derives keys and builds
+addresses. This file is that specification as executable text: it
 produced tests/vectors/kern/profile.json, and the Go program kept next to
 that file computes the same values with the Go standard library alone.
 
-Nothing here is used by the node, which still hashes with BLAKE2b and signs
-with Ed25519 (docs/cryptographic-inventory.md). Running this file rebuilds
-the vectors:
+Nothing here is used by the node, which has code of its own
+(kern/keys.py, kern/composite.py), compared with the same vectors. Running
+this file rebuilds the vectors:
 
     python tests/profile_reference.py                       profile.json
     python tests/profile_reference.py signatures [go.json]  composite_signatures.json

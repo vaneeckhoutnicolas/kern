@@ -22,15 +22,13 @@ directly in pure Python — standard finite-field arithmetic.
 
 The pairing (which requires F_p^12 arithmetic, Miller loop, and final
 exponentiation — about 1000 lines of code for a correct implementation)
-is delegated to **py_ecc** when available. py_ecc is the reference
-Python implementation maintained by the Ethereum Foundation; it's the
-same code that backs eth-tester and is audit-vetted.
+is delegated to the **py_ecc** library.
 
-If py_ecc is not installed, a pairing raises BN254BackendUnavailable
-(Phase B). Earlier versions fell back to a placeholder
-that correctly handles the empty-input case (which is what most
-Groth16 verifiers test against: `e(...) == 1`) and structurally
-validates inputs. Production nodes MUST have py_ecc installed.
+Without py_ecc a pairing raises BN254BackendUnavailable: it is never
+answered by a guess. The pairing of no input is the identity, and needs no
+library. No rule of a block computes a pairing: a node starts and runs
+without py_ecc (tests/test_start_without_py_ecc.py). What needs it is the
+Mini-EVM, precompile 0x08, and the verifier of kern/zk_claims.py.
 
 A future v1.x will swap py_ecc for a compiled BN254 backend (mcl or arkworks bindings via FFI) for ~10x speedup. Note: blst implements BLS12-381 only and is not a BN254 option; the Go client uses gnark-crypto (see docs/go-port-breakpoints.md).
 """
@@ -183,11 +181,10 @@ def pairing_check(pairs: List[Tuple[Point, bytes]]) -> bool:
 
     Empty input → True (identity). Uses py_ecc's real BN128 pairing.
 
-    Phase B (audit 2, points 3 and 7): without py_ecc this used to accept
-    any on-curve input, so a node missing the library would accept proofs
-    its peers reject and diverge. A pairing that cannot be computed now
-    raises BN254BackendUnavailable; py_ecc is a hard dependency
-    (requirements.txt) and the node refuses to start without it."""
+    A pairing that cannot be computed raises BN254BackendUnavailable: two
+    machines, one with py_ecc and one without, never give two answers.
+    py_ecc is in requirements.txt; a node starts without it, since no rule
+    of a block computes a pairing."""
     if not pairs:
         return True
 

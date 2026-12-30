@@ -1,7 +1,7 @@
 <!--
   SPDX-License-Identifier: Apache-2.0
   Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
-  Kern — How it works: block production, gas, rewards, issuance, attestations.
+  Kern — How it works: block production, fees, rewards, issuance, attestations.
   Values from docs/consensus.md, docs/tokenomics.md, docs/adaptive-issuance.md, docs/attestations.md.
 -->
 <!DOCTYPE html>
@@ -10,9 +10,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>How it works — Kern</title>
-<meta name="description" content="How Kern produces blocks (BFT consensus), how gas is consumed, how block rewards split, whether KRN is minted forever, and how slashable attestations work.">
+<meta name="description" content="How Kern produces blocks (BFT consensus), what a transaction pays, how the reward of a block is shared, whether KRN is minted forever, and how slashable attestations work.">
 <meta property="og:title" content="Kern — How it works">
-<meta property="og:description" content="Block production, gas, rewards, issuance, and the slashable attestation primitive — visualised.">
+<meta property="og:description" content="Block production, fees, rewards, issuance, and the slashable attestations — visualised.">
 <meta property="og:type" content="article">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -249,10 +249,10 @@
 
   <p class="doc-eyebrow">Kern protocol · mechanics, visualised</p>
   <h1>How a block is born, <em>and where the KRN comes from.</em></h1>
-  <p class="sub">Five questions, answered with Kern's actual parameters: how blocks are produced, how gas is consumed, who gets the reward, whether KRN is minted forever, and how slashable attestations keep issuers honest.</p>
+  <p class="sub">Five questions, answered with the parameters of a devnet: how a block is produced, what a transaction pays, who gets the reward, whether KRN is minted forever, and what an attestation costs an issuer that contradicts itself. A genesis sets them for its network.</p>
   <div class="jump">
     <a href="#block">① Block production</a>
-    <a href="#gas">② Gas &amp; fees</a>
+    <a href="#gas">② Fees</a>
     <a href="#reward">③ Block reward</a>
     <a href="#issuance">④ Issuance</a>
     <a href="#attest">⑤ Attestations</a>
@@ -262,7 +262,7 @@
   <div class="card" id="block">
     <p class="num">01 · BLOCK PRODUCTION</p>
     <h2>How a block is produced — BFT in four moves</h2>
-    <p class="lede">Kern uses a three-phase BFT consensus (propose / pre-endorse / endorse). One block per second. A block is irreversible once another endorsed block is built on top of it — about <strong>2 seconds to finality</strong>. No probabilistic reorgs. Watch the round play out:</p>
+    <p class="lede">Kern uses a three-phase BFT consensus (propose / pre-endorse / endorse). A block is final once it has its <strong>certificate</strong>: endorsements by more than two thirds of the weight. One block a second is a target, not yet measured on a network of independent operators. Watch the round play out:</p>
 
     <div class="bft-controls">
       <button class="btn-replay" id="replayBtn" type="button" aria-label="Replay the consensus animation">▶ Replay round</button>
@@ -274,103 +274,101 @@
         <div class="dot"></div>
         <p class="role">Proposer</p>
         <p class="t">Propose</p>
-        <p class="d">One validator — selected deterministically, weighted by stake — assembles transactions from the mempool and broadcasts a candidate block.</p>
-        <p class="tm">round 0 · t=0s</p>
+        <p class="d">One validator, drawn in proportion to its weight from what the state before the block says, builds a block from the transactions it holds, and broadcasts it with a signed proposal.</p>
+        <p class="tm">round 0</p>
       </div>
       <div class="step s2">
         <div class="dot"></div>
         <p class="role">All validators</p>
         <p class="t">Pre-endorse</p>
-        <p class="d">Each validator signs the block hash, signalling its commitment to vote for it.</p>
-        <p class="tm">gather &gt; 2/3 stake</p>
+        <p class="d">Each validator checks the block, and signs a pre-endorsement of its identifier.</p>
+        <p class="tm">more than 2/3 of the weight</p>
       </div>
       <div class="step s3">
         <div class="dot"></div>
         <p class="role">All validators</p>
         <p class="t">Endorse</p>
-        <p class="d">Having seen pre-endorsements from &gt; 2/3 of stake, each validator broadcasts its endorsement. At &gt; 2/3 endorsements the block is <em class="it">endorsed</em>.</p>
-        <p class="tm">&gt; 2/3 quorum</p>
+        <p class="d">Having seen pre-endorsements from more than 2/3 of the weight, each validator locks the block and broadcasts its endorsement.</p>
+        <p class="tm">more than 2/3 of the weight</p>
       </div>
       <div class="step s4">
         <div class="dot"></div>
         <p class="role">The chain</p>
         <p class="t">Final</p>
-        <p class="d">Once the next endorsed block builds on top, the level is final — it can never be reverted.</p>
-        <p class="tm">~2s after creation</p>
+        <p class="d">The endorsements make the certificate. The block enters the chain with it, and the next level starts.</p>
+        <p class="tm">final</p>
       </div>
     </div>
 
     <div class="keytake">
       <div class="kt">The 2/3 rule</div>
-      <p>A block needs endorsements from more than <strong>two-thirds of the active stake</strong> to be valid. This is what gives deterministic finality: as long as fewer than 1/3 of validators are malicious or offline, an endorsed block <strong>cannot</strong> be reverted. If a proposer fails, round 1 (then 2, …) starts with a new proposer after <code>1 + n</code> seconds.</p>
+      <p>A block needs endorsements from more than <strong>two thirds of the weight</strong> of the validators. As long as less than a third of the weight is faulty, no two blocks of one level can both have them. If a proposer fails, round 1 (then 2, …) starts with a new proposer: by default round 0 lasts 4 seconds, round 1 lasts 6, round 2 lasts 8. The safety of several validators rests on a lock, tested in simulation and on one machine, not yet on a network of several machines nor audited.</p>
     </div>
   </div>
 
   <!-- ============================================================= 2 -->
   <div class="card" id="gas">
-    <p class="num">02 · GAS &amp; FEES</p>
-    <h2>How gas is consumed per transaction</h2>
-    <p class="lede">Every transaction declares two things: a <code>fee</code> (in mukrn — 1 KRN = 1 000 000 mukrn) and a <code>gas_limit</code> (an upper bound on computation). The protocol charges the fee <strong>whether the operation succeeds or fails</strong> — but the fee lands in very different places depending on the outcome.</p>
+    <p class="num">02 · FEES</p>
+    <h2>What a transaction pays</h2>
+    <p class="lede">Every transaction names a <code>fee</code>, in mukrn (1 KRN = 1 000 000 mukrn). The proposer of the block receives it <strong>whether the operation succeeds or fails</strong>. A transaction also carries a <code>gas_limit</code>: it is signed, and no rule of a block reads it.</p>
 
     <div class="flow">
       <div class="node">
         <div class="lbl">Transaction</div>
-        <div class="big">fee + gas_limit</div>
-        <div class="small">declared by sender · paid in mukrn</div>
+        <div class="big">fee</div>
+        <div class="small">set by the sender · at least the fee floor</div>
       </div>
       <div class="arrow">→</div>
       <div class="node">
-        <div class="lbl">KVM execution</div>
-        <div class="big">consumes gas</div>
-        <div class="small">0.1 mukrn / gas unit · reverts if gas exhausted</div>
+        <div class="lbl">Block</div>
+        <div class="big">applies the operation</div>
+        <div class="small">a failure changes nothing but the nonce and the fee</div>
       </div>
       <div class="arrow">→</div>
       <div class="split-out">
         <div class="pill ok">
-          <div class="pl">If success</div>
-          <div class="pv">fee → <b>baker</b> who included the tx</div>
+          <div class="pl">If it succeeds</div>
+          <div class="pv">fee → <b>proposer</b> of the block</div>
         </div>
-        <div class="pill burn">
-          <div class="pl">If failure (revert / invariant violation)</div>
-          <div class="pv">fee → <b>burned</b> (removed from supply)</div>
+        <div class="pill ok">
+          <div class="pl">If it fails</div>
+          <div class="pv">fee → <b>proposer</b> of the block</div>
         </div>
       </div>
     </div>
 
     <table>
-      <thead><tr><th>Operation</th><th>Suggested minimum fee</th><th>Notes</th></tr></thead>
+      <thead><tr><th>Fee floor of a devnet</th><th>Value</th><th>Notes</th></tr></thead>
       <tbody>
-        <tr><td class="hl">Transfer</td><td><code>1 000 mukrn</code></td><td>simple value move</td></tr>
-        <tr><td class="hl">Call</td><td><code>5 000 mukrn + per-gas</code></td><td>Skald contract entry</td></tr>
-        <tr><td class="hl">Origination</td><td><code>10 000 mukrn + storage rent</code></td><td>deploy a contract</td></tr>
-        <tr><td class="hl">Per gas unit</td><td><code>0.1 mukrn</code></td><td>computation cost</td></tr>
+        <tr><td class="hl">Fixed part</td><td><code>100 mukrn</code></td><td><code>fee_floor_base</code></td></tr>
+        <tr><td class="hl">Per byte</td><td><code>2 mukrn</code></td><td><code>fee_floor_per_byte</code>, over the whole transaction, its signature and its keys included</td></tr>
       </tbody>
     </table>
-    <p class="lede" style="margin-top:1rem;margin-bottom:0;"><strong>Storage rent</strong> (paid when deploying or growing a contract) splits <strong>50% to the baker, 50% burned</strong> — tying KRN supply to real on-chain state usage. Fees come from <em class="it">users</em>; they are not newly minted.</p>
+    <p class="lede" style="margin-top:1rem;margin-bottom:0;">What the executions of contracts cost is <strong>bounded, not billed</strong>: a block holds so many creations, so many calls, and so many bytes added to the contracts of the state. No fee is burned, and the bytes of a contract pay no rent. That bound is not enough for a network that holds value: a price for each byte that a contract writes comes before one.</p>
   </div>
 
   <!-- ============================================================= 3 -->
   <div class="card dark" id="reward">
     <p class="num">03 · BLOCK REWARD</p>
-    <h2>Who gets paid when a block is finalized</h2>
-    <p class="lede">Separate from user fees, each block <em class="it">mints</em> a fresh reward (this is the issuance). That reward is split deterministically. Example below uses the steady-state value at the 50% target staking ratio: <code>0.079 KRN/block</code> (79 220 mukrn).</p>
+    <h2>Who gets paid when a block is applied</h2>
+    <p class="lede">Beside the fees, each block <em class="it">mints</em> a reward: this is the issuance. The example is a calculation, for a supply of 100 000 000 KRN of which half is staked: <code>7 922 mukrn</code> a block.</p>
 
     <div class="wf">
-      <div class="bar"><div class="k">Minted / block</div><div class="track"><div class="seg total">100% — newly issued KRN</div></div><div class="v">79 220 mukrn</div></div>
-      <div class="bar"><div class="k">→ Treasury</div><div class="track"><div class="seg treas" style="width:5%;">5%</div></div><div class="v">~3 961 mukrn</div></div>
-      <div class="bar"><div class="k">→ Baker pool</div><div class="track"><div class="seg pool" style="width:95%;">95% — to validators</div></div><div class="v">~75 259 mukrn</div></div>
-      <div class="bar"><div class="k">··· Proposer</div><div class="track"><div class="seg prop" style="width:9.5%;">10% of pool</div></div><div class="v">~7 526 mukrn</div></div>
-      <div class="bar"><div class="k">··· Endorsers</div><div class="track"><div class="seg endo" style="width:85.5%;">90% of pool — split by stake</div></div><div class="v">~67 733 mukrn</div></div>
+      <div class="bar"><div class="k">Minted / block</div><div class="track"><div class="seg total">100% — newly issued KRN</div></div><div class="v">7 922 mukrn</div></div>
+      <div class="bar"><div class="k">→ Treasury</div><div class="track"><div class="seg treas" style="width:5%;">5%</div></div><div class="v">396 mukrn</div></div>
+      <div class="bar"><div class="k">→ Proposer</div><div class="track"><div class="seg pool" style="width:95%;">95%</div></div><div class="v">7 526 mukrn</div></div>
+      <div class="bar"><div class="k">··· Commission</div><div class="track"><div class="seg prop" style="width:9.5%;">a tenth</div></div><div class="v">752 mukrn</div></div>
+      <div class="bar"><div class="k">··· Shared</div><div class="track"><div class="seg endo" style="width:85.5%;">by what backs the validator</div></div><div class="v">6 774 mukrn</div></div>
     </div>
 
-    <p class="lede" style="margin-bottom:0;">The <strong>proposer</strong> (who built the block) gets a fixed 10% bonus of the baker pool — it has higher operational overhead. The remaining 90% goes to <strong>endorsers</strong> proportional to their stake, because endorsement is what gives the block its finality. Delegators share their baker's rewards after its commission; their KRN are bonded in the protocol, never held by the baker. Plus the baker keeps the <em class="it">fees</em> of every successful transaction it included. <em class="it">In v1.1-rc the rewarded endorser set is the proposer alone, so the proposer receives the whole baker pool; paying the endorsers of the network is planned.</em></p>
+    <p class="lede" style="margin-bottom:0;">The <strong>proposer</strong> of a block is the only validator it rewards. It keeps a tenth as its commission, and shares the rest between its own stake and those who <strong>delegate</strong> to it, in proportion to what backs it; their KRN are bonded in the protocol, never held by the validator. The fees go to the proposer and are not shared. No return is promised to anyone.</p>
   </div>
 
   <!-- ============================================================= 4 -->
   <div class="card" id="issuance">
     <p class="num">04 · ISSUANCE</p>
-    <h2>Is KRN minted forever? Yes — but bounded and self-stabilizing</h2>
-    <p class="lede">KRN is <strong>not</strong> a fixed-cap coin like Bitcoin. A fresh reward is minted every block, so issuance is perpetual. But the rate is mathematically bounded between <strong>0.25%/yr</strong> and <strong>6%/yr</strong>, and it <em class="it">adapts</em> to how much KRN is staked. There is no scenario where the protocol runaway-inflates.</p>
+    <h2>Is KRN minted forever? Yes, between two bounds</h2>
+    <p class="lede">KRN has <strong>no fixed cap</strong>: every block mints a reward. The rate of a year stays between two parameters, <strong>0.25%</strong> and <strong>6%</strong> on a devnet, and it <em class="it">follows</em> how much KRN is staked. A vote of the validators can move both.</p>
 
     <div class="curve-wrap">
       <svg viewBox="0 0 420 280" role="img" aria-label="Adaptive issuance curve: inflation as a function of staking ratio">
@@ -386,7 +384,7 @@
         <text x="227" y="266" text-anchor="middle" font-family="JetBrains Mono" font-size="8" fill="#B5BDC9">staking ratio (target)</text>
         <line x1="227" y1="40" x2="227" y2="235" stroke="#C2885E" stroke-width="1" stroke-dasharray="3 3" opacity="0.5"/>
         <line x1="55" y1="218" x2="400" y2="218" stroke="#5C7553" stroke-width="1" stroke-dasharray="3 3" opacity="0.4"/>
-        <path d="M 55,40 C 100,42 140,70 180,150 C 200,195 215,217 227,218 L 400,218" fill="none" stroke="#C2885E" stroke-width="3" stroke-linecap="round"/>
+        <path d="M 55,40 L 59,40 L 64,41 L 68,43 L 72,45 L 76,48 L 81,51 L 85,54 L 89,59 L 94,63 L 98,68 L 102,73 L 107,78 L 111,84 L 115,90 L 120,96 L 124,103 L 128,109 L 132,116 L 137,122 L 141,129 L 145,136 L 150,142 L 154,149 L 158,155 L 162,162 L 167,168 L 171,174 L 175,180 L 180,185 L 184,190 L 188,195 L 193,199 L 197,204 L 201,207 L 206,210 L 210,213 L 214,215 L 218,217 L 223,218 L 227,218 L 400,218" fill="none" stroke="#C2885E" stroke-width="3" stroke-linecap="round"/>
         <circle cx="55" cy="40" r="5" fill="#A24E3C"/>
         <circle cx="227" cy="218" r="5" fill="#5C7553"/>
         <circle cx="400" cy="218" r="4" fill="#5C7553"/>
@@ -395,9 +393,9 @@
       </svg>
       <div class="legend">
         <ul>
-          <li><span class="sw" style="background:#A24E3C;"></span><span><strong>Low stake</strong> → inflation rises toward 6%, pulling more KRN into staking.</span></li>
-          <li><span class="sw" style="background:#C2885E;"></span><span><strong>Between 0 and 50%</strong> → smooth decay (smoothstep curve, no gaming at the edges).</span></li>
-          <li><span class="sw" style="background:#5C7553;"></span><span><strong>At / above 50% target</strong> → inflation floors at 0.25%/yr. Extra staking doesn't lower it further.</span></li>
+          <li><span class="sw" style="background:#A24E3C;"></span><span><strong>Low stake</strong> → the rate rises toward 6%.</span></li>
+          <li><span class="sw" style="background:#C2885E;"></span><span><strong>Between 0 and 50%</strong> → a smooth curve, flat at both ends.</span></li>
+          <li><span class="sw" style="background:#5C7553;"></span><span><strong>At the target of 50%, and above</strong> → 0.25%. More stake does not lower it further.</span></li>
         </ul>
       </div>
     </div>
@@ -405,65 +403,66 @@
     <table style="margin-top:1.5rem;">
       <thead><tr><th>Staking ratio</th><th>Annual inflation</th><th>Reward / block</th></tr></thead>
       <tbody>
-        <tr><td class="hl">0%</td><td>6.00%</td><td class="tnum">1.90 KRN</td></tr>
-        <tr><td class="hl">25%</td><td>~2.16%</td><td class="tnum">0.69 KRN</td></tr>
-        <tr><td class="hl">40%</td><td>~0.39%</td><td class="tnum">0.12 KRN</td></tr>
-        <tr><td class="hl">50% (target)</td><td>0.25%</td><td class="tnum">0.079 KRN</td></tr>
-        <tr><td class="hl">75% (above)</td><td>0.25%</td><td class="tnum">0.079 KRN</td></tr>
+        <tr><td class="hl">0%</td><td>6.0000%</td><td class="tnum">190,128 mukrn</td></tr>
+        <tr><td class="hl">10%</td><td>5.4020%</td><td class="tnum">171,179 mukrn</td></tr>
+        <tr><td class="hl">25%</td><td>3.1250%</td><td class="tnum">99,025 mukrn</td></tr>
+        <tr><td class="hl">40%</td><td>0.8480%</td><td class="tnum">26,871 mukrn</td></tr>
+        <tr><td class="hl">50% (target)</td><td>0.2500%</td><td class="tnum">7,922 mukrn</td></tr>
+        <tr><td class="hl">75% (above)</td><td>0.2500%</td><td class="tnum">7,922 mukrn</td></tr>
       </tbody>
     </table>
 
     <div class="keytake">
       <div class="kt">Net supply = issued − burned</div>
-      <p>Gross issuance is only half the story. KRN is continuously <strong>burned</strong> too: 50% of storage rent, 50% of slashing penalties, and 100% of failed-transaction fees. When on-chain activity is high, <strong>burns can match or exceed issuance</strong> — making real (net) inflation near zero or even negative. The 0.25% floor is the worst-case dilution for a holder who stakes; ~6% is the absolute worst case if nobody staked at all.</p>
+      <p>Two things remove KRN from the supply: a <strong>slash</strong>, less what goes to whoever reports it, a tenth of what is taken from the stake of a validator or from the bond of an attestation, and <strong>half the bond of a proposal that is rejected</strong>. No fee is burned. The reward follows the number of blocks, not the clock: a chain whose blocks take longer than their target mints less in a year than the rate says.</p>
     </div>
   </div>
 
   <!-- ============================================================= 5 -->
   <div class="card" id="attest">
     <p class="num">05 · ATTESTATIONS</p>
-    <h2>How a slashable attestation keeps an issuer honest</h2>
-    <p class="lede">Kern's signature primitive: an <strong>attestation</strong> is a signed claim by an issuer about a subject under a schema — a KYC check, an oracle price, a fund's NAV, an ESG figure. The issuer locks a <strong>bond</strong> in KRN. If they later sign a <em class="it">contradictory</em> claim about the same <code>(schema, subject)</code>, anyone can prove it and slash them. Honesty becomes the economically rational choice.</p>
+    <h2>What an attestation costs an issuer that contradicts itself</h2>
+    <p class="lede">An <strong>attestation</strong> is a signed claim by an issuer about a subject under a schema: a control, a price, a measurement. The issuer locks a <strong>bond</strong> in KRN. If it signs a claim that <em class="it">differs</em> about the same <code>(schema, subject)</code> while the first one stands, anyone can report both, and a part of the bond is taken.</p>
 
     <div class="att-track">
       <div class="att-step">
-        <span class="tx">ATTEST</span>
+        <span class="tx">attest</span>
         <h4>1 · Issue</h4>
-        <p>The issuer signs <code>(schema_id, subject, claim)</code> and locks a bond. The attestation ID is deterministic — derived from its contents.</p>
+        <p>The issuer signs <code>(schema_id, subject, claim)</code> and locks a bond. Its identifier is a hash of its contents: whoever has them can compute it.</p>
         <span class="chip lock">🔒 bond locked · e.g. 1 KRN</span>
       </div>
       <div class="att-step">
-        <span class="tx">REVOKE_ATTESTATION</span>
-        <h4>2a · Revoke (honest path)</h4>
-        <p>The issuer can revoke the attestation when the claim no longer holds. The bond is returned. Revocation does <em class="it">not</em> erase past equivocation, though.</p>
-        <span class="chip back">↩ bond returned in full</span>
+        <span class="tx">revoke_attestation</span>
+        <h4>2a · Revoke</h4>
+        <p>The issuer revokes the attestation when the claim no longer holds. A revocation does <em class="it">not</em> erase a contradiction: while one of the two bonds is held, it can still be reported.</p>
+        <span class="chip back">↩ bond returned after 86,400 blocks on a devnet</span>
       </div>
       <div class="att-step">
-        <span class="tx">SLASH_ATTESTATION_EQUIVOCATION</span>
-        <h4>2b · Slash (dishonest path)</h4>
-        <p>If the issuer signed two contradictory claims about the same <code>(schema, subject)</code> with overlapping validity, anyone submits both as evidence. The protocol verifies and slashes.</p>
-        <span class="chip slash">⚔ bond slashed 30%</span>
+        <span class="tx">slash_attestation_equivocation</span>
+        <h4>2b · Report a contradiction</h4>
+        <p>Two claims of one issuer about the same <code>(schema, subject)</code> that differ and stood together: anyone names both, and the chain checks them.</p>
+        <span class="chip slash">⚔ 30% of the larger bond</span>
       </div>
     </div>
 
-    <p class="lede" style="margin-top:.5rem;">When equivocation is proven, the slash is split three ways — the same math as the rest of the protocol's slashing. Example on a <strong>1 KRN bond</strong>:</p>
+    <p class="lede" style="margin-top:.5rem;">Example on a <strong>bond of 1 KRN</strong>:</p>
 
     <div class="slash-math">
-      <div class="sm"><div class="smk">Bond</div><div class="smv">1.00</div><div class="sms">KRN locked at ATTEST</div></div>
+      <div class="sm"><div class="smk">Bond</div><div class="smv">1.00</div><div class="sms">KRN locked with the claim</div></div>
       <div class="sm slash"><div class="smk">Slashed (30%)</div><div class="smv">0.30</div><div class="sms">taken from the bond</div></div>
-      <div class="sm reward"><div class="smk">Whistleblower (10% of slash)</div><div class="smv">0.03</div><div class="sms">reward to the prover</div></div>
+      <div class="sm reward"><div class="smk">Whoever reports (a tenth of it)</div><div class="smv">0.03</div><div class="sms">to the sender of the report</div></div>
       <div class="sm burn"><div class="smk">Burned (rest)</div><div class="smv">0.27</div><div class="sms">removed from supply</div></div>
     </div>
 
     <div class="keytake">
-      <div class="kt">Why this matters</div>
-      <p>This is the <strong>accountability primitive</strong> that other L1s lack. An oracle that posts a false price, a KYC provider that contradicts itself, a fund that misstates its NAV — all become slashable on-chain, with a standing 10%-of-slash bounty for whoever catches them. The reliability of the data is not a vendor's promise; it is a <strong>cryptoeconomic property</strong> enforced by the protocol. Both attestations are then marked consumed, so no one can double-slash the same offence.</p>
+      <div class="kt">What it does not do</div>
+      <p>A bond answers for a <strong>contradiction</strong>, not for an <strong>error</strong>: an issuer that says one false thing, and never the contrary, is not slashed. What changes with time goes in the subject, so that two prices of two hours are two subjects. A contract reads no attestation yet. And what an attestation says is public for good.</p>
     </div>
   </div>
 
   <p style="font-family:var(--m);font-size:.68rem;color:var(--ink-muted);margin-top:2rem;text-align:center;line-height:1.7;">
     Sourced from docs/consensus.md · docs/tokenomics.md · docs/adaptive-issuance.md · docs/attestations.md<br>
-    Per-block figures use total_supply = 1B KRN for illustration; the percentages hold at any supply.
+    The rewards are calculations, on a supply of 100 000 000 KRN with the parameters of a devnet and one block per second.
   </p>
 
 </div>

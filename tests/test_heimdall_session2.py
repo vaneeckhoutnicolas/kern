@@ -1,24 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
-"""Tests for Heimdall Session 2 — per-vertical dashboards.
+"""Tests for what Heimdall reads of a contract and of the tables of
+contracts, attestations and slashings.
 
 Covers:
 - compute_vertical_summary() for each known Skald template
-- DB helpers added in S2 (get_attestation, list_attestations, list_schemas,
-  list_slashings, update_contract_storage)
-- The 6 new routes: /attestations (full), /attestation/{id}, /schema/{id},
-  /sto-dashboard, /public-goods, /oracle-health
-- The new metrics (kern_sto_*, kern_oracle_*, kern_pgf_*)
+- The helpers of kern_explorer/db.py for these tables (get_attestation,
+  list_attestations, list_schemas, list_slashings, update_contract_storage)
+
+The indexer writes these tables from no block, and no page shows them
+(tests/test_heimdall_limits.py).
 """
 
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from pathlib import Path
-from typing import Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -35,7 +34,6 @@ from kern_explorer.db import (
     update_contract_storage,
 )
 from kern_explorer.indexer import compute_vertical_summary
-from kern_explorer.metrics import render_metrics
 
 
 # ===========================================================================
@@ -337,180 +335,3 @@ class TestDBSession2:
         assert json.loads(row["storage_json"])["total_supply_issued"] == 5_000
         assert json.loads(row["vertical_summary_json"])["compliant"] is True
         assert row["last_refreshed_at_level"] == 20
-
-
-# ===========================================================================
-# New routes — empty + populated
-# ===========================================================================
-
-@pytest.fixture
-def app_with_db(tmp_path: Path):
-    p = tmp_path / "app.sqlite"
-    os.environ["HEIMDALL_DB"] = str(p)
-    os.environ["HEIMDALL_INDEXER"] = "0"
-    import importlib
-    import kern_explorer.app as app_module
-    importlib.reload(app_module)
-    from fastapi.testclient import TestClient
-    with TestClient(app_module.app) as client:
-        yield client, str(p)
-
-
-@pytest.fixture
-def app_with_verticals(app_with_db):
-    """App backed by a DB with sample STO / QF / Oracle contracts."""
-    client, db_path = app_with_db
-    conn = open_db(db_path)
-    now = int(time.time())
-    with transaction(conn):
-        # STO compliant
-        conn.execute(
-            "INSERT INTO contracts(address, code, storage_json, skald_template, "
-            "originated_at_level, originated_by, last_refreshed_at_level, vertical_summary_json) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-            ("kn1sto_ok", "contract StoStartupEquity { }", "{}",
-             "sto-startup-equity", 10, "kn1dep", 10,
-             json.dumps({"kind": "sto-startup-equity", "compliant": True,
-                         "whitepaper_registered": True,
-                         "total_supply_issued": 5000, "total_supply_cap": 10000,
-                         "supply_utilization_pct": 50.0, "trading_paused": False})),
-        )
-        # STO non-compliant
-        conn.execute(
-            "INSERT INTO contracts(address, code, storage_json, skald_template, "
-            "originated_at_level, originated_by, last_refreshed_at_level, vertical_summary_json) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-            ("kn1sto_bad", "contract StoStartupEquity { }", "{}",
-             "sto-startup-equity", 11, "kn1dep", 11,
-             json.dumps({"kind": "sto-startup-equity", "compliant": False,
-                         "whitepaper_registered": False,
-                         "total_supply_issued": 1000, "total_supply_cap": 10000,
-                         "trading_paused": False})),
-        )
-        # QF
-        conn.execute(
-            "INSERT INTO contracts(address, code, storage_json, skald_template, "
-            "originated_at_level, originated_by, last_refreshed_at_level, vertical_summary_json) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-            ("kn1qf", "contract QuadraticFundingProject { }", "{}",
-             "quadratic-funding", 12, "kn1dep", 12,
-             json.dumps({"kind": "quadratic-funding", "contributors_count": 8,
-                         "sum_of_sqrt_contributions": 50, "total_received_mukrn": 2_000_000,
-                         "matching_estimate_mukrn": 2500, "admin_approved": True})),
-        )
-        # Oracle tripped
-        conn.execute(
-            "INSERT INTO contracts(address, code, storage_json, skald_template, "
-            "originated_at_level, originated_by, last_refreshed_at_level, vertical_summary_json) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-            ("kn1oracle", "contract DefiPriceOracle { }", "{}",
-             "defi-price-oracle", 13, "kn1dep", 13,
-             json.dumps({"kind": "defi-price-oracle", "feeder_count": 5,
-                         "latest_value": 100, "latest_aggregation_level": 13,
-                         "circuit_breaker_tripped": True, "anomaly_count": 7,
-                         "base_asset": "BTC", "quote_asset": "EUR",
-                         "decimals": 2, "human_price": 1.0})),
-        )
-        # An attestation + a slashing for the attestations page
-        conn.execute(
-            "INSERT INTO attestations(attestation_id, issuer, schema_id, subject, "
-            "claim_json, bond, issued_at_level, issued_at_ts, is_zk) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("aa" * 16, "kn1issuer", "kyc.over_18_v1", "kn1user", "{}",
-             1_000_000, 14, now, 0),
-        )
-    conn.close()
-    return client, db_path
-
-
-class TestNewRoutesEmpty:
-    @pytest.mark.parametrize("path", [
-        "/attestations",
-        "/sto-dashboard",
-        "/public-goods",
-        "/oracle-health",
-    ])
-    def test_route_200_empty(self, app_with_db, path):
-        client, _ = app_with_db
-        r = client.get(path)
-        assert r.status_code == 200
-
-    def test_attestation_404(self, app_with_db):
-        client, _ = app_with_db
-        r = client.get("/attestation/" + "z" * 32)
-        assert r.status_code == 404
-
-    def test_schema_page_empty(self, app_with_db):
-        client, _ = app_with_db
-        r = client.get("/schema/any.schema.id")
-        assert r.status_code == 200
-
-
-class TestNewRoutesPopulated:
-    def test_attestations_full_dashboard(self, app_with_verticals):
-        client, _ = app_with_verticals
-        r = client.get("/attestations")
-        assert r.status_code == 200
-        assert "kyc.over_18_v1" in r.text
-
-    def test_attestation_detail(self, app_with_verticals):
-        client, _ = app_with_verticals
-        r = client.get("/attestation/" + "aa" * 16)
-        assert r.status_code == 200
-        assert "kn1issuer" in r.text
-        assert "kyc.over_18_v1" in r.text
-
-    def test_schema_page_populated(self, app_with_verticals):
-        client, _ = app_with_verticals
-        r = client.get("/schema/kyc.over_18_v1")
-        assert r.status_code == 200
-        assert "kyc.over_18_v1" in r.text
-
-    def test_sto_dashboard_shows_both_contracts(self, app_with_verticals):
-        client, _ = app_with_verticals
-        r = client.get("/sto-dashboard")
-        assert r.status_code == 200
-        assert "kn1sto_ok" in r.text
-        assert "kn1sto_bad" in r.text
-        # Compliance badges
-        assert "Compliant" in r.text or "Check storage" in r.text
-
-    def test_public_goods_shows_qf(self, app_with_verticals):
-        client, _ = app_with_verticals
-        r = client.get("/public-goods")
-        assert r.status_code == 200
-        assert "kn1qf" in r.text
-
-    def test_oracle_health_shows_tripped_oracle(self, app_with_verticals):
-        client, _ = app_with_verticals
-        r = client.get("/oracle-health")
-        assert r.status_code == 200
-        assert "kn1oracle" in r.text
-        assert "TRIPPED" in r.text
-
-
-# ===========================================================================
-# Vertical metrics
-# ===========================================================================
-
-class TestVerticalMetrics:
-    def test_sto_metrics_present(self, app_with_verticals):
-        client, db_path = app_with_verticals
-        body = render_metrics(db_path)
-        assert "kern_sto_contracts_count 2" in body
-        assert "kern_sto_contracts_compliant 1" in body
-
-    def test_oracle_metrics_present(self, app_with_verticals):
-        client, db_path = app_with_verticals
-        body = render_metrics(db_path)
-        assert "kern_oracle_feeds_count 1" in body
-        assert "kern_oracle_feeds_circuit_breaker_tripped 1" in body
-        assert "kern_oracle_anomalies_total 7" in body
-
-    def test_pgf_metrics_present(self, app_with_verticals):
-        client, db_path = app_with_verticals
-        body = render_metrics(db_path)
-        assert "kern_pgf_quadratic_funding_projects 1" in body
-        assert "kern_pgf_quadratic_funding_contributors_total 8" in body
-        assert "kern_pgf_quadratic_funding_raised_mukrn 2000000" in body
-        assert "kern_pgf_retroactive_nominations 0" in body

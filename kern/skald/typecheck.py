@@ -538,11 +538,30 @@ class TypeChecker:
                 self._report(TypeError(
                     where=where, detail=f"if condition must be bool, got {tc}",
                 ))
-            # Each branch gets its own local scope (lets don't leak).
-            for branch_name, branch in (("then", then_s), ("else", else_s)):
-                branch_locals = dict(locals_)
+            # What a branch declares ends with it. The branch is checked on
+            # the names in reach themselves, and each name it declares is
+            # put back as it stood before the branch, or out of reach when
+            # it was not there: what a branch costs follows what it holds,
+            # and not how many names are in reach.
+            #
+            # The names a branch declares are read off the `let`s that it
+            # holds itself. That supposes that a `let` is the only
+            # statement that puts a name in reach, and that an `if` is the
+            # only one that holds statements, whose names are taken back
+            # by its own check; the parameters are in reach before the
+            # first statement. It supposes too that the names in reach are
+            # read by their name and kept by nobody
+            # (tests/test_skald_statements.py).
+            for branch in (then_s, else_s):
+                declared = {s[1] for s in branch if s[0] == "let"}
+                before = {name: locals_[name] for name in declared if name in locals_}
                 for s in branch:
-                    self._check_stmt(s, fn, branch_locals)
+                    self._check_stmt(s, fn, locals_)
+                for name in declared:
+                    if name in before:
+                        locals_[name] = before[name]
+                    else:
+                        del locals_[name]
             return None
 
         if tag == "return":
@@ -684,10 +703,11 @@ class TypeChecker:
 # Public API
 # ---------------------------------------------------------------------------
 
-def type_check(code: str) -> List[TypeError]:
+def type_check(code: str, contract: Optional[Contract] = None) -> List[TypeError]:
     """Return a list of type errors in `code`. Empty list = the contract
-    is well-typed."""
-    contract = parse(code)
+    is well-typed. `contract` is the code already read, by `parse`, when
+    the caller holds it: nothing changes what was read."""
+    contract = parse(code) if contract is None else contract
     return TypeChecker(contract).check()
 
 

@@ -2,7 +2,7 @@
 //
 // On-chain registry of attestation schemas with minimum bond enforcement.
 //
-// The attestation primitive (kern/attestation.py, v1.1-rc) lets ANY
+// The attestation primitive (kern/transition.py) lets ANY
 // address attest under ANY schema_id string. That's deliberate at the
 // protocol level — no central authority gates what people can claim.
 //

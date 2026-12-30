@@ -17,7 +17,6 @@ FAILPOINT_EXIT_CODE through os._exit: no finally blocks, no snapshot, no
 buffered write that was not already synced.
 
 Points used by the node:
-    after_self_commit         own self-commit and lock synced to the journal
     after_proposal_signed     PROPOSE signed, not yet broadcast
     after_proposal_broadcast  proposal broadcast, block not yet finalized
     before_endorse_broadcast  own ENDORSE signed and journaled, not yet sent

@@ -22,34 +22,52 @@ import asyncio
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
 
-from kern import node as node_mod
-from kern.bft import BftEngine, ConsensusMessage, MsgKind, ProposalEquivocation
-from kern.block import Block, BlockHeader, txs_merkle_root_hex
-from kern.chain import Chain, state_root_hex
-from kern.consensus import BakerConfig, propose_block, select_proposer
-from kern.crypto import KernKeypair
+import chain_v1
+import identities_v1
+from kern import schemas
+from kern.bft import BftEngine, ConsensusMessage, Keyring, MsgKind, ProposalEquivocation
+from kern.consensus import BakerConfig
+from kern.ledger import Ledger
+
+NETWORK = identities_v1.NETWORK
+T0 = chain_v1.MOMENT + 100                      # the moment of a block of level 1
+LATER = T0 + 20                                 # the clock of the nodes: twenty seconds after that moment
 
 
 def _keys(n=4):
-    return [KernKeypair.from_seed(bytes([0xC0 + i]) * 32) for i in range(n)]
+    return [identities_v1.identity(120 + i) for i in range(n)]
 
 
-def _vs(keys):
-    return [{"address": k.address, "pubkey": k.public_key_b58, "stake": 100} for k in keys]
+def _state(keys):
+    """The state before the block of level 1: these validators, of the
+    same stake, with their keys in the registry."""
+    return chain_v1.first_state([(k, 100) for k in keys])
 
 
 def _chain(keys):
-    vs = _vs(keys)
-    state = {"balances": {}, "nonces": {}, "contracts": {}, "validators": vs}
-    h = BlockHeader(level=0, payload_round=0, timestamp=1_700_000_000, parent_hash="0" * 64,
-                    state_root=state_root_hex(state), txs_root=txs_merkle_root_hex([]),
-                    proposer=keys[0].address, proposer_pubkey=keys[0].public_key_b58)
-    h.sign(keys[0])
-    return Chain(Block(header=h), vs, initial_state=state)
+    return Ledger(chain_v1.genesis(_state(keys)))
+
+
+def _block(chain, kp, ts, round_, invalid=False):
+    """The block of level 1 of `kp`, first proposed at `round_` and dated
+    `ts`. An invalid one has a wrong state root under a valid signature
+    of its proposer: it is well formed and signed, and fails full
+    validation."""
+    block = chain_v1.block(chain.state, chain.head, kp, [], round_=round_)
+    header = {name: value for name, value in block["header"].items() if name != "signature"}
+    header["timestamp"] = ts
+    if invalid:
+        header["state_root"] = "ee" * 48
+    return {**block, "header": {**header, "signature": schemas.sign_header(kp, header)}}
+
+
+def _hash(block):
+    return schemas.block_hash(NETWORK, block["header"]).hex()
 
 
 class _Net:
@@ -67,38 +85,29 @@ class _Net:
         pass
 
 
-def _setup(tmp_path, name="n"):
+def _setup(tmp_path, name="n", rounds=(0,)):
+    """The validators, the chain, the proposer of round 0, and a node of a
+    validator that the draw names for none of `rounds` of level 1."""
     from kern.node import Node
     from kern.storage import Storage
     keys = _keys()
     chain = _chain(keys)
-    proposer = next(k for k in keys if k.address == select_proposer(
-        chain.head.hash_hex(), chain.validators, 0)["address"])
-    me = next(k for k in keys if k.address != proposer.address)
+    proposer = next(k for k in keys if k.address == chain.proposer(0))
+    me = next(k for k in keys if k.address not in {chain.proposer(round_) for round_ in rounds})
     path = tmp_path / name
     path.mkdir(parents=True, exist_ok=True)
     storage = Storage(str(path))
-    node = Node(str(path), chain, storage, BakerConfig(me, me.public_key_b58, sign_from_level=1),
-                rpc_port=0, p2p_port=0, peers=[], block_time=1.0)
+    node = Node(str(path), chain, storage, BakerConfig(Keyring(me.address, [me]), sign_from_level=1),
+                rpc_port=0, p2p_port=0, peers=[], block_time=1.0, clock=lambda: LATER)
     node.network = _Net()
     return keys, chain, proposer, me, node, storage
 
 
-def _envelope(chain, proposer, monkeypatch, ts, invalid=False):
-    import kern.consensus as consensus_mod
+def _envelope(chain, proposer, ts, invalid=False):
     from kern.node import Node
-    with monkeypatch.context() as mp:
-        mp.setattr(consensus_mod.time, "time", lambda: ts)
-        block = propose_block(parent=chain.head, mempool=[], proposer_keypair=proposer,
-                              proposer_pubkey_b58=proposer.public_key_b58,
-                              state_before=chain.state, round_=0)
-    if invalid:
-        # A wrong state root, under a valid proposer signature: the block
-        # is well formed and signed but fails full validation.
-        block.header.state_root = "ee" * 32
-        block.header.sign(proposer)
-    m = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=0, block_hash=block.hash_hex(),
-                         validator=proposer.address, validator_pubkey=proposer.public_key_b58)
+    block = _block(chain, proposer, ts, 0, invalid)
+    m = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=0, block_hash=_hash(block),
+                         validator=proposer.address)
     m.sign(proposer)
     return Node._envelope(block, m, None)
 
@@ -112,17 +121,17 @@ def _run(node, *envelopes):
 
 
 def _own_votes(node, me):
-    votes = [m if isinstance(m, ConsensusMessage) else ConsensusMessage.from_dict(m)
+    votes = [m if isinstance(m, ConsensusMessage) else ConsensusMessage.from_dict(m, NETWORK)
              for m in node.network.votes]
     return [m for m in votes if m.validator == me.address]
 
 
 # ----------------------------------------------------------------- the finding
 
-def test_no_vote_on_a_valid_block_that_follows_an_invalid_first_proposal(tmp_path, monkeypatch):
+def test_no_vote_on_a_valid_block_that_follows_an_invalid_first_proposal(tmp_path):
     keys, chain, proposer, me, node, storage = _setup(tmp_path)
-    bad = _envelope(chain, proposer, monkeypatch, 1_700_000_100, invalid=True)
-    good = _envelope(chain, proposer, monkeypatch, 1_700_000_101)
+    bad = _envelope(chain, proposer, T0, invalid=True)
+    good = _envelope(chain, proposer, T0 + 1)
     _run(node, bad, good)
     assert _own_votes(node, me) == []                        # nothing signed
     assert [r for r in node.journal.records if r["level"] == 1] == []
@@ -131,24 +140,24 @@ def test_no_vote_on_a_valid_block_that_follows_an_invalid_first_proposal(tmp_pat
     storage.close()
 
 
-def test_the_equivocation_is_kept_when_the_first_proposal_was_invalid(tmp_path, monkeypatch):
+def test_the_equivocation_is_kept_when_the_first_proposal_was_invalid(tmp_path):
     keys, chain, proposer, me, node, storage = _setup(tmp_path)
-    bad = _envelope(chain, proposer, monkeypatch, 1_700_000_100, invalid=True)
-    good = _envelope(chain, proposer, monkeypatch, 1_700_000_101)
+    bad = _envelope(chain, proposer, T0, invalid=True)
+    good = _envelope(chain, proposer, T0 + 1)
     _run(node, bad, good)
     ev = node.bft.proposal_evidence
-    assert len(ev) == 1 and ev[0].offender == proposer.address and ev[0].verify()[0]
+    assert len(ev) == 1 and ev[0].offender == proposer.address and ev[0].verify(NETWORK, node.chain.state)[0]
     assert {ev[0].msg_a.block_hash, ev[0].msg_b.block_hash} == {
         bad["proposal"]["block_hash"], good["proposal"]["block_hash"]}
     storage.close()
 
 
-def test_the_conflict_relay_carries_both_signed_proposals(tmp_path, monkeypatch):
+def test_the_conflict_relay_carries_both_signed_proposals(tmp_path):
     """Another node that saw only one of the two proposals receives the
     other through the relay and keeps the same evidence."""
     keys, chain, proposer, me, node, storage = _setup(tmp_path, "a")
-    bad = _envelope(chain, proposer, monkeypatch, 1_700_000_100, invalid=True)
-    good = _envelope(chain, proposer, monkeypatch, 1_700_000_101)
+    bad = _envelope(chain, proposer, T0, invalid=True)
+    good = _envelope(chain, proposer, T0 + 1)
     _run(node, bad, good)
     relayed = {e["proposal"]["block_hash"] for e in node.network.proposals}
     assert relayed == {bad["proposal"]["block_hash"], good["proposal"]["block_hash"]}
@@ -156,17 +165,17 @@ def test_the_conflict_relay_carries_both_signed_proposals(tmp_path, monkeypatch)
 
     _, _, _, _, other, storage_b = _setup(tmp_path, "b")
     _run(other, good, *node.network.proposals)               # B first, then the relay
-    assert len(other.bft.proposal_evidence) == 1 and other.bft.proposal_evidence[0].verify()[0]
+    evidence = other.bft.proposal_evidence
+    assert len(evidence) == 1 and evidence[0].verify(NETWORK, other.chain.state)[0]
     storage_b.close()
 
 
 def test_an_invalid_first_proposal_is_validated_once(tmp_path, monkeypatch):
     keys, chain, proposer, me, node, storage = _setup(tmp_path)
-    bad = _envelope(chain, proposer, monkeypatch, 1_700_000_100, invalid=True)
+    bad = _envelope(chain, proposer, T0, invalid=True)
     calls = []
-    real = node_mod.validate_and_apply
-    monkeypatch.setattr(node_mod, "validate_and_apply",
-                        lambda *a, **k: calls.append(1) or real(*a, **k))
+    real = node.chain.proposal_rule
+    monkeypatch.setattr(node.chain, "proposal_rule", lambda *a, **k: calls.append(1) or real(*a, **k))
     again = dict(bad)
     again["proposal"] = dict(bad["proposal"], valid_round=-1)
     node._seen_proposals.clear()                             # the same block arrives again
@@ -177,11 +186,11 @@ def test_an_invalid_first_proposal_is_validated_once(tmp_path, monkeypatch):
     storage.close()
 
 
-def test_a_valid_first_proposal_is_still_pre_endorsed(tmp_path, monkeypatch):
+def test_a_valid_first_proposal_is_still_pre_endorsed(tmp_path):
     """Control: the order valid then invalid keeps working as before."""
     keys, chain, proposer, me, node, storage = _setup(tmp_path)
-    good = _envelope(chain, proposer, monkeypatch, 1_700_000_101)
-    bad = _envelope(chain, proposer, monkeypatch, 1_700_000_100, invalid=True)
+    good = _envelope(chain, proposer, T0 + 1)
+    bad = _envelope(chain, proposer, T0, invalid=True)
     _run(node, good, bad)
     votes = _own_votes(node, me)
     assert [m.kind for m in votes] == [MsgKind.PREENDORSE]
@@ -190,19 +199,47 @@ def test_a_valid_first_proposal_is_still_pre_endorsed(tmp_path, monkeypatch):
     storage.close()
 
 
+def _with_another_header_signature(envelope, signer):
+    """The same proposal, as a relay can change it: the signature of its
+    header is made by another key. The hash of a block leaves that
+    signature out (docs/api-stability.md, section 9.7), so the copy has the
+    hash of the genuine block and travels under its propose message."""
+    block = envelope["block"]
+    header = {name: value for name, value in block["header"].items() if name != "signature"}
+    changed = {**block, "header": {**header, "signature": schemas.sign_header(signer, header)}}
+    assert _hash(changed) == _hash(block)
+    return {**envelope, "block": changed}
+
+
+def test_a_copy_whose_header_signature_was_changed_does_not_stop_the_genuine_proposal(tmp_path):
+    """A header signature that does not hold is refused as a proof that a
+    relay damaged is: the block is not marked invalid and the proposal is
+    not taken as seen. The same proposal, with its true signature, is then
+    judged in the same round, pre-endorsed, and it is the one relayed."""
+    keys, chain, proposer, me, node, storage = _setup(tmp_path)
+    genuine = _envelope(chain, proposer, T0)
+    other = next(k for k in keys if k.address not in (proposer.address, me.address))
+    _run(node, _with_another_header_signature(genuine, other))
+    assert _own_votes(node, me) == [] and node._invalid_proposals == set() and node._pending == {}
+    assert node.network.proposals == []                       # a copy that is refused is not relayed
+    _run(node, genuine)
+    assert [(m.kind, m.round) for m in _own_votes(node, me)] == [(MsgKind.PREENDORSE, 0)]
+    assert node._round_proposal[(1, 0)][2] is genuine and node.network.proposals == [genuine]
+    storage.close()
+
+
 # ------------------------------------------------------------ engine API
 
 def _engine(keys):
-    e = BftEngine(own_keypair=keys[0], own_pubkey_b58=keys[0].public_key_b58,
-                  validator_set=_vs(keys), current_round=0)
+    e = BftEngine(network_id=NETWORK, keyring=Keyring(keys[0].address, [keys[0]]), state=_state(keys),
+                  current_round=0)
     e.min_level = 1
     return e
 
 
 def _prop(kp, h, vr=-1):
     m = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=0, block_hash=h,
-                         validator=kp.address, validator_pubkey=kp.public_key_b58,
-                         valid_round=vr)
+                         validator=kp.address, valid_round=vr)
     m.sign(kp)
     return m
 
@@ -210,30 +247,30 @@ def _prop(kp, h, vr=-1):
 def test_record_proposal_equivocation_keeps_evidence_and_never_votes():
     keys = _keys()
     e = _engine(keys)
-    a, b = _prop(keys[1], "aa" * 32), _prop(keys[1], "bb" * 32)
+    a, b = _prop(keys[1], "aa" * 48), _prop(keys[1], "bb" * 48)
     assert e.record_proposal_equivocation(a, b) is True
     assert e.record_proposal_equivocation(b, a) is False     # already kept
-    assert len(e.proposal_evidence) == 1 and e.proposal_evidence[0].verify()[0]
+    assert len(e.proposal_evidence) == 1 and e.proposal_evidence[0].verify(NETWORK, e.state)[0]
     state = e.states.get((1, 0))
     assert state is None or state.proposed_block_hash is None
     # The round is still open to a validated proposal.
-    assert [m.kind for m in e.on_proposal(1, 0, "aa" * 32, proposal_msg=a)] == [MsgKind.PREENDORSE]
+    assert [m.kind for m in e.on_proposal(1, 0, "aa" * 48, proposal_msg=a)] == [MsgKind.PREENDORSE]
 
 
 @pytest.mark.parametrize("case", ["same", "other_signer", "forged", "other_round"])
 def test_record_proposal_equivocation_refuses_what_is_not_evidence(case):
     keys = _keys()
     e = _engine(keys)
-    a, b = _prop(keys[1], "aa" * 32), _prop(keys[1], "bb" * 32)
+    a, b = _prop(keys[1], "aa" * 48), _prop(keys[1], "bb" * 48)
     if case == "same":
-        b = _prop(keys[1], "aa" * 32)
+        b = _prop(keys[1], "aa" * 48)
     elif case == "other_signer":
-        b = _prop(keys[2], "bb" * 32)
+        b = _prop(keys[2], "bb" * 48)
     elif case == "forged":
         b.signature = a.signature
     elif case == "other_round":
-        b = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=1, block_hash="bb" * 32,
-                             validator=keys[1].address, validator_pubkey=keys[1].public_key_b58)
+        b = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=1, block_hash="bb" * 48,
+                             validator=keys[1].address)
         b.sign(keys[1])
     assert e.record_proposal_equivocation(a, b) is False
     assert e.proposal_evidence == []

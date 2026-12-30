@@ -17,12 +17,24 @@ Schema design notes:
 - We denormalize liberally to keep queries simple — every transaction
   row contains the block's level and timestamp for fast filtering
 - All amounts are stored as INTEGER mukrn (no floating point)
-- All hashes/addresses are TEXT (hex or base58check as appropriate)
-- The four v1.1-rc verticals get their own tables:
-    attestations, attestation_slashings, contracts (with skald_template
-    column for STO/QF/Oracle classification)
+- The values of blocks, transactions and accounts are those of
+  structure version 1, as the node gives them (docs/api-stability.md,
+  section 9.2): a hash is 96 hexadecimal digits in lower case, an address
+  75 characters of base 58, and the database refuses another size
+- A transaction is kept under the identifier the node gives it, at its
+  place in its block; a block and a transaction are inserted once, and
+  nothing is written over them
+- Contracts (with a skald_template column for STO/QF/Oracle
+  classification), attestations and slashings have their own tables. The
+  indexer writes them from no block, and no page reads them: the answer of
+  the node for a block gives no outcome of an operation
 - WAL journal mode is enabled for concurrent reader (web) + writer
   (indexer) without locking
+
+An index is local, and is rebuilt from the node: its format is in the
+header of its file (PRAGMA user_version), and a database of another
+format is refused, as is a node of another network than the one the index
+holds. A new network is read with a new database.
 
 Threading: the indexer writes from one task; the web app reads from
 many. SQLite WAL handles this safely if each consumer opens its own
@@ -44,35 +56,43 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL
 );
 
--- Blocks: one row per indexed block
+-- Blocks: one row per level, from level 0, as the node gives it (sections 9.7 and 9.15). The block of level 0 is
+-- given as its genesis: it has no parent, no proposer, no round and no certificate here.
 CREATE TABLE IF NOT EXISTS blocks (
     level         INTEGER PRIMARY KEY,
-    hash          TEXT NOT NULL UNIQUE,
-    parent_hash   TEXT,
+    hash          TEXT NOT NULL UNIQUE CHECK (length(hash) = 96),
+    parent_hash   TEXT CHECK (parent_hash IS NULL OR length(parent_hash) = 96),
     timestamp     INTEGER NOT NULL,         -- unix seconds
-    baker         TEXT,
+    proposer      TEXT CHECK (proposer IS NULL OR length(proposer) = 75),
+    payload_round INTEGER,
+    state_root    TEXT CHECK (state_root IS NULL OR length(state_root) = 96),
+    certificate_round      INTEGER,         -- the round of its certificate of endorsements
+    certificate_signatures INTEGER,         -- how many validators signed that certificate
     tx_count      INTEGER NOT NULL DEFAULT 0,
     indexed_at    INTEGER NOT NULL          -- our local timestamp when indexed
 );
-CREATE INDEX IF NOT EXISTS idx_blocks_baker ON blocks(baker);
+CREATE INDEX IF NOT EXISTS idx_blocks_proposer ON blocks(proposer);
 CREATE INDEX IF NOT EXISTS idx_blocks_ts ON blocks(timestamp DESC);
 
--- Transactions: every tx in every block, regardless of kind
+-- Transactions: every transaction of every block, under the identifier the node gives it, at its place in its
+-- block (section 9.5). A column of the fields of a kind is empty for the kinds that do not have that field.
 CREATE TABLE IF NOT EXISTS txs (
-    hash          TEXT PRIMARY KEY,
+    hash          TEXT PRIMARY KEY CHECK (length(hash) = 96),
     block_level   INTEGER NOT NULL,
+    position      INTEGER NOT NULL,        -- its place in its block, from 0
     block_ts      INTEGER NOT NULL,
-    kind          TEXT NOT NULL,           -- transfer, attest, governance_vote, etc.
-    sender        TEXT NOT NULL,
-    recipient     TEXT,
-    amount        INTEGER NOT NULL DEFAULT 0,
-    fee           INTEGER NOT NULL DEFAULT 0,
-    gas_used      INTEGER NOT NULL DEFAULT 0,
+    kind          TEXT NOT NULL,           -- one of the fifteen kinds of section 9.5
+    sender        TEXT NOT NULL CHECK (length(sender) = 75),
+    recipient     TEXT CHECK (recipient IS NULL OR length(recipient) = 75),   -- transfer, call
+    amount        INTEGER,                 -- transfer, call, delegate_stake, attest
+    fee           INTEGER NOT NULL,
     nonce         INTEGER NOT NULL,
-    success       INTEGER NOT NULL DEFAULT 1,
-    error         TEXT,
-    params_json   TEXT,                    -- raw JSON of params for any kind
-    extra_json    TEXT,                    -- handler extra result (e.g. attestation_id, slash details)
+    gas_limit     INTEGER NOT NULL,
+    entry         TEXT,                    -- call
+    code          TEXT,                    -- originate: the Skald source
+    params_json   TEXT,                    -- the params of the kinds that have them, as JSON
+    initial_storage_json TEXT,             -- originate
+    UNIQUE (block_level, position),
     FOREIGN KEY (block_level) REFERENCES blocks(level)
 );
 CREATE INDEX IF NOT EXISTS idx_txs_block ON txs(block_level);
@@ -81,10 +101,11 @@ CREATE INDEX IF NOT EXISTS idx_txs_recipient ON txs(recipient);
 CREATE INDEX IF NOT EXISTS idx_txs_kind ON txs(kind);
 CREATE INDEX IF NOT EXISTS idx_txs_ts ON txs(block_ts DESC);
 
--- Accounts: lightweight cache of last-known balances + tx counts
--- (the chain RPC is the source of truth; this is for fast list/search)
+-- Accounts: each address the index has seen, its counts of transactions and the last level it was seen at.
+-- The pages read its balance and its nonce from the node (kern_explorer/app.py): the indexer writes
+-- neither, nor first_seen_level, and those three columns keep their default.
 CREATE TABLE IF NOT EXISTS accounts (
-    address       TEXT PRIMARY KEY,
+    address       TEXT PRIMARY KEY CHECK (length(address) = 75),
     balance       INTEGER NOT NULL DEFAULT 0,
     nonce         INTEGER NOT NULL DEFAULT 0,
     is_validator  INTEGER NOT NULL DEFAULT 0,
@@ -97,7 +118,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 CREATE INDEX IF NOT EXISTS idx_accounts_balance ON accounts(balance DESC);
 CREATE INDEX IF NOT EXISTS idx_accounts_validator ON accounts(is_validator);
 
--- Contracts: code + storage snapshot at indexer's last refresh
+-- Contracts: code + storage snapshot at the last refresh. Written from no block, as the two tables below.
 CREATE TABLE IF NOT EXISTS contracts (
     address           TEXT PRIMARY KEY,
     code              TEXT,                -- Skald source
@@ -117,7 +138,7 @@ CREATE TABLE IF NOT EXISTS contracts (
 );
 CREATE INDEX IF NOT EXISTS idx_contracts_template ON contracts(skald_template);
 
--- Attestations (v1.1-rc): every ATTEST tx materialized for fast lookup
+-- Attestations: one row for each attestation of the state
 CREATE TABLE IF NOT EXISTS attestations (
     attestation_id    TEXT PRIMARY KEY,
     issuer            TEXT NOT NULL,
@@ -138,7 +159,7 @@ CREATE INDEX IF NOT EXISTS idx_att_active
     ON attestations(revoked_at_level, consumed_for_slashing)
     WHERE revoked_at_level IS NULL AND consumed_for_slashing = 0;
 
--- Slashings (v1.1-rc): every successful SLASH_ATTESTATION_EQUIVOCATION
+-- Slashings: one row for each slash_attestation_equivocation whose operation succeeded
 CREATE TABLE IF NOT EXISTS slashings (
     tx_hash           TEXT PRIMARY KEY,
     block_level       INTEGER NOT NULL,
@@ -176,10 +197,32 @@ def open_db(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+# The format of an index, in the header of its database (PRAGMA user_version).
+INDEX_FORMAT = 1
+
+
+class AnotherIndex(RuntimeError):
+    """A database that is not an index of the format this version of
+    Heimdall writes: nothing is read from it, and nothing is written."""
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
-    """Create tables and indexes if they don't exist (idempotent)."""
-    with conn:
-        conn.executescript(SCHEMA_SQL)
+    """Create tables and indexes if they don't exist (idempotent), on a new
+    database or on an index of INDEX_FORMAT. Raises AnotherIndex on a
+    database of another format: an index is local and is rebuilt from the
+    node, and no migration is defined.
+
+    The format is written before the tables: a file that holds a table
+    holds its format, and an index whose creation stops part of the way is
+    created in full by the next start."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    tables = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'").fetchone()[0]
+    if version != INDEX_FORMAT and (version != 0 or tables):
+        raise AnotherIndex(f"this database holds an index of the format {version}, and this version of Heimdall "
+                           f"reads the format {INDEX_FORMAT}: an index is rebuilt from the node, and a new network "
+                           "is read with a new database. Start Heimdall on a new file (HEIMDALL_DB)")
+    conn.execute(f"PRAGMA user_version = {INDEX_FORMAT}")
+    conn.executescript(SCHEMA_SQL)
 
 
 @contextmanager
@@ -239,13 +282,11 @@ def recent_blocks(conn: sqlite3.Connection, limit: int = 20) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def get_tx(conn: sqlite3.Connection, h: str) -> Optional[dict]:
-    row = conn.execute("SELECT * FROM txs WHERE hash = ?", (h,)).fetchone()
-    if not row:
-        return None
+def _decoded(row: sqlite3.Row) -> dict:
+    """A transaction row, and its JSON columns decoded beside them: `params`
+    and `initial_storage`."""
     d = dict(row)
-    # Deserialize JSON columns for caller convenience
-    for j in ("params_json", "extra_json"):
+    for j in ("params_json", "initial_storage_json"):
         if d.get(j):
             try:
                 d[j[:-5]] = json.loads(d[j])
@@ -254,22 +295,28 @@ def get_tx(conn: sqlite3.Connection, h: str) -> Optional[dict]:
     return d
 
 
+def get_tx(conn: sqlite3.Connection, h: str) -> Optional[dict]:
+    row = conn.execute("SELECT * FROM txs WHERE hash = ?", (h,)).fetchone()
+    return _decoded(row) if row else None
+
+
 def txs_in_block(conn: sqlite3.Connection, level: int) -> list[dict]:
+    """The transactions of a block, in their order."""
     rows = conn.execute(
-        "SELECT * FROM txs WHERE block_level = ? ORDER BY hash", (level,)
+        "SELECT * FROM txs WHERE block_level = ? ORDER BY position", (level,)
     ).fetchall()
-    return [dict(r) for r in rows]
+    return [_decoded(r) for r in rows]
 
 
 def recent_txs(conn: sqlite3.Connection, limit: int = 20, kind: Optional[str] = None) -> list[dict]:
     if kind:
         rows = conn.execute(
-            "SELECT * FROM txs WHERE kind = ? ORDER BY block_level DESC LIMIT ?",
+            "SELECT * FROM txs WHERE kind = ? ORDER BY block_level DESC, position DESC LIMIT ?",
             (kind, limit),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT * FROM txs ORDER BY block_level DESC LIMIT ?", (limit,)
+            "SELECT * FROM txs ORDER BY block_level DESC, position DESC LIMIT ?", (limit,)
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -296,15 +343,8 @@ def txs_for_address(conn: sqlite3.Connection, address: str, limit: int = 50) -> 
     """All txs where address is sender OR recipient."""
     rows = conn.execute(
         "SELECT * FROM txs WHERE sender = ? OR recipient = ? "
-        "ORDER BY block_level DESC LIMIT ?",
+        "ORDER BY block_level DESC, position DESC LIMIT ?",
         (address, address, limit),
-    ).fetchall()
-    return [dict(r) for r in rows]
-
-
-def list_validators(conn: sqlite3.Connection) -> list[dict]:
-    rows = conn.execute(
-        "SELECT * FROM accounts WHERE is_validator = 1 ORDER BY balance DESC"
     ).fetchall()
     return [dict(r) for r in rows]
 
@@ -344,33 +384,13 @@ def get_contract(conn: sqlite3.Connection, address: str) -> Optional[dict]:
 
 
 def stats_summary(conn: sqlite3.Connection) -> dict:
-    """High-level chain stats for the home page."""
-    r = conn.execute("SELECT COUNT(*) AS c FROM blocks").fetchone()
-    n_blocks = r["c"] if r else 0
-    r = conn.execute("SELECT COUNT(*) AS c FROM txs").fetchone()
-    n_txs = r["c"] if r else 0
-    r = conn.execute("SELECT COUNT(*) AS c FROM accounts").fetchone()
-    n_accounts = r["c"] if r else 0
-    r = conn.execute("SELECT COUNT(*) AS c FROM accounts WHERE is_validator = 1").fetchone()
-    n_validators = r["c"] if r else 0
-    r = conn.execute("SELECT COUNT(*) AS c FROM contracts").fetchone()
-    n_contracts = r["c"] if r else 0
-    r = conn.execute(
-        "SELECT COUNT(*) AS c FROM attestations "
-        "WHERE revoked_at_level IS NULL AND consumed_for_slashing = 0"
-    ).fetchone()
-    n_active_attestations = r["c"] if r else 0
-    r = conn.execute("SELECT COUNT(*) AS c FROM slashings").fetchone()
-    n_slashings = r["c"] if r else 0
-    return {
-        "n_blocks": n_blocks,
-        "n_txs": n_txs,
-        "n_accounts": n_accounts,
-        "n_validators": n_validators,
-        "n_contracts": n_contracts,
-        "n_active_attestations": n_active_attestations,
-        "n_slashings": n_slashings,
-    }
+    """What the index holds: its blocks, their transactions, the addresses
+    these name as proposer, sender or recipient, and those of them that
+    proposed one of these blocks."""
+    counts = {"n_blocks": "SELECT COUNT(*) FROM blocks", "n_txs": "SELECT COUNT(*) FROM txs",
+              "n_proposers_senders_recipients": "SELECT COUNT(*) FROM accounts",
+              "n_proposers": "SELECT COUNT(*) FROM accounts WHERE is_validator = 1"}
+    return {name: conn.execute(sql).fetchone()[0] for name, sql in counts.items()}
 
 
 # ---------------------------------------------------------------------------

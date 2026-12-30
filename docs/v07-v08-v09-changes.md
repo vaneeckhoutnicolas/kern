@@ -1,5 +1,7 @@
 # Kern v0.7, v0.8, v0.9 — what changed
 
+> This page keeps its text as it was written, with the names and the formats of its date: some of the files it names are not in the repository today. [api-stability.md](api-stability.md), section 9, gives the formats and the rules of a node today.
+
 This document covers three releases in one batch because they were shipped together as part of pushing toward the v1.0-rc code freeze. Each block could have been its own release with its own changelog; combining them here saves redundant cross-referencing.
 
 The big picture: **v0.7** completes the EVM (BN254 + dynamic gas) for Yellow Paper compliance, **v0.8** completes governance (quadratic + delegated voting + equivocation slashing) for the realistic adversarial case, and **v0.9** hardens the runtime (structured logs, Prometheus metrics, property-based fuzzers) so it can survive being run as a real network.
@@ -127,7 +129,7 @@ with observe_latency("kern_block_apply_seconds"):
 
 Already wired into `chain.apply_block`: every block updates the height gauge, the supply gauge, the validator-count gauge, and observes the apply latency.
 
-### Fuzzing harness ([`kern/fuzzing.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/fuzzing.py))
+### Fuzzing harness ([`kern/fuzzing.py`](https://github.com/vaneeckhoutnicolas/kern/blob/82dc740d57979581cf8589f741d126d50f766ef6/kern/fuzzing.py))
 
 Three property-based fuzzers, each with a seeded RNG (reproducible failures):
 

@@ -458,4 +458,4 @@ def build_edge_cases() -> dict:
 
 
 if __name__ == "__main__":
-    EDGE_CASES.write_text(json.dumps(build_edge_cases(), indent=1) + "\n", encoding="utf-8")
+    EDGE_CASES.write_text(json.dumps(build_edge_cases(), indent=1) + "\n", encoding="utf-8", newline="\n")

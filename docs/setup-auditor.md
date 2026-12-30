@@ -1,6 +1,6 @@
 # Setup Guide — External Security Auditor
 
-**Audience**: External security audit firms (e.g., Trail of Bits, OtterSec, Hashlock, Runtime Verification, ChainSecurity) engaged to audit Kern.
+**Audience**: External security audit firms engaged to audit Kern.
 
 **Maintainer**: Nicolas Van Eeckhout (founder).
 
@@ -29,7 +29,7 @@ sudo apt update && sudo apt install -y python3.11 python3.11-venv git \
 # Clone the audit target at a specific tag
 git clone https://github.com/vaneeckhoutnicolas/kern.git
 cd kern
-git checkout v1.0.0rc1   # or the tag specified in the engagement letter
+git checkout <the tag of the engagement letter>
 git log -1 --pretty=fuller   # record the commit hash; include in your report
 
 # Isolate environment
@@ -38,7 +38,7 @@ source .venv/bin/activate
 pip install --upgrade pip
 pip install -e ".[dev]"
 
-# OpenSSL 3.2 or later, as linked by cryptography: kern/composite.py does not load on an older one
+# OpenSSL 3.5 or later, as linked by cryptography: kern/composite.py does not load on an older one
 python3 -c "from cryptography.hazmat.backends.openssl.backend import backend; print(backend.openssl_version_text())"
 ```
 
@@ -46,7 +46,7 @@ python3 -c "from cryptography.hazmat.backends.openssl.backend import backend; pr
 
 ```bash
 pytest tests/ -v
-# Expected: 4642 passed, none skipped (v1.1-rc) — record exact counts in your audit notes
+# Expected: 5178 passed, none skipped — record exact counts in your audit notes
 # Record the test run time and resource usage too
 
 python -c "import kern; print(kern.__file__)"
@@ -60,12 +60,12 @@ Run the four originality checks (per [originality-and-attribution.md](originalit
 
 ```bash
 # Check 1: no external code disclaimers
-grep -rni "copied from\|adapted from\|fork of\|borrowed from\|taken from" \
-    --include="*.py" . | grep -v ".pytest_cache" | wc -l
+grep -rni "copied from\|adapted from\|forked from\|borrowed from" \
+    --include="*.py" --exclude-dir=.venv . | wc -l
 # Expected: 0
 
 # Check 2: only Kern copyright headers
-grep -rn "Copyright (c)\|Copyright (C)" --include="*.py" . | \
+grep -rn "Copyright (c)\|Copyright (C)" --include="*.py" --exclude-dir=.venv . | \
     grep -v "Nicolas Van Eeckhout" | wc -l
 # Expected: 0
 
@@ -89,7 +89,7 @@ grep -L "Nicolas Van Eeckhout" $(find . -name "*.py" \
 **Audit deliverable**: include a "Code Originality Attestation" section in your audit report with these results. The Foundation requires this attestation for the public record. Confirm explicitly:
 
 - [ ] The codebase is original Python (not vendored from any other blockchain project)
-- [ ] SPDX-License-Identifier: Apache-2.0 is present on all 55+ Python files
+- [ ] SPDX-License-Identifier: Apache-2.0 is present on every Python file
 - [ ] Copyright attribution to Nicolas Van Eeckhout is preserved
 - [ ] The external library dependencies (`py_ecc`, `pynacl`, `aiohttp`, `cryptography`) are used via Python imports, not vendored
 
@@ -97,53 +97,64 @@ grep -L "Nicolas Van Eeckhout" $(find . -name "*.py" \
 
 ## Step 3 — Locate the audit scope
 
-The audit covers the following modules at v1.0-rc:
+The rules of the protocol are written in [api-stability.md](api-stability.md), section 9, with their test vectors, and the signature profile in [hybrid-signatures.md](hybrid-signatures.md). A module that does otherwise is a finding, and so is a rule that lets value or safety be lost.
 
 ### In scope — high priority
 
 | Module | Purpose | Why high priority |
 |---|---|---|
-| `kern/crypto.py` | Ed25519, blake2b, base58check | Any bug here is catastrophic |
-| `kern/chain.py` | State machine, apply_block, slashing, delegation | The heart of the protocol |
-| `kern/transaction.py` | Tx format, signature scheme, all OpKind builders | Wire-format security |
-| `kern/block.py` | Block header, txs root, signature aggregation | Consensus correctness |
-| `kern/bft.py` | Multi-validator BFT (propose/preendorse/endorse) | Safety + liveness |
-| `kern/consensus.py` | Proposer selection, slot lottery | Sybil resistance |
-| `kern/governance.py` | Two-track governance, voting, equivocation slashing | Protocol evolution security |
-| `kern/issuance.py` | Adaptive issuance, reward distribution, commission split | Economic security |
-| `kern/evm/` | EVM rollup execution, gas pricing, BN254 precompile | Rollup correctness |
-| `kern/skald/` | Skald interpreter and type checker | Contract execution correctness |
-| `kern/trie.py` | Merkle trie, inclusion proofs | Light-client integrity |
-| `kern/rollup.py` | Rollup state machine, fraud-proof bisection | Rollup security |
-| `kern/forced_inclusion.py` | Censorship-resistance mailbox | UX-safety mechanism |
+| `kern/composite.py` | The composite signature, ML-DSA-65 with ECDSA on P-384, and the rule for Ed25519 | Any bug here is catastrophic |
+| `kern/keys.py` | The one hash function and its domains, canonical JSON, Merkle trees, derivation of keys, contexts, addresses | What every signature and every hash binds |
+| `kern/slhdsa.py` | SLH-DSA, which builds the backup key of an account | An address commits to that key |
+| `kern/schemas.py` | The form of everything signed, stored or received | The door of the node |
+| `kern/state.py` | The state, its rules, the key registry, the genesis, the state root | What a node holds true |
+| `kern/transition.py` | What a block does to the state: fees, operations, rewards, slashing, governance, treasury | The heart of the protocol |
+| `kern/ledger.py` | The chain a node holds, the building of a block, the door of the mempool | Where every rule is applied |
+| `kern/bft.py`, `kern/consensus.py` | The three phases of a round, votes, locks, certificates, the dates of blocks | Safety and liveness |
+| `kern/signing_journal.py` | What a validator remembers of what it signed | A validator that forgets can vote twice |
+| `kern/keyfile.py` | The key file of an identity | It holds the seed, in clear text |
+| `kern/skald/` | The reader, the type checker and the interpreter of the contracts | Contract execution correctness |
 
 ### In scope — medium priority
 
 | Module | Purpose |
 |---|---|
-| `kern/network.py` | P2P gossip layer |
-| `kern/storage.py` | Persistence layer |
-| `kern/rpc.py` | RPC endpoint surface |
-| `kern/node.py` | Process lifecycle |
-| `scripts/build_v1_genesis.py` | Genesis state construction |
-| `genesis.json` and `genesis_vesting.json` | Initial distribution correctness |
+| `kern/network.py` | The connections between peers, which are neither encrypted nor authenticated |
+| `kern/storage.py` | Persistence of the blocks, the snapshots and the mempool |
+| `kern/rpc.py` | The interface for clients |
+| `kern/node.py` | Process lifecycle, start and stop, guards on a genesis |
+| `kern/nesting.py` | The nesting of a text, measured before it is decoded |
+| `scripts/genesis_v1.py` | Writes a genesis |
+| `scripts/kern_wallet.py`, `scripts/generate_keys.py` | Make keys and sign |
+
+### In scope — outside the blocks
+
+The node calls none of these: no block depends on them.
+
+| Module | Purpose |
+|---|---|
+| `kern/rollup.py`, `kern/evm/bisection.py` | The model of a rollup and its fraud proofs |
+| `kern/evm/` | The Mini-EVM, its gas and its precompiles |
+| `kern/forced_inclusion.py` | The mailbox against censorship |
+| `kern/zk_claims.py` | Verification of zero-knowledge claims |
 
 ### In scope — supporting
 
 | Module | Purpose |
 |---|---|
 | `kern/observability.py` | Logs and metrics |
-| `kern/fuzzing.py` | Property-based fuzz harness (verify it's exercising the right invariants) |
-| `tests/` | Test suite coverage and correctness |
+| `kern_explorer/` | Heimdall, the explorer |
+| `genesis.json` and `genesis_vesting.json` | Tables of the planned distribution. No node starts from them |
+| `tests/` | Test suite coverage and correctness, the vectors of `tests/vectors`, and the second reader of the vectors, written in Go |
 | `docs/` | Specification fidelity to code |
 
 ### Out of scope
 
 | Item | Why |
 |---|---|
-| Third-party libraries (`py_ecc`, `pynacl`, `aiohttp`, `cryptography`) | Separately audited by their maintainers |
+| The code of third-party libraries (`cryptography` over OpenSSL, `pynacl` over libsodium, `aiohttp`, `py_ecc`) | Not part of Kern. How Kern calls them is in scope: ML-DSA-65 and ECDSA on P-384 come from OpenSSL through `cryptography`, and `kern/composite.py` holds the checks that Kern makes around them |
 | Operating system, Python interpreter | Not part of Kern |
-| Future v1.x roadmap items | Audited at their respective release tags |
+| Roadmap items | Audited at their respective release tags |
 | Networks and operational items | Audited in operational reviews, separately |
 
 ---
@@ -159,9 +170,10 @@ If this is a re-audit (audit cycle 2), the Foundation provides:
 If this is audit cycle 1, the Foundation provides:
 
 - This guide
-- The [API stability spec](api-stability.md) — what's frozen and must not change
-- Internal known issues (none formally tracked at v1.0-rc; verbal disclosure during kickoff)
-- Property-based fuzzing logs from `kern.fuzzing` showing edge cases already explored
+- The [API stability spec](api-stability.md) — the formats and the rules, their vectors, and what is not frozen yet
+- The [cryptographic inventory](cryptographic-inventory.md), and what Kern does not claim (its section 5)
+- The known issues, at the kickoff
+- The tests that draw their cases at random: `tests/bft_sim.py` for the consensus, `tests/evm_fuzzing.py` for the Mini-EVM, and those of `tests/test_schemas.py`, among others
 
 ---
 
@@ -176,9 +188,9 @@ audit-kern-v10rc/
 │   ├── scope-confirmation.md
 │   └── baseline-test-run.log
 ├── code-review/
-│   ├── consensus.md            # findings on consensus.py
-│   ├── chain.md                # findings on chain.py
-│   ├── governance.md           # findings on governance.py
+│   ├── signatures.md           # findings on composite.py, keys.py, slhdsa.py
+│   ├── transition.md           # findings on state.py, transition.py, ledger.py
+│   ├── consensus.md            # findings on bft.py, consensus.py, signing_journal.py
 │   ├── ... (one per module) ...
 │   └── cross-module.md
 ├── findings/
@@ -206,76 +218,79 @@ The following are explicit must-cover items. Do not omit any:
 
 ### Cryptographic primitives
 
-- [ ] Ed25519 signature verification correctly rejects malformed signatures (R, S out of range; identity element; etc.)
-- [ ] blake2b-256 domain separation is correctly applied across all hash contexts (tx, block, state, trie, addr)
-- [ ] base58check encoding correctly handles edge cases (leading zeros, invalid characters, mismatched checksum)
-- [ ] No timing-side-channel observable on signature operations (constant-time properties of pynacl)
+- [ ] A composite signature is valid only if its two components are, and no function gives or takes a component alone
+- [ ] One verdict for ECDSA on P-384, by the rule of section 2.6 of the note: a high s, a malformed DER and a point off the curve are refused
+- [ ] Every hash goes through `keys.H`, with its domain and the network identifier, and no two uses share a domain
+- [ ] A key derived for one network gives nothing on another, and a signature of one context verifies in no other
+- [ ] An address with an error, or of another network, is refused
+- [ ] `kern/slhdsa.py` is not constant time: whether what it computes from a seed can be observed
+- [ ] What the signing operations of the libraries leak through their duration
 
-### Transaction signing and replay
+### Transactions and replay
 
-- [ ] Signed payload computation is canonical — same transaction always produces same bytes
-- [ ] Nonce strictly monotonic per sender; replays rejected
-- [ ] Fee accounting correctly handles edge cases (fee > balance, fee = 0)
-- [ ] Gas limit and fee are independent (insufficient gas does NOT excuse fee payment)
+- [ ] What is signed is canonical — the same transaction always gives the same bytes, and a text that is not canonical is refused
+- [ ] Nonces go up by one per account; a replay is refused, on this network and on another
+- [ ] A fee is charged once, whether the operation succeeds or fails; an account that does not hold it makes the transaction invalid
+- [ ] The fee floor refuses what is under it, in a block and at the door of the mempool
+- [ ] The first transaction of an account carries its two keys, and a rotation replaces them without a gap
 
 ### Consensus safety
 
-- [ ] No two distinct blocks can be committed at the same level under any sequence of valid messages
-- [ ] Fork choice is deterministic given the same input set
-- [ ] Equivocation detection covers double-baking, double-endorsing, and governance double-voting
-- [ ] BFT messages with invalid signatures are correctly rejected
+- [ ] No two distinct blocks can be finalized at the same level while the weight of the faulty validators is less than a third
+- [ ] A validator that restarts, with its journal or without it, never signs two conflicting votes
+- [ ] The proposer of a round is the same for every node
+- [ ] A vote is attributed only once its signature is verified, and evidence of two conflicting votes becomes a report
+- [ ] A certificate holds more than two thirds of the weight, of distinct validators, for one block
+- [ ] The rules on the date of a block (section 9.7) hold whatever a proposer writes
 
 ### Slashing
 
-- [ ] SLASH_EQUIVOCATION transaction can only be submitted with valid on-chain evidence
-- [ ] Double-slashing the same offense is prevented (consumption flag works)
-- [ ] Whistleblower reward arithmetic doesn't overflow or produce negative values
-- [ ] Proportional delegator slashing correctly bounded by delegator balance
-- [ ] Validator unbonding period correctly enforced
+- [ ] A report is judged on its evidence alone, and an offence is slashed once
+- [ ] A report of an offence of the consensus is refused once it is older than the unbonding period, and no delegation that backed it returns before that
+- [ ] The share of the reporter and what is burned add up to what is taken
+- [ ] Each delegation that backed the validator at the offence loses its share, and no other does
 
 ### Delegation
 
-- [ ] DELEGATE_STAKE rejects unknown validators and self-delegation
-- [ ] effective_stake correctly sums own + delegated balances at reward time
-- [ ] split_validator_reward produces no negative shares, sums to original reward (modulo rounding to validator)
-- [ ] Switching delegation correctly transitions to new validator (no double-counting)
-- [ ] Commission rate update doesn't apply retroactively
+- [ ] `delegate_stake` fails on an unknown validator, on oneself, and on a second validator
+- [ ] The weight of a validator goes up at an epoch only, and down at once
+- [ ] What a block pays to the treasury, the proposer and its delegators adds up to what it mints
+- [ ] KRN that are unbonding are in no weight and in no balance, and return once
 
-### Governance
+### Governance and treasury
 
-- [ ] Proposal phase transitions are timing-correct
-- [ ] Quorum and supermajority thresholds are integer-arithmetic-correct (no off-by-one)
-- [ ] Treasury bond settlement correctly applies success/rejection rules
-- [ ] Quadratic voting computation is overflow-safe for large stakes
-- [ ] Activated protocol amendments produce correct state changes
+- [ ] The phases of a proposal begin and end at the level the constants say
+- [ ] Quorum and majorities are computed on whole numbers, without an error of one
+- [ ] The bond of a proposal comes back or is lost by the rule of the page
+- [ ] A payment of the treasury leaves only after a vote and the release by guardians, within its period, and never twice
+- [ ] A protocol vote changes only the parameters it can change, within their ranges, and at one level for every node
 
 ### EVM and rollups
 
 - [ ] Gas accounting of the Mini-EVM is what section 2.9 of `docs/api-stability.md` says, for every instruction of its section 2.8; any other difference from the Yellow Paper is a finding
 - [ ] SSTORE pricing reads the slot and the value written, and nothing outside the committed state: 20,000 to fill a slot that holds zero, 5,000 otherwise
 - [ ] Memory expansion cost calculation matches the spec
-- [ ] BN254 pairing precompile produces correct results for empty input, identity case, and random valid inputs
+- [ ] The BN254 pairing precompile produces correct results for empty input, identity case, and random valid inputs
 - [ ] Fraud-proof bisection correctly converges in O(log n) steps
 - [ ] Forced-inclusion mailbox deadlines correctly enforced
 
 ### Skald and contracts
 
-- [ ] Type checker rejects all invalid programs in the test suite
-- [ ] Invariant violations correctly revert the transaction atomically (no state changes persist)
-- [ ] Storage rent correctly metered for contract origination and growth
-- [ ] No way to escape declared bounds via integer overflow
+- [ ] The type checker refuses every program that an execution could take out of its types
+- [ ] A violated invariant, a `require`, a bound: the call fails and changes nothing but the nonce and the fee
+- [ ] The bounds on numbers, texts, steps and nesting are the same on every node
+- [ ] A block holds no more creations, calls and contract bytes than the constants of the genesis allow
 
 ### Genesis
 
-- [ ] genesis.json totals to exactly 100 000 000 KRN (mukrn accounting)
-- [ ] All five pool addresses are distinct
-- [ ] Vesting schedules in genesis_vesting.json align with tokenomics.md §4
-- [ ] State-root function defaults to "trie" for v1.0-rc
+- [ ] A genesis that says it holds value is refused with the fee floor off, with a short wait of the backup keys, with a `behind_seconds` under 10 or above 300, with more than 1 creation, 1 call or 81,920 bytes of contracts a block, with epochs under 14,400 levels, with a validator whose key is made from one of the public seeds that section 9.15 of [api-stability.md](api-stability.md) names, or with a backup key of a validator, a funded account or a guardian made from a seed of the placeholder accounts or of a devnet of four validators
+- [ ] Every node computes the same hash of the block of level 0
+- [ ] The table `genesis.json` adds up to 100 000 000 KRN, the schedules of `genesis_vesting.json` name pools of that table, and both agree with [tokenomics.md](tokenomics.md) §4
 
 ### Originality
 
-- [ ] All 55 Python source files have proper SPDX-License-Identifier
-- [ ] All 55 Python source files carry founder attribution to Nicolas Van Eeckhout
+- [ ] Every Python source file has its SPDX-License-Identifier
+- [ ] Every Python source file carries founder attribution to Nicolas Van Eeckhout
 - [ ] No vendored external code present (the official test vectors under `tests/vectors` are data, not code: each file is listed with its origin in `tests/vectors/SOURCES.json`)
 - [ ] All design-influence citations (Tezos, Ethereum, EIPs) are properly noted as references, not represented as Kern's own innovation
 
@@ -334,7 +349,7 @@ Deliver to the Foundation:
 
 The Foundation publishes:
 
-- The full report on `docs.kern.protocol/audits/v1.0-cycle-1-trail-of-bits.pdf` (or equivalent)
+- The full report on the documentation site, once there is one, and in the repository until then
 - The public summary on the Foundation blog
 - A response document addressing each finding
 
@@ -359,7 +374,7 @@ Cycle 2 is typically scoped at 25-40% of cycle 1 effort.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Tests fail on fresh clone | Wrong tag checked out | `git checkout v1.0.0rc1` exactly |
+| Tests fail on fresh clone | Wrong tag checked out | Check out the tag of the engagement letter exactly |
 | py_ecc tests fail | Dep not installed | `pip install -e ".[dev]"` |
 | Cannot find a specific module | Codebase grew since last audit | Use `find . -name "*.py" -path "*kern*"` to locate |
 | Foundation unresponsive during audit | Vacation, holidays, illness | Engagement letter should specify escalation contacts |
@@ -381,6 +396,6 @@ Payment may be in EUR, USD, or KRN (post-mainnet) at the Foundation's option per
 
 ## Next steps after engagement
 
-- Your firm joins the public record of Kern auditors at [AUTHORS](https://github.com/vaneeckhoutnicolas/kern/blob/main/AUTHORS) and on the docs site
+- Your firm joins the public record of Kern auditors at [AUTHORS](https://github.com/vaneeckhoutnicolas/kern/blob/main/AUTHORS) and on the documentation site, once there is one
 - You may be invited to future audit cycles for v1.x releases
 - You may participate in the Kern bug bounty program at higher-than-standard tier for previously-unfound issues

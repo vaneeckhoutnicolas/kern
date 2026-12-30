@@ -1,5 +1,7 @@
 # Kern v0.5 — what changed
 
+> This page keeps its text as it was written, with the names and the formats of its date: some of the files it names are not in the repository today. [api-stability.md](api-stability.md), section 9, gives the formats and the rules of a node today.
+
 This document summarizes the v0.5 changes made on top of v0.4. Three pieces, in order of impact: **on-chain governance live**, the **state-root function swap via governance**, and the **multi-frame EVM**.
 
 For the design rationale and full specifications, see:
@@ -15,7 +17,7 @@ The v0.5 release brings governance from spec to working code. Both tracks — pr
 
 ### What changed
 
-- **New module** [`kern/governance.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/governance.py) (~450 lines):
+- **New module** [`kern/governance.py`](https://github.com/vaneeckhoutnicolas/kern/blob/82dc740d57979581cf8589f741d126d50f766ef6/kern/governance.py) (~450 lines):
   - `ProtocolGovernance` state machine — 5-phase cycle (Submitted, Exploration, Cooldown, Adoption, Activated)
   - `TreasuryGovernance` state machine — 2-phase cycle (Submitted, Voting)
   - Stake-weighted tallying with quorum (25%) and supermajority (80%) thresholds for protocol; simple majority (50%) for treasury
@@ -29,7 +31,7 @@ The v0.5 release brings governance from spec to working code. Both tracks — pr
 
 ### Observable behavior
 
-The integration test in [`tests/test_state_root_swap.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/tests/test_state_root_swap.py) drives a full 5-phase protocol amendment that swaps the state-root function. From submission to activation: 4 transitions (advance_phases) plus 2 voting rounds (unanimous yes both times). The chain's `state_root_hex(state)` returns different values before and after activation — same state, different commitment, governed by the chain's own rules.
+The integration test in [`tests/test_state_root_swap.py`](https://github.com/vaneeckhoutnicolas/kern/blob/82dc740d57979581cf8589f741d126d50f766ef6/tests/test_state_root_swap.py) drives a full 5-phase protocol amendment that swaps the state-root function. From submission to activation: 4 transitions (advance_phases) plus 2 voting rounds (unanimous yes both times). The chain's `state_root_hex(state)` returns different values before and after activation — same state, different commitment, governed by the chain's own rules.
 
 ### What's not yet wired
 

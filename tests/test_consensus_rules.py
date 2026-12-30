@@ -37,7 +37,7 @@ Signatures are drawn at random: nothing here compares a hash of a block
 that holds a transaction, or the proposer drawn after one, with a
 constant.
 
-Nothing in the node uses the module (tests/test_crypto_inventory.py).
+The node uses the module (tests/test_crypto_inventory.py).
 """
 
 from __future__ import annotations
@@ -94,16 +94,16 @@ def _same(value):
 
 
 def _snapshot(weights) -> list:
-    """A `consensus_set` of these weights, in this order."""
+    """A list of these weights, in this order: a `consensus_set`, or the `draw_weights` of a draw."""
     return [{"address": VALIDATORS[position], "stake": weight} for position, weight in enumerate(weights)]
 
 
-def _named(consensus_set: list, number: int) -> str:
+def _named(weights: list, number: int) -> str:
     """The oracle of the choice (note, section 4.1): the number modulo the
     sum of the weights, then the first validator whose running total is
     above it."""
-    totals = list(itertools.accumulate(entry["stake"] for entry in consensus_set))
-    return consensus_set[bisect.bisect_right(totals, number % totals[-1])]["address"]
+    totals = list(itertools.accumulate(entry["stake"] for entry in weights))
+    return weights[bisect.bisect_right(totals, number % totals[-1])]["address"]
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +157,7 @@ def test_the_draw_refuses_what_is_no_hash_and_no_round():
             transition.proposer_draw(network, parent, round_)
         # The choice of the validator refuses the same.
         with pytest.raises(ValueError):
-            transition.proposer(network, {"consensus_set": _snapshot([1, 2, 3])}, parent, round_)
+            transition.proposer(network, {"draw_weights": _snapshot([1, 2, 3])}, parent, round_)
     # The reference refuses the lengths and the rounds that the module refuses.
     for network, parent, round_ in refused[:3] + refused[6:9]:
         with pytest.raises(ValueError):
@@ -189,11 +189,11 @@ def test_the_draw_names_the_validator_of_the_oracle_on_snapshots_drawn_at_random
         snapshot = _snapshot(weights)
         parent, round_ = rng.randbytes(48), rng.choice((0, 1, rng.randrange(2**32)))
         number = ref.proposer_draw(NETWORK, parent, round_)
-        given = Read({"consensus_set": snapshot})
+        given = Read({"draw_weights": snapshot})
         before = [dict(entry) for entry in snapshot]
         named = transition.proposer(NETWORK, given, parent, round_)
         assert named == _named(snapshot, number), (count, size, how)
-        assert snapshot == before and set(given.read) == {"consensus_set"}
+        assert snapshot == before and set(given.read) == {"draw_weights"}
         seen["sizes"].add(size)
         position = VALIDATORS.index(named)
         seen["first" if position == 0 else "last" if position == size - 1 else "between"] += 1
@@ -218,7 +218,7 @@ def test_the_draw_names_the_first_validator_whose_running_total_is_above_the_num
     def named(weights: list, round_: int) -> int:
         """The place, in a snapshot of these weights, of the validator the draw of a round names."""
         snapshot = _snapshot(weights)
-        answer = transition.proposer(NETWORK, {"consensus_set": snapshot}, PARENT, round_)
+        answer = transition.proposer(NETWORK, {"draw_weights": snapshot}, PARENT, round_)
         assert answer == _named(snapshot, ref.proposer_draw(NETWORK, PARENT, round_))
         return VALIDATORS.index(answer)
 
@@ -244,9 +244,9 @@ def test_the_draw_names_the_first_validator_whose_running_total_is_above_the_num
     # orders, are two snapshots, and the draw names two validators.
     one, two = VALIDATORS[0], VALIDATORS[1]
     for round_ in range(8):
-        there = transition.proposer(NETWORK, {"consensus_set": [{"address": one, "stake": 1},
+        there = transition.proposer(NETWORK, {"draw_weights": [{"address": one, "stake": 1},
                                                                 {"address": two, "stake": 1}]}, PARENT, round_)
-        back = transition.proposer(NETWORK, {"consensus_set": [{"address": two, "stake": 1},
+        back = transition.proposer(NETWORK, {"draw_weights": [{"address": two, "stake": 1},
                                                                {"address": one, "stake": 1}]}, PARENT, round_)
         assert {there, back} == {one, two}
     # And the chance of a validator is its share of the weights: over the rounds of one parent, a validator
@@ -262,11 +262,11 @@ def test_the_draw_has_no_fallback_for_what_is_no_state():
     nobody: it is refused."""
     for weights in ([], [0], [0, 0, 0], [-5], [2, -2], [-3, 1, 1]):
         with pytest.raises(ValueError):
-            transition.proposer(NETWORK, {"consensus_set": _snapshot(weights)}, PARENT, 0)
+            transition.proposer(NETWORK, {"draw_weights": _snapshot(weights)}, PARENT, 0)
     # Refused for itself, whatever the round: no validator is ever named by its place in the list.
     for round_ in range(8):
         with pytest.raises(ValueError):
-            transition.proposer(NETWORK, {"consensus_set": _snapshot([0, 0, 0])}, PARENT, round_)
+            transition.proposer(NETWORK, {"draw_weights": _snapshot([0, 0, 0])}, PARENT, round_)
 
 
 # ---------------------------------------------------------------------------
@@ -389,9 +389,17 @@ CUT = keys.SIGNATURE_MIN_BYTES - 8              # the ML-DSA part of a signature
 LEAST_ECDSA = bytes.fromhex("3006020101020101")     # the shortest ECDSA part a frame holds: r and s of one byte
 
 
+def _entry(value: dict) -> bytes:
+    """The entry of the draw of the level after a state, written out a second time (section 9.6): the seed of the
+    epoch the state holds, its last 8 bytes XORed with that level on 8 bytes, most significant byte first."""
+    seed, level = bytes.fromhex(value["draw_hash"]), value["level"] + 1
+    return seed[:40] + (int.from_bytes(seed[40:], "big") ^ level).to_bytes(8, "big")
+
+
 def _drawn(value: dict, parent: dict, round_: int = 0) -> str:
-    """The validator the oracle names for a round, on a state and the header of the block that left it."""
-    return _named(value["consensus_set"], ref.proposer_draw(NETWORK, schemas.block_hash(NETWORK, parent), round_))
+    """The validator the oracle names for a round of the level after a state, on the seed of its epoch. The
+    header of the block that left the state, `parent`, is not read: the draw reads the state alone."""
+    return _named(value["draw_weights"], ref.proposer_draw(NETWORK, _entry(value), round_))
 
 
 def _led(value: dict, block: dict) -> dict:
@@ -909,7 +917,7 @@ def _certificate(signing) -> dict:
 
 def _kept(weights: list, signing: list) -> list:
     """The places, in a snapshot of these weights, of the validators whose signatures a node keeps."""
-    kept = transition.smallest_certificate({"consensus_set": _snapshot(weights)}, _certificate(signing))
+    kept = transition.smallest_certificate({"level": 6, "consensus_set": _snapshot(weights)}, _certificate(signing))
     return [VALIDATORS.index(address) for address in kept["signatures"]]
 
 
@@ -929,7 +937,7 @@ def test_the_certificate_a_node_keeps_is_one_no_signature_can_be_taken_from():
         signing = [place for place in range(size) if rng.random() < rng.choice((0.5, 0.65, 0.8, 1.0))]
         rng.shuffle(signing)
         snapshot, certificate = _snapshot(weights), _certificate(signing)
-        value = Read({"consensus_set": snapshot})
+        value = Read({"level": 6, "consensus_set": snapshot})
         before = ([dict(entry) for entry in snapshot], _same(certificate))
         total, signed = sum(weights), sum(weights[place] for place in signing)
         if 3 * signed <= 2 * total:
@@ -938,7 +946,7 @@ def test_the_certificate_a_node_keeps_is_one_no_signature_can_be_taken_from():
             refused += 1
             continue
         kept = transition.smallest_certificate(value, certificate)
-        assert (snapshot, certificate) == before and set(value.read) == {"consensus_set"}
+        assert (snapshot, certificate) == before and set(value.read) == {"level", "consensus_set"}
         # The four fields the votes share, and signatures that are among those it was given.
         assert set(kept) == set(certificate) and all(kept[name] == certificate[name] for name in FOUR)
         assert kept["signatures"].items() <= certificate["signatures"].items() and kept["signatures"]
@@ -1006,10 +1014,12 @@ def test_the_certificate_a_node_keeps_is_still_a_certificate(world, monkeypatch)
     assert transition.certificate_rule(NETWORK, first, kept) is None and len(counted) == 3
     for pair in pairs[:3]:
         assert transition.certificate_rule(NETWORK, first, _without(kept, pair.address)) == "no_quorum"
-    # It verifies nothing: signatures that are not signatures, and a level that is not the next one,
-    # are reduced all the same. Asking first is the caller's part.
+    # It verifies nothing: signatures that are not signatures are reduced all the same, and asking first is
+    # the caller's part. A state of another level is refused: its weights are not those the certificate is
+    # judged by.
     assert transition.certificate_rule(NETWORK, world.states[2], whole) == "not_this_level"
-    assert transition.smallest_certificate(world.states[2], whole) == kept
+    with pytest.raises(ValueError, match="the state before its block"):
+        transition.smallest_certificate(world.states[2], whole)
     swapped = _with(whole, **{pairs[0].address: whole["signatures"][pairs[1].address]})
     assert set(transition.smallest_certificate(first, swapped)["signatures"]) == set(kept["signatures"])
 
@@ -1037,7 +1047,7 @@ def test_a_header_is_judged_on_the_state_before_its_block_and_on_its_parent(worl
         given = Read(value)
         counted = _verifications(monkeypatch)
         assert transition.header_rule(NETWORK, given, parent, header) is None, level
-        assert counted == ["kern.header"] and set(given.read) == {"level", "consensus_set", "keys"}
+        assert counted == ["kern.header"] and set(given.read) == {"level", "draw_weights", "draw_hash", "keys"}
         monkeypatch.undo()
         assert transition.header_rule(OTHER, value, parent, header) is not None
     # The parent of the block of level 1 is the block of level 0, which nobody signs: its nine fields.
@@ -1090,7 +1100,7 @@ def test_the_proposer_of_a_header_is_the_one_the_draw_names_for_its_payload_roun
     # The round that counts is `payload_round`: the block first proposed at a round is the block of the
     # validator the draw names for that round, and of no other.
     seen = set()
-    for round_ in range(12):
+    for round_ in range(16):
         proposing = world.by_address[_drawn(first, zero, round_)]
         seen.add(proposing.address)
         header = chain_v1.block(first, zero, proposing, [], round_)["header"]
@@ -1158,7 +1168,7 @@ def test_a_propose_message_is_the_one_of_the_proposer_of_its_round(world, monkey
     given = Read(first)
     counted = _verifications(monkeypatch)
     assert transition.propose_rule(NETWORK, given, zero, message) is None
-    assert counted == ["kern.propose"] and set(given.read) == {"level", "consensus_set", "keys"}
+    assert counted == ["kern.propose"] and set(given.read) == {"level", "draw_weights", "draw_hash", "keys"}
     assert transition.propose_rule(OTHER, first, zero, message) is not None
     del counted[:]
     # A proposal of another level than the next one.
@@ -1336,7 +1346,7 @@ def test_a_final_block_is_judged_in_one_go_by_its_header_its_moment_and_its_cert
         counted = _verifications(monkeypatch)
         assert transition.final_block_rule(NETWORK, given, parent, final) is None, level
         assert counted == ["kern.header"] + ["kern.endorse"] * 4
-        assert set(given.read) == {"level", "consensus_set", "keys", "constants"}
+        assert set(given.read) == {"level", "consensus_set", "draw_weights", "draw_hash", "keys", "constants"}
         monkeypatch.undo()
         # It is the three, and nothing else: what each one says of its part.
         header, certificate = final["block"]["header"], final["certificate"]
@@ -1393,8 +1403,9 @@ def test_a_final_block_is_judged_in_one_go_by_its_header_its_moment_and_its_cert
 
 # What each function of this part is given.
 GIVEN = {
-    "proposer_draw": ("network_id", "parent_hash", "round_"),
-    "proposer": ("network_id", "state", "parent_hash", "round_"),
+    "draw_entry": ("state",),
+    "proposer_draw": ("network_id", "entry", "round_"),
+    "proposer": ("network_id", "state", "entry", "round_"),
     "header_rule": ("network_id", "state", "parent", "header"),
     "propose_rule": ("network_id", "state", "parent", "message"),
     "vote_signer_rule": ("network_id", "state", "vote"),
@@ -1547,7 +1558,7 @@ def test_what_the_consensus_asks_is_computed_in_whole_numbers_and_changes_nothin
 
 def test_the_module_says_what_it_gives_beside_apply_and_where_the_state_before_the_block_is_written():
     said = " ".join((transition.__doc__ or "").split())
-    assert "Nothing in the node uses this module yet" in said
+    assert "The node uses this module" in said
     for name in ("header_rule", "propose_rule", "vote_rule", "certificate_rule", "final_block_rule",
                  "smallest_certificate", "proposer"):
         assert f"`{name}`" in said or f"{name}(" in said or f" {name}," in said or f" {name} " in said, name
@@ -1558,17 +1569,19 @@ def test_the_module_says_what_it_gives_beside_apply_and_where_the_state_before_t
     # the two sentences are sentences of that page.
     page = " ".join((ROOT / "docs" / "consensus-wire.md").read_text(encoding="utf-8").split())
     comment = " ".join(line.lstrip("# ") for line in SOURCE.splitlines() if line.startswith("#"))
-    for sentence in ("Proposer selection, BFT vote weights, quorum verification and block validation all read it "
-                     "from the parent state", "The certificate of a level is checked against the validators of "
-                     "that level, those of the state after the block below it"):
+    for sentence in ("BFT vote weights, quorum verification and block validation all read it from the parent state",
+                     "The certificate of a level is checked against the validators of that level, those of the "
+                     "state after the block below it"):
         assert sentence in page and sentence in " ".join(comment.split()), sentence
     assert "docs/consensus-wire.md" in comment
+    assert ("Proposer selection reads `draw_weights` from the same state, the weights the epoch opened with."
+            ) in page
     # And the texts the functions hold are still what the module quotes of them.
     note = " ".join((ROOT / "docs" / "hybrid-signatures.md").read_text(encoding="utf-8").split())
     document = " ".join((ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8").split())
     drawn = " ".join((transition.proposer.__doc__ or "").split())
-    sentence = ("the number is taken modulo the total stake, and the proposer is the first validator, in the "
-                "order of the epoch snapshot, at which the running total of the stakes exceeds it")
+    sentence = ("the proposer is the first validator, in the order of that list, at which the running total of the "
+                "weights exceeds it")
     assert sentence in note and sentence in drawn
     kept = " ".join((transition.smallest_certificate.__doc__ or "").split())
     assert "a certificate from which no signature can be taken away without losing the quorum" in document
@@ -1643,17 +1656,18 @@ def test_a_small_chain_passes_every_rule_and_each_block_is_weighed_by_the_state_
     assert transition.weight_held(second["after"], addresses) == (50, 70) and second["after"] is third["state"]
     assert transition.two_thirds(second["state"], addresses) is False and transition.two_thirds(
         second["after"], addresses) is True
-    # And the draw: at the rounds at which the two snapshots name two validators, the third block is the
-    # block of the one the new weights name.
-    parent, parent_hash = third["parent"], schemas.block_hash(NETWORK, third["parent"])
-    differing = [round_ for round_ in range(64) if _drawn(second["state"], parent, round_) != _drawn(
+    # And the draw: at the rounds at which the two snapshots name two validators on the entry of the third
+    # level, the third block is the block of the one the new weights name.
+    parent, entry = third["parent"], transition.draw_entry(third["state"])
+    former = {**third["state"], "draw_weights": second["state"]["draw_weights"]}
+    differing = [round_ for round_ in range(64) if _drawn(former, parent, round_) != _drawn(
         third["state"], parent, round_)]
     assert len(differing) > 8
     for round_ in differing[:4]:
         newly, formerly = by_address[_drawn(third["state"], parent, round_)], by_address[_drawn(
-            second["state"], parent, round_)]
-        assert transition.proposer(NETWORK, third["state"], parent_hash, round_) == newly.address
-        assert transition.proposer(NETWORK, second["state"], parent_hash, round_) == formerly.address
+            former, parent, round_)]
+        assert transition.proposer(NETWORK, third["state"], entry, round_) == newly.address
+        assert transition.proposer(NETWORK, former, entry, round_) == formerly.address
         assert transition.header_rule(NETWORK, third["state"], parent, chain_v1.block(
             third["state"], parent, newly, [], round_)["header"]) is None
         assert transition.header_rule(NETWORK, third["state"], parent, chain_v1.block(
@@ -1741,7 +1755,7 @@ def _small():
     first = chain_v1.first_state([(pair, 10) for pair in pairs])
     zero = state.first_header(chain_v1.genesis(first))
     named = next(pair for pair in pairs if pair.address == transition.proposer(
-        NETWORK, first, schemas.block_hash(NETWORK, zero), 0))
+        NETWORK, first, transition.draw_entry(first), 0))
     return pairs, first, zero, named
 
 

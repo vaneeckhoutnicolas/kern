@@ -1,8 +1,10 @@
 # EVM Fraud Proofs — single-step verifier and bisection
 
-This document specifies Kern's fraud-proof framework for optimistic rollups, implemented in [`kern/evm/`](https://github.com/vaneeckhoutnicolas/kern/tree/main/kern/evm). It is the v0.3 piece that makes the rollup framework from [`rollups.md`](rollups.md) trustless rather than trust-based.
+This document specifies Kern's fraud-proof framework for optimistic rollups, implemented in [`kern/evm/`](https://github.com/vaneeckhoutnicolas/kern/tree/main/kern/evm). It completes the rollup framework of [`rollups.md`](rollups.md).
 
-The implementation has three components: a step-wise **Mini-EVM**, an interactive **bisection protocol**, and an on-chain **single-step verifier**. Together they let any honest party prove on L1 that a sequencer's claimed state root is wrong — without re-executing the entire L2 batch on L1.
+**What runs, and where.** All of it is a library, outside the blocks: no transaction of a chain opens a challenge, carries a round or calls the verifier, and the node calls none of it. Where this page says L1, it says what a chain that settles rollups would do; today it is done by Python objects in one program.
+
+The implementation has three components: a step-wise **Mini-EVM**, an interactive **bisection protocol**, and a **single-step verifier**. Together they let any honest party prove that a sequencer's claimed state root is wrong — without re-executing the entire L2 batch on L1.
 
 ---
 
@@ -18,7 +20,7 @@ The trick: by **bisection**, the cost of proving fraud is `O(log n)` L1 transact
 
 A deliberately small subset of the EVM: 44 instructions and the PUSH, DUP and SWAP families, listed in [section 2.8 of the API stability page](api-stability.md#28-kvm-evm-rollup-opcode-set). Opcode values are those of the Ethereum Yellow Paper. The machine is not the EVM of Ethereum: it runs one program at a time, and its gas rules and its `SHA3` are its own (sections 2.8 and 2.9 of the same page).
 
-The defining property: **every executed instruction produces a state commitment**. A state commitment is the blake2b-256 hash of the canonical JSON encoding of the nine fields of a state: `pc`, `stack`, `memory`, `gas`, `halted`, `output`, `reverted`, `storage` and `context`. The full trace of a program execution is a sequence of these commitments — one per step. [Section 9.22](api-stability.md#922-states-of-the-mini-evm) writes the form these states will take in structure version 1.
+The defining property: **every executed instruction produces a state commitment**. A state commitment is `H("kern.evm", ...)`, the hash function of the [design note](hybrid-signatures.md) (section 4.1) with the network of the rollup, of the canonical JSON of the nine fields of a state: `pc`, `stack`, `memory`, `gas`, `halted`, `output`, `reverted`, `storage` and `context`. The full trace of a program execution is a sequence of these commitments — one per step. [Section 9.22](api-stability.md#922-states-of-the-mini-evm) gives the form of these states.
 
 Calls between programs and logs are not part of the machine ([multi-frame-evm.md](multi-frame-evm.md)). Adding more opcodes is independent of the protocol design.
 
@@ -48,15 +50,17 @@ Once bisection narrows down to a single step, the L1 verifier executes that one 
 Crucially, the L1 verifier doesn't need to know anything about the whole batch — it executes **one EVM instruction**. The on-chain cost is bounded by the cost of the most expensive single EVM instruction, independent of the batch size.
 
 ```python
-def single_step_verify(code, pre_state, claimed_seq, claimed_chal, disputed_step):
+def single_step_verify(network_id, code, pre_state, claimed_seq, claimed_chal, disputed_step):
     truth = step(pre_state, code)
-    truth_commitment = truth.commitment_hex()
+    truth_commitment = truth.commitment_hex(network_id)
     if truth_commitment == claimed_seq:
         return SingleStepResult(challenger_wins=False, ...)
     return SingleStepResult(challenger_wins=True, ...)
 ```
 
-## End-to-end protocol on Kern L1
+## End-to-end protocol, as designed for L1
+
+The calls named below exist in [`kern/rollup.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/rollup.py). The transactions, the bonds and the deadlines do not.
 
 1. **Batch posting.** Sequencer posts a batch via `RollupState.post_batch()`. Status: `PENDING`. Challenge window begins.
 
@@ -74,10 +78,10 @@ def single_step_verify(code, pre_state, claimed_seq, claimed_chal, disputed_step
    - The L1 verifier calls `step()` and compares.
 
 5. **Resolution.**
-   - `RollupState.resolve_challenge(batch_index, code, pre_state)` is the only way a challenge ends (Phase B, audit 2 point 6). It checks that `program_hash(code)` equals the batch's `tx_data_hash` and that `pre_state` hashes to the commitment both parties agreed on at step `lo`, then runs `single_step_verify`.
-   - **Challenger wins:** the disputed batch and all batches built on top of it are reverted. Bond slashing and the challenger bounty are not yet wired (the rollup control plane is not exposed as L1 operations in v1.1).
+   - `RollupState.resolve_challenge(batch_index, code, pre_state)` is the only way a challenge ends. It checks that `program_hash(network_id, code)` equals the batch's `tx_data_hash` and that `pre_state` hashes to the commitment both parties agreed on at step `lo`, then runs `single_step_verify`.
+   - **Challenger wins:** the disputed batch and all batches built on top of it are reverted. No bond is slashed and no bounty is paid: the model holds the amount of a bond, and moves nothing.
    - **Sequencer wins:** the batch returns to `PENDING`.
-   - Rounds are driven with `RollupState.challenge_round`. Response deadlines (step 3) are not yet implemented.
+   - Rounds are driven with `RollupState.challenge_round`. Response deadlines (step 3) are not implemented.
 
 ## Why this matters
 
@@ -89,14 +93,13 @@ def single_step_verify(code, pre_state, claimed_seq, claimed_chal, disputed_step
 
 ## Concrete numbers
 
-For a 1-million-instruction EVM batch with a 7-day challenge window:
+For a 1-million-instruction EVM batch with a 7-day challenge window, by calculation:
 
 | Parameter | Value |
 |---|---|
 | Bisection rounds | ~20 |
 | L1 transactions per round | 2 (one per party) |
 | Total L1 transactions for full challenge | ~40 + 1 single-step |
-| Gas cost (estimate, vs full re-execution) | ~10 000× cheaper |
 | Round response deadline (typical) | 10 minutes |
 | Worst-case total challenge time | ~7 hours |
 
@@ -107,7 +110,7 @@ The implementation in [`kern/evm/`](https://github.com/vaneeckhoutnicolas/kern/t
 - ✅ Mini-EVM with 44 instructions and the PUSH, DUP and SWAP families (arithmetic, comparison, hash, context, stack, memory, storage, control flow, termination)
 - ✅ Storage of one program (SSTORE / SLOAD), and limits on what a state holds
 - ✅ Gas rules of its own, with the constants of the Yellow Paper ([api-stability.md, section 2.9](api-stability.md#29-gas-pricing))
-- ✅ Per-step state commitments via blake2b-256
+- ✅ Per-step state commitments, under `kern.evm`
 - ✅ Trace generation (`execute`)
 - ✅ Bisection state machine (`BisectionState`, `bisection_round`)
 - ✅ Full bisection driver for testing (`run_full_bisection`)
@@ -120,9 +123,7 @@ What it does **not** include:
 - ❌ Calls (CALL / DELEGATECALL / STATICCALL) — single-frame execution only.
 - ❌ Logs (LOG0 to LOG4).
 - ❌ Gas metering that exactly matches Ethereum's dynamic gas costs.
-- ❌ The on-chain bisection contract in Skald (the python `BisectionState` is the protocol model; a Skald contract implementing it is straightforward but not yet shipped).
-
-These are all natural extensions on top of an already-working protocol skeleton.
+- ❌ The bisection on a chain (the python `BisectionState` is the model of the protocol).
 
 ## Comparison with other rollups' fraud proofs
 
@@ -131,7 +132,7 @@ These are all natural extensions on top of an already-working protocol skeleton.
 | **Optimism (Bedrock)** | MIPS interpreter + bisection | One MIPS instruction |
 | **Arbitrum (Nitro)** | WASM interpreter + bisection | One WASM instruction |
 | **Etherlink (Tezos)** | Custom VM + bisection | One custom-VM step |
-| **Kern (v0.3)** | Mini-EVM + bisection | One EVM instruction |
+| **Kern** (a library, on no chain) | Mini-EVM + bisection | One EVM instruction |
 
 Architecturally, Kern's design is closest to Optimism's Bedrock: a deterministic step-wise VM with the bisection protocol layered on top. The difference is that Kern verifies one **EVM** instruction at L1 (rather than one MIPS instruction representing the EVM), which simplifies the relationship between L1 verification and what L2 developers actually wrote.
 
@@ -150,24 +151,26 @@ code = bytes([
     Op.STOP,
 ])
 
-# Both parties execute honestly initially:
-honest = execute(code)
+# Both parties execute honestly initially, on one network:
+network = bytes(32)
+honest = execute(network, code)
 
 # Sequencer corrupts commitments from step 5 onward (claims a wrong state):
 seq_commitments = list(honest.commitments)
 for i in range(5, len(seq_commitments)):
-    seq_commitments[i] = b"\xee" * 32
+    seq_commitments[i] = b"\xee" * 48
 
 fake_seq = ExecutionTrace(states=honest.states, commitments=seq_commitments)
 
 # Run the full bisection — finds the first divergence in O(log n) rounds:
 state, log = run_full_bisection(fake_seq, honest)
 print(f"Divergence at step {state.step_disagreement()}")  # 5
-print(f"Bisection rounds: {len(log)}")                     # ~3 for n=8
+print(f"Bisection rounds: {len(log)}")                     # 3
 
-# Single-step verification on L1:
+# Single-step verification:
 pre_state = honest.states[state.step_disagreement() - 1]
 r = single_step_verify(
+    network_id=network,
     code=code,
     pre_state=pre_state,
     claimed_post_commitment_seq=seq_commitments[5].hex(),

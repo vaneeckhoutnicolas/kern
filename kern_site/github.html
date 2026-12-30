@@ -10,7 +10,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Source — Kern</title>
-  <meta name="description" content="Kern reference implementation on GitHub. Open source, Apache-2.0, 4642 tests passing, ready to clone and run locally.">
+  <meta name="description" content="Kern reference implementation on GitHub. Open source, Apache-2.0, 5178 tests passing, ready to clone and run locally.">
 
   <meta property="og:title" content="Kern — Source code">
   <meta property="og:description" content="Open source Layer-1 protocol reference implementation in Python. Apache-2.0.">
@@ -679,10 +679,10 @@
      ==================================================================== -->
 <section class="cover">
   <div class="cover-inner">
-    <p class="cover-eyebrow">Repository · Apache-2.0 · v1.1 release candidate</p>
+    <p class="cover-eyebrow">Repository · Apache-2.0 · pre-audit</p>
     <h1>The source. <em>Read it. Run it. Audit it.</em></h1>
     <p class="cover-lead">
-      Kern is an open protocol. The reference implementation in Python is ~33 000 lines of code with 4642 tests passing, ready to clone, run, and review. Every design decision is in the code. The whitepaper is the spec; the repository is the implementation.
+      Kern is an open protocol. The reference implementation in Python is about 24 000 lines of code with 5178 tests passing, ready to clone, run, and review. The formats and the rules of a block are written in docs/api-stability.md, section 9, with vectors; the code implements them.
     </p>
     <div class="cover-actions">
       <a href="https://github.com/vaneeckhoutnicolas/kern" class="btn-primary" target="_blank" rel="noopener">
@@ -705,17 +705,17 @@
   <div class="stats">
     <div class="stat-card">
       <div class="stat-label">Lines of code</div>
-      <div class="stat-value">~<em>33</em>k</div>
+      <div class="stat-value">~<em>24</em>k</div>
       <div class="stat-sub">Pure Python, no dependencies on other chains</div>
     </div>
     <div class="stat-card">
       <div class="stat-label">Tests passing</div>
-      <div class="stat-value"><em>4642</em></div>
+      <div class="stat-value"><em>5178</em></div>
       <div class="stat-sub">Unit, integration, property-based</div>
     </div>
     <div class="stat-card">
       <div class="stat-label">Markdown specs</div>
-      <div class="stat-value"><em>68</em></div>
+      <div class="stat-value">~<em>70</em></div>
       <div class="stat-sub">Architecture, setup, protocol details</div>
     </div>
     <div class="stat-card">
@@ -734,9 +734,9 @@
     <p class="section-eyebrow">Five minutes to a running node</p>
     <div class="quickstart-grid">
       <div>
-        <h2>Run Kern locally in three commands.</h2>
+        <h2>Run Kern locally.</h2>
         <p class="lead">
-          Clone the repository, install the explorer extras, run the tests, and start a local devnet with three validators. Open Heimdall in your browser and watch blocks arrive in real time.
+          Clone the repository, install the explorer extras, run the tests, write a devnet of one validator and start its node. Open Heimdall in your browser and watch the blocks arrive.
         </p>
         <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/setup-developer.md" class="btn-ghost" target="_blank" rel="noopener">Read the full developer guide →</a>
       </div>
@@ -755,10 +755,12 @@
 
 <span class="comment"># Run the full test suite</span>
 <span class="prompt">$</span> <span class="cmd">pytest tests/</span>
-<span class="ok">  4642 passed in several minutes</span>
+<span class="ok">  5178 passed in several minutes</span>
 
-<span class="comment"># Start a 3-validator local devnet</span>
-<span class="prompt">$</span> <span class="cmd">python networks/devnet_bootstrap.py</span>
+<span class="comment"># Write a devnet of one validator, then start its node</span>
+<span class="prompt">$</span> <span class="cmd">python networks/devnet_bootstrap.py --validators 1 --out data/devnet</span>
+<span class="prompt">$</span> <span class="cmd">python -m kern.node init --genesis data/devnet/genesis.json --data-dir ./data/node1 --sign-from-level 1</span>
+<span class="prompt">$</span> <span class="cmd">python -m kern.node start --data-dir ./data/node1 --rpc-port 8732 --p2p-port 9732 --baker-key data/devnet/keys/baker0.json</span>
 
 <span class="comment"># In another terminal, start Heimdall (explorer)</span>
 <span class="prompt">$</span> <span class="cmd">heimdall</span>
@@ -780,27 +782,29 @@
     <div class="tree-grid">
       <pre class="tree">kern/
 ├── <span class="dir">kern/</span>                       <span class="note"># Core protocol (L1)</span>
-│   ├── crypto.py               <span class="note"># Ed25519, blake2b, base58check</span>
-│   ├── transaction.py          <span class="note"># 11 OpKinds incl. attestations</span>
-│   ├── block.py                <span class="note"># BlockHeader, merkle root</span>
-│   ├── chain.py                <span class="note"># State machine + governance + delegation</span>
-│   ├── consensus.py            <span class="note"># Three-phase BFT</span>
-│   ├── network.py              <span class="note"># asyncio P2P gossip</span>
-│   ├── rpc.py                  <span class="note"># JSON-over-HTTP + /metrics</span>
-│   ├── storage.py              <span class="note"># SQLite-backed persistence</span>
-│   ├── rollup.py               <span class="note"># Optimistic rollup</span>
-│   ├── governance.py           <span class="note"># Dual-track + equivocation</span>
-│   ├── <span class="star">attestation.py</span>           <span class="note">★ v1.1-rc slashable primitive</span>
-│   ├── <span class="star">zk_claims.py</span>             <span class="note">★ v1.1-rc Groth16 / BN254</span>
-│   ├── evm/                    <span class="note"># EVM (for rollups)</span>
+│   ├── composite.py           <span class="note"># ML-DSA-65 and ECDSA P-384, one signature</span>
+│   ├── keys.py                <span class="note"># Hash, encoding, keys, addresses</span>
+│   ├── schemas.py             <span class="note"># Formats of a transaction and of a block</span>
+│   ├── state.py               <span class="note"># Accounts, key registry, genesis</span>
+│   ├── transition.py          <span class="note"># What a block does to a state</span>
+│   ├── ledger.py              <span class="note"># Judging, building and appending blocks</span>
+│   ├── bft.py                 <span class="note"># Proposals, votes, locks, certificates</span>
+│   ├── signing_journal.py     <span class="note"># What a validator signed, on disk first</span>
+│   ├── network.py             <span class="note"># asyncio P2P frames</span>
+│   ├── rpc.py                 <span class="note"># JSON-over-HTTP + /metrics</span>
+│   ├── storage.py             <span class="note"># SQLite-backed persistence</span>
+│   ├── node.py                <span class="note"># Process lifecycle, CLI</span>
+│   ├── rollup.py              <span class="note"># Model of an optimistic rollup, a library</span>
+│   ├── zk_claims.py           <span class="note"># Groth16 over BN254, a library</span>
+│   ├── evm/                    <span class="note"># Mini-EVM, a library for the rollups</span>
 │   └── <span class="dir">skald/</span>                   <span class="note"># Skald language + 10 templates</span>
 ├── <span class="dir">kern_explorer/</span>              <span class="note"># Heimdall — explorer + monitoring</span>
-│   ├── app.py                  <span class="note"># FastAPI: 19 HTML + 12 JSON routes</span>
+│   ├── app.py                  <span class="note"># FastAPI: the pages and the JSON API</span>
 │   ├── indexer.py              <span class="note"># Async chain follower</span>
-│   ├── templates/              <span class="note"># 19 Jinja2 templates</span>
-│   └── monitoring/             <span class="note"># 7 Grafana dashboards + alerts</span>
+│   ├── templates/              <span class="note"># Jinja2 templates</span>
+│   └── monitoring/             <span class="note"># Grafana dashboards + alerts</span>
 ├── <span class="dir">docs/</span>                       <span class="note"># ~70 markdown specs and guides</span>
-├── <span class="dir">tests/</span>                      <span class="note"># 4642 tests</span>
+├── <span class="dir">tests/</span>                      <span class="note"># 5178 tests</span>
 ├── <span class="dir">scripts/</span>                    <span class="note"># keygen, genesis, wallet CLI</span>
 ├── <span class="dir">networks/</span>                   <span class="note"># devnet bootstrap</span>
 ├── pyproject.toml
@@ -812,10 +816,10 @@
           It is <em>not</em> a fork of another L1. Every line of Python was written for Kern, with a few external libraries imported as packages, never copied (<span style="font-family: var(--font-mono);">py_ecc</span> for the BN128 curve, <span style="font-family: var(--font-mono);">pynacl</span>, <span style="font-family: var(--font-mono);">aiohttp</span>, <span style="font-family: var(--font-mono);">cryptography</span>). The originality is documented and audited per file via SPDX headers and authorship lines.
         </p>
         <p>
-          It is <em>not</em> a marketing repository. There is no roadmap of vapourware features. What is in <span style="font-family: var(--font-mono);">main</span> is what runs.
+          It is <em>not</em> a marketing repository. There is no roadmap of vapourware features. What is in <span style="font-family: var(--font-mono);">main</span> is what runs; the rollups, the Mini-EVM and the verifier of proofs are a library that no block uses.
         </p>
         <ul>
-          <li>Every <span style="font-family: var(--font-mono);">.py</span> file carries the SPDX header and founder attribution line — verified by the originality test suite</li>
+          <li>Every <span style="font-family: var(--font-mono);">.py</span> file carries the SPDX header and founder attribution line — held by a test</li>
           <li>The whitepaper is in <span style="font-family: var(--font-mono);">docs/whitepaper.md</span> (source of the rendered version on this site)</li>
           <li>The roadmap is in <span style="font-family: var(--font-mono);">docs/roadmap.md</span> and <span style="font-family: var(--font-mono);">docs/post-code-roadmap.md</span> — honest about what's done vs. planned</li>
         </ul>
@@ -845,21 +849,21 @@
       <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/setup-dapp-developer.md" class="doc-card" target="_blank" rel="noopener">
         <div class="doc-kind">For dApp developers</div>
         <h3>Setup — dApp developer</h3>
-        <p>Write and originate Skald contracts. Use the v1.1-rc templates (STO, PGF, oracle) as a starting point.</p>
+        <p>Write and originate Skald contracts. Ten example contracts to start from.</p>
         <div class="doc-path">docs/setup-dapp-developer.md</div>
       </a>
 
       <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/setup-validator.md" class="doc-card" target="_blank" rel="noopener">
         <div class="doc-kind">For validators</div>
         <h3>Setup — Validator</h3>
-        <p>Run a Kern validator: hardware, keys, monitoring, slashing avoidance, governance participation.</p>
+        <p>Run a validator of a genesis: hardware, keys, clock, monitoring, what is slashed, votes.</p>
         <div class="doc-path">docs/setup-validator.md</div>
       </a>
 
       <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/setup-delegator.md" class="doc-card" target="_blank" rel="noopener">
         <div class="doc-kind">For delegators</div>
         <h3>Setup — Delegator</h3>
-        <p>Bond KRN to a validator without running a node: the protocol holds the bond, never the validator. Check rewards via Heimdall.</p>
+        <p>Bond KRN to a validator without running a node: the protocol holds the bond, never the validator.</p>
         <div class="doc-path">docs/setup-delegator.md</div>
       </a>
 
@@ -873,7 +877,7 @@
       <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/setup-rollup-operator.md" class="doc-card" target="_blank" rel="noopener">
         <div class="doc-kind">For rollup operators</div>
         <h3>Setup — Rollup operator</h3>
-        <p>Operate an optimistic rollup anchored to Kern L1. EVM-compatible sequencer setup.</p>
+        <p>Try the model of an optimistic rollup on one machine. It is a library, outside the blocks.</p>
         <div class="doc-path">docs/setup-rollup-operator.md</div>
       </a>
 
@@ -887,14 +891,14 @@
       <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/setup-foundation.md" class="doc-card" target="_blank" rel="noopener">
         <div class="doc-kind">For Foundation</div>
         <h3>Setup — Foundation</h3>
-        <p>Incorporate the Kern Foundation. Multisig, treasury, genesis ceremony.</p>
+        <p>Incorporate the Kern Foundation. Custody, guardians of the treasury, genesis ceremony.</p>
         <div class="doc-path">docs/setup-foundation.md</div>
       </a>
 
       <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/setup-auditor.md" class="doc-card" target="_blank" rel="noopener">
         <div class="doc-kind">For auditors</div>
         <h3>Setup — Auditor</h3>
-        <p>Engagement guide for security audit firms reviewing Kern v1.1-rc. Scope, deliverables, references.</p>
+        <p>Engagement guide for security audit firms: scope, deliverables, references.</p>
         <div class="doc-path">docs/setup-auditor.md</div>
       </a>
 
@@ -915,21 +919,21 @@
       <div class="contrib">
         <div class="contrib-num">01</div>
         <h3>Code</h3>
-        <p>Core protocol, Skald language enhancements, Heimdall improvements (sessions 2-4 of the Heimdall plan are still open), additional Skald templates for new institutional use cases. The 4 sessions in the Heimdall delivery plan are all candidates for further work.</p>
+        <p>The core protocol, the Skald language and its templates, the Heimdall explorer. What is open is in docs/roadmap.md.</p>
         <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/contributors-program.md" class="contrib-link" target="_blank" rel="noopener">contributors-program.md →</a>
       </div>
 
       <div class="contrib">
         <div class="contrib-num">02</div>
         <h3>Audit</h3>
-        <p>Independent review of the v1.1-rc reference implementation. The internal review found and fixed seven issues; a professional audit is the next gating item before Yggdrasil testnet. Firms welcome to engage.</p>
+        <p>Independent review of the reference implementation. The author's own review of v1.1-rc found and fixed seven issues; a professional audit is the next gating item before Yggdrasil testnet. Firms welcome to engage.</p>
         <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/setup-auditor.md" class="contrib-link" target="_blank" rel="noopener">setup-auditor.md →</a>
       </div>
 
       <div class="contrib">
         <div class="contrib-num">03</div>
         <h3>Use cases</h3>
-        <p>If you are an institution with a real STO, PGF round, oracle network, or attestation use case you want to deploy, reach out. The v1.1-rc verticals exist to be used; pilots will shape v1.2 priorities.</p>
+        <p>If you have a register, a round of funding or shared data in mind, reach out: a real case shows what the design lacks. None runs on Kern today.</p>
         <a href="manifesto.html#section-viii" class="contrib-link">Read the invitation in the manifesto →</a>
       </div>
     </div>

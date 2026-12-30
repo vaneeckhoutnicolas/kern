@@ -44,7 +44,9 @@ it was.
 Precompiles
 -----------
 
-Addresses 0x01 to 0x09 run a built-in function instead of a program:
+Addresses 0x01 to 0x09 run a built-in function instead of a program. Each
+takes the network identifier and the calldata; precompile 0x01 is the one
+whose answer depends on the network:
 
     0x01: signature check, Ed25519 (not the secp256k1 recovery of Ethereum)
     0x02: SHA-256
@@ -55,6 +57,11 @@ Addresses 0x01 to 0x09 run a built-in function instead of a program:
     0x07: BN254 scalar multiplication
     0x08: BN254 pairing check
     0x09: BLAKE2F, a placeholder (a BLAKE2b hash of its input)
+
+The address a creation gives, and what precompile 0x01 returns, are the
+derivations of the note, H with the network identifier
+(docs/hybrid-signatures.md, sections 4.1 and 8): kern.schemas computes
+them. Whoever runs a call or a creation gives the network identifier.
 
 docs/multi-frame-evm.md says the same with examples, and lists what this
 library does not do.
@@ -67,6 +74,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
+from .. import composite, schemas
 from .opcodes import Op
 from .vm import (
     MAX_CALLDATA_BYTES, MAX_STORAGE_SLOTS, ExecContext, ExecutionTrace, VmState,
@@ -181,52 +189,55 @@ class CallResult:
 # Precompiles
 # ---------------------------------------------------------------------------
 
-def _precompile_ecrecover(calldata: bytes) -> bytes:
+def _precompile_ecrecover(network_id: bytes, calldata: bytes) -> bytes:
     """ECRECOVER at address 0x01, Kern variant: Ed25519 signature check.
 
-    Kern accounts use Ed25519, not Ethereum's secp256k1, so this precompile
-    does NOT recover a key from (v, r, s). It VERIFIES an Ed25519 signature
-    and returns the signer's address. Calldata layout (128 bytes):
+    This precompile does not recover a key from (v, r, s), as the one of
+    Ethereum does on secp256k1. It verifies an Ed25519 signature and
+    returns the address of the key inside the machine. Calldata layout,
+    exactly 128 bytes:
 
         bytes   0..32   message (typically a 32-byte hash)
         bytes  32..64   Ed25519 public key
         bytes  64..128  Ed25519 signature
 
-    Output: 12 zero bytes followed by the 20-byte address payload derived
-    exactly as kern.crypto does (blake2b-160, key b"kern.addr"), or 32 zero
-    bytes if the input is short or the signature does not verify.
+    Output: 12 zero bytes followed by the first 20 bytes of
+    H("kern.evm.signer", public key) on the network `network_id`
+    (docs/hybrid-signatures.md, section 8), or 32 zero bytes if the input
+    has another length or the signature does not verify. That is not the
+    address of an account, whose key is composite. An input of another
+    length is judged on its length alone, whatever it begins with, so that
+    every input gets the verdict of the rule, no wider and no narrower.
 
-    Phase B (audit 2, point 7): the docstring used to describe the
-    secp256k1 (hash, v, r, s) layout, which this code never read. PyNaCl is
-    a hard dependency; if it is missing the precompile now raises instead
-    of silently returning zeros, because a node that cannot verify must not
-    compute a different state from its peers."""
-    if len(calldata) < 128:
+    The verdict is the one of the rule of section 2.5 of the same note,
+    which kern.composite.ed25519_verify computes: the key is the canonical
+    encoding of a point of the subgroup of prime order, other than the
+    identity; R is the canonical encoding of a point, other than the
+    identity; S is below the order of that subgroup; and [S]B = R + [k]A
+    holds exactly. kern.composite does not load over a library whose
+    answers it cannot rely on, and this module does not load without it:
+    a machine that cannot verify gives no verdict rather than another."""
+    if len(calldata) != 128:
         return b"\x00" * 32
     msg_hash = calldata[0:32]
     pubkey = calldata[32:64]
     signature = calldata[64:128]
-    from nacl.signing import VerifyKey
-    from nacl.exceptions import BadSignatureError, CryptoError
-    try:
-        VerifyKey(pubkey).verify(msg_hash, signature)
-    except (BadSignatureError, CryptoError, ValueError, TypeError):
+    if not composite.ed25519_verify(pubkey, msg_hash, signature):
         return b"\x00" * 32
-    addr_bytes = hashlib.blake2b(pubkey, digest_size=20, key=b"kern.addr").digest()
-    return b"\x00" * 12 + addr_bytes  # pad to 32 bytes
+    return b"\x00" * 12 + schemas.evm_signer_address(network_id, pubkey)  # pad to 32 bytes
 
 
-def _precompile_sha256(calldata: bytes) -> bytes:
+def _precompile_sha256(network_id: bytes, calldata: bytes) -> bytes:
     """SHA256: standard SHA-256 hash of the input."""
     return hashlib.sha256(calldata).digest()
 
 
-def _precompile_identity(calldata: bytes) -> bytes:
+def _precompile_identity(network_id: bytes, calldata: bytes) -> bytes:
     """IDENTITY: returns calldata unchanged. Used as a memcpy primitive."""
     return calldata
 
 
-def _precompile_ripemd160(calldata: bytes) -> bytes:
+def _precompile_ripemd160(network_id: bytes, calldata: bytes) -> bytes:
     """RIPEMD-160: 160-bit hash, left-padded to 32 bytes for word alignment.
 
     Phase B (audit 2, point 7): when OpenSSL lacks the legacy provider,
@@ -322,7 +333,7 @@ def _ripemd160_pure(data: bytes) -> bytes:
     return b"".join(v.to_bytes(4, "little") for v in h)
 
 
-def _precompile_modexp(calldata: bytes) -> bytes:
+def _precompile_modexp(network_id: bytes, calldata: bytes) -> bytes:
     """MODEXP: modular exponentiation.
 
     Calldata layout (simplified from Ethereum's layout):
@@ -351,7 +362,7 @@ def _precompile_modexp(calldata: bytes) -> bytes:
     return result.to_bytes(mod_len, "big") if mod_len else b""
 
 
-def _precompile_blake2f(calldata: bytes) -> bytes:
+def _precompile_blake2f(network_id: bytes, calldata: bytes) -> bytes:
     """BLAKE2F: the F compression function of BLAKE2b.
 
     Calldata layout: 4 rounds bytes + 64 state h + 128 message m +
@@ -368,21 +379,21 @@ def _precompile_blake2f(calldata: bytes) -> bytes:
     return hashlib.blake2b(calldata, digest_size=64).digest()
 
 
-def _precompile_bn_add(calldata: bytes) -> bytes:
+def _precompile_bn_add(network_id: bytes, calldata: bytes) -> bytes:
     """BN254 G1 point addition. v0.7."""
     from .bn254 import bn_add_precompile
     result = bn_add_precompile(calldata)
     return result if result is not None else b""
 
 
-def _precompile_bn_mul(calldata: bytes) -> bytes:
+def _precompile_bn_mul(network_id: bytes, calldata: bytes) -> bytes:
     """BN254 G1 scalar multiplication. v0.7."""
     from .bn254 import bn_mul_precompile
     result = bn_mul_precompile(calldata)
     return result if result is not None else b""
 
 
-def _precompile_bn_pairing(calldata: bytes) -> bytes:
+def _precompile_bn_pairing(network_id: bytes, calldata: bytes) -> bytes:
     """BN254 pairing check. v0.7."""
     from .bn254 import bn_pairing_precompile
     result = bn_pairing_precompile(calldata)
@@ -406,9 +417,9 @@ def is_precompile(address: int) -> bool:
     return PRECOMPILE_MIN <= address <= PRECOMPILE_MAX and address in PRECOMPILES
 
 
-def execute_precompile(address: int, calldata: bytes, gas: int) -> CallResult:
-    """Run a precompile and return the result. Precompiles consume a
-    fixed gas amount (here simplified to 1000)."""
+def execute_precompile(network_id: bytes, address: int, calldata: bytes, gas: int) -> CallResult:
+    """Run a precompile on the network `network_id` and return the result.
+    Precompiles consume a fixed gas amount (here simplified to 1000)."""
     if not is_precompile(address):
         return CallResult(success=False, return_data=b"", gas_remaining=gas)
     cost = 1000
@@ -416,7 +427,7 @@ def execute_precompile(address: int, calldata: bytes, gas: int) -> CallResult:
         return CallResult(success=False, return_data=b"", gas_remaining=0)
     fn = PRECOMPILES[address]
     try:
-        result = fn(calldata)
+        result = fn(network_id, calldata)
         return CallResult(success=True, return_data=result, gas_remaining=gas - cost)
     except Exception:
         return CallResult(success=False, return_data=b"", gas_remaining=0)
@@ -427,6 +438,7 @@ def execute_precompile(address: int, calldata: bytes, gas: int) -> CallResult:
 # ---------------------------------------------------------------------------
 
 def call_contract(
+    network_id: bytes,
     world: WorldState,
     *,
     kind: FrameKind,
@@ -439,7 +451,8 @@ def call_contract(
     block_timestamp: int = 0,
     is_static: bool = False,
 ) -> CallResult:
-    """Top-level entry point for a contract call.
+    """Top-level entry point for a contract call, on the network
+    `network_id`.
 
     Handles value transfer, precompile dispatch, frame creation,
     execution, and snapshot/revert semantics. Returns a CallResult.
@@ -515,7 +528,7 @@ def call_contract(
 
     # 5. Precompile dispatch.
     if is_precompile(address):
-        result = execute_precompile(address, calldata, gas)
+        result = execute_precompile(network_id, address, calldata, gas)
         if not result.success:
             world.revert_to(snap)
         return result
@@ -590,28 +603,28 @@ def call_contract(
 # Address derivation for CREATE / CREATE2
 # ---------------------------------------------------------------------------
 
-def derive_create_address(creator: int, nonce: int) -> int:
-    """CREATE: address = blake2b(creator || nonce)[12:32].
-
-    Real Ethereum uses RLP(creator, nonce); we use blake2b for simplicity
-    (preserves the property that the address is determined by creator + nonce).
-    """
-    payload = creator.to_bytes(20, "big") + nonce.to_bytes(8, "big")
-    digest = hashlib.blake2b(payload, digest_size=20, key=b"kern.evm.create").digest()
-    return int.from_bytes(digest, "big")
+def derive_create_address(network_id: bytes, creator: int, nonce: int) -> int:
+    """CREATE: the first 20 bytes of H("kern.evm.create", creator || nonce)
+    on the network `network_id`, the creator on 20 bytes and its nonce on
+    8, read as a number (docs/hybrid-signatures.md, section 8;
+    kern.schemas.evm_create_address). It is not the address Ethereum gives,
+    which reads an encoding of its own (RLP)."""
+    return int.from_bytes(schemas.evm_create_address(network_id, creator.to_bytes(20, "big"), nonce), "big")
 
 
-def derive_create2_address(creator: int, salt: int, init_code: bytes) -> int:
-    """CREATE2: address = blake2b(creator || salt || hash(init_code))[12:32].
-
-    Allows deterministic-address contract deployment based on salt + code."""
-    init_hash = hashlib.blake2b(init_code, digest_size=32, key=b"kern.evm.code").digest()
-    payload = creator.to_bytes(20, "big") + salt.to_bytes(32, "big") + init_hash
-    digest = hashlib.blake2b(payload, digest_size=20, key=b"kern.evm.create2").digest()
-    return int.from_bytes(digest, "big")
+def derive_create2_address(network_id: bytes, creator: int, salt: int, init_code: bytes) -> int:
+    """CREATE2: the first 20 bytes of H("kern.evm.create2", creator || salt
+    || code hash) on the network `network_id`, the creator on 20 bytes, the
+    salt on 32 and the code hash on 48, H("kern.evm.code", init_code), read
+    as a number (docs/hybrid-signatures.md, section 8;
+    kern.schemas.evm_create2_address). The address depends on the salt and
+    on the code."""
+    return int.from_bytes(schemas.evm_create2_address(network_id, creator.to_bytes(20, "big"),
+                                                      salt.to_bytes(32, "big"), init_code), "big")
 
 
 def create_contract(
+    network_id: bytes,
     world: WorldState,
     *,
     creator: int,
@@ -622,8 +635,9 @@ def create_contract(
     block_number: int = 0,
     block_timestamp: int = 0,
 ) -> Tuple[Optional[int], CallResult]:
-    """Deploy a new contract by executing `init_code`. The returned bytes
-    from init_code are the runtime code stored at the new address.
+    """Deploy a new contract by executing `init_code`, at the address the
+    network `network_id` gives it. The returned bytes from init_code are
+    the runtime code stored at the new address.
 
     Returns (deployed_address or None, CallResult).
 
@@ -641,9 +655,9 @@ def create_contract(
 
     # Compute deterministic address.
     if salt is None:
-        addr = derive_create_address(creator, creator_account.nonce)
+        addr = derive_create_address(network_id, creator, creator_account.nonce)
     else:
-        addr = derive_create2_address(creator, salt, init_code)
+        addr = derive_create2_address(network_id, creator, salt, init_code)
 
     # Bump creator's nonce regardless of success.
     creator_account.nonce += 1

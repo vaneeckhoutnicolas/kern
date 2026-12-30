@@ -1,6 +1,13 @@
 {# SPDX-License-Identifier: Apache-2.0 #}
 {# Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors #}
 
+{# What an amount of a list of transactions is. #}
+{% macro amounts_note() %}
+<p class="text-xs text-gray-500 mt-2">The node does not say whether the operation of a transaction succeeded:
+  an amount is the one the transaction asks for, whether it moved or not.</p>
+{% endmacro %}
+
+
 {# Pagination — render the prev/next controls plus the page indicator.
    Expects: pagination dict {page, total_pages, has_prev, has_next, prev_page, next_page, total, per_page, qs}
             base_url: the base path (e.g. "/blocks") that the page links should target #}

@@ -16,7 +16,7 @@ lock prevents.
 The journal is an append-only file of JSON lines, one record per
 consensus message the node is ABOUT to sign:
 
-    {"v": 2, "chain_id", "kind", "level", "round", "block_hash",
+    {"v": 3, "network_id", "kind", "level", "round", "block_hash",
      "signed_valid_round", "locked_round", "locked_hash",
      "valid_round", "valid_hash", "valid_qc"}
 
@@ -28,17 +28,25 @@ pre-endorsement certificate for (valid_round, valid_hash), or null
 (review of 3f2b200, P1): without it, validators that all restart locked
 on a block could no longer propose that block again with its proof, and
 the level would stay stuck. It is written in the same synced record as
-the ENDORSE that depends on it.
+the ENDORSE that depends on it: the record of the endorsement that took a
+lock holds the certificate of that lock.
 
 Format (review of 3f2b200, P2): the journal is a security boundary and
-fails closed. Every record must carry the format version `v`, the chain's
-`chain_id` and every field above with its type, and `signed_valid_round`
-must be -1 for votes and lower than `round` for proposals. A journal
-written in an older format, for another chain, or with any malformed
-record is unreadable: the node moves it aside, and its validator signs
-nothing until its operator says from which level it signs (below). There
-is no automatic migration, because the old format did not record what a
-proposal signed.
+fails closed. Every record must carry the format version `v`, the
+`network_id` of the network, in hexadecimal, and every field above with
+its type, and `signed_valid_round` must be -1 for votes and lower than
+`round` for proposals. A journal written in an older format, for another
+network, or with any malformed record is unreadable: the node moves it
+aside, and its validator signs nothing until its operator says from which
+level it signs (below). There is no automatic migration, because the old
+format did not record what a proposal signed.
+
+Version 3 (structure version 1):
+a record is tied to the identifier of the network, which every signature
+of the network is made for (note, section 6.2), and no longer to the name
+of the chain, which two networks can share. The block hashes are those
+of section 9.7, and `valid_qc` is a certificate of section 9.6. A journal
+of version 2 is of another format: unreadable, as above.
 
 The level a validator signs from (review of 690f7b5). A journal that is
 missing, holds nothing or cannot be read does not say what its validator
@@ -50,7 +58,7 @@ validators of a new chain are told when their data directory is made,
 by `init`. The node writes that level in the journal, in a line of its
 own:
 
-    {"v": 2, "chain_id", "kind": "signs_from", "level"}
+    {"v": 3, "network_id", "kind": "signs_from", "level"}
 
 It has these four members and no other, it is synced like a record, and
 the directory with it. It is not a record of something signed: `records`
@@ -125,14 +133,14 @@ LOG = logging.getLogger("kern.signing_journal")
 JOURNAL_FILE = "signing_journal.jsonl"
 BLOCKS_FILE = "signing_journal.blocks.jsonl"
 
-JOURNAL_VERSION = 2
+JOURNAL_VERSION = 3
 
-_FIELDS = ("v", "chain_id", "kind", "level", "round", "block_hash", "signed_valid_round",
+_FIELDS = ("v", "network_id", "kind", "level", "round", "block_hash", "signed_valid_round",
            "locked_round", "locked_hash", "valid_round", "valid_hash", "valid_qc")
 _KINDS = ("propose", "preendorse", "endorse")
 # The line that says from which level a validator signs, and its members.
 SIGNS_FROM = "signs_from"
-_SIGNS_FROM_FIELDS = ("v", "chain_id", "kind", "level")
+_SIGNS_FROM_FIELDS = ("v", "network_id", "kind", "level")
 
 
 @dataclass
@@ -145,6 +153,7 @@ class LockRecord:
     valid_hash: Optional[str] = None
     valid_qc: Optional[dict] = None   # pre-endorsement certificate for the valid round
     max_round: int = -1     # highest round in which this node signed anything
+    locked_qc: Optional[dict] = None  # pre-endorsement certificate for the lock, of the endorsement that took it
 
 
 class JournalError(Exception):
@@ -175,9 +184,11 @@ def _sync_directory(path: str) -> bool:
 
 
 class SigningJournal:
-    def __init__(self, path: str, chain_id: Optional[str] = None):
+    def __init__(self, path: str, network_id: str):
+        """The journal of a validator on the network whose identifier is
+        `network_id`, in hexadecimal."""
         self.path = path
-        self.chain_id = chain_id
+        self.network_id = network_id
         self.blocks_path = os.path.join(os.path.dirname(path) or ".", BLOCKS_FILE)
         # Whether the directory must be synced before the next signature: the
         # names of the two files are its entries. Those found at a start were
@@ -194,10 +205,6 @@ class SigningJournal:
         self._load_blocks()
 
     # ------------------------------------------------------------- loading
-
-    @classmethod
-    def open_in(cls, data_dir: str, chain_id: Optional[str] = None) -> "SigningJournal":
-        return cls(os.path.join(data_dir, JOURNAL_FILE), chain_id)
 
     @property
     def existed(self) -> bool:
@@ -247,8 +254,8 @@ class SigningJournal:
         for k in _FIELDS:
             if k not in rec:
                 raise ValueError(f"record without {k}")
-        if rec["chain_id"] != self.chain_id:
-            raise ValueError(f"record for chain {rec['chain_id']!r}, not {self.chain_id!r}")
+        if rec["network_id"] != self.network_id:
+            raise ValueError(f"record for the network {rec['network_id']!r}, not {self.network_id!r}")
 
         def _int(k: str, low: int) -> int:
             v = rec[k]
@@ -283,9 +290,9 @@ class SigningJournal:
                              "written by an older node, not trusted")
         if set(rec) != set(_SIGNS_FROM_FIELDS):
             raise ValueError("a line that says from which level its validator signs has the members "
-                             "v, chain_id, kind and level, and no other")
-        if rec["chain_id"] != self.chain_id:
-            raise ValueError(f"record for chain {rec['chain_id']!r}, not {self.chain_id!r}")
+                             "v, network_id, kind and level, and no other")
+        if rec["network_id"] != self.network_id:
+            raise ValueError(f"record for the network {rec['network_id']!r}, not {self.network_id!r}")
         level = rec["level"]
         if not isinstance(level, int) or isinstance(level, bool) or level < 1:
             raise ValueError("the level a validator signs from is not an integer >= 1")
@@ -301,7 +308,9 @@ class SigningJournal:
                   signed_valid_round: int = -1) -> bool:
         """True if this node already signed (kind, level, round) for another
         block, or (for PROPOSE) with another valid_round. Signing the same
-        message again is allowed: it reproduces the same signature."""
+        message again is allowed: it is the same statement, whatever the
+        bytes of its signature, which are drawn at random: both parts of a
+        composite signature are."""
         prev = self._signed.get((kind, level, round_))
         return prev is not None and prev != (block_hash, signed_valid_round)
 
@@ -319,7 +328,11 @@ class SigningJournal:
         return self._signs_from
 
     def restore(self, level: int) -> LockRecord:
-        """Lock and valid state of `level` after the last recorded step."""
+        """Lock and valid state of `level` after the last recorded step, with
+        the certificate of each. That of the valid round is in the last
+        record, and that of the lock in the record of the endorsement that
+        took it: the records after it can carry the certificate of another
+        block."""
         out = LockRecord()
         for rec in self.records:
             if rec["level"] != level:
@@ -330,6 +343,10 @@ class SigningJournal:
             out.valid_hash = rec["valid_hash"]
             out.valid_qc = rec["valid_qc"]
             out.max_round = max(out.max_round, rec["round"])
+        for rec in self.records:
+            if (rec["kind"], rec["level"], rec["round"]) == ("endorse", level, out.locked_round) \
+                    and (rec["valid_round"], rec["valid_hash"]) == (out.locked_round, out.locked_hash):
+                out.locked_qc = rec["valid_qc"] or out.locked_qc
         return out
 
     # ------------------------------------------------------------- writing
@@ -344,7 +361,7 @@ class SigningJournal:
         caller must then not sign."""
         rec = {
             "v": JOURNAL_VERSION,
-            "chain_id": self.chain_id,
+            "network_id": self.network_id,
             "kind": kind, "level": level, "round": round_, "block_hash": block_hash,
             "signed_valid_round": signed_valid_round,
             "locked_round": locked_round, "locked_hash": locked_hash,
@@ -369,7 +386,7 @@ class SigningJournal:
         or a higher one: what it says only goes up. Raises OSError on
         failure, and ValueError for what is not a level; the journal then
         says what it said before."""
-        rec = {"v": JOURNAL_VERSION, "chain_id": self.chain_id, "kind": SIGNS_FROM, "level": level}
+        rec = {"v": JOURNAL_VERSION, "network_id": self.network_id, "kind": SIGNS_FROM, "level": level}
         self._check_signs_from(rec)
         if self._signs_from is not None and level <= self._signs_from:
             return
@@ -483,7 +500,8 @@ class SigningJournal:
         if path == self.path and self._signs_from is not None:
             # The level this validator signs from is not a record of a level:
             # it stays whatever is removed, in one line, the first.
-            said = {"v": JOURNAL_VERSION, "chain_id": self.chain_id, "kind": SIGNS_FROM, "level": self._signs_from}
+            said = {"v": JOURNAL_VERSION, "network_id": self.network_id, "kind": SIGNS_FROM,
+                    "level": self._signs_from}
             records = [said] + records
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:

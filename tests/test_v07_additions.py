@@ -39,6 +39,10 @@ from kern.evm.dynamic_gas import (
     sstore_cost,
 )
 
+import identities_v1  # noqa: E402
+
+NETWORK = identities_v1.NETWORK                 # the network identifier of the vectors
+
 
 # ===========================================================================
 # BN254 — curve arithmetic
@@ -177,7 +181,7 @@ def test_bn_add_via_execute_precompile():
     """Full execute_precompile flow for 0x06."""
     g = (1).to_bytes(32, "big") + (2).to_bytes(32, "big")
     inf = b"\x00" * 64
-    r = execute_precompile(0x06, g + inf, gas=10_000)
+    r = execute_precompile(NETWORK, 0x06, g + inf, gas=10_000)
     assert r.success
     assert r.return_data == g
 

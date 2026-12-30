@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pytest
 
 import kern.bft as bft
-from bft_sim import Decided, Simulation, random_policy
+from bft_sim import NETWORK, Decided, Simulation, random_policy
 from kern.bft import ConsensusMessage, MsgKind
 
 RANDOM_SEEDS = range(200)
@@ -169,7 +169,7 @@ def test_one_quarter_of_the_stake_byzantine(mode):
 def test_byzantine_votes_are_detected_as_evidence():
     sim = Simulation(policy=random_policy(1), byzantine={3: "equivocate"}).run(90)
     ev = sim.evidence_against(3)
-    assert ev and all(e.verify()[0] for e in ev)
+    assert ev and all(e.verify(NETWORK, sim.state_before(e.msg_a.level))[0] for e in ev)
 
 
 @pytest.mark.parametrize("stakes,byzantine", [
@@ -197,11 +197,14 @@ def test_reproposal_with_a_valid_round_finalizes_the_level():
 def test_proposal_equivocation_is_detected_and_kept():
     """A byzantine proposer sends one block to half of the network and
     another block to the other half. The node re-gossips proposals, so
-    honest nodes see both signed PROPOSE messages and keep them."""
-    sim = Simulation(policy=random_policy(5), byzantine={0: "equivocate"}).run(90)
+    honest nodes see both signed PROPOSE messages and keep them. The
+    byzantine validator is the one the draw names for round 0 of level 1."""
+    byzantine = Simulation().proposer_of(0)
+    sim = Simulation(policy=random_policy(5), byzantine={byzantine: "equivocate"}).run(90)
     evidence = [e for n in sim.honest for e in n.engine.proposal_evidence]
     assert evidence
-    assert all(e.offender == sim.validators[0]["address"] and e.verify()[0] for e in evidence)
+    assert all(e.offender == sim.validators[byzantine]["address"] and e.verify(NETWORK, sim.state_before(1))[0]
+               for e in evidence)
     assert not sim.forked()
 
 
@@ -266,8 +269,8 @@ def test_crash_while_down_then_restart_keeps_finalizing(tmp_path):
 def test_several_consecutive_levels(byzantine):
     """Five levels in a row: no fork at any level, every node follows the
     same parent chain, and every level starts again at round 0 (the
-    proposer of each level depends only on the parent hash and the round,
-    never on the cert_round a node happened to store)."""
+    proposer of each level depends only on the seed of the epoch, the level
+    and the round, never on the cert_round a node happened to store)."""
     for seed in range(30):
         sim = Simulation(policy=random_policy(seed), levels=5, byzantine=byzantine).run(200)
         assert sim.all_decided(), seed
