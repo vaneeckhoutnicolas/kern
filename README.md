@@ -88,7 +88,7 @@ The genesis distribution is specified: **100 000 000 KRN** genesis supply, broad
 
 ## What's in this repository
 
-This is a **working reference implementation** in Python: **about 24 000 lines of code and 80 000 of tests, ~70 markdown specifications, 5273 tests passing.**
+This is a **working reference implementation** in Python: **about 24 000 lines of code and 80 000 of tests, ~70 markdown specifications, 5342 tests passing.**
 
 ```
 kern/
@@ -142,7 +142,7 @@ kern/
 │   ├── generate_keys.py
 │   ├── kern_wallet.py
 │   └── devnet.py               # The Docker devnet in one command
-├── tests/                      # 5273 tests, none skipped
+├── tests/                      # 5342 tests, none skipped
 ├── docker/
 ├── genesis.json                # Table of the planned distribution, 100M KRN; no node starts from it
 └── genesis_vesting.json        # Off-chain vesting schedules
@@ -212,7 +212,7 @@ Run the test suite:
 
 ```bash
 pytest tests/
-# 5273 passed in several minutes (the multi-process consensus tests start real nodes)
+# 5342 passed in several minutes (the multi-process consensus tests start real nodes)
 ```
 
 ### A multi-node devnet in one command (Docker)
@@ -332,7 +332,7 @@ request = urllib.request.Request(RPC + "/chain/inject_transaction", data=keys.ca
 print(urllib.request.urlopen(request).read().decode())
 ```
 
-The `amount` is bonded: it leaves Alice's spendable balance, counts toward the validator's consensus weight from the next epoch boundary, earns its share of the rewards minus the commission of the validator, a tenth, and is slashed with the validator. To stop, send an `undelegate_stake` (`kern_wallet.py undelegate`): the validator loses that weight at once, and the bond stays locked for the unbonding period of the network (`delegation_unbonding_blocks` in its genesis, 86,400 blocks on a devnet), still slashable for offences committed before the undelegation, then returns to her balance. No LST derivative.
+The `amount` is bonded: it leaves Alice's spendable balance, counts toward the validator's consensus weight after a wait, earns its share of the rewards minus the commission of the validator, a tenth, and is slashed with the validator. To stop, send an `undelegate_stake` (`kern_wallet.py undelegate`): the validator loses that weight after the same wait, and the bond then stays locked for the unbonding period of the network (`delegation_unbonding_blocks` in its genesis, 86,600 blocks on a devnet), still slashable for offences committed before, and returns to her balance. No LST derivative.
 
 See [`docs/staking.md`](docs/staking.md) for full mechanics.
 

@@ -188,6 +188,11 @@ def public_seeds() -> List[bytes]:
 # The wait of a backup key that the note gives a network that holds value, in levels: about fourteen days at one
 # level per second (note, section 6.4).
 NOTE_BACKUP_KEY_DELAY_BLOCKS = 1_209_600
+# The shortest window of the reports of a network that holds value, a day at one level per second: an offence that
+# nobody watches for at the time can still be reported the next morning. And its longest period of the weights, twice
+# that wait: a slash that was reported bites at a boundary, up to a period after its wait, and its validator votes with
+# its whole weight until then (docs/api-stability.md, section 9.12).
+LEAST_REPORT_WINDOW_BLOCKS, MOST_WEIGHT_PERIOD_BLOCKS = 86_400, 2 * NOTE_BACKUP_KEY_DELAY_BLOCKS
 # How far behind its clock a validator of a network that holds value lets the block of a first proposal be dated, in
 # seconds: at least what judging a full block and the gap between two honest clocks ask, and at most five minutes of
 # blocks dated in the past (docs/api-stability.md, sections 9.7 and 9.15).
@@ -217,7 +222,9 @@ def check_genesis_safety(genesis: Mapping[str, object]) -> None:
     its member `holds_value` (docs/api-stability.md, section 9.15), when
     its fee floor is off, or on with its two values at 0 so that it refuses
     no fee, when its backup keys wait fewer levels than the note asks,
-    NOTE_BACKUP_KEY_DELAY_BLOCKS, when a first proposal may be dated fewer
+    NOTE_BACKUP_KEY_DELAY_BLOCKS, when an offence can be reported for fewer
+    than LEAST_REPORT_WINDOW_BLOCKS levels, when a period of the weights has
+    more than MOST_WEIGHT_PERIOD_BLOCKS, when a first proposal may be dated fewer
     than LEAST_BEHIND_SECONDS behind the clock of a validator, or more than
     MOST_BEHIND_SECONDS, when its blocks may hold more creations or more
     calls of contracts than MEASURED_CREATIONS_PER_BLOCK and
@@ -253,6 +260,13 @@ def check_genesis_safety(genesis: Mapping[str, object]) -> None:
     if delay < NOTE_BACKUP_KEY_DELAY_BLOCKS:
         raise GenesisRefused(f"genesis {chain_id!r} holds value, and its backup keys wait {delay:,} levels, fewer "
                              f"than the {NOTE_BACKUP_KEY_DELAY_BLOCKS:,} of the note")
+    window, period = state["constants"]["report_window_blocks"], state["constants"]["weight_period_blocks"]
+    if window < LEAST_REPORT_WINDOW_BLOCKS:
+        raise GenesisRefused(f"genesis {chain_id!r} holds value, and an offence can be reported for {window:,} levels, "
+                             f"fewer than {LEAST_REPORT_WINDOW_BLOCKS:,}")
+    if period > MOST_WEIGHT_PERIOD_BLOCKS:
+        raise GenesisRefused(f"genesis {chain_id!r} holds value, and its weights change every {period:,} levels, more "
+                             f"than {MOST_WEIGHT_PERIOD_BLOCKS:,}")
     behind = state["constants"]["behind_seconds"]
     if not LEAST_BEHIND_SECONDS <= behind <= MOST_BEHIND_SECONDS:
         raise GenesisRefused(f"genesis {chain_id!r} holds value, and its validators vote for a first proposal dated "
@@ -1066,7 +1080,7 @@ class Node:
         The certificate of a level is checked with the validators of that
         level, those of the state after the block below it (review of
         88eedb4): the engine is given the validators of the chain first.
-        Right after a block that changed them, at an epoch boundary, it
+        Right after a block that changed them, at a boundary, it
         still held those of the level before, and ignored a certificate
         that only the new weights back."""
         assert self.bft is not None and self.journal is not None

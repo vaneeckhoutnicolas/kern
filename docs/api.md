@@ -30,6 +30,7 @@ The last final block: its level, its hash, its date in seconds since 1970, its p
   "proposer": "kn1VmYH6uDYFRiWi...",
   "txs": 0,
   "header": {
+    "draw_salt": "9c41d07be2a6530f...",
     "level": 142,
     "parent_hash": "5118474bc6bb5439...",
     "payload_round": 0,
@@ -56,6 +57,7 @@ The final block of a level: the block, its certificate, its hash, and the identi
 {
   "block": {
     "header": {
+      "draw_salt": "9c41d07be2a6530f...",
       "level": 142,
       "parent_hash": "5118474bc6bb5439...",
       "payload_round": 0,
@@ -184,7 +186,7 @@ The number of transactions that wait, and the identifiers of the oldest, 1,000 a
 
 ## `GET /chain/validators`
 
-The validators of the next level and the weight of each in the vote, in mukrn: its own stake and what is delegated to it, as the last snapshot of the epoch counted them, less what a slash or the end of a delegation has taken since.
+The validators of the next level and the weight of each in the vote, in mukrn: its own stake and what is delegated to it, as the last snapshot counted them, at a level that is a multiple of `weight_period_blocks`.
 
 ```json
 [

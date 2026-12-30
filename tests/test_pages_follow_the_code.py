@@ -256,6 +256,12 @@ def test_every_contract_the_page_of_attestations_gives_as_skald_is_read():
         parse(sketches[0])
 
 
+# What a report and a slash read beside what they name, on a state in which nobody validates: short waits, empty tables.
+ACCUSED = {"weight_period_blocks": 2, "backup_key_delay_blocks": 1, "delegation_unbonding_blocks": 302,
+           "report_window_blocks": 300, "validators": [], "consensus_set": [], "delegations": {},
+           "delegation_unbonding": [], "pending_slashes": [], "consensus_slashes": [], "protocol": []}
+
+
 def test_the_page_of_attestations_says_what_contradicts_and_what_a_slash_takes():
     """The three transactions of the page, on the tables of a state: one
     subject stated twice is a contradiction, two subjects are none, and
@@ -280,9 +286,7 @@ def test_the_page_of_attestations_says_what_contradicts_and_what_a_slash_takes()
         tables.update(transition.attest(issuer.network_id, {**tables, "level": 6}, made[1:]))
         report = chain_v1.sent(reporter, "slash_attestation_equivocation", 0, params={
             "attestation_id_1": names[0], "attestation_id_2": names[1]})
-        return transition.slash({**tables, "level": 7, "delegation_unbonding_blocks": 300, "validators": [],
-                                 "consensus_set": [], "delegations": {}, "delegation_unbonding": [], "protocol": [],
-                                 "consensus_slashes": []}, [report])
+        return transition.slash({**tables, **ACCUSED, "level": 7}, [report])
 
     taken = reported("BTC@493200", False)
     assert taken["credits"] == {issuer.address: 2 * 10**6 - 300_000, reporter.address: 30_000}
@@ -439,19 +443,25 @@ def test_the_page_of_stability_says_what_leaves_a_bond_and_after_how_long():
     assert "No kind of transaction adds a validator, removes one, or withdraws its own stake." in said
     assert not [kind for kind in schemas.KINDS if re.search("validator|stake", kind)
                 and kind not in ("delegate_stake", "undelegate_stake")]
-    period = devnet_bootstrap.DEVNET_CONSTANTS["delegation_unbonding_blocks"]
-    assert (f"`delegation_unbonding_blocks` blocks after the block that ends it, a constant that the genesis fixes, "
-            f"never lower than an epoch; {period:,} blocks on a devnet") in said
+    constants = devnet_bootstrap.DEVNET_CONSTANTS
+    assert (f"`delegation_unbonding_blocks` blocks after the block in which it stops weighing, a constant that the "
+            f"genesis fixes, never lower than `weight_period_blocks` plus `report_window_blocks`; "
+            f"{constants['delegation_unbonding_blocks']:,} blocks on a devnet") in said
+    assert (f"takes effect at a multiple of `weight_period_blocks`, the first one that comes `backup_key_delay_blocks` "
+            f"blocks later or more; {constants['weight_period_blocks']} and {constants['backup_key_delay_blocks']} "
+            "blocks on a devnet") in said
+    assert f"for `report_window_blocks` blocks, {constants['report_window_blocks']:,} on a devnet" in said
     assert "Least stake of a validator**: 1 mukrn." in said and f"1 to {state.LIMITS['validators']:,}." in said
     # The rates, on a stake and on a delegation of 1,000 mukrn: what is taken, who receives it, what is burned.
     validator, other = "v", "o"
-    tables = {"validators": [{"address": validator, "stake": 1_000}],
+    tables = {**ACCUSED, "level": 4, "balances": {}, "validators": [{"address": validator, "stake": 1_000}],
               "consensus_set": [{"address": validator, "stake": 2_000}],
               "delegations": {other: {"validator": validator, "amount": 1_000,
                                       "tranches": [{"level": 1, "amount": 1_000}]}},
-              "delegation_unbonding": []}
-    assert transition._slash(tables, validator, 1) == (30, 270 + 300)
-    assert tables["validators"][0]["stake"] == 700 and tables["delegations"][other]["amount"] == 700
+              "pending_slashes": [{"validator": validator, "offence": 1, "reporter": "r", "due": 4}]}
+    after = transition.mature(tables)
+    assert after["bitten"] == [{"validator": validator, "reporter": "r", "received": 30, "burned": 270 + 300}]
+    assert after["validators"][0]["stake"] == 700 and after["delegations"][other]["amount"] == 700
     assert "30 parts in 100 of the stake of the validator, and of each delegation to it" in said
     assert "a tenth of what is taken from the stake of the validator; the rest is burned" in said
 
@@ -585,9 +595,18 @@ def test_the_page_of_the_stakes_gives_the_periods_of_a_devnet_and_the_rates_of_t
     constants = devnet_bootstrap.DEVNET_CONSTANTS
     assert f"`delegation_unbonding_blocks` in the genesis of the network, {constants['delegation_unbonding_blocks']:,} "\
         "blocks on a devnet" in said
-    assert f"taken again every `epoch_blocks` blocks ({constants['epoch_blocks']} on a devnet)" in said
-    assert ("Proposer selection reads `draw_weights`, taken when the block of the snapshot opens, and nothing moves "
-            "it before the next one.") in said
+    assert (f"Proposer selection reads `draw_weights`, taken again every `epoch_blocks` blocks "
+            f"({constants['epoch_blocks']} on a devnet), when the block of that level opens, and nothing moves it "
+            "before the next one.") in said
+    assert f"every `weight_period_blocks` blocks ({constants['weight_period_blocks']} on a devnet)" in said
+    assert f"`backup_key_delay_blocks` blocks later ({constants['backup_key_delay_blocks']} on a devnet)" in said
+    assert f"for `report_window_blocks` blocks ({constants['report_window_blocks']:,} on a devnet)" in said
+    # The levels of the example: a bond of level 1 000, and its end asked at level 3 000.
+    weighs, stops = (state.matures_at(constants, level) for level in (1_000, 3_000))
+    back = f"{stops + constants['delegation_unbonding_blocks']:,}".replace(",", " ")
+    for level in (f"from level {weighs // 1_000} {weighs % 1_000}", f"at level {stops // 1_000} {stops % 1_000};",
+                  f"at level {back}."):
+        assert level in said, level
     # What a proposer of 100,000 receives of 1,000 with a delegation of 900,000 to it, as the example says.
     assert "V receives 190 mukrn, Alice 810 mukrn." in said
     assert _shared(1_000, 100_000, {"alice": 900_000}) == {"v": 190, "alice": 810}
@@ -906,6 +925,7 @@ def test_a_guide_says_which_of_its_metrics_the_dashboard_of_the_devnet_does_not_
 def test_the_page_of_the_devnet_gives_the_values_of_its_genesis():
     said, constants = _page("devnet.md"), devnet_bootstrap.DEVNET_CONSTANTS
     for sentence in (f"epochs of {constants['epoch_blocks']} blocks",
+                     f"weights that change every {constants['weight_period_blocks']} blocks",
                      f"a delegation held {constants['delegation_unbonding_blocks']:,} blocks after it ends",
                      f"released by a guardian within {constants['treasury_release_blocks']} blocks",
                      f"Two waits are short, {constants['backup_key_delay_blocks']} blocks",
@@ -969,12 +989,12 @@ def test_every_command_of_the_wallet_that_a_page_gives_is_one_of_the_wallet():
     assert read > 20
 
 
-def _staked(tables: dict, level: int, period: int, *transactions: dict) -> list:
+def _staked(tables: dict, level: int, constants: dict, *transactions: dict) -> list:
     """What each transaction does to the delegations of a state, and what
     it leaves in the balance of its sender."""
     did = []
     for tx in transactions:
-        outcome = transition._stake(tables, level, period, {"sender": "holder", "amount": 0, **tx})
+        outcome = transition._stake(tables, level, constants, {"sender": "holder", "amount": 0, **tx})
         did.append((outcome, tables["balances"].get("holder", 0)))
     return did
 
@@ -982,8 +1002,8 @@ def _staked(tables: dict, level: int, period: int, *transactions: dict) -> list:
 def test_the_guide_of_the_delegator_says_how_a_delegation_changes_validator():
     """To change validator, the delegation ends first, then the unbonding
     period passes. The rule: a delegation to another validator fails while
-    the first stands; once it has ended, other KRN go at once and those
-    that are unbonding wait."""
+    the first stands, and it stands for a wait after its end is asked; once
+    it has ended, other KRN go at once and those that are unbonding wait."""
     guide = (ROOT / "docs" / "setup-delegator.md").read_text(encoding="utf-8")
     section = guide.split("## Step 7 (optional)")[1].split("\n---\n")[0]
     said = " ".join(section.split())
@@ -998,13 +1018,27 @@ def test_the_guide_of_the_delegator_says_how_a_delegation_changes_validator():
     tables = {"balances": {"holder": 150},
               "validators": [{"address": "one", "stake": 1}, {"address": "two", "stake": 1}],
               "consensus_set": [{"address": "one", "stake": 1}, {"address": "two", "stake": 1}],
-              "delegations": {}, "delegation_unbonding": []}
+              "delegations": {}, "delegation_unbonding": [], "pending_slashes": []}
+    waits = {name: ACCUSED[name] for name in ("weight_period_blocks", "backup_key_delay_blocks",
+                                              "delegation_unbonding_blocks")}
     to = lambda validator, amount: {"kind": "delegate_stake", "amount": amount, "params": {"validator": validator}}
-    assert _staked(tables, 1, 300, to("one", 100), to("two", 50), {"kind": "undelegate_stake"}, to("two", 100),
-                   to("two", 50)) == [
-        ("delegated", 50), ("other_validator", 50), ("ended", 50), ("stake_not_held", 50), ("delegated", 0)]
-    assert tables["delegation_unbonding"][0]["release_at"] == 301
-    assert f"{devnet_bootstrap.DEVNET_CONSTANTS['delegation_unbonding_blocks']:,} blocks on a devnet" in guide
+    assert _staked(tables, 1, waits, to("one", 100), to("two", 50), {"kind": "undelegate_stake"}, to("two", 50),
+                   {"kind": "undelegate_stake"}) == [
+        ("delegated", 50), ("other_validator", 50), ("ending", 50), ("other_validator", 50), ("ending_already", 50)]
+    ended = transition.mature({**tables, **waits, "level": 2})
+    tables.update({name: ended[name] for name in tables})
+    assert _staked(tables, 3, waits, to("two", 100), to("two", 50)) == [("stake_not_held", 50), ("delegated", 0)]
+    assert tables["delegation_unbonding"][0]["release_at"] == 2 + waits["delegation_unbonding_blocks"]
+    constants = devnet_bootstrap.DEVNET_CONSTANTS
+    assert f"{constants['delegation_unbonding_blocks']:,} blocks on a devnet" in guide
+    # How long what is asked at a level waits, at the least and at the most.
+    lasts = [state.matures_at(constants, level) - level for level in range(constants["weight_period_blocks"])]
+    said_of = f"{min(lasts)} to {max(lasts)} blocks on a devnet"
+    # How many times a list of 64 slashes can fill in one window of reports: it empties at each boundary.
+    period, window = constants["weight_period_blocks"], constants["report_window_blocks"]
+    assert f"and up to {-(-window // period)} times on a devnet" in _page("api-stability.md")
+    assert f"On a devnet this can happen every {period} blocks for about a day" in guide
+    assert guide.count(said_of) == 3 and f"from {said_of}" in _page("tokenomics.md")
 
 
 # ---------------------------------------------------------------------------
@@ -1559,9 +1593,11 @@ def _values_of_the_code() -> dict:
                                   "parameters": devnet_bootstrap.DEVNET_PARAMETERS, "delegations": {},
                                   "validators": [{"address": "v", "stake": supply * percent // 100}]}, "v")
 
-    offender = {"validators": [{"address": "v", "stake": 1_000}], "consensus_set": [{"address": "v", "stake": 1_000}],
-                "delegations": {}, "delegation_unbonding": []}
-    to_reporter, burned = transition._slash(offender, "v", 1)
+    offender = [{"address": "v", "stake": 1_000}]
+    due = {"validator": "v", "offence": 1, "reporter": "r", "due": 4}
+    (bitten,) = transition.mature({**ACCUSED, "level": 4, "balances": {}, "validators": offender,
+                                   "consensus_set": offender, "pending_slashes": [due]})["bitten"]
+    to_reporter, burned = bitten["received"], bitten["burned"]
     in_words = {Fraction(1, 5): "a fifth", Fraction(1, 10): "a tenth", Fraction(1, 20): "a twentieth"}
 
     def contradicted(first: int, second: int) -> int:
@@ -1569,10 +1605,10 @@ def _values_of_the_code() -> dict:
         said = {"issuer": "i", "schema_id": "s", "subject": "x", "issued_at": 1, "slashed": False}
         tables = {"attestations": {"1": {**said, "claim": {"n": 1}, "bond": first},
                                    "2": {**said, "claim": {"n": 2}, "bond": second}}}
-        outcome = transition._report(tables, [], 5, 300, {
+        done = transition.slash({**ACCUSED, **tables, "level": 5}, [{
             "sender": "r", "kind": "slash_attestation_equivocation",
-            "params": {"attestation_id_1": "1", "attestation_id_2": "2"}})
-        return 0 if outcome == "nothing_to_take" else first + second - outcome[0].get("i", 0)
+            "params": {"attestation_id_1": "1", "attestation_id_2": "2"}}])
+        return 0 if done["did"] == ["nothing_to_take"] else first + second - done["credits"].get("i", 0)
 
     sender, receiver = identities_v1.identity(301), identities_v1.identity(302)
     a_transfer = schemas.transaction_size(chain_v1.sent(sender, "transfer", 7, to=receiver.address, amount=10**6,

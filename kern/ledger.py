@@ -39,6 +39,7 @@ the proposer's to sign (section 9.7), and the node holds its keys.
 
 from __future__ import annotations
 
+import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -101,12 +102,21 @@ KEPT_STATES = 8
 AHEAD = "ahead_of_the_clock"
 
 
+def drawn_salt() -> str:
+    """The `draw_salt` of a block that is being built: 16 bytes of the
+    generator of the system, for that block and for no other, never derived
+    from anything. Until it is drawn, nobody knows the hash of the block,
+    nor the bit the block writes in the seeds of the draws
+    (docs/api-stability.md, sections 9.6 and 9.7)."""
+    return os.urandom(schemas.DRAW_SALT_BYTES).hex()
+
+
 class Ledger:
     """The chain of a genesis, as a node holds it: the header of its head,
     the state that head left, and the states it keeps for blocks it has
     validated and not yet appended.
 
-    `head` is the header of the block at the head: the nine fields of the
+    `head` is the header of the block at the head: the ten fields of the
     block of level 0 (kern.state.first_header) until a block is appended,
     then the header of the last one. `state` is the state that head left.
     The chain holds no block: what is final is stored by the node."""
@@ -341,7 +351,8 @@ class Ledger:
             "timestamp": timestamp() if callable(timestamp) else timestamp,
             "parent_hash": self.head_hash, "state_root": done["state_root"],
             "txs_root": schemas.txs_root(self.network_id, taken).hex(),
-            "witness_root": schemas.witness_root(self.network_id, taken).hex(), "proposer": proposer,
+            "witness_root": schemas.witness_root(self.network_id, taken).hex(),
+            "draw_salt": drawn_salt(), "proposer": proposer,
         }
         self._keep(self.block_hash(header), done["state"])
         return Built(header=header, transactions=taken, evicted=evicted, failed=done["failed"])

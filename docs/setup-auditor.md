@@ -46,7 +46,7 @@ python3 -c "from cryptography.hazmat.backends.openssl.backend import backend; pr
 
 ```bash
 pytest tests/ -v
-# Expected: 5273 passed, none skipped — record exact counts in your audit notes
+# Expected: 5342 passed, none skipped — record exact counts in your audit notes
 # Record the test run time and resource usage too
 
 python -c "import kern; print(kern.__file__)"
@@ -246,14 +246,14 @@ The following are explicit must-cover items. Do not omit any:
 ### Slashing
 
 - [ ] A report is judged on its evidence alone, and an offence is slashed once
-- [ ] A report of an offence of the consensus is refused once it is older than the unbonding period, and no delegation that backed it returns before that
+- [ ] A report of an offence of the consensus is refused once it is older than `report_window_blocks`, and no delegation that backed it returns before its slash has taken effect
 - [ ] The share of the reporter and what is burned add up to what is taken
 - [ ] Each delegation that backed the validator at the offence loses its share, and no other does
 
 ### Delegation
 
 - [ ] `delegate_stake` fails on an unknown validator, on oneself, and on a second validator
-- [ ] The weight of a validator goes up at an epoch only, and down at once
+- [ ] The weight of a validator moves at a multiple of `weight_period_blocks` only, and what moves it has waited `backup_key_delay_blocks`
 - [ ] What a block pays to the treasury, the proposer and its delegators adds up to what it mints
 - [ ] KRN that are unbonding are in no weight and in no balance, and return once
 
@@ -283,7 +283,7 @@ The following are explicit must-cover items. Do not omit any:
 
 ### Genesis
 
-- [ ] A genesis that says it holds value is refused with the fee floor off, with a short wait of the backup keys, with a `behind_seconds` under 10 or above 300, with more than 1 creation, 1 call or 81,920 bytes of contracts a block, with epochs under 14,400 levels, with a validator whose key is made from one of the public seeds that section 9.15 of [api-stability.md](api-stability.md) names, or with a backup key of a validator, a funded account or a guardian made from a seed of the placeholder accounts or of a devnet of four validators
+- [ ] A genesis that says it holds value is refused with the fee floor off, with a short wait of the backup keys, with fewer than 86,400 levels to report an offence, with a period of the weights above 2,419,200 levels, with a `behind_seconds` under 10 or above 300, with more than 1 creation, 1 call or 81,920 bytes of contracts a block, with epochs under 14,400 levels, with a validator whose key is made from one of the public seeds that section 9.15 of [api-stability.md](api-stability.md) names, or with a backup key of a validator, a funded account or a guardian made from a seed of the placeholder accounts or of a devnet of four validators
 - [ ] Every node computes the same hash of the block of level 0
 - [ ] The table `genesis.json` adds up to 100 000 000 KRN, the schedules of `genesis_vesting.json` name pools of that table, and both agree with [tokenomics.md](tokenomics.md) §4
 

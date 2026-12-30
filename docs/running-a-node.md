@@ -41,7 +41,9 @@ python scripts/genesis_v1.py --out my-genesis.json --network-id $NETWORK \
     --i-min-ppm 2500 --i-max-ppm 60000 --target-staking-ratio-ppm 500000 \
     --target-block-time-ms 1000 --treasury-share-ppm 50000 \
     --fee-floor-base 100 --fee-floor-per-byte 2 --max-block-bytes 1048576 \
-    --epoch-blocks 120 --delegation-unbonding-blocks 86400 --attestation-unbonding-blocks 86400 \
+    --epoch-blocks 120 --backup-key-delay-blocks 400 --declaration-blocks 400 \
+    --weight-period-blocks 600 --report-window-blocks 86000 \
+    --delegation-unbonding-blocks 86600 --attestation-unbonding-blocks 86400 \
     --protocol-proposal-blocks 100 --protocol-exploration-blocks 100 \
     --protocol-cooldown-blocks 100 --protocol-adoption-blocks 100 \
     --treasury-proposal-blocks 200 --treasury-vote-blocks 100 \

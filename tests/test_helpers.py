@@ -334,7 +334,7 @@ def test_a_first_state_of_the_helper_is_a_state_and_the_state_of_a_genesis():
         assert len(keys.hash_from_address(NETWORK, holder)) == 48 and holder not in first["keys"]
     assert len({rich, poor, first["treasury_address"], *first["guardians"]}) == 6
     assert chain_v1.address("rich") == rich != chain_v1.address("rich", OTHER)
-    # The block of level 0 is the parent of the block of level 1: nine fields, which hash as a header does.
+    # The block of level 0 is the parent of the block of level 1: ten fields, which hash as a header does.
     parent = state.first_header(genesis)
     assert schemas.block_hash(NETWORK, parent) == state.first_block_hash(genesis)
     assert parent["timestamp"] == chain_v1.MOMENT and parent["level"] == 0
@@ -359,7 +359,7 @@ def test_a_first_state_has_the_parameters_and_the_constants_a_test_chooses():
     state.check("genesis", chain_v1.genesis(chosen), NETWORK)
     assert chosen["parameters"] == {**chain_v1.PARAMETERS, "fee_floor_enabled": False, "max_block_bytes": 200_000}
     assert chosen["constants"] == {**chain_v1.CONSTANTS, "epoch_blocks": 2, "min_block_seconds": 5}
-    assert chain_v1.PARAMETERS["fee_floor_enabled"] is True and chain_v1.CONSTANTS["epoch_blocks"] == 120
+    assert chain_v1.PARAMETERS["fee_floor_enabled"] is True and chain_v1.CONSTANTS["epoch_blocks"] == 100
     # A name that is neither a parameter nor a constant is a slip of the test, and is said at once.
     with pytest.raises(ValueError):
         chain_v1.first_state(validators, parameters={"epoch_blocks": 2})

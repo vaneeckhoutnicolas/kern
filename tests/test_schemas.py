@@ -108,10 +108,11 @@ def read():
 def test_the_module_holds_the_schemas_the_limits_and_the_rules_of_the_first_and_the_third_chapters():
     assert list(schemas.SCHEMAS) == CHAPTER_1 + OUTSIDE and (len(CHAPTER_1), len(OUTSIDE)) == (9, 4)
     assert OUTSIDE == ["rollup batch", "inclusion request", "Mini-EVM state", "verifier key"]
-    # The limits are those of section 9.3 with their values, but the two that bound a state, which kern.state
+    # The limits are those of section 9.3 with their values, but the three that bound a state, which kern.state
     # holds: the first eleven, then the six of chapter 3. The rules are the twelve.
+    of_a_state = ("validators", "guardians", "pending_slashes_per_validator")
     assert list(schemas.LIMITS.items()) == [(name, bound) for name, bound in sch.LIMITS.items()
-                                             if name not in ("validators", "guardians")]
+                                             if name not in of_a_state]
     assert list(schemas.LIMITS)[:11] == list(sch.LIMITS)[:11] and len(schemas.LIMITS) == 17
     assert all(FILE["limits"][name] == bound for name, bound in schemas.LIMITS.items())
     # The prime of the field of the curve BN254, which bounds a coordinate of a verifier key (section 9.2).
@@ -328,7 +329,7 @@ def test_the_two_roots_of_a_block_are_the_roots_of_its_transactions(read):
 
 
 def test_every_refused_object_of_the_chapter_is_refused_by_the_rule_the_file_names(read):
-    assert len(read["refused"]) == 197
+    assert len(read["refused"]) == 202
     rules: Counter = Counter()
     for record, schema, value in read["refused"]:
         rule, where = said(schema, value)
@@ -355,7 +356,7 @@ def test_every_mutation_the_file_asks_for_gets_the_verdict_and_the_rule_of_the_r
             assert (rule == "accepted") == expected, (record["name"], change, path, rule)
             assert (rule, where) == reference(record["schema"], changed), (record["name"], change, path)
             count += 1
-    assert (objects, count) == (38, 1700)
+    assert (objects, count) == (38, 1718)
 
 
 # ---------------------------------------------------------------------------
@@ -570,7 +571,7 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
         assert said(record["schema"], value) == theirs, (record["name"], theirs)
         answers[theirs[0]] += 1
     # What was drawn is worth the comparison: one object in nine is still accepted, and eleven rules refuse the others.
-    assert answers["accepted"] == 448 and sum(answers.values()) == 4000
+    assert answers["accepted"] == 431 and sum(answers.values()) == 4000
     assert set(answers) == {"accepted"} | (set(schemas.RULES) - {"not_canonical"})
 
 

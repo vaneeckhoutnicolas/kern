@@ -258,7 +258,7 @@
       <h3>Bonded Proof-of-Stake</h3>
       <div class="role">How KRN secure the chain</div>
       <p>The staking model in which the KRN that secure the chain are <strong>locked in the protocol for as long as they do so</strong>. The genesis bonds the stake of each validator; any holder can delegate by bonding KRN to one validator, without running a node. The protocol holds the bond, never the validator.</p>
-      <p>A bond adds to the validator's consensus weight, earns a share of its rewards, and is <strong>slashed if the validator signs conflicting votes</strong>. Undelegating removes the weight at once and starts an unbonding period, after which the KRN return to their owner. No derivative token is issued.</p>
+      <p>A bond adds to the validator's consensus weight, earns a share of its rewards, and is <strong>slashed if the validator signs conflicting votes</strong>. Undelegating removes the weight after a wait and starts an unbonding period, after which the KRN return to their owner. No derivative token is issued.</p>
       <div class="field"><b>Why not "liquid"</b> · Early versions let delegated KRN stay spendable, a model often called liquid Proof-of-Stake. A review showed that this gave consensus weight with no collateral behind it, and delegation was bonded in v1.1-rc. The lock is the point; the cost is liquidity for the holder. Full rules: <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/staking.md" style="color:var(--amber-deep);border-bottom:1px solid rgba(194,136,94,.4);">staking.md</a>.</div>
     </div>
   </div>

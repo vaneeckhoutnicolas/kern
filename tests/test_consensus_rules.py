@@ -392,7 +392,7 @@ LEAST_ECDSA = bytes.fromhex("3006020101020101")     # the shortest ECDSA part a 
 def _entry(value: dict) -> bytes:
     """The entry of the draw of the level after a state, written out a second time (section 9.6): the seed of the
     epoch the state holds, its last 8 bytes XORed with that level on 8 bytes, most significant byte first."""
-    seed, level = bytes.fromhex(value["draw_hash"]), value["level"] + 1
+    seed, level = bytes.fromhex(value["draw_seed"]), value["level"] + 1
     return seed[:40] + (int.from_bytes(seed[40:], "big") ^ level).to_bytes(8, "big")
 
 
@@ -1047,11 +1047,11 @@ def test_a_header_is_judged_on_the_state_before_its_block_and_on_its_parent(worl
         given = Read(value)
         counted = _verifications(monkeypatch)
         assert transition.header_rule(NETWORK, given, parent, header) is None, level
-        assert counted == ["kern.header"] and set(given.read) == {"level", "draw_weights", "draw_hash", "keys"}
+        assert counted == ["kern.header"] and set(given.read) == {"level", "draw_weights", "draw_seed", "keys"}
         monkeypatch.undo()
         assert transition.header_rule(OTHER, value, parent, header) is not None
-    # The parent of the block of level 1 is the block of level 0, which nobody signs: its nine fields.
-    assert "signature" not in world.headers[0] and len(world.headers[0]) == 9 and len(world.headers[1]) == 10
+    # The parent of the block of level 1 is the block of level 0, which nobody signs: its ten fields.
+    assert "signature" not in world.headers[0] and len(world.headers[0]) == 10 and len(world.headers[1]) == 11
     first, after_one = world.states[0], world.states[1]
     zero, one, two = world.headers[0], world.headers[1], world.headers[2]
     counted = _verifications(monkeypatch)
@@ -1168,7 +1168,7 @@ def test_a_propose_message_is_the_one_of_the_proposer_of_its_round(world, monkey
     given = Read(first)
     counted = _verifications(monkeypatch)
     assert transition.propose_rule(NETWORK, given, zero, message) is None
-    assert counted == ["kern.propose"] and set(given.read) == {"level", "draw_weights", "draw_hash", "keys"}
+    assert counted == ["kern.propose"] and set(given.read) == {"level", "draw_weights", "draw_seed", "keys"}
     assert transition.propose_rule(OTHER, first, zero, message) is not None
     del counted[:]
     # A proposal of another level than the next one.
@@ -1346,7 +1346,7 @@ def test_a_final_block_is_judged_in_one_go_by_its_header_its_moment_and_its_cert
         counted = _verifications(monkeypatch)
         assert transition.final_block_rule(NETWORK, given, parent, final) is None, level
         assert counted == ["kern.header"] + ["kern.endorse"] * 4
-        assert set(given.read) == {"level", "consensus_set", "draw_weights", "draw_hash", "keys", "constants"}
+        assert set(given.read) == {"level", "consensus_set", "draw_weights", "draw_seed", "keys", "constants"}
         monkeypatch.undo()
         # It is the three, and nothing else: what each one says of its part.
         header, certificate = final["block"]["header"], final["certificate"]
@@ -1527,7 +1527,7 @@ def test_section_9_6_gives_each_function_its_rules_in_the_order_it_looks_at_them
     said = " ".join(section.split())
     assert ("A header, a propose message, a vote and a certificate are judged on the state before their block: the "
             "state its parent left, or the first state for the block of level 1.") in said
-    assert "the level it opens with the new ones" in said
+    assert "the level after it with the new ones" in said
 
 
 def test_what_the_consensus_asks_is_computed_in_whole_numbers_and_changes_nothing():
@@ -1595,13 +1595,12 @@ def test_the_module_says_what_it_gives_beside_apply_and_where_the_state_before_t
 # ---------------------------------------------------------------------------
 
 def test_a_small_chain_passes_every_rule_and_each_block_is_weighed_by_the_state_before_it():
-    """Three blocks of a network whose epoch is two blocks long. A
-    delegation is made in the first: it weighs from the snapshot the
-    second one takes when it ends (section 9.16, step 8). The block that
-    ends the epoch is drawn and certified with the weights the epoch had,
-    and the block after it with the new ones: "a block that ends an epoch
-    changes them, and the level it opens is weighed with the new ones"
-    (docs/consensus-wire.md)."""
+    """Three blocks of a network whose weights hold for periods of two
+    blocks, whose epoch is one block long, and the wait before a delegation
+    weighs one block. A delegation is made in the first: it weighs from the
+    snapshot the second one takes when it ends (section 9.16, step 9). The
+    block that ends the period is drawn and certified with the weights the
+    period had, and the block after it with the new ones."""
     pairs = [identities_v1.identity(number) for number in range(4)]
     by_address = {pair.address: pair for pair in pairs}
     heavy, light, delegator = pairs[0], pairs[1:], identities_v1.identity(4)
@@ -1613,8 +1612,9 @@ def test_a_small_chain_passes_every_rule_and_each_block_is_weighed_by_the_state_
         return [chain_v1.sent(delegator, "delegate_stake", 0, amount=30, params={"validator": heavy.address},
                               **chain_v1.carried(delegator))]
 
-    links = chain_v1.chain(3, weight=10, funded={delegator.address: FUNDS}, constants={"epoch_blocks": 2},
-                           transactions=carried)
+    links = chain_v1.chain(3, weight=10, funded={delegator.address: FUNDS}, transactions=carried,
+                           constants={"epoch_blocks": 1, "weight_period_blocks": 2, "backup_key_delay_blocks": 1,
+                                      "declaration_blocks": 1})
     assert len(links) == 3
     for link in links:
         value, parent, block, certificate = link["state"], link["parent"], link["block"], link["certificate"]
@@ -1634,7 +1634,7 @@ def test_a_small_chain_passes_every_rule_and_each_block_is_weighed_by_the_state_
         assert transition.certificate_rule(NETWORK, link["after"], certificate) == "not_this_level"
         assert (value, parent, block, certificate) == before
     # The weights. The delegation is in the state after the first block, and weighs nothing yet: the second
-    # block, which ends the epoch, is drawn and certified with the weights of the genesis. It takes the
+    # block, which ends the period, is drawn and certified with the weights of the genesis. It takes the
     # snapshot when it ends: the third block is drawn and certified with the new weights.
     weights = [[entry["stake"] for entry in link["state"]["consensus_set"]] for link in links]
     assert weights == [[10, 10, 10, 10], [10, 10, 10, 10], [40, 10, 10, 10]]
@@ -1676,39 +1676,47 @@ def test_a_small_chain_passes_every_rule_and_each_block_is_weighed_by_the_state_
             formerly, 3, round_, "5a" * 48)) == "not_the_proposer"
 
 
-def test_a_slash_lowers_a_weight_at_once_and_its_block_is_certified_with_the_weight_before():
-    """Section 9.17: a slash lowers the weight of a validator at once, in
-    the state the block of the report leads to. That block is certified
-    on the state before it, where the validator still weighs what it
-    did; the block after it is certified with the lowered weight."""
+def test_a_slash_that_bites_lowers_a_weight_at_once_and_its_block_is_certified_with_the_weight_before():
+    """Section 9.17: a slash waits for a boundary, and lowers the weight of a
+    validator at once in the state that the block of that level leads
+    to. The block of the report and that block are certified on the state
+    before each, where the validator still weighs what it did; the block
+    after them is certified with the lowered weight."""
     pairs = [identities_v1.identity(number) for number in range(4)]
     by_address = {pair.address: pair for pair in pairs}
     offender, reporter = pairs[0], pairs[1]
-    first = chain_v1.first_state(list(zip(pairs, (67, 11, 11, 11))), {reporter.address: FUNDS})
+    first = chain_v1.first_state(list(zip(pairs, (67, 11, 11, 11))), {reporter.address: FUNDS},
+                                 constants={"epoch_blocks": 1, "weight_period_blocks": 3,
+                                            "backup_key_delay_blocks": 1, "declaration_blocks": 1})
     zero = state.first_header(chain_v1.genesis(first))
     one = chain_v1.block(first, zero, by_address[_drawn(first, zero)], [])
-    after_one = _led(first, one)
+    states, blocks = [first, _led(first, one)], [None, one]
     # Two endorsements of level 1 by the same validator at the same round, for two blocks.
     votes = [chain_v1.vote(offender, "endorse", 1, 0, block_hash)
              for block_hash in (schemas.block_hash(NETWORK, one["header"]).hex(), "5a" * 48)]
     report = chain_v1.sent(reporter, "slash_consensus_equivocation", 0, params={"msg_a": votes[0], "msg_b": votes[1]})
-    two = chain_v1.block(after_one, one["header"], by_address[_drawn(after_one, one["header"])], [report])
-    after_two = _led(after_one, two)
-    three = chain_v1.block(after_two, two["header"], by_address[_drawn(after_two, two["header"])], [])
-    assert [entry["stake"] for entry in after_one["consensus_set"]] == [67, 11, 11, 11]
-    assert [entry["stake"] for entry in after_two["consensus_set"]] == [47, 11, 11, 11]     # 30 in 100, rounded down
-    # The block that holds the report: the offender alone holds 67 of 100 on the state before it.
-    alone = chain_v1.certificate(two, [offender])
-    assert transition.certificate_rule(NETWORK, after_one, alone) is None
-    assert transition.final_block_rule(NETWORK, after_one, one["header"], {"block": two, "certificate": alone}) is None
-    # The block after it: 47 of 80 are not two thirds, and 58 of 80 are.
-    assert transition.certificate_rule(NETWORK, after_two, chain_v1.certificate(three, [offender])) == "no_quorum"
-    assert transition.certificate_rule(NETWORK, after_two, chain_v1.certificate(three, [offender, reporter])) is None
-    assert transition.weight_held(after_one, [offender.address]) == (67, 100)
-    assert transition.weight_held(after_two, [offender.address]) == (47, 80)
+    for transactions in ([report], [], []):                 # the block of the report, the one of the slash, one more
+        value, parent = states[-1], blocks[-1]["header"]
+        blocks.append(chain_v1.block(value, parent, by_address[_drawn(value, parent)], transactions))
+        states.append(_led(value, blocks[-1]))
+    assert [[entry["stake"] for entry in value["consensus_set"]] for value in states] == [
+        [67, 11, 11, 11]] * 3 + [[47, 11, 11, 11]] * 2                                      # 30 in 100, rounded down
+    # The block that holds the report and the one in which the slash bites: the offender alone holds 67 of 100 on
+    # the state before each.
+    for level in (2, 3):
+        before, parent, block = states[level - 1], blocks[level - 1]["header"], blocks[level]
+        alone = chain_v1.certificate(block, [offender])
+        assert transition.certificate_rule(NETWORK, before, alone) is None
+        assert transition.final_block_rule(NETWORK, before, parent, {"block": block, "certificate": alone}) is None
+        assert transition.weight_held(before, [offender.address]) == (67, 100)
+    # The block after them: 47 of 80 are not two thirds, and 58 of 80 are.
+    lowered, four = states[3], blocks[4]
+    assert transition.certificate_rule(NETWORK, lowered, chain_v1.certificate(four, [offender])) == "no_quorum"
+    assert transition.certificate_rule(NETWORK, lowered, chain_v1.certificate(four, [offender, reporter])) is None
+    assert transition.weight_held(lowered, [offender.address]) == (47, 80)
     # The validator that was slashed is still a validator, and still signs: no transaction removes one.
-    assert transition.vote_rule(NETWORK, after_two, chain_v1.vote(offender, "endorse", 3, 0, "5a" * 48)) is None
-    assert transition.header_rule(NETWORK, after_two, two["header"], three["header"]) is None
+    assert transition.vote_rule(NETWORK, lowered, chain_v1.vote(offender, "endorse", 4, 0, "5a" * 48)) is None
+    assert transition.header_rule(NETWORK, lowered, blocks[3]["header"], four["header"]) is None
 
 
 def test_a_final_block_is_judged_with_the_certificate_of_that_block_and_no_other(world, monkeypatch):

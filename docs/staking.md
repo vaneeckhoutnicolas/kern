@@ -10,19 +10,19 @@ This document says how staking works in Kern. It complements [`tokenomics.md`](t
 
 - **Who bonds.** The genesis gives each validator its own stake. Any holder can delegate by bonding KRN to one validator, without running a node.
 - **Who holds the bond.** The protocol, never the validator. A validator cannot spend or move its delegators' KRN.
-- **What a bond does.** It adds to the validator's consensus weight (from the next epoch), earns a share of its rewards (from the block that bonds it), and is slashed if the validator signs conflicting votes.
-- **How it ends.** Undelegating removes the weight at once and starts an unbonding period, `delegation_unbonding_blocks` in the genesis of the network, 86,400 blocks on a devnet; the KRN return to their owner at its end, minus any slash for an offence committed while they were exposed. No transaction withdraws the stake of a validator.
+- **What a bond does.** It adds to the validator's consensus weight (from a boundary that comes a wait after it, §1), earns a share of its rewards (from the block that bonds it), and is slashed if the validator signs conflicting votes.
+- **How it ends.** Undelegating asks for the end of the bond. It takes effect at a boundary, after the same wait: the bond weighs and earns until then. An unbonding period starts there, `delegation_unbonding_blocks` in the genesis of the network, 86,600 blocks on a devnet; the KRN return to their owner at its end, minus any slash for an offence committed while they were exposed. No transaction withdraws the stake of a validator.
 - **What it is not.** It is not *liquid* staking: bonded KRN cannot be spent while they secure the chain, and no derivative token stands in for them.
 
 The lock is the point: consensus weight always has collateral behind it that can be slashed. The cost is liquidity for the holder.
 
 ![The life of a bond and what a slash can reach](figures/bonded-stake.svg)
 
-*Figure 1 (`docs/figures/bonded-stake.svg`, original). A bond weighs from the next epoch boundary, loses its weight at once when undelegated, and stays locked and slashable while unbonding. A slash for an offence at level L burns 30% of the delegated tranches that were backing the validator at L; the others are not touched. Durations are those of a devnet, not measurements.*
+*Figure 1 (`docs/figures/bonded-stake.svg`, original). A bond weighs from a boundary that comes a wait after it, stops weighing at a boundary that comes a wait after its end is asked, and stays locked and slashable while unbonding. A slash for an offence at level L burns 30% of the delegated tranches that were backing the validator at L; the others are not touched. Durations are those of a devnet, not measurements.*
 
 ## Overview
 
-Kern uses **bonded Proof-of-Stake delegation**. Delegated KRN leave the delegator's spendable balance and are held, at protocol level, in a bond to one validator. A bond counts toward that validator's consensus weight, earns a share of its rewards, and is slashed with it. Undelegating starts an unbonding period during which the bond carries no weight but stays locked, and slashable for offences committed before the undelegation. There is no derivative token and no smart-contract counterparty.
+Kern uses **bonded Proof-of-Stake delegation**. Delegated KRN leave the delegator's spendable balance and are held, at protocol level, in a bond to one validator. A bond counts toward that validator's consensus weight, earns a share of its rewards, and is slashed with it. Undelegating asks for its end: the bond stops weighing after a wait, and an unbonding period starts, during which it carries no weight but stays locked, and slashable for offences committed before it stopped weighing. There is no derivative token and no smart-contract counterparty.
 
 This document covers:
 
@@ -44,7 +44,7 @@ A validator (also called a *baker*, the Tezos term) runs a node and takes part i
 
 The validators of a network are those of its genesis, 1 to 1,024 of them, each with its own stake. There is no transaction to register a new validator, to exit as one, or to add to a validator's own stake. A stake is not in the balance of its validator, and is part of the supply.
 
-### Consensus weight and epochs
+### Consensus weight, epochs and boundaries
 
 A validator's **effective stake** is its own stake plus every amount currently bonded to it:
 
@@ -52,11 +52,11 @@ A validator's **effective stake** is its own stake plus every amount currently b
 effective stake of v = own stake of v + sum of the amounts delegated to v
 ```
 
-Consensus does not read that number directly. It reads an **epoch snapshot**, `consensus_set` in the state, taken again every `epoch_blocks` blocks (120 on a devnet). The snapshot is used for the quorum of the BFT votes, and for the votes of governance. Proposer selection reads `draw_weights`, taken when the block of the snapshot opens, and nothing moves it before the next one.
+Consensus does not read that number directly. It reads a **snapshot**, `consensus_set` in the state, taken again at each **boundary**: every `weight_period_blocks` blocks (600 on a devnet), a whole number of epochs. The snapshot is used for the quorum of the BFT votes, and for the votes of governance. Proposer selection reads `draw_weights`, taken again every `epoch_blocks` blocks (120 on a devnet), when the block of that level opens, and nothing moves it before the next one.
 
-- A new or increased delegation adds weight only at the next epoch boundary, so nobody can move weight into a validator just before a vote.
-- A slash or an undelegation lowers the weight of `consensus_set` **at once**, in the same transaction.
-- Inside an epoch, a validator's weight can only go down.
+- What a transaction does to a weight waits: a new or increased delegation, its end, and a slash that two votes prove take effect at the first boundary that comes `backup_key_delay_blocks` blocks later (400 on a devnet), or more. Nobody can move weight into a validator, or out of it, just before a vote.
+- What is asked up to that wait before a boundary takes effect there; what is asked in the block after, a whole period later.
+- Between two boundaries, the weight of a validator does not move. One that was reported keeps its stake, its weight and its votes until its slash takes effect.
 - A validator is drawn to propose with the weight the epoch opened with, until its end, whatever becomes of its stake or of its delegations meanwhile.
 
 ### Commission
@@ -74,16 +74,16 @@ Delegation lets a holder take part in staking without running a node.
 | Property | Bonded delegation |
 |---|---|
 | Custody of delegated KRN | Held by the protocol in a bond, not by the validator |
-| Delay to delegate | None; weight counts from the next epoch boundary |
-| Delay to undelegate | The unbonding period |
+| Delay to delegate | None to bond and to earn; the weight counts from a boundary, after the wait |
+| Delay to undelegate | The wait, up to a boundary, then the unbonding period |
 | Switch validator | Undelegate first, then delegate again |
 | Minimum delegation | 1 mukrn |
 | Derivative token | No |
 | Delegated funds spendable | No, until the unbonding period ends |
 
-Example: Alice has 10 000 KRN and delegates 6 000 to validator V at level 1 000. Her spendable balance becomes 4 000 KRN, less the fee. The 6 000 KRN are bonded to V; they weigh in V's consensus weight from the next epoch boundary and earn her a share of V's rewards. If V equivocates at level 1 000 or later, while she delegates to it, 30% of her bond is burned. When she undelegates, V loses that weight immediately, the 6 000 KRN (or what is left after a slash) stay locked for the unbonding period, and then return to her balance.
+Example: Alice has 10 000 KRN and delegates 6 000 to validator V at level 1 000. Her spendable balance becomes 4 000 KRN, less the fee. The 6 000 KRN are bonded to V and earn her a share of V's rewards; on a devnet, they weigh in V's consensus weight from level 1 800, the first multiple of 600 that comes 400 blocks later or more. If V equivocates at level 1 000 or later, until they stop weighing, 30% of her bond is burned. When she undelegates, at level 3 000 for instance, V loses that weight at level 3 600; the 6 000 KRN (or what is left after a slash) stay locked for the 86 600 blocks of the unbonding period, and return to her balance at level 90 200.
 
-A delegation that is unbonding ties its delegator to no validator: a holder who has undelegated can delegate other KRN at once, to the same validator or to another. The KRN that are unbonding stay held until their release.
+A delegation whose end is asked stands until it stops weighing: nothing is added to it, and nothing takes back its end. One that is unbonding ties its delegator to no validator: its holder can delegate other KRN, to the same validator or to another. The KRN that are unbonding stay held until their release.
 
 ### The `delegate_stake` transaction
 
@@ -101,22 +101,23 @@ The operation fails, and its sender still pays the fee, when:
 - the validator is not in the set;
 - the sender delegates to itself;
 - the amount is more than the balance (an amount of zero is no transaction);
-- the sender already delegates to another validator: undelegate first.
+- the sender already delegates to another validator: undelegate first;
+- the end of its delegation is asked, and has not come yet.
 
 ### The `undelegate_stake` transaction
 
-It has no amount and no parameter: it ends the whole delegation of its sender.
+It has no amount and no parameter: it asks for the end of the whole delegation of its sender.
 
 ```bash
 python scripts/kern_wallet.py undelegate KEY.json
 ```
 
 Effects:
-- The delegation leaves `delegations` and enters `delegation_unbonding`, with its tranches, the level at which it ended and the level of its release, `delegation_unbonding_blocks` later.
-- The validator's weight drops at once.
-- The block of the release level credits the remaining amount to the delegator.
+- The delegation stays in `delegations`, with the level at which it ends, `ends_at`. Until then it weighs, it earns, and it is slashed with the validator.
+- At that level it enters `delegation_unbonding`, with its tranches, that level and the level of its release, `delegation_unbonding_blocks` later. The validator's weight drops there.
+- The block of the release level credits the remaining amount to the delegator. While a slash that reaches the delegation still waits, it is held for longer, until that slash has taken effect.
 
-The operation fails when the sender has no delegation. The unbonding period can never be shorter than an epoch, and an offence of the consensus can be reported for as long as the unbonding period: the funds that backed one are still held while it can be reported.
+The operation fails when the sender has no delegation, or has asked for its end already. An offence can be reported for `report_window_blocks` blocks (86,000 on a devnet), and the unbonding period is never shorter than that time and a period of the weights together: the funds that backed an offence are still held when its slash takes effect.
 
 ---
 
@@ -136,13 +137,13 @@ A block rewards its proposer, and no other validator. What the treasury does not
    and what the rounding down leaves.
 ```
 
-A delegation counts here from the block that bonds it. The fees of the transactions of a block go to its proposer and are not shared.
+A delegation counts here from the block that bonds it until it stops weighing. The fees of the transactions of a block go to its proposer and are not shared.
 
 Bonds in the unbonding period earn nothing.
 
 ### Worked example
 
-Validator V has an own stake of 100 000 KRN, Alice has 900 000 KRN bonded to it, Bob has just undelegated (his bond is unbonding), the commission is 10% and the reward is 1 000 mukrn.
+Validator V has an own stake of 100 000 KRN, Alice has 900 000 KRN bonded to it, Bob's bond is unbonding, the commission is 10% and the reward is 1 000 mukrn.
 
 - Commission = 100 mukrn to V; remaining = 900 mukrn.
 - Effective stake = 100 000 + 900 000 = 1 000 000 KRN (Bob's unbonding funds do not count).
@@ -167,19 +168,21 @@ Proposing two different blocks for the same round is not slashable; only the vot
 
 ### What a validator slash takes
 
-For an offence committed at level `L`:
+A slash for two votes is recorded by the block that holds the report, and takes effect at a boundary, after the wait of §1. For an offence committed at level `L`, it takes then:
 
 - 30% of the validator's own stake is removed; 10% of that goes to the reporter and the rest is burned.
-- 30% of every **exposed** delegated tranche is burned. A tranche is exposed when it was bonded at or before `L` and its bond had not started unbonding before `L`. This covers live bonds and bonds still in their unbonding period.
-- A tranche bonded after the offence, or a bond that started unbonding before it, is not touched: it was not backing the validator at the offence.
-- The validator's weight in `consensus_set` drops at once.
+- 30% of every **exposed** delegated tranche is burned. A tranche is exposed when it was bonded at or before `L` and its bond had not stopped weighing before `L`. This covers live bonds and bonds still in their unbonding period.
+- A tranche bonded after the offence, or a bond that stopped weighing before it, is not touched: it was not backing the validator at the offence.
+- The validator's weight in `consensus_set` drops with it.
 - Balances are never touched.
 
-The level `L` is the vote level for a consensus equivocation and the level of the second, conflicting vote for a governance equivocation. A report of a consensus offence older than the unbonding period fails. The same consensus offence (validator, kind, level, round) can be slashed only once.
+The level `L` is the vote level for a consensus equivocation and the level of the second, conflicting vote for a governance equivocation. A report of an offence older than `report_window_blocks` fails. The same consensus offence (validator, kind, level, round) can be slashed only once.
+
+At most 64 slashes of one validator wait at a time. The last two places take more: such a slash also takes 30% of what weighs when it takes effect, and of each bond that had weighed and stopped no more than `report_window_blocks` before its report, so that a list of slashes filled on purpose shelters nobody. Whoever left a validator no longer ago than that can lose two of them in a row, 51 parts in 100, each time the list fills in that time: once where it is not longer than a period of the weights, and nearly everything on a devnet, where the list can fill at every period (section 9.12 of [`api-stability.md`](api-stability.md)).
 
 ### Why this matters
 
-Without delegator slashing, delegation is pure upside and piling onto one validator becomes the rational strategy. With it, choosing a validator is an economic decision. Limiting the slash to exposed stake keeps the rule fair: a holder who delegates after a fault, or who left before it, does not pay for it.
+Without delegator slashing, delegation is pure upside and piling onto one validator becomes the rational strategy. With it, choosing a validator is an economic decision. Limiting the slash to exposed stake keeps the rule fair: a holder who delegates after a fault, or who left before it, does not pay for it, but in the case above.
 
 ---
 
@@ -189,9 +192,9 @@ Without delegator slashing, delegation is pure upside and piling onto one valida
 
 1. **Pick a validator.** The RPC endpoint `/chain/validators` lists the validators with their weight.
 2. **Bond an amount.** With the wallet script: `python scripts/kern_wallet.py delegate KEY.json --validator kn1... --amount <KRN>`.
-3. **It works at once, and weighs later.** Your bond earns a share of each reward your validator receives, and weighs in consensus from the next epoch boundary.
+3. **It works at once, and weighs later.** Your bond earns a share of each reward your validator receives, and weighs in consensus from a boundary, after the wait.
 4. **To switch:** undelegate, wait for the unbonding period to end, then delegate the same KRN to the new validator.
-5. **To stop:** undelegate. The funds come back to your balance after the unbonding period, minus any slash for an offence your validator committed while they backed it.
+5. **To stop:** undelegate. The funds come back to your balance after the wait and the unbonding period, minus any slash for an offence your validator committed while they backed it.
 
 ### Choosing a validator
 

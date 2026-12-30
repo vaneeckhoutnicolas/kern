@@ -206,15 +206,14 @@ def test_what_a_valid_round_changes_of_a_report():
     a valid round or without. The same block under two valid rounds is none
     in this version of the rules, and neither are two votes of two rounds."""
     state = {**_state(KEYS), "level": 1}
-    before = {**state, "protocol": [],
-              "delegation_unbonding_blocks": state["constants"]["delegation_unbonding_blocks"]}
+    before = {**state, **state["constants"], "protocol": []}
     end, late = _vote(KEYS[1], END, X, 1), _vote(KEYS[1], PRE, Y, 3, 0)
     for one, two, offence in ((_vote(KEYS[1], PRE, X, 3, 1), _vote(KEYS[1], PRE, Y, 3), True),
                               (_vote(KEYS[1], PRE, X, 3, 1), _vote(KEYS[1], PRE, X, 3, 0), False),
                               (end, late, False)):
         report = {"sender": KEYS[0].address, "kind": "slash_consensus_equivocation",
                   "params": {"msg_a": one.to_dict(), "msg_b": two.to_dict()}}
-        assert transition.slash(before, [report])["did"] == ["slashed" if offence else "not_an_offence"]
+        assert transition.slash(before, [report])["did"] == ["reported" if offence else "not_an_offence"]
         assert SlashingEvidence(KEYS[1].address, one, two).verify(NETWORK, state)[0] is offence
 
 

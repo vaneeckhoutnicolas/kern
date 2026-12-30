@@ -16,7 +16,7 @@ This document describes the design, says what the code of the repository does to
 
 Every signature the node makes or checks is a composite of ML-DSA-65 and ECDSA on P-384, valid only if both are. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum computers until one has ([`cryptographic-inventory.md`](cryptographic-inventory.md)).
 
-The reference implementation is open-source under Apache-2.0 and ships with 5273 passing tests, none skipped. It has had no professional audit. A review by a cryptographer and a professional security audit come before any network that holds value.
+The reference implementation is open-source under Apache-2.0 and ships with 5342 passing tests, none skipped. It has had no professional audit. A review by a cryptographer and a professional security audit come before any network that holds value.
 
 ### Table of contents
 
@@ -166,7 +166,7 @@ The consensus is a BFT protocol: a proposal, a pre-endorsement, an endorsement, 
 
 ### 5.2 Validator economics
 
-The validators of a network are those of its genesis, each with its stake. No transaction adds one or withdraws its stake. Holders can delegate without running a node: the amount leaves their balance and is held by the protocol in a bond to one validator. The bond counts in the weight of the validator from the next epoch, earns a share of its rewards, and is slashed with it. Ending the delegation removes the weight at once and starts an unbonding period (86,400 blocks on a devnet), during which the bond can still be slashed. The rules are in [`staking.md`](staking.md).
+The validators of a network are those of its genesis, each with its stake. No transaction adds one or withdraws its stake. Holders can delegate without running a node: the amount leaves their balance and is held by the protocol in a bond to one validator. The bond counts in the weight of the validator after a wait, from a level that is a multiple of `weight_period_blocks`, earns a share of its rewards, and is slashed with it. Ending the delegation removes the weight after the same wait, and starts an unbonding period there (86,600 blocks on a devnet), during which the bond can still be slashed. The rules are in [`staking.md`](staking.md).
 
 A validator is rewarded for the blocks it proposes: the reward of the block, less the share of the treasury, and the fees. It keeps a tenth of the reward as its commission, the same for every validator, and the rest is shared in proportion to what backs it.
 
@@ -174,11 +174,11 @@ Slashing applies to two offences of a validator:
 - two pre-endorsements, or two endorsements, for different blocks at one level and one round;
 - two different votes in one phase of a protocol proposal.
 
-Proposing two different blocks is not slashed; only the votes are. For an offence at level L, a slash takes 30% of the stake of the validator (a tenth of it goes to whoever reports, the rest is burned), and burns 30% of every delegated tranche that was backing the validator at L.
+Proposing two different blocks is not slashed; only the votes are. A slash takes effect after a wait too. For an offence at level L, it takes 30% of the stake of the validator (a tenth of it goes to whoever reports, the rest is burned), and burns 30% of every delegated tranche that was backing the validator at L.
 
 ![The life of a bond and what a slash can reach](figures/bonded-stake.svg)
 
-*Figure 2 (`docs/figures/bonded-stake.svg`, original). A bond weighs from the next epoch boundary, loses its weight at once when undelegated, and stays locked and slashable while unbonding. A slash for an offence at level L burns 30% of the delegated tranches that were backing the validator at L; the others are not touched. Durations are those of a devnet, not measurements.*
+*Figure 2 (`docs/figures/bonded-stake.svg`, original). A bond weighs from a boundary that comes a wait after it, stops weighing at a boundary that comes a wait after its end is asked, and stays locked and slashable while unbonding. A slash for an offence at level L burns 30% of the delegated tranches that were backing the validator at L; the others are not touched. Durations are those of a devnet, not measurements.*
 
 ### 5.3 The block lifecycle, step by step
 
@@ -507,7 +507,7 @@ If you are about to write code: [`setup-developer.md`](setup-developer.md), then
 git clone https://github.com/vaneeckhoutnicolas/kern
 cd kern
 pip install -e ".[dev,explorer,docs]"
-pytest tests/                # 5273 tests should pass in several minutes
+pytest tests/                # 5342 tests should pass in several minutes
 python networks/devnet_bootstrap.py    # local 3-validator devnet
 python scripts/kern_wallet.py keygen --out ~/.kern/my-wallet.json --genesis networks/devnet/genesis.json
 ```
@@ -546,7 +546,7 @@ The Kern reference implementation is open-source under Apache-2.0, at https://gi
 - About 24,000 lines of code, and 80,000 of tests
 - About 70 markdown specifications and guides
 - 10 Skald example contracts (vault, counter, 3 STOs, QF, RPGF, 3 oracle/marketplace)
-- **5273 passing tests**, none skipped
+- **5342 passing tests**, none skipped
 
 Run the test suite:
 ```bash

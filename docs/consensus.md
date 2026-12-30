@@ -20,8 +20,10 @@ Kern uses a simplified BFT consensus algorithm: a proposal, two rounds of votes,
 
 An **epoch** is a fixed number of blocks, `epoch_blocks`, that the genesis fixes: 120 on a devnet, and 14,400 at least on a network that holds value. At each level that is a multiple of it:
 
-- the weights of the validators are taken again, their stakes and what is delegated to them: `consensus_set`, which votes are counted with, and `draw_weights`, which the draw of the proposers reads;
-- the seed of the draws of the next epoch is fixed: the hash of the parent of that block.
+- the weights that the draw of the proposers reads are taken again, `draw_weights`: the stakes of the validators and what is delegated to them;
+- the seed of the draws of the next epoch is fixed: 48 bytes that hold the last bit of the hash of each of the 384 blocks before that block, the latest one last.
+
+A **period of the weights** is a whole number of epochs, `weight_period_blocks`: 600 blocks on a devnet. At each level that is a multiple of it, a **boundary**, the weights that votes are counted with are taken again, `consensus_set`. They move there and nowhere else: a delegation, its end, or a slash that two votes prove takes effect at the first boundary that comes `backup_key_delay_blocks` blocks after its transaction, 400 on a devnet, or more.
 
 ## Round protocol
 
@@ -40,13 +42,13 @@ A block is **final** once endorsements that hold more than two thirds of the wei
 For each level and round, the proposer is drawn from the validators, in proportion to their weights, by anyone who holds the state before the block (`proposer`, [`kern/transition.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/transition.py)):
 
 ```python
-entry    = draw_hash, its last 8 bytes XORed with the level
+entry    = draw_seed, its last 8 bytes XORed with the level
 rnd      = first 8 bytes of H("kern.proposer", entry || round on 4 bytes)
 pick     = rnd mod total of draw_weights
 proposer = first validator, in the order of draw_weights, whose running total exceeds pick
 ```
 
-`draw_hash` and `draw_weights` are fixed when an epoch opens and do not move until the next one: the proposer of a block does not choose who proposes the block after it. The draw is public, and is not a verifiable random function. Section 9.6 of [`api-stability.md`](api-stability.md) states it, with its limit.
+`draw_seed` and `draw_weights` are fixed when an epoch opens and do not move until the next one: the proposer of a block does not choose who proposes the block after it. It gives one bit to the seeds that follow, and no more: the header of each block holds 16 bytes that its proposer draws, `draw_salt`, and nobody knows the hash of a block before they are drawn. The draw is public, and is not a verifiable random function. Section 9.6 of [`api-stability.md`](api-stability.md) states it, with its limit.
 
 ## Block timing
 
@@ -61,9 +63,9 @@ A round fails when no block gathers its certificate in that time. The proposer o
 Stake delegation in Kern works as follows (details in [staking.md](staking.md)):
 
 1. A holder bonds an amount to one validator.
-2. The delegated amount counts toward the weight of the validator, for the draw of the proposers and for the votes, from the next epoch boundary, never mid-epoch. A slash or the end of a delegation lowers the weight the votes are counted with at once.
+2. The delegated amount counts toward the weight of the validator, for the votes and for the draw of the proposers, from a boundary that comes the wait above after it. The end of a delegation, once asked, takes effect after the same wait.
 3. Rewards are split by the protocol: the proposer of a block keeps a commission of a tenth and the share of its own stake, and each delegator is credited its share in proportion to what it delegates.
-4. Delegated KRN are bonded: they leave the delegator's balance and are slashed with the validator. Ending a delegation starts an unbonding period (`delegation_unbonding_blocks`, 86,400 on a devnet, never shorter than an epoch) during which the funds carry no weight but remain slashable for offences committed before. A slash only reaches the stake exposed at the offence. To change validator, end the delegation first.
+4. Delegated KRN are bonded: they leave the delegator's balance and are slashed with the validator. When a delegation stops weighing, an unbonding period starts (`delegation_unbonding_blocks`, 86,600 on a devnet, never shorter than a period of the weights and the time an offence can be reported) during which the funds carry no weight but remain slashable for offences committed before. A slash only reaches the stake exposed at the offence. To change validator, end the delegation first.
 
 ## Adaptive issuance
 
@@ -71,7 +73,7 @@ The protocol aims at a staking ratio, `target_staking_ratio_ppm`, half of the su
 
 ## Slashing
 
-The slashable consensus offence is **double voting**: signing two pre-endorsements or two endorsements for different blocks at the same level and round. Anyone can submit the two signed messages in a `slash_consensus_equivocation` transaction. The penalty is 30% of the validator's own stake and of every delegated amount exposed at the offence; the reporter receives a tenth of what is taken from the stake and the rest is burned. A report of an offence older than the unbonding period fails. Proposing two blocks for the same round is detected and is not slashed. Two contrary votes on a protocol proposal are slashable too; see [staking.md](staking.md) §4.
+The slashable consensus offence is **double voting**: signing two pre-endorsements or two endorsements for different blocks at the same level and round. Anyone can submit the two signed messages in a `slash_consensus_equivocation` transaction. The penalty, taken at a boundary after the wait above, is 30% of the validator's own stake and of every delegated amount exposed at the offence; the reporter receives a tenth of what is taken from the stake and the rest is burned. A report of an offence older than `report_window_blocks`, 86,000 blocks on a devnet, fails. Proposing two blocks for the same round is detected and is not slashed. Two contrary votes on a protocol proposal are slashable too; see [staking.md](staking.md) §4.
 
 ## Single-validator mode
 

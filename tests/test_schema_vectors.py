@@ -96,7 +96,7 @@ def test_the_file_is_what_its_builder_writes():
 
 
 def test_every_accepted_object_is_accepted_and_is_the_object_the_file_pins(read):
-    assert len(read["accepted"]) == 137
+    assert len(read["accepted"]) == 142
     for record, value in read["accepted"]:
         assert sch.verdict(record["schema"], value, NETWORK) == "accepted", record["name"]
         encoding = ref.canonical_json(value)
@@ -107,7 +107,7 @@ def test_every_accepted_object_is_accepted_and_is_the_object_the_file_pins(read)
 
 
 def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
-    assert len(read["refused"]) == 437
+    assert len(read["refused"]) == 490
     for record, schema, value in read["refused"]:
         assert sch.verdict(schema, value, NETWORK) == record["rule"], record["why"]
         assert sv.pin(ref.canonical_json(value)) == {"bytes": record["bytes"], "pin": record["pin"]}, record["why"]
@@ -117,9 +117,9 @@ def test_a_refused_object_is_a_change_or_two_away_from_an_accepted_one(read):
     """So that it is refused for the reason it gives: what it is made
     from is accepted, and it differs by what its vector says."""
     edited = [record for record in FILE["refused"] if "from" in record]
-    assert len(edited) == 436
+    assert len(edited) == 489
     for record in edited:
-        assert 1 <= len(record.get("remove", [])) + len(record.get("set", {})) <= 3, record["why"]
+        assert 1 <= len(record.get("remove", [])) + len(record.get("set", {})) <= 4, record["why"]
     alone = [record for record in FILE["refused"] if "from" not in record]
     assert [record["why"] for record in alone] == ["the two largest blocks in one frame"]
 
@@ -179,8 +179,8 @@ def test_the_four_bytes_of_a_frame_give_the_length_of_what_follows_and_are_not_c
                                                            "and nothing")["rule"] == "not_canonical"
     # What the document says of them.
     frames_text = PARTS["9.8 Frames"]
-    for sentence in ("The four bytes are a number without a sign, and they give exactly the number of bytes that follow "
-                     "them.", "the four bytes are not counted", "after the four bytes `01 00 00 00`",
+    for sentence in ("The four bytes are a number without a sign, and they give exactly the number of bytes that "
+                     "follow them.", "the four bytes are not counted", "after the four bytes `01 00 00 00`",
                      f"travels as {limit + 4:,} bytes", "A node that reads four bytes that announce more reads no further."):
         assert sentence in frames_text, sentence
     assert "the four bytes that announce it not counted" in PARTS["9.4 Receiving a text"]
@@ -292,7 +292,8 @@ def test_the_document_ties_an_answer_to_its_request():
     part = PARTS["Answering `get_blocks`"]
     assert [line[2:] for line in part.splitlines() if line.startswith("- ")] == sch.rules()["Answering `get_blocks`"]
     assert len(sch.ANSWER_RULES) == len(sch.ANSWERING_RULES) == 2
-    for sentence in ("A frame that holds no block is 29 bytes", "each block after the first adds one byte more, a comma",
+    for sentence in ("A frame that holds no block is 29 bytes", "each block after the first adds one byte more, a "
+                     "comma",
                      "is refused like a frame that is not of its schema",
                      "asks again from the level after the last one it received"):
         assert sentence in part, sentence
@@ -308,7 +309,7 @@ def test_the_document_ties_an_answer_to_its_request():
 
 
 def test_one_change_away_from_an_accepted_object_is_refused(read):
-    """The mutations the file asks for: 3,147 objects, each one change
+    """The mutations the file asks for: 3,295 objects, each one change
     away from an accepted one. All are refused but an accepted object
     without one of its optional members."""
     count = 0
@@ -321,7 +322,7 @@ def test_one_change_away_from_an_accepted_object_is_refused(read):
             answer = sch.verdict(record["schema"], changed, NETWORK)
             assert (answer == "accepted") == (expected == "accepted"), (record["name"], change, path, answer)
             count += 1
-    assert count == 3147
+    assert count == 3295
     assert f"{count:,} objects" in (test_one_change_away_from_an_accepted_object_is_refused.__doc__ or "")
     optional = {(record["name"], path) for record, _ in read["accepted"] if "mutations" in record
                 for path in record["mutations"]["optional"]}
@@ -373,14 +374,18 @@ def test_what_the_vectors_cover():
 # ---------------------------------------------------------------------------
 
 def test_four_vectors_are_objects_of_the_profile_and_give_back_its_digests(read):
+    """The header is one of them once its `draw_salt`, which the note does
+    not name, is taken out."""
     objects = read["objects"]
     transfer = objects["transfer"]
     assert json.loads(sch.signed_transaction(transfer)) == FROZEN["kern.tx"]["object"]
     assert sch.signed_transaction(transfer).hex() == FROZEN["kern.tx"]["encoding"]
     assert by_name("transfer")["id"] == FROZEN["kern.tx"]["digest"]
     assert by_name("transfer")["signed"] == sch.signed_transaction(transfer).decode("utf-8")
-    assert sch.signed_header(objects["header"]).hex() == FROZEN["kern.block"]["encoding"]
-    assert by_name("header")["hash"] == FROZEN["kern.block"]["digest"]
+    nine = {name: value for name, value in objects["header"].items() if name != "draw_salt"}
+    assert sch.signed_header(nine).hex() == FROZEN["kern.block"]["encoding"]
+    assert ref.H("kern.block", NETWORK, sch.signed_header(nine)).hex() == FROZEN["kern.block"]["digest"]
+    assert by_name("header")["hash"] == ref.H("kern.block", NETWORK, sch.signed_header(objects["header"])).hex()
     assert by_name("propose_swap")["proposal_id"] == FROZEN["kern.gov.id"]["digest"]
     assert by_name("attest")["attestation_id"] == FROZEN["kern.attestation.id"]["digest"]
 
@@ -424,7 +429,7 @@ def test_what_a_validator_signs_names_its_kind_and_never_its_signature(read):
         assert "signature" not in signed and signed["kind"] == context.split(".")[1]
         assert ("valid_round" in signed) == (name == "propose_again")
     header = json.loads(by_name("header")["signed"])
-    assert sorted(header) == sorted(sch.HEADER_FIELDS) and len(header) == 9
+    assert sorted(header) == sorted(sch.HEADER_FIELDS) and len(header) == 10
 
 
 # ---------------------------------------------------------------------------
@@ -469,6 +474,9 @@ def test_every_limit_is_reached_and_passed(read):
     assert _refused("65 recipients")["rule"] == "out_of_range"
     assert sum(r["amount"] for r in objects["propose_treasury_total"]["params"]["payload"]["recipients"]) == sch.INT_MAX
     assert _refused("amounts that add up to 2^63")["rule"] == "out_of_range"
+    waiting = collections.Counter(slash["validator"] for slash in objects["state_waiting"]["pending_slashes"])
+    assert max(waiting.values()) == limit["pending_slashes_per_validator"] and len(waiting) == 2
+    assert _refused("65 pending slashes of one validator")["rule"] == "inconsistent"
 
 
 def test_both_ends_of_every_range_are_reached(read):
@@ -544,11 +552,11 @@ def test_a_block_and_its_certificate_always_fit_in_a_frame(read):
         assert sum(sch.transaction_size(tx) for tx in one["block"]["transactions"]) == limit["block_bytes"]
         assert len(one["proof"]["signatures"]) == limit["certificate_signatures"]
     assert "valid_round" in again["proof"] and "valid_round" not in frame["proof"]
-    assert by_name("frame_proposal_largest")["bytes"] == 13_147_205
-    assert by_name("frame_proposal_largest_again")["bytes"] == 13_147_221 < limit["frame_bytes"]
+    assert by_name("frame_proposal_largest")["bytes"] == 13_147_252
+    assert by_name("frame_proposal_largest_again")["bytes"] == 13_147_268 < limit["frame_bytes"]
     assert max(record["bytes"] for record in FILE["accepted"]
-               if record["name"].startswith("frame_proposal")) == 13_147_221
-    assert "13,147,221 bytes" in SECTION and "13,147,205" not in SECTION
+               if record["name"].startswith("frame_proposal")) == 13_147_268
+    assert "13,147,268 bytes" in SECTION and "13,147,252" not in SECTION
     # Only a reply that carries several blocks reaches the bound of a frame.
     assert by_name("frame_blocks_largest")["object"]["kind"] == "blocks"
     assert "Only a `blocks` frame can reach the bound" in SECTION
@@ -769,7 +777,7 @@ def test_the_section_says_what_it_is():
 
 def test_every_table_of_the_document_is_the_table_of_the_reference():
     tables = sch.tables()
-    assert len(tables) == 56
+    assert len(tables) == 57
     for name, rows in tables.items():
         assert name in PARTS, f"no heading {name!r} in the document"
         written = _table(PARTS[name])
@@ -785,7 +793,7 @@ def test_every_table_of_the_document_is_the_table_of_the_reference():
 
 def test_every_rule_of_the_reference_is_a_sentence_of_the_document():
     rules = sch.rules()
-    assert sum(len(sentences) for sentences in rules.values()) == 182
+    assert sum(len(sentences) for sentences in rules.values()) == 199
     for name, sentences in rules.items():
         listed = [line[2:] for line in PARTS[name].splitlines() if line.startswith("- ")]
         assert listed[:len(sentences)] == sentences, name
@@ -815,7 +823,7 @@ def test_the_document_names_every_kind_every_frame_and_every_limit():
         assert f"| `{name}` | {value:,} |" in PARTS["Limits"]
     # What the node writes today is named where it changes, so that a reader of sections 2.1 to 2.7 finds it.
     differences = PARTS["9.9 What changes from the formats of the devnet"]
-    assert len(_table(differences)) == 71
+    assert len(_table(differences)) == 74
     assert "`release_payment` and `cancel_payment`, two of the fifteen kinds of transactions" in differences
     for gone in ("`commits`", "`endorsements`", "`cert_round`", "`null`", "`valid_round`", "`_current_level`",
                  "`issuance_params`", "`fee_params`", "`withdrawn`", "`equivocations`"):
@@ -860,7 +868,7 @@ def test_the_root_of_a_state_is_the_one_of_the_note(read):
     the state is hashed as it is; with `trie` the three tables keyed by
     address leave the object, and one hash stands for them."""
     states = _kept(read, "state")
-    assert len(states) == 28
+    assert len(states) == 33
     for name, state in states.items():
         record = by_name(name)
         assert record["accounts_root"] == ref.accounts_root(NETWORK, state).hex(), name
@@ -869,7 +877,7 @@ def test_the_root_of_a_state_is_the_one_of_the_note(read):
             for table in ("balances", "nonces", "contracts"):
                 del hashed[table]
             hashed["accounts_root"] = record["accounts_root"]
-        assert "accounts_root" not in state and len(hashed) == (19 if state["state_root_function"] == "trie" else 21)
+        assert "accounts_root" not in state and len(hashed) == (22 if state["state_root_function"] == "trie" else 24)
         assert record["state_root"] == ref.H("kern.state", NETWORK, ref.canonical_json(hashed)).hex(), name
     # One state under the two functions: the same accounts, and two roots.
     for one, other in (("state_first", "state_first_trie"), ("state_full_json", "state_full")):
@@ -918,7 +926,7 @@ def test_every_rule_of_chapter_2_is_broken_alone_by_a_refused_object(read):
     sentence the reference accepts it: it breaks no other rule, so it is
     refused for the reason it gives."""
     sentences = [sentence for obj in sch.CHAPTER_2 for sentence, _ in obj.rules]
-    assert len(sentences) == 44 and len(set(sentences)) == 43          # two tables share the sentence on tranches
+    assert len(sentences) == 52 and len(set(sentences)) == 51          # two tables share the sentence on tranches
     broken: collections.Counter = collections.Counter()
     for record, schema, value in read["refused"]:
         if schema in OUTSIDE:
@@ -931,7 +939,7 @@ def test_every_rule_of_chapter_2_is_broken_alone_by_a_refused_object(read):
         with sv.without(record["breaks"]):
             assert sch.verdict(schema, value, NETWORK) == "accepted", record["why"]
         broken[record["breaks"]] += 1
-    assert set(broken) == set(sentences) and sum(broken.values()) == 114
+    assert set(broken) == set(sentences) and sum(broken.values()) == 156
     assert min(broken.values()) >= 1 and broken[sv.the_rule("Nothing happened after `level`")] == 8
     # `without` has put every rule back.
     assert [sentence for obj in sch.CHAPTER_2 for sentence, _ in obj.rules] == sentences
@@ -948,7 +956,7 @@ def test_every_rule_of_chapter_2_is_broken_alone_by_a_refused_object(read):
 
 def test_a_state_is_refused_for_its_form_before_its_rules(read):
     refused = collections.Counter(record["rule"] for record, schema, _ in read["refused"] if schema in KEPT)
-    assert refused == {"inconsistent": 114, "out_of_range": 23, "unknown_field": 9, "bad_text": 7, "missing_field": 8,
+    assert refused == {"inconsistent": 156, "out_of_range": 23, "unknown_field": 10, "bad_text": 7, "missing_field": 13,
                        "bad_address": 5, "wrong_type": 2, "bad_key": 1}
     # The names of today are not names of structure version 1.
     for why in ("the level under its name of today", "the parameters of the issuance under their name of today",
@@ -963,7 +971,7 @@ def test_a_state_is_refused_for_its_form_before_its_rules(read):
         assert presence == "required", name
     assert [name for name, _, _ in sch.STATE_PARAMETERS.fields] == [name for name, _, _ in sch.PARAMETERS.fields]
     assert [type_ for _, type_, _ in sch.STATE_PARAMETERS.fields] == [type_ for _, type_, _ in sch.PARAMETERS.fields]
-    assert len(sch.STATE.fields) == 21 and len(sch.CONSTANTS.fields) == 21
+    assert len(sch.STATE.fields) == 24 and len(sch.CONSTANTS.fields) == 23
 
 
 def test_a_state_reaches_the_ends_of_its_ranges(read):
@@ -979,18 +987,27 @@ def test_a_state_reaches_the_ends_of_its_ranges(read):
     assert (len(low["chain_id"]), len(high["chain_id"])) == (1, 64)
     assert {low["state_root_function"], high["state_root_function"]} == {"json", "trie"}
     floor = ("fee_floor_base", "fee_floor_per_byte")
+    # A period of the weights holds an epoch and a wait, and an epoch and a declaration; a delegation stays held for a
+    # period of the weights and a window of reports. With the others at the lowest value, a period is of two blocks and
+    # a delegation is held for three; with that hold at the highest value, the others share it.
+    tied = ("weight_period_blocks", "delegation_unbonding_blocks", "epoch_blocks", "report_window_blocks",
+            "backup_key_delay_blocks", "declaration_blocks")
+    assert [low["constants"][name] for name in tied] == [2, 3, 1, 1, 1, 1]
+    period, held, epoch, window, wait, declared = (high["constants"][name] for name in tied)
+    assert held == sch.ROUND_MAX == period + window and period == epoch + wait == epoch + declared
+    assert period % epoch == 0
     for fields, member in ((sch.STATE_PARAMETERS.fields, "parameters"), (sch.CONSTANTS.fields, "constants")):
         for name, type_, _ in fields:
             type_ = type_.inner if isinstance(type_, sch.Named) else type_
             ends = (type_.low, type_.high) if isinstance(type_, sch.Int) else (False, True)
-            assert (low[member][name], high[member][name]) == ends or name in floor, name
+            assert (low[member][name], high[member][name]) == ends or name in floor + tied, name
     # The two values of the fee floor cannot both be at the top of their ranges: the floor of the largest
     # transaction is at its cap, and the part per byte at the most the cap lets.
     assert [low["parameters"][name] for name in floor] == [0, 0]
     assert sch.largest_floor(high["parameters"]) == sch.FEE_FLOOR_CAP == 100_000_000
     assert (high["parameters"]["fee_floor_per_byte"] + 1) * sch.LIMITS["transaction_bytes"] > sch.FEE_FLOOR_CAP
-    assert (high["constants"]["epoch_blocks"], high["constants"]["attestation_unbonding_blocks"]) == \
-        (sch.ROUND_MAX, sch.ROUND_MAX) and low["constants"]["attestation_unbonding_blocks"] == 0
+    assert high["constants"]["attestation_unbonding_blocks"] == sch.ROUND_MAX
+    assert low["constants"]["attestation_unbonding_blocks"] == 0
     slashed = high["consensus_slashes"][0]
     assert (slashed["level"], slashed["round"]) == (top, sch.ROUND_MAX)
     # As many validators as a network can have, and one more.
@@ -1004,11 +1021,26 @@ def test_a_state_reaches_the_ends_of_its_ranges(read):
     revoked = edge["attestations"]["a2" * 48]
     assert revoked["revoked_at"] + constants["attestation_unbonding_blocks"] == edge["level"] + 1
     assert revoked["bond"] > 0
-    assert edge["governance"]["protocol"][0]["ended_at"] + constants["delegation_unbonding_blocks"] == edge["level"] + 1
-    assert edge["consensus_slashes"][0]["level"] + constants["delegation_unbonding_blocks"] == edge["level"] + 1
-    assert edge["delegation_unbonding"][0]["release_at"] == edge["level"] + 1
+    assert edge["governance"]["protocol"][0]["ended_at"] + constants["report_window_blocks"] == edge["level"] + 1
+    assert edge["consensus_slashes"][0]["level"] + constants["report_window_blocks"] == edge["level"] + 1
+    # What waits is due at the next level at the earliest, and at the boundary of this level at the latest. A period and
+    # a level before the boundary, less the wait, is the last level whose reports were due a period earlier.
+    waits, wait = objects["state_waiting"], constants["backup_key_delay_blocks"]
+    period = constants["weight_period_blocks"]
+    assert waits["constants"] == constants and waits["level"] + 1 == 1500 == 3 * period
+    last = 2000
+    assert (last - period - wait) < waits["level"] <= last - wait
+    assert waits["delegation_unbonding"][0]["release_at"] == waits["level"] + 1
+    assert waits["delegation_unbonding"][0]["unbonding_from"] + constants["delegation_unbonding_blocks"] == 1500
+    assert sorted({slash["due"] for slash in waits["pending_slashes"]}) == [1500, last]
+    assert sorted(holding["ends_at"] for holding in waits["delegations"].values()) == [1500, last]
+    for due in (1500, last):                               # the oldest offence that a report due there could find
+        assert min(slash["offence"] for slash in waits["pending_slashes"] if slash["due"] == due) == \
+            due - period - wait + 1 - constants["report_window_blocks"]
+    assert waits["pending_slashes"][-1]["offence"] == waits["level"]
     for why in ("a bond that should have returned at this level", "a proposal that ended 300 levels ago",
-                "a slashed vote 300 levels old", "a delegation that should have been released"):
+                "a slashed vote 300 levels old", "a delegation that should have been released",
+                "a delegation that should have stopped weighing", "a slash that should have bitten"):
         assert _refused(why)["rule"] == "inconsistent"
     # What the block of this level did is done, and is not ahead of the state: every level a state records can
     # be the level of the state itself, and one more is refused.
@@ -1044,46 +1076,74 @@ def test_a_state_reaches_the_ends_of_its_ranges(read):
     assert differ == [1, 1, 1, 1] and len({json.dumps(vote, sort_keys=True) for vote in done["consensus_slashes"]}) == 5
     nothing_ahead = sv.the_rule("Nothing happened after `level`")
     ahead = [record for record in FILE["refused"] if record.get("breaks") == nothing_ahead]
-    assert all(level + 1 in record["set"].values() for record in ahead) and len(ahead) == 8
+    # The next level, or the next boundary for the end of a weight, which is one.
+    assert [record["why"] for record in ahead if level + 1 not in record["set"].values()] == \
+        ["a delegation that ended after the level of the state"]
+    assert 1500 in _refused("a delegation that ended after the level")["set"].values() and len(ahead) == 8
 
 
 def test_the_wait_of_a_backup_key_is_refused_one_level_past_each_end_of_its_range(read):
-    """`backup_key_delay_blocks` is a period, 1 to 2^32 - 1 levels, and the
-    vectors hold it at both ends, in two accepted states. One level less
-    is no wait at all, which is what the wait rules out, and one level
-    more is out of range too: each is a refused vector, and no other
-    refused vector changes that constant. Three programs refuse the two:
-    the reference in this file, `kern.state` in tests/test_state.py, and
-    the Go program with tables of its own."""
+    """`backup_key_delay_blocks` is a period, 1 to 2^32 - 1 levels. The
+    vectors hold it at the lowest value in an accepted state, and in
+    another as high as an epoch and a window of reports, each as long as
+    it, leave it under the longest time that a delegation is held. One level
+    less than the lowest is no wait at all, which is what the wait rules
+    out, and one level more than the range is out of it: each is a refused
+    vector. A third refused vector has it one level above what a period of
+    the weights leaves to it. Three programs refuse them: the reference in this file, `kern.state` in
+    tests/test_state.py, and the Go program with tables of its own."""
     wait, objects = "constants.backup_key_delay_blocks", read["objects"]
     ends = [objects[name]["constants"]["backup_key_delay_blocks"] for name in ("state_lowest", "state_highest")]
-    assert ends == [1, sch.ROUND_MAX] == [1, 2**32 - 1]
+    assert ends == [1, sch.ROUND_MAX // 3] == [1, 1_431_655_765]
     past = {"a wait of 0 levels for a new backup key: no wait at all": 0,
             "a wait of 2^32 levels for a new backup key": 2**32}
-    assert [record["why"] for record in FILE["refused"] if wait in record.get("set", {})] == list(past)
+    late = "a period of the weights one level shorter than an epoch and the wait of a backup key"
+    assert [record["why"] for record in FILE["refused"] if wait in record.get("set", {})] == [*past, late]
+    constants = objects["state_full"]["constants"]
+    assert _refused(late)["set"] == {wait: constants["backup_key_delay_blocks"] + 1}
+    assert constants["backup_key_delay_blocks"] + constants["epoch_blocks"] == constants["weight_period_blocks"]
     for why, levels in past.items():
         record = _refused(why)
         assert (record["from"], record["set"], record["rule"]) == ("state_full", {wait: levels}, "out_of_range"), why
 
 
-def test_a_weight_is_never_more_than_what_backs_it(read):
-    """So the weights of a state add up to its supply at most, and no sum a
-    client makes over a state leaves 64 bits."""
+def _counted_up_to(state: dict) -> int:
+    """The level of the youngest tranche that the last snapshot of a state counted: a wait before the last boundary."""
+    constants = state["constants"]
+    return state["level"] - state["level"] % constants["weight_period_blocks"] - constants["backup_key_delay_blocks"]
+
+
+def test_a_weight_is_what_the_last_snapshot_counted(read):
+    """The stake of a validator, and the tranches of the delegations to it
+    that were bonded a wait before the last snapshot. So the weights of a
+    state add up to its supply at most, and no sum a client makes over a
+    state leaves 64 bits."""
+    young = 0
     for name, state in _kept(read, "state").items():
-        delegated: collections.Counter = collections.Counter()
+        counted, all_of_it = collections.Counter(), collections.Counter()
+        last = _counted_up_to(state)
         for delegation in state["delegations"].values():
-            delegated[delegation["validator"]] += delegation["amount"]
+            for tranche in delegation["tranches"]:
+                all_of_it[delegation["validator"]] += tranche["amount"]
+                counted[delegation["validator"]] += tranche["amount"] if tranche["level"] <= last else 0
+        young += counted != all_of_it
         for validator, entry in zip(state["validators"], state["consensus_set"]):
-            assert entry["address"] == validator["address"]
-            assert 1 <= entry["stake"] <= validator["stake"] + delegated[validator["address"]], name
+            assert entry == {"address": validator["address"],
+                             "stake": validator["stake"] + counted[validator["address"]]}, name
         assert sum(entry["stake"] for entry in state["consensus_set"]) <= state["total_supply"] <= sch.INT_MAX
         assert sch.held(state) == state["total_supply"]
+    assert young >= 4                                  # states in which something waits before it weighs
     full = read["objects"]["state_full"]
     weights = [entry["stake"] - validator["stake"]
                for validator, entry in zip(full["validators"], full["consensus_set"])]
-    assert weights[0] > 0 > weights[1]                 # a weight above the stake, with a delegation, and one below
-    for why in ("a weight one above the stake of a validator", "a weight that counts a delegation that is unbonding"):
-        assert _refused(why)["breaks"] == sv.the_rule("is not above its stake")
+    assert weights[0] > 0 == weights[1]                # a weight above the stake, with a delegation, and one without
+    sentence = sv.the_rule("The weight of a validator in `consensus_set` is")
+    assert len([record for record in FILE["refused"] if record.get("breaks") == sentence]) == 6
+    for why in ("a weight one above the stake of a validator", "a weight one below",
+                "a weight that counts a delegation that is unbonding", "a weight that leaves out a tranche bonded 400",
+                "a weight that counts a tranche bonded one level later",
+                "a genesis that gives a validator another weight"):
+        assert _refused(why)["breaks"] == sentence
     # Nobody signs for the treasury: it has no key in any state, so it is no validator and has sent nothing. It
     # can be the address of a contract. Its guardians sign: each is an account, once, and no validator.
     for name, state in _kept(read, "state").items():
@@ -1101,7 +1161,7 @@ def test_a_weight_is_never_more_than_what_backs_it(read):
         assert _refused(why)["breaks"] == "`treasury_address` is not in `keys`."
     assert "One thing moves what it holds: a treasury proposal that the validators voted and that a guardian " \
         "released." in PARTS["State"]
-    assert "the weights of a state add up to `total_supply` at most" in PARTS["Validator"]
+    assert "The weights of a state add up to `total_supply` at most" in PARTS["Validator"]
 
 
 def test_a_genesis_is_its_first_state_and_the_block_of_level_0_is_computed_from_it(read):
@@ -1121,8 +1181,8 @@ def test_a_genesis_is_its_first_state_and_the_block_of_level_0_is_computed_from_
         assert header == {
             "version": 1, "level": 0, "payload_round": 0, "timestamp": genesis["timestamp"], "parent_hash": "0" * 96,
             "state_root": by_name(record["object"]["state"]["$ref"])["state_root"], "txs_root": nothing,
-            "witness_root": nothing, "proposer": state["validators"][0]["address"]}
-        # The nine fields a header has without its signature, hashed like the header of any block: with a
+            "witness_root": nothing, "draw_salt": "0" * 32, "proposer": state["validators"][0]["address"]}
+        # The ten fields a header has without its signature, hashed like the header of any block: with a
         # signature they would be a header, and nobody signs the block of level 0.
         assert sch.verdict("header", header, NETWORK) == "missing_field"
         signed = {**header, "signature": sv.Vectors(NETWORK).expand({"$sig": 1})}
@@ -1511,7 +1571,7 @@ def test_the_document_says_what_is_kept_and_what_a_block_does():
     accounts = PARTS["9.13 Accounts and the state trie"]
     assert "the page [merkle-trie.md](merkle-trie.md) describes it" in accounts
     steps = PARTS["9.16 What a block does to the state"]
-    assert re.findall(r"^(\d)\. ", steps, flags=re.M) == list("12345678")
+    assert re.findall(r"^(\d)\. ", steps, flags=re.M) == list("123456789")
     assert "**The ends of the ranges.**" in steps and "No network reaches these numbers." in steps
     registry = PARTS["9.14 The key registry"] + PARTS["Key entry"]
     assert re.findall(r"^(\d)\. ", registry, flags=re.M) == list("123")
@@ -1698,7 +1758,7 @@ def test_whether_a_vote_passes():
     assert sch.INT_MAX in stakes and 2**62 - 1 in stakes
     assert _bullets("Whether a vote passes") == sch.VOTING_RULES and len(sch.VOTING_RULES) == 5
     for sentence in ("The weights are those of the snapshot (section 9.12)", "a tie fails",
-                     "counts its votes before it takes the snapshot again (steps 6 and 8)",
+                     "counts its votes before it takes the snapshot again (steps 7 and 9)",
                      "3,037,000,499 for 2^63 - 1"):
         assert sentence in PARTS["Whether a vote passes"], sentence
 
@@ -1711,11 +1771,11 @@ def _bonded(tables: dict) -> int:
             + sum(attestation["bond"] for attestation in tables["attestations"].values()))
 
 
-def test_what_a_slash_takes_and_when_a_report_fails():
-    """Reports of offences in one block, on the tables a slash reads: what
-    each one takes or the rule that makes it fail, and where every mukrn
-    that is taken goes."""
-    assert len(FILE["slashes"]) == 54 and FILE["slash_rules"] == sch.SLASH_RULES
+def test_what_a_report_does_and_when_it_fails():
+    """Reports of offences in one block, on the tables a report reads: a
+    report against a validator records a slash that waits, one of two
+    attestations takes at once, and a rule makes the others fail."""
+    assert len(FILE["slashes"]) == 73 and FILE["slash_rules"] == sch.SLASH_RULES
     kinds = ("slash_equivocation", "slash_consensus_equivocation", "slash_attestation_equivocation")
     did: collections.Counter = collections.Counter()
     for record in FILE["slashes"]:
@@ -1727,56 +1787,81 @@ def test_what_a_slash_takes_and_when_a_report_fails():
         # What leaves the tables is burned or received, to the mukrn; nothing of it reaches a treasury.
         assert _bonded(before) - _bonded(then) == then["burned"] + sum(then["credits"].values()), record["why"]
         assert 0 not in then["credits"].values() and "treasury" not in then["credits"]
-        if "slashed" not in then["did"]:
+        if not {"slashed", "reported"} & set(then["did"]):
             assert {name: then[name] for name in sch.SLASHED_TABLES} == {name: before[name]
                                                                          for name in sch.SLASHED_TABLES}
+        # A report against a validator takes nothing: its slash is the last of the list, due a wait later.
+        if "slashed" not in then["did"]:
             assert (then["credits"], then["burned"]) == ({}, 0)
-        # A stake and a tranche are 1 at least afterwards, an amount is the sum of its tranches, a weight never
-        # goes up and is never above what backs it, and a slashed attestation holds nothing.
-        assert all(validator["stake"] >= 1 for validator in then["validators"])
-        for holding in list(then["delegations"].values()) + then["delegation_unbonding"]:
-            assert holding["amount"] == sum(tranche["amount"] for tranche in holding["tranches"])
-            assert all(tranche["amount"] >= 1 for tranche in holding["tranches"])
-        for old, new, validator in zip(before["consensus_set"], then["consensus_set"], then["validators"]):
-            backing = validator["stake"] + sum(delegation["amount"] for delegation in then["delegations"].values()
-                                               if delegation["validator"] == validator["address"])
-            assert new["stake"] <= old["stake"] and (new["stake"] <= backing or new["stake"] == old["stake"])
+        assert all(then[name] == before[name] for name in ("validators", "delegations", "delegation_unbonding"))
+        waiting, new = before["pending_slashes"], then["pending_slashes"][len(before["pending_slashes"]):]
+        assert then["pending_slashes"][:len(waiting)] == waiting
+        assert [(slash["reporter"], slash["due"]) for slash in new] == \
+            [(operation["sender"], _boundary(before))
+             for operation, outcome in zip(operations, then["did"]) if outcome == "reported"]
+        assert all(before["level"] - before["report_window_blocks"] <= slash["offence"] <= before["level"]
+                   for slash in new)
+        held = collections.Counter(slash["validator"] for slash in then["pending_slashes"])
+        assert max(held.values(), default=0) <= sch.LIMITS["pending_slashes_per_validator"] == 64
+        # The last two places of a validator, and no other, hold the level that comes a window before the report.
+        since = max(0, before["level"] - before["report_window_blocks"])
+        for place, slash in enumerate(then["pending_slashes"][len(waiting):], len(waiting)):
+            nth = sum(other["validator"] == slash["validator"] for other in then["pending_slashes"][:place + 1])
+            assert ("ended_from" in slash) is (nth in (63, 64)), record["why"]
+            assert slash.get("ended_from", since) == since, record["why"]
+            did["wide"] += nth in (63, 64)
         assert all(attestation["bond"] == 0 for attestation in then["attestations"].values() if attestation["slashed"])
         assert len(then["consensus_slashes"]) - len(before["consensus_slashes"]) == sum(
             1 for operation, outcome in zip(operations, then["did"])
-            if operation["kind"] == "slash_consensus_equivocation" and outcome == "slashed")
-    # Every kind of report slashes in some vector, and every rule makes one fail.
-    assert all(did[(kind, "slashed")] for kind in kinds)
-    assert {outcome for _, outcome in did} == set(sch.SLASH_RULES) | {"slashed"}
+            if operation["kind"] == "slash_consensus_equivocation" and outcome == "reported")
+        assert _double_votes(then, True) - _double_votes(before, True) == sum(
+            1 for operation, outcome in zip(operations, then["did"])
+            if operation["kind"] == "slash_equivocation" and outcome == "reported")
+    # Every kind of report succeeds in some vector, and every rule makes one fail.
+    assert did[(kinds[0], "reported")] and did[(kinds[1], "reported")] and did[(kinds[2], "slashed")]
+    assert not did[(kinds[0], "slashed")] and not did[(kinds[1], "slashed")] and not did[(kinds[2], "reported")]
+    assert did.pop("wide") >= 8
+    assert {outcome for _, outcome in did} == set(sch.SLASH_RULES) | {"slashed", "reported"}
     assert did[("slash_equivocation", "nothing_to_take")] and did[("slash_consensus_equivocation", "nothing_to_take")]
     assert did[("slash_attestation_equivocation", "nothing_to_take")]
-    # A rule is of the kind of report its sentence names, and the last one is of all three.
+    # A rule is of the kind of report its sentence names, but four: the age of an offence, the level at which a slash
+    # is due and the bound of what waits are those of the two kinds that report a validator, and the last rule is that
+    # of all three.
     of_kind = {"no_double_vote": kinds[0], "not_an_offence": kinds[1], "not_a_validator": kinds[1], "not_yet": kinds[1],
-               "too_old": kinds[1], "slashed_already": kinds[1], "not_two": kinds[2], "no_contradiction": kinds[2],
-               "slashed_before": kinds[2], "not_at_once": kinds[2]}
+               "too_old": kinds[:2], "slashed_already": kinds[1], "not_two": kinds[2], "no_contradiction": kinds[2],
+               "slashed_before": kinds[2], "not_at_once": kinds[2], "due_out_of_range": kinds[:2],
+               "pending_full": kinds[:2]}
     assert list(sch.SLASH_RULES) == list(of_kind) + ["nothing_to_take"]
-    assert all(of_kind.get(outcome, kind) == kind for kind, outcome in did if outcome != "slashed")
+    assert all(kind == of_kind.get(outcome, kind) or kind in of_kind[outcome] for kind, outcome in did
+               if outcome not in ("slashed", "reported"))
+    assert did[("slash_equivocation", "pending_full")] and did[("slash_consensus_equivocation", "pending_full")]
+    assert did[("slash_equivocation", "due_out_of_range")] and did[("slash_consensus_equivocation", "due_out_of_range")]
+    assert did[("slash_equivocation", "too_old")] and did[("slash_consensus_equivocation", "too_old")]
     whys = {record["why"]: record for record in FILE["slashes"]}
     several = next(record for record in FILE["slashes"] if record["why"].startswith("an operation that breaks several"))
     votes = several["operations"][0]["params"]
-    assert votes["msg_a"]["level"] + several["before"]["delegation_unbonding_blocks"] < several["before"]["level"]
+    assert votes["msg_a"]["level"] + several["before"]["report_window_blocks"] < several["before"]["level"]
     assert several["then"]["did"] == ["not_a_validator"]
     early = whys["and these two are of an address that is not a validator, and of the level after the block"]
     assert early["operations"][0]["params"]["msg_a"]["level"] == early["before"]["level"] + 1
     assert early["then"]["did"] == ["not_a_validator"]
     # Of two double votes of one validator on one proposal, one report punishes the first of the list, and it alone.
     single = next(record for record in FILE["slashes"] if "one in each phase, and one report" in record["why"])
-    marks = [double["punished"] for double in single["then"]["protocol"][1]["double_votes"]]
-    assert len(single["operations"]) == 1 and marks == [False, True, False]
-    assert single["then"]["delegations"] == single["before"]["delegations"] and single["then"]["burned"] == 270
+    marked = lambda record: [double["reported"]                                            # noqa: E731
+                             for double in record["then"]["protocol"][1]["double_votes"]]
+    assert len(single["operations"]) == 1 and marked(single) == [False, True, False]
+    # Unless that first one is too old: the report is then of the second.
+    hidden = whys["the same two, the first one too old to be reported: it hides nothing, and a report names the second"]
+    assert hidden["then"]["did"] == ["reported", "too_old"] and marked(hidden) == [False, False, True]
+    assert [slash["offence"] for slash in single["then"]["pending_slashes"]] == [750]
     # A slashed vote is kept with its round: the same validator, kind and level at another round is another offence.
     rounds = next(record for record in FILE["slashes"] if record["why"].startswith("the vote that is kept already"))
     reported = rounds["operations"][0]["params"]["msg_a"]
     kept = {name: reported[name] for name in ("validator", "kind", "level")}
     assert rounds["before"]["consensus_slashes"] == [{**kept, "round": 0}] and reported["round"] == 1
-    assert rounds["then"]["did"] == ["slashed"]
+    assert rounds["then"]["did"] == ["reported"]
     assert rounds["then"]["consensus_slashes"] == [{**kept, "round": 0}, {**kept, "round": 1}]
-    last = whys["two votes that are `delegation_unbonding_blocks` levels old: the last block in which they can be "
+    last = whys["two votes that are `report_window_blocks` levels old: the last block in which they can be "
                 "reported"]
     assert last["operations"][0]["params"]["msg_a"]["level"] + 300 == last["before"]["level"] == 1000
     assert whys["two votes one level older: too old"]["then"]["did"] == ["too_old"]
@@ -1784,19 +1869,133 @@ def test_what_a_slash_takes_and_when_a_report_fails():
     claims = [attestation["claim"] for attestation in values["before"]["attestations"].values()]
     assert claims[0] == claims[1] and ref.canonical_json(claims[0]) != ref.canonical_json(claims[1])
     assert values["then"]["did"] == ["slashed"]
-    assert _bullets("What a slash takes") == sch.SLASHING_RULES and len(sch.SLASHING_RULES) == 8
-    assert _bullets("Reporting an offence") == list(sch.SLASH_RULES.values()) and len(sch.SLASH_RULES) == 11
+    assert _bullets("What a slash takes") == sch.SLASHING_RULES and len(sch.SLASHING_RULES) == 11
+    assert _bullets("Reporting an offence") == list(sch.SLASH_RULES.values()) and len(sch.SLASH_RULES) == 13
     for sentence in ("30 parts in 100, rounded down, never take the whole", "one offence is punished once",
-                     "Each tranche is rounded on its own."):
+                     "Each tranche is rounded on its own.",
+                     "What a reporter receives enters its balance when the slash bites",
+                     "A tranche that a slash reaches in two ways gives its share once."):
         assert sentence in PARTS["What a slash takes"], sentence
     for sentence in ("the vectors name the first one, in the order of the list",
                      "the key of that level, and not the one a rotation has recorded since",
                      "A report whose votes are not signed that way fails, like one that breaks a rule of the list.",
                      "`kern/transition.py` names that rule `votes_not_signed`, and looks at it after the five rules "
-                     "of a `slash_consensus_equivocation` and before the last rule of the list",
+                     "of a `slash_consensus_equivocation` and before the last three rules of the list",
                      "the vectors whose signatures are real hold that rule, in whole blocks (section 9.11)",
-                     "nothing is marked, and the offence can be reported again"):
+                     "nothing is marked, nothing waits, and the offence can be reported again"):
         assert sentence in PARTS["Reporting an offence"], sentence
+
+
+def _double_votes(tables: dict, reported: bool) -> int:
+    return sum(double["reported"] is reported for proposal in tables["protocol"] for double in proposal["double_votes"])
+
+
+def _boundary(before: dict) -> int:
+    """The boundary of the level of some tables: the first multiple of the period of the weights, counted from the
+    first level on, that comes a wait after it or later."""
+    level = 0
+    while level < before["level"] + before["backup_key_delay_blocks"]:
+        level += before["weight_period_blocks"] * max(1, (before["level"] - level) // before["weight_period_blocks"])
+    return level
+
+
+def _voted(before: dict, leaving: dict) -> bool:
+    """Whether a snapshot counted something of a delegation before it stopped weighing, looked for among all of them."""
+    return any(leaving["tranches"][0]["level"] <= snapshot - before["backup_key_delay_blocks"]
+               for snapshot in range(0, leaving["unbonding_from"], before["weight_period_blocks"]))
+
+
+def test_what_matures_in_a_block():
+    """What is due in a block once its transactions are applied: slashes
+    bite, delegations stop weighing, others return. Every mukrn that leaves
+    a table is burned or in a balance, and every weight is afterwards the
+    stake of its validator and what the last snapshot counted."""
+    assert len(FILE["matures"]) == 33
+    counted = lambda tables, address, last: sum(                                            # noqa: E731
+        tranche["amount"] for holding in tables["delegations"].values() if holding["validator"] == address
+        for tranche in holding["tranches"] if tranche["level"] <= last)
+    seen: collections.Counter = collections.Counter()
+    for record in FILE["matures"]:
+        why, before, then = record["why"], record["before"], record["then"]
+        level, wait = before["level"], before["backup_key_delay_blocks"]
+        assert sch.mature(before) == then, why
+        assert set(then) == {"bitten", "burned", "stopped", "released"} | set(sch.MATURING_TABLES)
+        worth = lambda tables: sum(tables["balances"].values()) + sum(                      # noqa: E731
+            validator["stake"] for validator in tables["validators"]) + sum(
+            holding["amount"] for holding in [*tables["delegations"].values(), *tables["delegation_unbonding"]])
+        assert worth(before) - worth(then) == then["burned"] == sum(slash["burned"] for slash in then["bitten"]), why
+        # What is due leaves its table, and nothing else does.
+        bites = [slash for slash in before["pending_slashes"] if slash["due"] == level]
+        assert [(slash["validator"], slash["reporter"]) for slash in bites] == \
+            [(slash["validator"], slash["reporter"]) for slash in then["bitten"]], why
+        assert then["pending_slashes"] == [slash for slash in before["pending_slashes"] if slash["due"] > level]
+        ends = sorted(who for who, holding in before["delegations"].items() if holding.get("ends_at") == level)
+        assert then["stopped"] == ends and set(then["delegations"]) == set(before["delegations"]) - set(ends), why
+        # A delegation past its release is held by the offences it backed, of the slashes that are left in the queue.
+        backed = {leaving["delegator"]: range(leaving["tranches"][0]["level"], leaving["unbonding_from"] + 1)
+                  for leaving in before["delegation_unbonding"]}
+        held = {leaving["delegator"] for leaving in before["delegation_unbonding"] for slash in then["pending_slashes"]
+                if slash["validator"] == leaving["validator"] and (
+                    slash["offence"] in backed[leaving["delegator"]]
+                    or slash.get("ended_from", level + 1) <= leaving["unbonding_from"] and _voted(before, leaving))}
+        past = [leaving["delegator"] for leaving in before["delegation_unbonding"] if leaving["release_at"] <= level]
+        assert then["released"] == [who for who in past if who not in held], why
+        kept = [leaving for leaving in before["delegation_unbonding"] if leaving["delegator"] not in then["released"]]
+        assert [leaving["delegator"] for leaving in then["delegation_unbonding"]] == \
+            [leaving["delegator"] for leaving in kept] + ends, why
+        for leaving in then["delegation_unbonding"][len(kept):]:
+            assert (leaving["unbonding_from"], leaving["release_at"]) == \
+                (level, level + before["delegation_unbonding_blocks"])
+            assert "ends_at" not in leaving
+        for holding in [*then["delegations"].values(), *then["delegation_unbonding"]]:
+            assert holding["amount"] == sum(tranche["amount"] for tranche in holding["tranches"]) > 0, why
+            assert all(tranche["amount"] >= 1 for tranche in holding["tranches"])
+        # The last snapshot is the one before this block, at a boundary too.
+        last = next(at for at in range(level - 1, -1, -1) if at % before["weight_period_blocks"] == 0) - wait
+        for tables in (before, then):
+            for validator, entry in zip(tables["validators"], tables["consensus_set"]):
+                assert entry == {"address": validator["address"],
+                                 "stake": validator["stake"] + counted(tables, validator["address"], last)}, why
+        # A reporter receives a tenth of what the stake loses, and a slash alone takes 30 parts in 100 of it.
+        if len(bites) == 1:
+            ((slash,), (done,)) = bites, then["bitten"]
+            stakes = [next(validator["stake"] for validator in tables["validators"]
+                           if validator["address"] == slash["validator"]) for tables in (before, then)]
+            assert stakes[0] - stakes[1] == stakes[0] * 30 // 100 and done["received"] == stakes[0] * 30 // 100 // 10
+        seen.update(bites=bool(bites), several=len(bites) > 1, stops=bool(ends), returns=bool(then["released"]),
+                    nothing=not bites + ends + then["released"], boundary=level % before["weight_period_blocks"] == 0,
+                    takes_nothing=any(slash["burned"] == 0 for slash in then["bitten"]),
+                    all_three=bool(bites and ends), answered=bool(bites and then["released"]),
+                    held=bool(held & set(past)), late=any(
+                        leaving["release_at"] < level and leaving["delegator"] in then["released"]
+                        for leaving in before["delegation_unbonding"]))
+    assert all(seen[case] for case in ("bites", "several", "stops", "returns", "nothing", "boundary", "takes_nothing",
+                                       "all_three", "answered", "held", "late"))
+    assert seen["boundary"] == len(FILE["matures"]) - 4
+    # What a slash that holds `ended_from` takes, and what the same one takes without it.
+    wide = _why("matures", "a slash that holds `ended_from`, for an")
+    two = _why("matures", "two slashes for that offence")
+    assert [slash.get("ended_from") for slash in two["before"]["pending_slashes"]] == [None, 350]
+    assert wide["then"]["bitten"][0]["burned"] == 270 + 90 and two["then"]["bitten"][0]["burned"] == 270
+    # The order of the list is part of what two slashes of one validator do.
+    one, other = _why("matures", "two slashes of one validator bite in one"), _why("matures", "the same two in the oth")
+    assert one["before"]["pending_slashes"] == other["before"]["pending_slashes"][::-1]
+    assert one["then"]["validators"] == other["then"]["validators"]
+    assert one["then"]["balances"] != other["then"]["balances"]
+    # A delegation that answers for an offence is still there when its slash bites, in the block that releases it.
+    late = _why("matures", "a slash that bites in the block that releases a delegation")["before"]
+    (slash,), (leaving,) = late["pending_slashes"], late["delegation_unbonding"]
+    assert leaving["unbonding_from"] == slash["offence"] and leaving["release_at"] == slash["due"] == late["level"]
+    # The last report of its window has this boundary, and so has the one that the block of level 1,100 would hold.
+    assert _boundary({**late, "level": slash["offence"] + 300}) == slash["due"] == _boundary({**late, "level": 1100})
+    assert _bullets("What matures in a block") == sch.MATURING_RULES == sch.rules()["What matures in a block"]
+    for sentence in ("A transaction moves no weight in its own block.",
+                     "the votes that this block counts (step 7) read the weights of the period that ends, less what "
+                     "has matured",
+                     "Nothing here moves `draw_weights`.",
+                     "since `delegation_unbonding_blocks` is longer than that window and a slash that waits holds what "
+                     "it reaches (section 9.12)"):
+        assert sentence in PARTS["What matures in a block"], sentence
 
 
 # ---------------------------------------------------------------------------
@@ -2021,10 +2220,10 @@ def _prefixes(engine, before: dict, operations: list) -> list[dict]:
 
 
 def test_what_a_delegation_does():
-    assert len(FILE["delegations"]) == 24 and FILE["delegating_rules"] == sch.DELEGATING_RULES
+    assert len(FILE["delegations"]) == 27 and FILE["delegating_rules"] == sch.DELEGATING_RULES
     alone, done = {}, collections.Counter()
     bonded = lambda tables: sum(tables["balances"].values()) + sum(                          # noqa: E731
-        holding["amount"] for holding in list(tables["delegations"].values()) + tables["delegation_unbonding"])
+        holding["amount"] for holding in tables["delegations"].values())
     for record in FILE["delegations"]:
         before, operations, then = record["before"], record["operations"], record["then"]
         assert sch.delegate(before, operations) == then, record["why"]
@@ -2032,53 +2231,55 @@ def test_what_a_delegation_does():
         for found, operation, did in zip(_prefixes(sch.delegate, before, operations), operations, then["did"]):
             sender, mine = operation["sender"], found["delegations"].get(operation["sender"])
             stakes = {entry["address"]: entry["stake"] for entry in found["validators"]}
+            ending = mine is not None and "ends_at" in mine
             if operation["kind"] == "delegate_stake":
                 assert set(operation) == {"sender", "kind", "amount", "params"} and operation["amount"] >= 1
                 validator = operation["params"]["validator"]
                 breaks = [rule for rule, broken in (
                     ("no_such_validator", validator not in stakes), ("own_validator", validator == sender),
                     ("other_validator", mine is not None and mine["validator"] != validator),
+                    ("delegation_ending", ending),
                     ("stake_not_held", found["balances"].get(sender, 0) < operation["amount"])) if broken]
             else:
                 assert set(operation) == {"sender", "kind"} and operation["kind"] == "undelegate_stake"
-                breaks = [rule for rule, broken in (("no_delegation", mine is None),
-                                                    ("release_out_of_range", level + period > sch.INT_MAX)) if broken]
+                breaks = [rule for rule, broken in (
+                    ("no_delegation", mine is None), ("ending_already", ending),
+                    ("release_out_of_range", _boundary(before) + period > sch.INT_MAX)) if broken]
             _alone(alone, breaks)
             assert did == (_first_broken(breaks, sch.DELEGATING_RULES) or
-                           ("delegated" if operation["kind"] == "delegate_stake" else "ended")), record["why"]
+                           ("delegated" if operation["kind"] == "delegate_stake" else "ending")), record["why"]
             done[did] += 1
-        # Nothing is minted and nothing is burned: what leaves a balance is bonded, and what ends is still held.
+        # Nothing is minted and nothing is burned: what leaves a balance is bonded, and nothing returns here.
         assert bonded(then) == bonded(before) and then["validators"] == before["validators"]
-        for holding in list(then["delegations"].values()) + then["delegation_unbonding"]:
+        assert set(then) == {"did", *sch.DELEGATING_TABLES} and "consensus_set" not in then
+        for who, holding in then["delegations"].items():
             levels = [tranche["level"] for tranche in holding["tranches"]]
             assert holding["amount"] == sum(tranche["amount"] for tranche in holding["tranches"]) > 0
             assert levels == sorted(set(levels)) and levels[-1] <= level
-        for old, new in zip(before["consensus_set"], then["consensus_set"]):
-            delegated = sum(holding["amount"] for holding in then["delegations"].values()
-                            if holding["validator"] == new["address"])
-            stake = next(entry["stake"] for entry in then["validators"] if entry["address"] == new["address"])
-            ended = any(did == "ended" for did in then["did"])
-            # A weight never goes up here, and comes down only when a delegation ends.
-            assert new["stake"] == (min(old["stake"], stake + delegated) if ended else old["stake"]), record["why"]
-        for leaving in then["delegation_unbonding"][len(before["delegation_unbonding"]):]:
-            assert (leaving["unbonding_from"], leaving["release_at"]) == (level, level + period)
-            assert leaving["release_at"] <= sch.INT_MAX
-        assert then["delegation_unbonding"][:len(before["delegation_unbonding"])] == before["delegation_unbonding"]
-    assert set(alone) == set(sch.DELEGATING_RULES) and (done["delegated"], done["ended"]) == (9, 8)
-    last, beyond = _why("delegations", "a delegation that ends at the last level"), _why("delegations", "one level later: the level of its releas")
-    assert last["then"]["delegation_unbonding"][-1]["release_at"] == sch.INT_MAX
+            # An end is due at the boundary of the level at which it is asked, and once asked it does not move.
+            asked = before["delegations"].get(who, {}).get("ends_at")
+            assert holding.get("ends_at") in ((asked,) if asked else (None, _boundary(before))), record["why"]
+        # A delegation stands until it stops weighing: none leaves the table here.
+        assert set(before["delegations"]) <= set(then["delegations"])
+    assert set(alone) == set(sch.DELEGATING_RULES) and (done["delegated"], done["ending"]) == (8, 8)
+    last = _why("delegations", "an end asked at the last level")
+    beyond = _why("delegations", "one level later: the level of its releas")
+    released = last["then"]["delegations"]["d3"]["ends_at"] + last["before"]["delegation_unbonding_blocks"]
+    assert released <= sch.INT_MAX < released + last["before"]["weight_period_blocks"]
     assert beyond["before"]["level"] == last["before"]["level"] + 1 and beyond["then"]["did"] == ["release_out_of_range"]
     twice = _why("delegations", "the same sender delegates twice in the b")["then"]["delegations"]["d1"]
     assert twice == {"validator": "v", "amount": 500, "tranches": [{"level": 1000, "amount": 500}]}
     # The order of a block is part of what it does.
-    one, other = _why("delegations", "it ends it, and delegates to the other v"), _why("delegations", "the same two transactions in the other o")
-    assert one["operations"] == other["operations"][::-1] and one["then"]["did"] == ["ended", "delegated"]
-    assert other["then"]["did"] == ["other_validator", "ended"]
+    one = _why("delegations", "a delegator adds to its delegation, and asks")
+    other = _why("delegations", "the same two transactions in the other o")
+    assert one["operations"] == other["operations"][::-1] and one["then"]["did"] == ["delegated", "ending"]
+    assert other["then"]["did"] == ["ending", "delegation_ending"]
     assert _bullets("What a delegation does") == list(sch.DELEGATING_RULES.values()) == \
         sch.rules()["What a delegation does"]
     for sentence in ("The weight of the validator in `consensus_set` does not move",
                      "A validator can delegate to another validator.",
-                     "A delegation that is made in a block can end in that block.",
+                     "The end of a delegation can be asked in the block that makes it",
+                     "Nothing takes back an end that was asked.",
                      "An `undelegate_stake` whose sender has no delegation fails"):
         assert sentence in PARTS["What a delegation does"], sentence
 
@@ -2139,14 +2340,14 @@ def test_proposals_and_votes():
                     pairs = [(double["voter"], double["phase"]) for double in now["double_votes"]]
                     assert len(pairs) == len(set(pairs)) and now["double_votes"][:len(was["double_votes"])] == \
                         was["double_votes"]
-                    assert all(double == {**double, "level": before["level"], "punished": False}
+                    assert all(double == {**double, "level": before["level"], "reported": False}
                                for double in now["double_votes"][len(was["double_votes"]):])
     assert set(alone) == set(sch.PROPOSING_RULES) and (done["submitted"], done["voted"]) == (10, 14)
     contrary = _why("proposals", "the same vote again changes nothing; ano")
     assert [operation["params"]["vote"] for operation in contrary["operations"]] == ["yes", "yes", "no", "abstain"]
     after = contrary["then"]["governance"]["protocol"][0]
     assert after["exploration_votes"] == {"v": "yes"} and after["double_votes"] == [
-        {"voter": "v", "phase": "exploration", "level": 1000, "punished": False}]
+        {"voter": "v", "phase": "exploration", "level": 1000, "reported": False}]
     replaced = _why("proposals", "on the treasury track a vote is recorded")["then"]["governance"]["treasury"][0]
     assert replaced["votes"] == {"v": "no", "w": "abstain"} and "double_votes" not in replaced
     asked = _why("proposals", "an account that is no validator submits a treasury proposal")
@@ -2389,7 +2590,8 @@ def test_a_chain_of_eight_blocks_holds_the_kinds_the_document_names(read):
     assert [record["from"] for record in chain] == ["state_quick"] + [f"after_quick_{n}" for n in range(1, 8)]
     start, state, kinds, carried = objects["state_quick"], objects["state_quick"], set(), {}
     constants = start["constants"]
-    assert (constants["epoch_blocks"], constants["protocol_exploration_blocks"]) == (4, 2)
+    assert [constants[name] for name in ("epoch_blocks", "weight_period_blocks", "protocol_exploration_blocks")] == \
+        [2, 4, 2]
     states = [start]
     for record in chain:
         block = vectors.expand(record["block"])
@@ -2437,17 +2639,27 @@ def test_a_chain_of_eight_blocks_holds_the_kinds_the_document_names(read):
     assert protocol[3]["exploration_votes"] == {a: "yes", b: "no"} and protocol[4]["exploration_votes"][c] == "yes"
     assert not sch.tally(states[3]["consensus_set"], protocol[3]["exploration_votes"], "protocol")["passes"]
     assert sch.tally(states[3]["consensus_set"], protocol[4]["exploration_votes"], "protocol")["passes"]
-    # A vote that contradicts the first one is recorded, then reported: 30 parts in 100 of the stake.
-    assert protocol[3]["double_votes"] == [{"voter": b, "phase": "exploration", "level": 3, "punished": False}]
-    assert protocol[5]["double_votes"][0]["punished"] is True
+    # A vote that contradicts the first one is recorded, then reported, and the slash bites at the boundary that comes a
+    # wait later: 30 parts in 100 of the stake.
+    assert protocol[3]["double_votes"] == [{"voter": b, "phase": "exploration", "level": 3, "reported": False}]
+    assert protocol[5]["double_votes"][0]["reported"] is True
     stakes = lambda s: [validator["stake"] for validator in s["validators"]]              # noqa: E731
     weights = lambda s: [entry["stake"] for entry in s["consensus_set"]]                   # noqa: E731
-    assert stakes(states[4]) == [300_000_000, 100_000_000, 200_000_000] == weights(states[3])
-    assert stakes(states[5]) == [300_000_000, 70_000_000, 200_000_000]
-    # A delegation weighs from the snapshot that follows it, and its end weighs at once.
-    assert weights(states[4]) == [330_000_000, 120_000_000, 200_000_000]
-    assert weights(states[5]) == [300_000_000, 90_000_000, 200_000_000]
-    assert weights(states[7]) == [300_000_000, 70_000_000, 200_000_000] == weights(states[8]) == stakes(states[8])
+    waits = {"validator": b, "offence": 3, "due": 8,
+             "reporter": vectors.expand(chain[4]["block"])["transactions"][2]["sender"]}
+    assert [s["pending_slashes"] for s in states] == [[]] * 5 + [[waits]] * 3 + [[]]
+    assert stakes(states[7]) == [300_000_000, 100_000_000, 200_000_000] == weights(states[3])
+    assert stakes(states[8]) == [300_000_000, 70_000_000, 200_000_000]
+    # A delegation weighs from the first boundary that comes a wait after it, two levels here, and until its end is due.
+    first, second = (vectors.expand(chain[n]["block"])["transactions"][at]["sender"] for n, at in ((0, 0), (3, 1)))
+    assert [[s["delegations"].get(who, {}).get("ends_at") for s in states[1:]] for who in (first, second)] == \
+        [[None] * 4 + [8, 8, 8, None], [None] * 6 + [12, 12]]
+    assert [first in s["delegations"] for s in states] == [False] + [True] * 7 + [False]
+    assert [weights(s)[0] for s in states] == [300_000_000] * 4 + [330_000_000] * 4 + [300_000_000]
+    assert [weights(s)[1] for s in states] == [100_000_000] * 8 + [90_000_000]
+    # The weights of the period before are those of its last level, from its boundary to the next.
+    before = [[entry["stake"] for entry in s["previous_consensus_set"]] for s in states]
+    assert before == [weights(start)] * 4 + [weights(states[3])] * 4 + [weights(states[7])]
     # The bond of an attestation returns two levels after its revocation, and the bond of a payment with it.
     (identifier,) = states[1]["attestations"]
     assert [s["attestations"][identifier]["bond"] for s in states[1:5]] == [1_000, 1_000, 1_000, 0]
@@ -2466,43 +2678,46 @@ def test_a_chain_of_eight_blocks_holds_the_kinds_the_document_names(read):
         assert sentence in PARTS["9.18 A whole block"], sentence
     assert "which holds every kind of transaction" not in PARTS["9.18 A whole block"]
     # The six blocks that follow the chain: one for each rule of a key, and the twin of the last one. The five
-    # that hold a `rotate_key` come after them, and then the six blocks on the lowest constants, the last of
+    # that hold a `rotate_key` come after them, and then the seven blocks on the lowest constants, the last of
     # the file.
     after = FILE["transitions"][FILE["transitions"].index(chain[-1]) + 1:]
     assert [record.get("rule") for record in after[:6]] == list(sch.KEY_RULES) + [None]
     assert after[5]["block"]["transactions"] == after[4]["block"]["transactions"]
-    assert len(after) == 17 and all(any(tx["kind"] == "rotate_key" for tx in record["block"]["transactions"])
+    assert len(after) == 18 and all(any(tx["kind"] == "rotate_key" for tx in record["block"]["transactions"])
                                     for record in after[6:11])
     assert [record["from"] for record in after[11:]] == \
-        ["state_shortest"] + [f"after_shortest_{n}" for n in range(1, 6)]
+        ["state_shortest"] + [f"after_shortest_{n}" for n in range(1, 7)]
 
 
-def test_a_chain_of_six_blocks_on_the_lowest_value_of_every_constant(read):
-    """Six blocks from the first state of the chain of eight, with every
+def test_a_chain_of_seven_blocks_on_the_lowest_value_of_every_constant(read):
+    """Seven blocks from the first state of the chain of eight, with every
     constant at the lowest value of its range. What is due a period later
-    is due in the same block, or in the next one: the bond of an
+    is due in the same block, or in one of the next three: the bond of an
     attestation returns in the block of its revocation, the snapshot is
-    taken again at every level, each vote is open at one level, and a
+    taken again at every other level, each vote is open at one level, and a
     slashed vote is recorded and forgotten by one block."""
     vectors, objects = sv.Vectors(NETWORK), dict(read["objects"])
-    chain = FILE["transitions"][-6:]
-    assert [record["from"] for record in chain] == ["state_shortest"] + [f"after_shortest_{n}" for n in range(1, 6)]
-    assert [record["name"] for record in chain] == [f"after_shortest_{n}" for n in range(1, 7)]
+    chain = FILE["transitions"][-7:]
+    assert [record["from"] for record in chain] == ["state_shortest"] + [f"after_shortest_{n}" for n in range(1, 7)]
+    assert [record["name"] for record in chain] == [f"after_shortest_{n}" for n in range(1, 8)]
     assert not any(record["from"].endswith(tuple(record["name"] for record in chain)) or
-                   record["from"] == "state_shortest" for record in FILE["transitions"][:-6])
+                   record["from"] == "state_shortest" for record in FILE["transitions"][:-7])
     start, quick = objects["state_shortest"], objects["state_quick"]
     constants = start["constants"]
     # The state of the chain of eight, and the lowest value of the range of every constant: one less is refused.
     assert {name: value for name, value in start.items() if name != "constants"} == \
         {name: value for name, value in quick.items() if name != "constants"}
     assert constants == objects["state_lowest"]["constants"] != quick["constants"]
+    longer = ("weight_period_blocks", "delegation_unbonding_blocks")
     for name, type_, _ in sch.CONSTANTS.fields:
         assert sch.verdict("state", {**start, "constants": {**constants, name: constants[name] - 1}}, NETWORK) == \
-            "out_of_range", name
+            ("inconsistent" if name in longer else "out_of_range"), name
     assert {name for name, value in constants.items() if value == 0} == \
         {"attestation_unbonding_blocks", "protocol_bond", "treasury_bond"}
     assert all(value == 1 for name, value in constants.items() if name.endswith(("_blocks", "_seconds"))
-               and name != "attestation_unbonding_blocks")
+               and name not in ("attestation_unbonding_blocks", *longer))
+    # An epoch and a wait, and that period and a window of reports.
+    assert (constants["weight_period_blocks"], constants["delegation_unbonding_blocks"]) == (2, 3)
     state, states, kinds = start, [start], set()
     for record in chain:
         block = vectors.expand(record["block"])
@@ -2515,7 +2730,7 @@ def test_a_chain_of_six_blocks_on_the_lowest_value_of_every_constant(read):
         assert state["constants"] == constants and state["level"] == len(states) - 1
     assert kinds == {"attest", "revoke_attestation", "delegate_stake", "undelegate_stake", "governance_propose",
                      "governance_vote", "release_payment", "slash_consensus_equivocation"}
-    assert [record["then"]["failed"] for record in chain] == [[], [0], [], [3], [2], []]
+    assert [record["then"]["failed"] for record in chain] == [[], [0], [], [3], [2], [], []]
     a, b, c = (validator["address"] for validator in start["validators"])
     blocks = [vectors.expand(record["block"])["transactions"] for record in chain]
     million = 1_000_000
@@ -2529,23 +2744,23 @@ def test_a_chain_of_six_blocks_on_the_lowest_value_of_every_constant(read):
         "issuer": statement["sender"], **statement["params"], "bond": 0, "issued_at": 1, "revoked_at": 1,
         "slashed": False}
     assert states[1]["balances"][statement["sender"]] == start["balances"][statement["sender"]] - 2 * 1000
-    # The snapshot is taken again at every level: a delegation weighs from the block that makes it, and its
-    # end from the block that ends it. It is released one level later.
+    # The snapshot is taken again at every other level, and counts what waited one level: a delegation weighs from the
+    # boundary after the block that makes it, and stops at the one after its end is asked. It returns three levels
+    # later.
     delegator = blocks[0][2]["sender"]
     assert weights(start) == stakes(start) == [300 * million, 100 * million, 200 * million]
-    assert weights(states[1]) == [300 * million, 120 * million, 200 * million] and stakes(states[1]) == stakes(start)
-    assert weights(states[2]) == stakes(start) and states[2]["delegations"] == {}
-    (leaving,) = states[2]["delegation_unbonding"]
-    assert (leaving["delegator"], leaving["unbonding_from"], leaving["release_at"]) == (delegator, 2, 3)
-    assert states[3]["delegation_unbonding"] == []
-    assert states[3]["balances"][delegator] == states[2]["balances"][delegator] + 20 * million
-    assert all(weights(s) == [v["stake"] + sch._delegated(s, v["address"]) for v in s["validators"]] for s in states)
+    assert [weights(s)[1] // million for s in states] == [100, 100, 120, 120, 100, 100, 70, 70]
+    assert states[2]["delegations"][delegator]["ends_at"] == 4 and states[4]["delegations"] == {}
+    (leaving,) = states[4]["delegation_unbonding"]
+    assert (leaving["delegator"], leaving["unbonding_from"], leaving["release_at"]) == (delegator, 4, 7)
+    left = {**leaving, "amount": 14 * million, "tranches": [{"level": 1, "amount": 14 * million}]}
+    assert [s["delegation_unbonding"] for s in states] == [[]] * 4 + [[leaving], [leaving], [left], []]
     # Each phase is one level long, and each vote is open at one level: a vote sent a level earlier fails.
     protocol = [s["governance"]["protocol"][0] if s["governance"]["protocol"] else None for s in states]
     treasury = [s["governance"]["treasury"][0] if s["governance"]["treasury"] else None for s in states]
     assert [p and p["phase"] for p in protocol] == [None, "submitted", "exploration", "cooldown", "adoption",
-                                                    "activated", None]
-    assert [p and p["phase"] for p in treasury] == [None, "submitted", "voting", "passed", "executed", None, None]
+                                                    "activated", None, None]
+    assert [p and p["phase"] for p in treasury] == [None, "submitted", "voting", "passed", "executed", None, None, None]
     assert (protocol[1]["bond"], treasury[1]["bond"]) == (0, 0)
     assert blocks[1][0]["kind"] == "governance_vote" and protocol[2]["exploration_votes"] == {}
     assert protocol[3]["exploration_votes"] == protocol[5]["adoption_votes"] == treasury[3]["votes"] == \
@@ -2575,30 +2790,39 @@ def test_a_chain_of_six_blocks_on_the_lowest_value_of_every_constant(read):
     assert reports[0]["params"] == reports[1]["params"] == blocks[4][2]["params"]
 
     def reported(found: dict, level: int, operations: list) -> dict:
-        tables = {name: found[name] for name in ("validators", "consensus_set", "delegations", "delegation_unbonding",
-                                                 "attestations", "consensus_slashes")}
-        return sch.slash({"level": level, "delegation_unbonding_blocks": constants["delegation_unbonding_blocks"],
-                          "protocol": found["governance"]["protocol"], **tables}, operations)
+        tables = {name: found[name] for name in ("validators", "delegations", "delegation_unbonding", "attestations",
+                                                 "consensus_slashes", "pending_slashes")}
+        return sch.slash({"level": level, "protocol": found["governance"]["protocol"], **tables,
+                          **{name: constants[name] for name in ("report_window_blocks", "weight_period_blocks",
+                                                                "backup_key_delay_blocks")}},
+                         operations)
 
     said = reported(states[3], 4, reports)
-    assert said["did"] == ["slashed", "slashed_already"] and said["consensus_slashes"] == [vote]
+    assert said["did"] == ["reported", "slashed_already"] and said["consensus_slashes"] == [vote]
     assert reported(states[4], 5, blocks[4][2:])["did"] == ["too_old"]
     assert all(s["consensus_slashes"] == [] for s in states)
-    assert stakes(states[3]) == stakes(start) and stakes(states[4]) == [300 * million, 70 * million, 200 * million]
-    assert weights(states[4]) == stakes(states[4])
+    # The slash waits one level, then the boundary of level 6. It bites a level before the block that releases the
+    # delegation that stopped weighing at the level after the offence.
+    assert [s["pending_slashes"] for s in states] == [[]] * 4 + [said["pending_slashes"]] * 2 + [[]] * 2
+    assert said["pending_slashes"] == [{"validator": b, "offence": 3, "reporter": reports[0]["sender"], "due": 6}]
+    assert stakes(states[5]) == stakes(start) and stakes(states[6]) == [300 * million, 70 * million, 200 * million]
+    assert states[7]["balances"][delegator] == states[5]["balances"][delegator] + 14 * million
+    assert states[6]["balances"][reports[0]["sender"]] == states[5]["balances"][reports[0]["sender"]] + 3 * million
     # The parameters change once the second vote is counted, after the reward of that block: the block after
     # it shares its reward by the new `treasury_share_ppm`.
     assert states[4]["parameters"] == start["parameters"]
     assert states[5]["parameters"] == {**start["parameters"], "treasury_share_ppm": 100_000} == states[6]["parameters"]
-    shared = [(after["total_supply"] - before["total_supply"],
+    burned = (0, 27 * million + 6 * million)               # by the slash of level 6: of the stake, and of the tranche
+    shared = [(after["total_supply"] - before["total_supply"] + gone,
                after["balances"][start["treasury_address"]] - before["balances"][start["treasury_address"]])
-              for before, after in zip(states[4:6], states[5:7])]
+              for gone, before, after in zip(burned, states[4:6], states[5:7])]
     assert [minted * ppm // million for (minted, _), ppm in zip(shared, (50_000, 100_000))] == \
         [share for _, share in shared] == [1_330, 2_661]
     assert states[6]["governance"] == {"protocol": [], "treasury": []} == start["governance"]
-    for sentence in ("Six blocks follow on the first state of that chain with every constant at the lowest value of "
-                     "its range (section 9.12): periods and phases of one block, an epoch of one block, a bond of an "
-                     "attestation that is held no block at all, and no bond for a proposal.",
+    for sentence in ("Seven blocks follow on the first state of that chain with every constant at the lowest value "
+                     "of its range (section 9.12): periods and phases of one block, an epoch of one block, a period "
+                     "of the weights of two and a delegation held for three, a bond of an attestation that is held no "
+                     "block at all, and no bond for a proposal.",
                      "the bond of an attestation returns in the block of its revocation",
                      "a slashed vote is recorded and forgotten by one block"):
         assert sentence in PARTS["9.18 A whole block"], sentence
@@ -2609,10 +2833,12 @@ def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
     the state a block leads to is the first state with what the vector
     removes and puts in place, it keeps every rule of section 9.12, and its
     root is in the header of the block."""
-    assert len(FILE["transitions"]) == 53 and FILE["whole_block_rules"] == sch.WHOLE_BLOCK_RULES
+    assert len(FILE["transitions"]) == 58 and FILE["whole_block_rules"] == sch.WHOLE_BLOCK_RULES
     vectors, objects = sv.Vectors(NETWORK), dict(read["objects"])
     invalid: collections.Counter = collections.Counter()
     kinds: set[str] = set()
+    written: set[str] = set()
+    lost: set[str] = set()
     for record in FILE["transitions"]:
         state, block = objects[record["from"]], vectors.expand(record["block"])
         assert sch.verdict("state", state, NETWORK) == "accepted" == sch.verdict("block", block, NETWORK), record["why"]
@@ -2637,6 +2863,14 @@ def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
         assert sch.state_root(NETWORK, after).hex() == then["state_root"] == header["state_root"]
         assert after["level"] == header["level"] == state["level"] + 1 and after["total_supply"] == sch.held(after)
         kinds |= {tx["kind"] for tx in block["transactions"]}
+        # The bits of the draws: one more, the last of the hash of the parent, and the seed is those bits at the end of
+        # an epoch.
+        bits = [f"{int(found['draw_bits'], 16):0384b}" for found in (state, after)]
+        assert bits[1] == bits[0][1:] + str(bytes.fromhex(header["parent_hash"])[-1] & 1), record["why"]
+        opens = after["level"] % after["constants"]["epoch_blocks"] == 0
+        assert after["draw_seed"] == (after if opens else state)["draw_bits" if opens else "draw_seed"], record["why"]
+        written.add(bits[1][-1])
+        lost.add(bits[0][0])
         # A sender has a key: the one the state holds, or the one its first transaction carries.
         senders = {tx["sender"] for tx in block["transactions"]}
         assert senders <= set(after["keys"]) and set(after["keys"]) - set(state["keys"]) <= senders
@@ -2654,6 +2888,7 @@ def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
             assert record["name"] not in objects
             objects[record["name"]] = after
     assert kinds == set(sch.KINDS) and len(kinds) == 15                  # every kind, a `rotate_key` among them
+    assert written == lost == {"0", "1"}                                 # both bits enter, and both fall out
     assert invalid == {"wrong_level": 2, "wrong_state_root": 2, "wrong_nonce": 1, "block_too_large": 3,
                        "too_many_executions": 2, "contracts_grow_too_much": 1,
                        **{rule: 1 for rule in sch.KEY_RULES}, "key_known": 2}
@@ -2673,18 +2908,38 @@ def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
     # The block in which every step has something to do.
     due, after = objects["state_due"], objects["after_due"]
     busy = next(record for record in FILE["transitions"] if record.get("name") == "after_due")
-    assert busy["then"]["failed"] == [1] and due["level"] + 1 == 1200 == 10 * due["constants"]["epoch_blocks"]
+    assert busy["then"]["failed"] == [1] and due["level"] + 1 == 1500 == 3 * due["constants"]["weight_period_blocks"]
     # A transfer of all that its sender holds succeeds, and the sender leaves `balances`.
     emptied = vectors.expand(busy["block"])["transactions"][2]
     assert (emptied["kind"], emptied["fee"], emptied["amount"]) == ("transfer", 0, due["balances"][emptied["sender"]])
     assert f"balances.{emptied['sender']}" in busy["then"]["remove"] and emptied["sender"] not in after["balances"]
     assert sum(a["bond"] for a in due["attestations"].values()) - sum(a["bond"] for a in after["attestations"].values()) == 250
-    assert len(due["delegation_unbonding"]) - len(after["delegation_unbonding"]) == 1
+    assert [leaving["release_at"] for leaving in due["delegation_unbonding"]] == [1500, 2000]
+    assert [(leaving["unbonding_from"], leaving["release_at"]) for leaving in after["delegation_unbonding"]] == \
+        [(1000, 2000), (1500, 2500)]
+    assert after["previous_consensus_set"] == due["consensus_set"]
     for track, left in (("protocol", 1), ("treasury", 1)):
         assert len(due["governance"][track]) - len(after["governance"][track]) == left
     assert len(due["consensus_slashes"]) - len(after["consensus_slashes"]) == 1
     assert after["parameters"] != due["parameters"] and after["consensus_set"] != due["consensus_set"]
-    # A first vote that the weights of the moment would have passed, and the snapshot rejects.
+    # What the snapshot counts is as old as the wait: one tranche of the two, at the level of the edge.
+    wait, tranches = due["constants"]["backup_key_delay_blocks"], [
+        tranche for holding in due["delegations"].values() for tranche in holding["tranches"]]
+    assert [tranche["amount"] for tranche in tranches if tranche["level"] == 1500 - wait] == [600_000_000]
+    assert [tranche["amount"] for tranche in tranches if tranche["level"] == 1501 - wait] == [400_000_000]
+    assert [new["stake"] - old["stake"] for old, new in zip(due["consensus_set"], after["consensus_set"])] == \
+        [0, 0, 600_000_000, 0]
+    assert [drawn["stake"] - weight["stake"]
+            for drawn, weight in zip(after["draw_weights"], after["consensus_set"])] == [300, 0, 0, 0]
+    # The same block when a slash bites in it: the vote reads the weight the slash leaves, by the last snapshot.
+    bitten, left = objects["state_due_slashes"], objects["after_due_slashes"]
+    (slash,) = bitten["pending_slashes"]
+    assert slash["due"] == 1500 and left["pending_slashes"] == []
+    votes = next(p for p in bitten["governance"]["protocol"] if p["proposal_id"] == "b1" * 48)["exploration_votes"]
+    assert votes[slash["validator"]] == "no"
+    assert next(p for p in left["governance"]["protocol"] if p["proposal_id"] == "b1" * 48)["phase"] == "cooldown"
+    assert not sch.tally(left["consensus_set"], votes, "protocol")["passes"]
+    # A first vote that all that backs the validators would have passed, and the snapshot rejects.
     rejected = next(p for p in due["governance"]["protocol"] if p["proposal_id"] == "b3" * 48)
     assert next(p for p in after["governance"]["protocol"] if p["proposal_id"] == "b3" * 48)["phase"] == "rejected"
     of_the_moment = [{"address": v["address"], "stake": v["stake"] + sch._delegated(due, v["address"])}
@@ -2692,7 +2947,7 @@ def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
     assert sch.tally(of_the_moment, rejected["exploration_votes"], "protocol")["passes"]
     assert not sch.tally(due["consensus_set"], rejected["exploration_votes"], "protocol")["passes"]
     # A first vote that passes with exactly four fifths by the snapshot, and that neither the stakes alone nor
-    # the weights of the moment would pass.
+    # all that backs the validators would pass.
     rests = next(p for p in due["governance"]["protocol"] if p["proposal_id"] == "b1" * 48)
     assert next(p for p in after["governance"]["protocol"] if p["proposal_id"] == "b1" * 48)["phase"] == "cooldown"
     exact = sch.tally(due["consensus_set"], rests["exploration_votes"], "protocol")
@@ -2740,7 +2995,7 @@ def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
     assert cancelled["total_supply"] == sch.INT_MAX - 5_000_000
     # What these vectors do not hold is refused loudly, so that no vector passes for a reason it does not give.
     full = objects["state_full"]
-    header = {"level": full["level"] + 1, "proposer": full["validators"][0]["address"]}
+    header = {"level": full["level"] + 1, "proposer": full["validators"][0]["address"], "parent_hash": "ab" * 48}
     sender = next(address for address in full["nonces"] if full["balances"].get(address, 0) >= 1000)
     keyless = next(address for address in full["balances"]
                    if address not in full["keys"] and address != full["treasury_address"])

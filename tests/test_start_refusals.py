@@ -47,7 +47,8 @@ from kern.storage import Storage
 ROOT = Path(__file__).resolve().parent.parent
 DEEP = "[" * 100_000 + "]" * 100_000        # nested without end: decoding it can take a process down
 MAINNET = "kern-mainnet-midgard"            # a `chain_id` that names a main network
-NOTE = 1_209_600                            # the wait of a backup key the note gives a network that holds value
+WAITS = chain_v1.VALUED                     # the periods of a network that holds value, the wait of the note among them
+NOTE = WAITS["backup_key_delay_blocks"]
 
 
 def _files(directory):
@@ -502,9 +503,8 @@ GENESIS_FILES = [
 
 
 # What a network that holds value keeps of its constants, beside the wait of a backup key: one creation and one call of
-# a contract a block, the bytes they add to the contracts, and the length of an epoch, which an unbonding covers.
-OF_VALUE = {"creations_per_block": 1, "calls_per_block": 1, "contract_bytes_per_block": 81_920, "epoch_blocks": 14_400,
-            "delegation_unbonding_blocks": 14_400}
+# a contract a block, the bytes they add to the contracts, and the length of an epoch. The waits are those of WAITS.
+OF_VALUE = {"creations_per_block": 1, "calls_per_block": 1, "contract_bytes_per_block": 81_920, "epoch_blocks": 14_400}
 
 
 def _on_the_main_network(genesis):
@@ -513,7 +513,7 @@ def _on_the_main_network(genesis):
     value of the note, its other constants those of OF_VALUE. Its fee floor
     is on, as in every genesis of the helpers that does not turn it off."""
     state = genesis["state"]
-    constants = {**state["constants"], **OF_VALUE, "backup_key_delay_blocks": NOTE}
+    constants = {**state["constants"], **OF_VALUE, **WAITS}
     assert state["parameters"]["fee_floor_enabled"] is True
     return {**genesis, "holds_value": True, "state": {**state, "chain_id": MAINNET, "constants": constants}}
 
@@ -615,7 +615,7 @@ def _address(seed: bytes) -> str:
 def _holding(validators=(), funded=(), guardian=None) -> dict:
     """The genesis of _of_unpublished_seeds, with more validators, funded
     addresses, or a guardian."""
-    constants = {**OF_VALUE, "backup_key_delay_blocks": NOTE}
+    constants = {**OF_VALUE, **WAITS}
     pairs = [identities_v1.fresh(), *(keys.Keypair(seed, identities_v1.NETWORK) for seed in validators)]
     state = chain_v1.first_state([(pair, chain_v1.STAKE) for pair in pairs], {address: 5 for address in funded},
                                  {}, constants)
@@ -764,7 +764,7 @@ def _of_unpublished_seeds(parameters=None) -> dict:
     note, its other constants those of OF_VALUE, and its validator an
     identity of the reserve, which the guard does not look for: inside a
     test only."""
-    constants = {**OF_VALUE, "backup_key_delay_blocks": NOTE}
+    constants = {**OF_VALUE, **WAITS}
     state = chain_v1.first_state([(identities_v1.fresh(), chain_v1.STAKE)], {}, parameters or {}, constants)
     return {**chain_v1.genesis({**state, "chain_id": MAINNET}), "holds_value": True}
 
@@ -824,6 +824,37 @@ def test_a_network_that_holds_value_whose_backup_keys_wait_less_than_the_note_is
     assert kern.node.NOTE_BACKUP_KEY_DELAY_BLOCKS == NOTE
 
 
+def test_a_network_that_holds_value_reports_an_offence_for_a_day_and_moves_its_weights_every_28_days_at_most(
+        tmp_path, capsys):
+    """The window of the reports is 86,400 levels at least, and a period of
+    the weights 2,419,200 at most, twice the wait of the note. A network of
+    tests takes others."""
+    held = _of_unpublished_seeds()
+
+    def timed(**periods: int) -> dict:
+        return {**held, "state": {**held["state"], "constants": {**held["state"]["constants"], **periods}}}
+
+    for periods in ({}, {"report_window_blocks": 86_400}, {"report_window_blocks": 2**32 - 1},
+                    {"weight_period_blocks": 2_419_200}, {"weight_period_blocks": 1_224_000}):
+        kern.node.check_genesis_safety(timed(**periods))
+    for name, value, said in (
+            ("report_window_blocks", 1, "an offence can be reported for 1 levels, fewer than 86,400"),
+            ("report_window_blocks", 86_399, "an offence can be reported for 86,399 levels, fewer than 86,400"),
+            ("weight_period_blocks", 2_419_201, "its weights change every 2,419,201 levels, more than 2,419,200"),
+            ("weight_period_blocks", 2**32 - 1, "its weights change every 4,294,967,295 levels, more than 2,419,200")):
+        with pytest.raises(kern.node.GenesisRefused) as refusal:
+            kern.node.check_genesis_safety(timed(**{name: value}))
+        assert str(refusal.value) == f"genesis '{MAINNET}' holds value, and {said}"
+        tests = {member: given for member, given in timed(**{name: value}).items() if member != "holds_value"}
+        kern.node.check_genesis_safety({**tests, "state": {**tests["state"], "chain_id": chain_v1.CHAIN}})
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(timed(report_window_blocks=86_399)))
+    assert _init(path, tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), f"invalid genesis: genesis '{MAINNET}' holds value, and an offence can be reported")
+    assert not (tmp_path / "node").exists()
+    assert (kern.node.LEAST_REPORT_WINDOW_BLOCKS, kern.node.MOST_WEIGHT_PERIOD_BLOCKS) == (86_400, 2 * NOTE)
+
+
 def test_a_network_that_holds_value_dates_a_first_proposal_10_to_300_seconds_behind(tmp_path, capsys):
     """How far behind the clock of a validator a first proposal may be
     dated: on a network that holds value, 10 seconds at least and 300 at
@@ -879,17 +910,22 @@ def test_a_network_that_holds_value_has_one_creation_and_one_call_a_block_at_mos
 @pytest.mark.parametrize("name, kept, refused, words", [
     ("contract_bytes_per_block", (1, 81_920), (81_921, 1_048_576, 2**32 - 1),
      "its blocks add up to {:,} bytes to the contracts of the state, more than 81,920"),
-    ("epoch_blocks", (14_400, 1_000_000), (1, 120, 14_399), "its epochs last {:,} levels, fewer than 14,400"),
+    ("epoch_blocks", (14_400, 1_209_600), (1, 120, 14_399), "its epochs last {:,} levels, fewer than 14,400"),
 ])
 def test_a_network_that_holds_value_bounds_what_a_block_adds_and_the_length_of_an_epoch(tmp_path, capsys, name, kept,
                                                                                         refused, words):
     """The most bytes a block adds to the contracts, and the fewest levels of
     an epoch: a network that holds value keeps both, whoever wrote its
-    genesis. A network of tests takes what it is given."""
+    genesis. A network of tests takes what it is given. The period of the
+    weights is the shortest one of that epoch, and two of them pass before
+    a delegation that has stopped weighing is released."""
     held = _of_unpublished_seeds()
 
     def given(value: int) -> dict:
-        constants = {**held["state"]["constants"], "delegation_unbonding_blocks": 2_000_000, name: value}
+        constants = {**held["state"]["constants"], name: value}
+        epoch = constants["epoch_blocks"]
+        period = (NOTE + epoch + epoch - 1) // epoch * epoch
+        constants.update(weight_period_blocks=period, delegation_unbonding_blocks=2 * period)
         return {**held, "state": {**held["state"], "constants": constants}}
 
     for value in kept:

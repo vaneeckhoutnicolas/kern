@@ -352,7 +352,7 @@ class _Asked(transition.Verifier):
 
 
 def _reports(value: dict, block: dict) -> dict:
-    """What each report of a block of one transaction does: `slashed`, or
+    """What each report of a block of one transaction does: `reported`, or
     the rule that makes it fail. The rules of section 9.17 that a report
     breaks without its signatures are those the module names on the tables
     of the state; `votes_not_signed` is said where they all hold and the
@@ -365,14 +365,15 @@ def _reports(value: dict, block: dict) -> dict:
     tx = block["transactions"][0]
     tables = {name: value[name] for name in transition.SLASHED_TABLES if name != "protocol"}
     tables.update(level=value["level"] + 1, protocol=value["governance"]["protocol"],
-                  delegation_unbonding_blocks=value["constants"]["delegation_unbonding_blocks"])
+                  **{name: value["constants"][name] for name in ("report_window_blocks", "weight_period_blocks",
+                                                                 "backup_key_delay_blocks")})
     unsigned = transition.slash(tables, [{"sender": tx["sender"], "kind": tx["kind"], "params": tx["params"]}])
     asked = _Asked()
     answer = transition.apply_verified_by(asked, NETWORK, value, block)
     did = unsigned["did"][0]
-    if did in ("slashed", "nothing_to_take") and False in asked.answered:
+    if did in ("reported", "due_out_of_range", "pending_full", "nothing_to_take") and False in asked.answered:
         did = transition.EVIDENCE_RULE
-    assert (did == "slashed") == (answer["failed"] == []), (did, answer)
+    assert (did == "reported") == (answer["failed"] == []), (did, answer)
     assert (did in transition.SLASH_RULES) == (asked.answered == [])
     return {"0": did}
 
@@ -504,6 +505,7 @@ def _reported(build: Build, program: str) -> None:
     parent = {"version": 1, "level": 1_000, "payload_round": 0, "timestamp": chain_v1.MOMENT + 1_000,
               "parent_hash": "ab" * 48, "state_root": kern_state.state_root(NETWORK, value).hex(),
               "txs_root": keys.merkle_root(NETWORK, []).hex(), "witness_root": keys.merkle_root(NETWORK, []).hex(),
+              "draw_salt": "5a" * 16,
               "proposer": validators[0].address}
     proposer = _drawn(validators, value, parent)
     nonce = value["nonces"][account.address]
@@ -518,13 +520,13 @@ def _reported(build: Build, program: str) -> None:
 
     old_a, old_b = vote(800, "11" * 48, offender), vote(800, "22" * 48, offender)
     report("two votes of level 800 signed by the key the validator had at that level, before its rotation",
-           old_a, old_b, "slashed")
+           old_a, old_b, "reported")
     report("the same votes signed by the key that is current now, from level 801", vote(800, "11" * 48, newer),
            vote(800, "22" * 48, newer), "votes_not_signed")
     report("the same votes, the ML-DSA part of the signature of the second one damaged", old_a,
            {**old_b, "signature": build.damaged(old_b["signature"], "mldsa")}, "votes_not_signed")
     report("two votes of level 801 signed by the new key, which is the key of that level",
-           vote(801, "11" * 48, newer), vote(801, "22" * 48, newer), "slashed")
+           vote(801, "11" * 48, newer), vote(801, "22" * 48, newer), "reported")
     report("two votes of level 600 signed by the key of their level: too old, whatever the signatures",
            vote(600, "11" * 48, offender), vote(600, "22" * 48, offender), "too_old")
     report("two votes of level 600 signed by a key that is not the one of their level: too old, the rule that comes "
@@ -545,7 +547,7 @@ def _reported_by_go(build: Build) -> None:
     parent = {"version": 1, "level": value["level"], "payload_round": 0,
               "timestamp": chain_v1.MOMENT + value["level"], "parent_hash": "ab" * 48,
               "state_root": kern_state.state_root(NETWORK, value).hex(), "txs_root": root, "witness_root": root,
-              "proposer": validators[0].address}
+              "draw_salt": "5a" * 16, "proposer": validators[0].address}
     proposer = _drawn(validators, value, parent)
 
     def vote(block_hash: str, valid_round: Optional[int] = None) -> dict:
@@ -559,7 +561,7 @@ def _reported_by_go(build: Build) -> None:
 
     under, without = vote("11" * 48, 1), vote("22" * 48)
     report("two pre-endorsements of level 800 for two blocks, the first of a block proposed again: it signs the valid "
-           "round 1", under, without, "slashed")
+           "round 1", under, without, "reported")
     report("two pre-endorsements of one block under two valid rounds, 1 and 2: no offence", under,
            vote("11" * 48, 2), "not_an_offence")
     report("the two pre-endorsements for two blocks, the valid round of the first taken away",
@@ -583,7 +585,7 @@ def _parting_round(pairs: list, value: dict, parent: dict, transactions: list) -
     draw names one validator with `draw_weights` of the state before the
     block that holds these transactions, and another with a list of weights
     that it does not read: `draw_weights` of the state the block leads to,
-    when the block takes the snapshot of an epoch, and otherwise
+    when the block opens an epoch on other weights, and otherwise
     `consensus_set` of the state before it. The header of that round says
     which list is read. Round 0 when the two lists are the same."""
     building = transition.begin(NETWORK, value, _drawn(pairs, value, parent).address, parent_hash=_hash(parent))
@@ -598,63 +600,61 @@ def _parting_round(pairs: list, value: dict, parent: dict, transactions: list) -
                                                                   round_))
 
 
-def _weights_of_a_level(build: Build, program: str, name: str, weights: list, epoch: bool,
+def _weights_of_a_level(build: Build, program: str, name: str, weights: list, delegated: bool,
                         holds_before: list[int], holds_after: list[int]) -> dict:
     """Section 9.6, read with docs/consensus-wire.md: a certificate of the
     block of level H is judged on the state before that block. Three kinds
-    of blocks change weights at once: the block that closes an epoch takes
-    the snapshot again, a report slashes a validator in the block that
-    holds it, and the end of a delegation lowers the weight of its
-    validator in the block that holds it (section 9.16). For each, a
-    certificate that holds the quorum on the state before the block and
-    not on the state after it, or the other way round: the vector says the
-    verdict on the state before, and what the weights of the state after
-    would say, which is the other one. The signers of each are given, or
-    none where the weights leave no such set: a slash of thirty parts in a
-    hundred of one validator leaves one way only for each choice of
-    weights. The epoch is two blocks long: the delegation made in the
-    block of level 1 weighs from the snapshot the block of level 2 takes,
-    and the block of level 3 ends it. The draw reads the weights the epoch
-    opened with: the header of the block that takes the snapshot, and the
+    of blocks change weights at once, each the block of a boundary: the
+    snapshot it takes counts a delegation that has waited, a slash bites in
+    the block of the level at which it is due, and a delegation whose end is
+    due stops weighing in the block of that level (section 9.16). For each,
+    a certificate that holds the quorum
+    on the state before the block and not on the state after it, or the
+    other way round: the vector says the verdict on the state before, and
+    what the weights of the state after would say, which is the other one.
+    The signers of each are given, or none where the weights leave no such
+    set: a slash of thirty parts in a hundred of one validator leaves one
+    way only for each choice of weights. The wait is one block long, an
+    epoch two and a period of the weights four: the slash reported in the
+    block of level 3 bites in the block of level 4, the first boundary; the
+    delegation made in the block of level 3 weighs from the snapshot the
+    block of level 4 takes, that block asks for its end, and it stops
+    weighing in the block of level 8. The draw reads the weights the epoch
+    opened with: the header of the block that counts the delegation, and the
     one of the block that follows a slash or the end of the delegation, are
     each of a round at which another list of weights names another validator
-    (`_parting_round`). Returns the block that changes the weights by a
-    snapshot or a slash."""
+    (`_parting_round`). The blocks between are built and are not in the
+    file. Returns the block of level 4."""
     validators = [build.identity(number, program) for number in VALIDATORS]
     account = build.identity(ACCOUNT, program)
     funded = {**{pair.address: FUNDS for pair in validators}, account.address: FUNDS}
-    constants = {"epoch_blocks": 2} if epoch else {}
-    start = build.keep(name, build.first_state([(pair, weight) for pair, weight in zip(validators, weights)], funded,
-                                               constants))
-    value = build.states[start]
+    value = build.first_state([(pair, weight) for pair, weight in zip(validators, weights)], funded, {
+        "epoch_blocks": 2, "weight_period_blocks": 4, "backup_key_delay_blocks": 1, "declaration_blocks": 1})
     parent = kern_state.first_header(chain_v1.genesis(value))
-    if epoch:
+    if delegated:
         first_tx = build.sent(account, "delegate_stake", 0, carry=True, amount=3 * STAKE,
                               params={"validator": validators[0].address})
     else:
         offender = validators[0]
-        votes = [chain_v1.vote(offender, "endorse", 1, 0, block_hash, None) for block_hash in ("11" * 48, "22" * 48)]
+        votes = [chain_v1.vote(offender, "endorse", 3, 0, block_hash, None) for block_hash in ("11" * 48, "22" * 48)]
         first_tx = build.sent(account, "slash_consensus_equivocation", 0, carry=True,
                               params={"msg_a": votes[0], "msg_b": votes[1]})
-    held = {1: [first_tx], 3: [build.sent(account, "undelegate_stake", 1)] if epoch else []}
-    chain, blocks = [(start, parent)], {}
-    for level in range(1, 5 if epoch else 3):
-        before, parent = chain[-1]
-        value = build.states[before]
-        round_ = _parting_round(validators, value, parent, held.get(level, []))
-        block = chain_v1.block(value, parent, _drawn(validators, value, parent, round_), held.get(level, []),
-                               round_=round_)
-        blocks[level] = block
-        build.whole(f"{name}: the block of level {level}", program, before, block, after=f"{name}_{level}",
-                    did=None if epoch or level > 1 else {"0": "slashed"})
-        build.judged("headers", f"{name}: the header of the block of level {level}, on the state before it",
-                     program, None, state=before,
-                     **(_first(build, before) if level == 1 else {"parent": parent}), header=block["header"])
-        chain.append((f"{name}_{level}", block["header"]))
-        if (epoch and level == 2) or (not epoch and level == 1):
-            closing = block
-    closed = 2 if epoch else 1
-    before, after = chain[closed - 1][0], chain[closed][0]
+    held = {3: [first_tx], 4: [build.sent(account, "undelegate_stake", 1)] if delegated else []}
+    blocks, kept = {}, (3, 4, 5, 8, 9)
+    for level in range(1, 10 if delegated else 6):
+        # A block that the file holds, or the parent of one, is signed by its program: no hash reads a signature.
+        pairs = validators if level in kept or level + 1 in kept else [
+            identities_v1.identity(number) for number in VALIDATORS]
+        round_ = _parting_round(pairs, value, parent, held.get(level, []))
+        block = chain_v1.block(value, parent, _drawn(pairs, value, parent, round_), held.get(level, []), round_=round_)
+        if level in kept:
+            before, blocks[level] = build.keep(f"{name}_{level - 1}", value), block
+            build.whole(f"{name}: the block of level {level}", program, before, block, after=f"{name}_{level}",
+                        did=None if delegated or level > 3 else {"0": "reported"})
+            build.judged("headers", f"{name}: the header of the block of level {level}, on the state before it",
+                         program, None, state=before, parent=parent, header=block["header"])
+        value, parent = transition.apply(NETWORK, value, block)["state"], block["header"]
+    closing, before, after = blocks[4], f"{name}_3", f"{name}_4"
     for signing, holds in ((holds_before, True), (holds_after, False)):
         if not signing:
             continue
@@ -665,31 +665,31 @@ def _weights_of_a_level(build: Build, program: str, name: str, weights: list, ep
         after_holds = transition.two_thirds(build.states[after], certificate["signatures"])
         assert after_holds is not holds                                  # the two readings part
         build.file["state_before"].append({
-            "why": f"{name}: a certificate of the block of level {closed} that holds the quorum on the state "
+            "why": f"{name}: a certificate of the block of level 4 that holds the quorum on the state "
                    f"{'before' if holds else 'after'} that block, and not on the state "
                    f"{'after' if holds else 'before'} it",
             "signed_by": program, "before": before, "block": closing, "after": after, "certificate": certificate,
             "rule": rule, "holds_after": after_holds})
-        if epoch:
-            # The level the epoch opens is weighed with the new weights.
-            following = chain[closed + 1][1]
+        if delegated:
+            # The level after the boundary is weighed with the new weights.
+            following = blocks[5]["header"]
             later = _certified(build, program, validators, {"header": following}, signing,
                                round_=following["payload_round"])
-            build.judged("certificates", f"{name}: the same signers certify the block of level {closed + 1}, which "
-                         "is weighed with the weights of the new epoch", program, "no_quorum" if holds else None,
+            build.judged("certificates", f"{name}: the same signers certify the block of level 5, which is weighed "
+                         "with the weights of the new period", program, "no_quorum" if holds else None,
                          state=after, certificate=later)
-    if epoch:
-        # The block of level 3 ends the delegation, and the weight of its validator comes down in that block.
-        before, after = chain[2][0], chain[3][0]
-        certificate = _certified(build, program, validators, blocks[3], [0, 1],
-                                 round_=blocks[3]["header"]["payload_round"])
+    if delegated:
+        # The delegation stops weighing in the block of level 8, and the weight of its validator comes down there.
+        before, after = f"{name}_7", f"{name}_8"
+        certificate = _certified(build, program, validators, blocks[8], [0, 1],
+                                 round_=blocks[8]["header"]["payload_round"])
         if transition.certificate_rule(NETWORK, build.states[before], certificate) is not None or \
                 transition.two_thirds(build.states[after], certificate["signatures"]):
             raise ValueError(f"{name}: the end of a delegation does not part the two readings")
         build.file["state_before"].append({
-            "why": f"{name}: a certificate of the block of level 3, which ends the delegation, that holds the quorum "
-                   "on the state before that block, and not on the state after it",
-            "signed_by": program, "before": before, "block": blocks[3], "after": after, "certificate": certificate,
+            "why": f"{name}: a certificate of the block of level 8, in which the delegation stops weighing, "
+                   "that holds the quorum on the state before that block, and not on the state after it",
+            "signed_by": program, "before": before, "block": blocks[8], "after": after, "certificate": certificate,
             "rule": None, "holds_after": False})
     return closing
 
@@ -993,17 +993,17 @@ def _pure(build: Build) -> None:
     set of weights at the edge of 64 bits, and the backup key that is
     current at a level, at both ends of its wait."""
     # Each set of weights at a level of its own: the first of a network, the one after it, one past an epoch of
-    # 120 levels, one past 2^32, and the last there is. The seed is the hash of a block.
+    # 120 levels, one past 2^32, and the last there is. The seed is any 48 bytes.
     draws = [([1], range(3), 1), ([1, 1, 1], range(12), 2), ([5, 3, 2], range(6), 121),
              ([1] * 7 + [INT_MAX - 7], range(4), 2**32 + 1), ([2**62, 2**62 - 1], range(4), INT_MAX)]
     seed = hashlib.sha3_384(b"kern signed vectors, a parent block").digest()
     for weights, rounds, level in draws:
         snapshot = [{"address": chain_v1.address(f"validator {place}"), "stake": weight}
                     for place, weight in enumerate(weights)]
-        entry = transition.draw_entry({"draw_hash": seed.hex(), "level": level - 1})
+        entry = transition.draw_entry({"draw_seed": seed.hex(), "level": level - 1})
         for round_ in rounds:
             build.file["draws"].append({
-                "draw_weights": snapshot, "draw_hash": seed.hex(), "level": level, "round": round_,
+                "draw_weights": snapshot, "draw_seed": seed.hex(), "level": level, "round": round_,
                 "entry": entry.hex(), "number": str(transition.proposer_draw(NETWORK, entry, round_)),
                 "proposer": transition.proposer(NETWORK, {"draw_weights": snapshot}, entry, round_)})
     # Whether each set holds the quorum is written here, and kern.transition must say the same.
@@ -1111,12 +1111,12 @@ def build(floor: dict = FLOOR, programs: Optional[dict[str, Sign]] = None) -> di
     first_by_go, _ = _first_transactions(made, "go")
     _rotations(made, "go", first_by_go)
     _reported(made, "python")
-    _weights_of_a_level(made, "go", "epoch", [STAKE] * 4, True, [1, 2, 3], [0, 1])
+    _weights_of_a_level(made, "go", "period", [STAKE] * 4, True, [1, 2, 3], [0, 1])
     heavy = _weights_of_a_level(made, "python", "slashing_4", [4 * STAKE, STAKE, STAKE, STAKE], False, [0, 1], [])
     _weights_of_a_level(made, "python", "slashing_2", [2 * STAKE, STAKE, STAKE, STAKE], False, [], [1, 2, 3])
     _consensus_by_python(made)
     _kept(made, "python", "the endorsements of a level whose first validator weighs four times each other one",
-          "slashing_4", _certified(made, "python", [made.identity(number, "python") for number in VALIDATORS], heavy,
+          "slashing_4_3", _certified(made, "python", [made.identity(number, "python") for number in VALIDATORS], heavy,
                                    [0, 1, 2, 3], round_=heavy["header"]["payload_round"]))
     _consensus_by_go(made, first_by_go)
     _reported_by_go(made)

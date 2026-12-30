@@ -21,7 +21,12 @@ root a header commits to, and from a genesis the block of level 0.
     current_backup_key(state, address, level)   its backup key at that level, which waits after a rotation
     unusable_keys(state)                 the keys of the registry that no signature could be verified with
     first_block_hash(genesis)            the hash of the block of level 0, the parent of the block of level 1
-    SCHEMAS, LIMITS                      the three schemas, the two limits of a state
+    matures_at(constants, level)         the level at which an effect on the weights signed at a level matures
+    last_snapshot(constants, level), counted(constants, snapshot, tranches)
+                                         the last snapshot of a level, and what a snapshot counts of a delegation
+    weighed(constants, leaving, tranche) whether a tranche weighed before its delegation stopped
+    still_held(constants, tables, leaving)   the delegations past their level of release that a pending slash reaches
+    SCHEMAS, LIMITS                      the three schemas, the limits of a state
 
 It changes no state: what a block does to one is not written here. It
 holds no state either, and a check reads the whole value it is given.
@@ -37,6 +42,7 @@ block of level 0 from it, and keeps the state of section 9.12.
 
 from __future__ import annotations
 
+import bisect
 from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from . import keys, schemas
@@ -49,7 +55,12 @@ from .schemas import (AMOUNT, CHAIN, CODE, FIELDS, HASH, INT_MAX, LEVEL, NETWORK
 LIMITS = {
     "validators": 1_024,
     "guardians": 8,
+    "pending_slashes_per_validator": 64,
 }
+# How many of the last places of the pending slashes of one validator give a slash that takes from all that weighed
+# (section 9.17). Two, one for each kind of vote: two blocks final at one round of a level take two votes of each kind
+# from the same validators.
+WIDE_PLACES = 2
 
 PERIOD = integer(1, ROUND_MAX)                       # a number of blocks
 STILL_HELD = integer(0, ROUND_MAX)                   # a number of blocks that can be none at all
@@ -81,6 +92,7 @@ DELEGATION = obj("delegation", [
     ("validator", address, True),
     ("amount", POSITIVE, True),
     ("tranches", list_of(TRANCHE, 1, None), True),
+    ("ends_at", LEVEL, False),
 ], [_tranches])
 UNBONDING = obj("unbonding delegation", [
     ("delegator", address, True),
@@ -122,7 +134,14 @@ DOUBLE_VOTE = obj("double vote", [
     ("voter", address, True),
     ("phase", choice("exploration", "adoption"), True),
     ("level", LEVEL, True),
-    ("punished", boolean, True),
+    ("reported", boolean, True),
+])
+PENDING_SLASH = obj("pending slash", [
+    ("validator", address, True),
+    ("offence", LEVEL, True),
+    ("reporter", address, True),
+    ("due", LEVEL, True),
+    ("ended_from", LEVEL, False),
 ])
 
 # The phases of a proposal, by track, and the two in which it is over.
@@ -225,9 +244,32 @@ _EACH_PARAMETER = [(name, type_, True) for name, type_, _ in schemas.PARAMETERS.
 STATE_PARAMETERS = obj("state parameters", _EACH_PARAMETER, [_rates_in_order, _floor_within_its_cap])
 
 
-def _unbonding_covers_an_epoch(constants: dict, network_id: bytes) -> None:
-    if constants["delegation_unbonding_blocks"] < constants["epoch_blocks"]:
-        raise Refused("inconsistent", "delegation_unbonding_blocks", "lower than epoch_blocks")
+def _a_period_is_made_of_epochs(constants: dict, network_id: bytes) -> None:
+    if constants["weight_period_blocks"] % constants["epoch_blocks"]:
+        raise Refused("inconsistent", "weight_period_blocks", "not a multiple of epoch_blocks")
+
+
+def _a_period_is_longer_than_a_wait(constants: dict, network_id: bytes) -> None:
+    """By one epoch at least, for the wait and for the time a declaration
+    counts. The two relations are for the emergency, which no rule of this
+    module describes. The epoch is a margin, for two branches that part by
+    less than one epoch (section 9.12)."""
+    for name in ("backup_key_delay_blocks", "declaration_blocks"):
+        if constants["weight_period_blocks"] < constants["epoch_blocks"] + constants[name]:
+            raise Refused("inconsistent", "weight_period_blocks", f"lower than epoch_blocks plus {name}")
+
+
+def _unbonding_covers_a_late_report(constants: dict, network_id: bytes) -> None:
+    """The weights of the period before count what stopped weighing for one
+    period more, and an offence of the level after the last of them is
+    reported a window later at the latest: what they count is still held
+    then. A period is longer than a wait, so an offence of the last level at
+    which a delegation answers is reported long before its release, and the
+    release reads the queue from there (`still_held`)."""
+    if constants["delegation_unbonding_blocks"] < \
+            constants["weight_period_blocks"] + constants["report_window_blocks"]:
+        raise Refused("inconsistent", "delegation_unbonding_blocks",
+                      "lower than weight_period_blocks plus report_window_blocks")
 
 
 def _delay_within_the_wait(constants: dict, network_id: bytes) -> None:
@@ -237,7 +279,9 @@ def _delay_within_the_wait(constants: dict, network_id: bytes) -> None:
 
 CONSTANTS = obj("constants", [
     ("epoch_blocks", PERIOD, True),
+    ("weight_period_blocks", PERIOD, True),
     ("delegation_unbonding_blocks", PERIOD, True),
+    ("report_window_blocks", PERIOD, True),
     ("attestation_unbonding_blocks", STILL_HELD, True),
     ("protocol_proposal_blocks", PERIOD, True),
     ("protocol_exploration_blocks", PERIOD, True),
@@ -257,7 +301,8 @@ CONSTANTS = obj("constants", [
     ("creations_per_block", EXECUTIONS, True),
     ("calls_per_block", EXECUTIONS, True),
     ("contract_bytes_per_block", ADDED_BYTES, True),
-], [_unbonding_covers_an_epoch, _delay_within_the_wait])
+], [_a_period_is_made_of_epochs, _a_period_is_longer_than_a_wait, _unbonding_covers_a_late_report,
+    _delay_within_the_wait])
 
 # ---------------------------------------------------------------------------
 # What the levels of a proposal say
@@ -300,6 +345,56 @@ def ended_in_time(track: str, proposal: Mapping[str, Any], constants: Mapping[st
 
 
 # ---------------------------------------------------------------------------
+# When an effect on the weights matures
+# ---------------------------------------------------------------------------
+
+# The signature schemes whose effects on the weights wait: scheme 1, the one of every transaction and of every vote
+# of the consensus.
+WAITING_SCHEMES = (keys.SCHEME,)
+
+
+def wait_of(constants: Mapping[str, int], scheme: int = keys.SCHEME) -> int:
+    """How many levels an effect on the weights waits, by the scheme of the
+    signatures that authorize it: `backup_key_delay_blocks`, the wait of a
+    backup key, for a scheme of WAITING_SCHEMES."""
+    return constants["backup_key_delay_blocks"] if scheme in WAITING_SCHEMES else 0
+
+
+def matures_at(constants: Mapping[str, int], level: int, scheme: int = keys.SCHEME) -> int:
+    """The level at which an effect on the weights matures, when the block
+    of `level` holds the signatures that authorize it: the first boundary,
+    a multiple of `weight_period_blocks`, that comes once it has waited. A
+    tranche weighs from the snapshot of that level, a delegation whose end
+    was asked stops weighing at it, and a slash that was reported bites at
+    it. Nothing else adds the wait to a level."""
+    waited = level + wait_of(constants, scheme)
+    return waited + -waited % constants["weight_period_blocks"]
+
+
+def last_snapshot(constants: Mapping[str, int], level: int) -> int:
+    """The level of the last snapshot of the weights, in the state of a
+    level: the last boundary that is not above it. A first state is a
+    snapshot, the one of level 0."""
+    return level - level % constants["weight_period_blocks"]
+
+
+def weighs(constants: Mapping[str, int], snapshot: int, tranche: Mapping[str, int]) -> bool:
+    """Whether the snapshot of a level counts a tranche: it has waited by then."""
+    return matures_at(constants, tranche["level"]) <= snapshot
+
+
+def counted(constants: Mapping[str, int], snapshot: int, tranches: Sequence[Mapping[str, int]]) -> int:
+    """What the snapshot of a level counts of a delegation, by its tranches."""
+    return sum(tranche["amount"] for tranche in tranches if weighs(constants, snapshot, tranche))
+
+
+def weighed(constants: Mapping[str, int], leaving: Mapping[str, Any], tranche: Mapping[str, int]) -> bool:
+    """Whether a tranche of a delegation that has stopped weighing weighed
+    before it did: the last snapshot of a level under that one counted it."""
+    return weighs(constants, last_snapshot(constants, leaving["unbonding_from"] - 1), tranche)
+
+
+# ---------------------------------------------------------------------------
 # Section 9.12: the rules that tie the tables of a state together. Each one
 # reads a value whose tables have passed their own checks.
 # ---------------------------------------------------------------------------
@@ -315,21 +410,23 @@ def _validators_once(state: dict, network_id: bytes) -> None:
     validating = _validating(state)
     if len(set(validating)) != len(validating):
         raise Refused("inconsistent", "validators", "an address twice")
-    for weights in ("consensus_set", "draw_weights"):
+    for weights in ("consensus_set", "previous_consensus_set", "draw_weights"):
         if [entry["address"] for entry in state[weights]] != validating:
             raise Refused("inconsistent", weights, "not the addresses of validators, in their order")
 
 
-def _weights_are_backed(state: dict, network_id: bytes) -> None:
-    """A weight is collateral: what the consensus counts for a validator is
-    never more than its own stake and what is delegated to it now."""
-    backing = {validator["address"]: validator["stake"] for validator in state["validators"]}
+def _weights_are_what_was_counted(state: dict, network_id: bytes) -> None:
+    """A weight is collateral, and it is read off the state: what the
+    consensus counts for a validator is its own stake and what the last
+    snapshot counted of the delegations to it that stand, as both are now."""
+    constants, snapshot = state["constants"], last_snapshot(state["constants"], state["level"])
+    weights = {validator["address"]: validator["stake"] for validator in state["validators"]}
     for delegation in state["delegations"].values():
-        if delegation["validator"] in backing:
-            backing[delegation["validator"]] += delegation["amount"]
+        if delegation["validator"] in weights:
+            weights[delegation["validator"]] += counted(constants, snapshot, delegation["tranches"])
     for position, entry in enumerate(state["consensus_set"]):
-        if entry["stake"] > backing[entry["address"]]:
-            raise Refused("inconsistent", f"consensus_set.{position}.stake", "more than the stake and the delegations")
+        if entry["stake"] != weights[entry["address"]]:
+            raise Refused("inconsistent", f"consensus_set.{position}.stake", "not the stake and what was counted")
 
 
 def _validators_have_keys(state: dict, network_id: bytes) -> None:
@@ -470,13 +567,118 @@ def _nothing_ahead(state: dict, network_id: bytes) -> None:
             raise Refused("inconsistent", where, "a level above the level of the state")
 
 
-def _unbonding_is_due_later(state: dict, network_id: bytes) -> None:
+def still_held(constants: Mapping[str, int], tables: Mapping[str, Any],
+               leaving: Sequence[Mapping[str, Any]]) -> list[bool]:
+    """Of delegations that are unbonding, those that a pending slash of
+    `tables` reaches (section 9.17): a slash of their validator for an
+    offence of the level at which they stopped weighing or before, and of
+    the level of their first tranche or after; or one that holds
+    `ended_from`, when they weighed and stopped at that level or after. The
+    level of their release does not return them while one waits (section
+    9.16, step 6). The slashes are read once, however many delegations are
+    asked for."""
+    offences: dict[str, list[int]] = {}
+    since: dict[str, int] = {}
+    for waiting in tables["pending_slashes"]:
+        validator = waiting["validator"]
+        offences.setdefault(validator, []).append(waiting["offence"])
+        if "ended_from" in waiting:
+            since[validator] = min(waiting["ended_from"], since.get(validator, INT_MAX))
+    for levels in offences.values():
+        levels.sort()
+    held = []
+    for entry in leaving:
+        levels = offences.get(entry["validator"], [])
+        before, first = bisect.bisect_right(levels, entry["unbonding_from"]), entry["tranches"][0]
+        held.append(before > 0 and levels[before - 1] >= first["level"]
+                    or since.get(entry["validator"], INT_MAX) <= entry["unbonding_from"]
+                    and weighed(constants, entry, first))
+    return held
+
+
+def _unbonding_is_in_order(state: dict, network_id: bytes) -> None:
     period, leaving = state["constants"]["delegation_unbonding_blocks"], state["delegation_unbonding"]
     for position, entry in enumerate(leaving):
-        if entry["release_at"] != entry["unbonding_from"] + period or entry["release_at"] <= state["level"]:
+        if entry["release_at"] != entry["unbonding_from"] + period:
             raise Refused("inconsistent", f"delegation_unbonding.{position}.release_at", "not the level it is due")
-    if any(later["unbonding_from"] < earlier["unbonding_from"] for earlier, later in zip(leaving, leaving[1:])):
+        if entry["unbonding_from"] % state["constants"]["weight_period_blocks"]:
+            raise Refused("inconsistent", f"delegation_unbonding.{position}.unbonding_from", "not a boundary")
+    order = [(entry["unbonding_from"], entry["delegator"]) for entry in leaving]
+    if any(later < earlier for earlier, later in zip(order, order[1:])):
         raise Refused("inconsistent", "delegation_unbonding", "not in the order in which they ended")
+
+
+def _past_its_release_is_held(state: dict, network_id: bytes) -> None:
+    """A delegation that has stopped weighing is held until its level of
+    release, and past it for as long as a pending slash reaches it."""
+    leaving = state["delegation_unbonding"]
+    past = [position for position, entry in enumerate(leaving) if entry["release_at"] <= state["level"]]
+    for position, held in zip(past, still_held(state["constants"], state, [leaving[position] for position in past])):
+        if not held:
+            raise Refused("inconsistent", f"delegation_unbonding.{position}", "past its release, and held by no slash")
+
+
+def _ends_are_due_later(state: dict, network_id: bytes) -> None:
+    """A delegation whose end was asked stops weighing at a boundary later
+    than the level of the state, and was asked to at that level or before."""
+    level, last = state["level"], matures_at(state["constants"], state["level"])
+    for delegator, delegation in state["delegations"].items():
+        if "ends_at" in delegation and (not level < delegation["ends_at"] <= last
+                                        or delegation["ends_at"] % state["constants"]["weight_period_blocks"]):
+            raise Refused("inconsistent", f"delegations.{delegator}.ends_at", "not a level at which it can end")
+
+
+def _slashes_are_due_later(state: dict, network_id: bytes) -> None:
+    """A slash that waits bites at a boundary later than the level of the
+    state. It was reported at that level or before, inside the window of its
+    offence, at one of the levels that lead to that boundary."""
+    level, constants, queue = state["level"], state["constants"], state["pending_slashes"]
+    period, window = constants["weight_period_blocks"], constants["report_window_blocks"]
+    for position, waiting in enumerate(queue):
+        last = waiting["due"] - wait_of(constants)                  # the last level whose reports are due there
+        first = max(last - period + 1, 0)
+        if waiting["due"] <= level or waiting["due"] % period or first > level:
+            raise Refused("inconsistent", f"pending_slashes.{position}.due", "not a level at which it can bite")
+        if not first - window <= waiting["offence"] <= min(last, level):
+            raise Refused("inconsistent", f"pending_slashes.{position}.offence", "not reported inside its window")
+    if any(later["due"] < earlier["due"] for earlier, later in zip(queue, queue[1:])):
+        raise Refused("inconsistent", "pending_slashes", "not in the order in which they bite")
+
+
+def _slashes_that_wait_are_bounded(state: dict, network_id: bytes) -> None:
+    waiting: dict[str, int] = {}
+    for entry in state["pending_slashes"]:
+        waiting[entry["validator"]] = waiting.get(entry["validator"], 0) + 1
+    if any(count > LIMITS["pending_slashes_per_validator"] for count in waiting.values()):
+        raise Refused("inconsistent", "pending_slashes", "more than one validator can have")
+
+
+def _the_last_places_are_wide(state: dict, network_id: bytes) -> None:
+    """The slashes of a validator leave its list in the order in which they
+    entered it, so that one that stands in the last places had as many
+    before it when it was reported. One that stands elsewhere may have had
+    them too."""
+    waiting: dict[str, int] = {}
+    for position, entry in enumerate(state["pending_slashes"]):
+        waiting[entry["validator"]] = waiting.get(entry["validator"], 0) + 1
+        if waiting[entry["validator"]] > LIMITS["pending_slashes_per_validator"] - WIDE_PLACES \
+                and "ended_from" not in entry:
+            raise Refused("inconsistent", f"pending_slashes.{position}", "one of the last places, and no ended_from")
+
+
+def _wide_from_a_report(state: dict, network_id: bytes) -> None:
+    """`ended_from` is the level of the report less the window, 0 when the
+    report came sooner: a level that leads to `due`, inside the window of
+    the offence, and not above that of the state."""
+    level, constants = state["level"], state["constants"]
+    period, window = constants["weight_period_blocks"], constants["report_window_blocks"]
+    for position, waiting in enumerate(state["pending_slashes"]):
+        if "ended_from" not in waiting:
+            continue
+        last = min(waiting["due"] - wait_of(constants), level, waiting["offence"] + window)
+        first = max(waiting["due"] - wait_of(constants) - period + 1, waiting["offence"])
+        if not max(first - window, 0) <= waiting["ended_from"] <= max(last - window, 0):
+            raise Refused("inconsistent", f"pending_slashes.{position}.ended_from", "not a window before its report")
 
 
 def _bonds_are_released(state: dict, network_id: bytes) -> None:
@@ -488,14 +690,14 @@ def _bonds_are_released(state: dict, network_id: bytes) -> None:
 
 
 def _slashed_votes(state: dict, network_id: bytes) -> None:
-    period = state["constants"]["delegation_unbonding_blocks"]
+    window = state["constants"]["report_window_blocks"]
     seen: set[tuple[str, str, int, int]] = set()
     for position, vote in enumerate(state["consensus_slashes"]):
         offence = (vote["validator"], vote["kind"], vote["level"], vote["round"])
         if offence in seen:
             raise Refused("inconsistent", f"consensus_slashes.{position}", "the same vote twice")
         seen.add(offence)
-        if vote["level"] + period <= state["level"]:
+        if vote["level"] + window <= state["level"]:
             raise Refused("inconsistent", f"consensus_slashes.{position}", "a vote too old to be kept")
 
 
@@ -561,9 +763,9 @@ def _ended_in_time(state: dict, network_id: bytes) -> None:
 
 
 def _proposals_leave(state: dict, network_id: bytes) -> None:
-    period = state["constants"]["delegation_unbonding_blocks"]
+    window = state["constants"]["report_window_blocks"]
     for _, where, proposal in _over(state):
-        if proposal["ended_at"] + period <= state["level"]:
+        if proposal["ended_at"] + window <= state["level"]:
             raise Refused("inconsistent", where, "a proposal over for too long")
 
 
@@ -577,6 +779,8 @@ def _voters_are_validators(state: dict, network_id: bytes) -> None:
         voters += [(f"governance.treasury.{position}", voter) for voter in proposal["votes"]]
     voters += [(f"consensus_slashes.{position}", vote["validator"])
                for position, vote in enumerate(state["consensus_slashes"])]
+    voters += [(f"pending_slashes.{position}", waiting["validator"])
+               for position, waiting in enumerate(state["pending_slashes"])]
     for where, voter in voters:
         if voter not in validating:
             raise Refused("inconsistent", where, "not a validator")
@@ -595,19 +799,25 @@ STATE = obj("state", [
     ("keys", map_of(address, list_of(KEY_ENTRY, 1, None), 0, None), True),
     ("validators", list_of(VALIDATOR, 1, LIMITS["validators"]), True),
     ("consensus_set", list_of(VALIDATOR, 1, LIMITS["validators"]), True),
-    ("draw_hash", HASH, True),
+    ("previous_consensus_set", list_of(VALIDATOR, 1, LIMITS["validators"]), True),
+    ("draw_seed", HASH, True),
+    ("draw_bits", HASH, True),
     ("draw_weights", list_of(VALIDATOR, 1, LIMITS["validators"]), True),
     ("delegations", map_of(address, DELEGATION, 0, None), True),
     ("delegation_unbonding", list_of(UNBONDING, 0, None), True),
     ("attestations", map_of(HASH, ATTESTATION, 0, None), True),
     ("consensus_slashes", list_of(SLASHED_VOTE, 0, None), True),
+    ("pending_slashes", list_of(PENDING_SLASH, 0, None), True),
     ("governance", GOVERNANCE, True),
     ("parameters", STATE_PARAMETERS, True),
     ("constants", CONSTANTS, True),
 ], [
-    _validators_once, _weights_are_backed, _validators_have_keys, _a_contract_has_no_key, _the_treasury_has_no_key,
-    _guardians_once, _guardians_only_guard, _who_has_a_key, _levels_of_keys, _first_key, _keys_once, _supply,
-    _delegations_name_validators, _nothing_ahead, _unbonding_is_due_later, _bonds_are_released, _slashed_votes,
+    _validators_once, _weights_are_what_was_counted, _validators_have_keys, _a_contract_has_no_key,
+    _the_treasury_has_no_key, _guardians_once, _guardians_only_guard, _who_has_a_key, _levels_of_keys, _first_key,
+    _keys_once, _supply, _delegations_name_validators, _nothing_ahead, _unbonding_is_in_order,
+    _past_its_release_is_held, _ends_are_due_later, _slashes_are_due_later, _slashes_that_wait_are_bounded,
+    _the_last_places_are_wide, _wide_from_a_report,
+    _bonds_are_released, _slashed_votes,
     _proposals_in_order, _bonds_of_proposals, _phases_are_current, _released_by_another_guardian,
     _released_after_the_delay, _ended_in_time, _proposals_leave, _voters_are_validators,
 ])
@@ -786,7 +996,8 @@ def unusable_keys(state: Mapping[str, Any]) -> list[str]:
 # Section 9.15: the genesis, and the block of level 0
 # ---------------------------------------------------------------------------
 
-EMPTY_AT_FIRST = ("nonces", "contracts", "delegations", "delegation_unbonding", "attestations", "consensus_slashes")
+EMPTY_AT_FIRST = ("nonces", "contracts", "delegations", "delegation_unbonding", "attestations", "consensus_slashes",
+                  "pending_slashes")
 
 
 def only_true(value: Any, network_id: bytes) -> None:
@@ -797,8 +1008,8 @@ def only_true(value: Any, network_id: bytes) -> None:
         raise Refused("out_of_range", detail="true")
 
 
-# The seed of the draws in a first state (section 9.6): 48 bytes of zeros.
-FIRST_DRAW_HASH = "00" * keys.HASH_BYTES
+# The seed of the draws in a first state, and the bits the next one is made of (section 9.6): 48 bytes of zeros.
+FIRST_DRAW_SEED = "00" * keys.HASH_BYTES
 
 
 def _starts_at_zero(genesis: dict, network_id: bytes) -> None:
@@ -823,21 +1034,24 @@ def _keys_of_validators(genesis: dict, network_id: bytes) -> None:
             raise Refused("inconsistent", f"state.keys.{validator}", "not one key, current from level 0")
 
 
-def _snapshot_is_the_set(genesis: dict, network_id: bytes) -> None:
-    if genesis["state"]["consensus_set"] != genesis["state"]["validators"]:
-        raise Refused("inconsistent", "state.consensus_set", "not validators")
-
-
-def _draws_read_the_snapshot(genesis: dict, network_id: bytes) -> None:
-    if genesis["state"]["draw_weights"] != genesis["state"]["consensus_set"]:
-        raise Refused("inconsistent", "state.draw_weights", "not consensus_set")
+def _one_set_of_weights(genesis: dict, network_id: bytes) -> None:
+    """No period is before the first one, and its draws read its weights."""
+    for weights in ("previous_consensus_set", "draw_weights"):
+        if genesis["state"][weights] != genesis["state"]["consensus_set"]:
+            raise Refused("inconsistent", f"state.{weights}", "not consensus_set")
 
 
 def _seed_of_zeros(genesis: dict, network_id: bytes) -> None:
     """The seed of the draws of the first epoch: no block is before it, and
     whoever writes a genesis chooses none."""
-    if genesis["state"]["draw_hash"] != FIRST_DRAW_HASH:
-        raise Refused("inconsistent", "state.draw_hash", "not 48 bytes of zeros")
+    if genesis["state"]["draw_seed"] != FIRST_DRAW_SEED:
+        raise Refused("inconsistent", "state.draw_seed", "not 48 bytes of zeros")
+
+
+def _no_bit_yet(genesis: dict, network_id: bytes) -> None:
+    """The bits that the next seed is made of: no block has written one."""
+    if genesis["state"]["draw_bits"] != FIRST_DRAW_SEED:
+        raise Refused("inconsistent", "state.draw_bits", "not 48 bytes of zeros")
 
 
 _GENESIS = obj("genesis", [
@@ -847,8 +1061,8 @@ _GENESIS = obj("genesis", [
     ("timestamp", TIME, True),
     ("state", STATE, True),
     ("holds_value", only_true, False),
-], [_starts_at_zero, _nothing_yet, _keys_of_validators, _snapshot_is_the_set, _seed_of_zeros,
-    _draws_read_the_snapshot])
+], [_starts_at_zero, _nothing_yet, _keys_of_validators, _seed_of_zeros, _no_bit_yet,
+    _one_set_of_weights])
 
 
 def GENESIS(value: Any, network_id: bytes) -> None:
@@ -868,10 +1082,11 @@ GENESIS.fields = _GENESIS.fields                            # type: ignore[attr-
 GENESIS.name = _GENESIS.name                                # type: ignore[attr-defined]
 
 FIRST_PARENT = "0" * (2 * keys.HASH_BYTES)                  # the block of level 0 has no parent
+FIRST_DRAW_SALT = "00" * schemas.DRAW_SALT_BYTES            # and nobody builds it: every node computes the same one
 
 
 def first_header(genesis: Mapping[str, Any]) -> dict:
-    """The nine fields of the block of level 0. Nobody signs that block
+    """The ten fields of the block of level 0. Nobody signs that block
     and it does not travel: every node computes it from its genesis, and
     its hash says which first state, at which moment and on which network
     a chain starts."""
@@ -886,6 +1101,7 @@ def first_header(genesis: Mapping[str, Any]) -> dict:
         "state_root": state_root(network_id, state).hex(),
         "txs_root": nothing,
         "witness_root": nothing,
+        "draw_salt": FIRST_DRAW_SALT,
         "proposer": state["validators"][0]["address"],
     }
 
@@ -899,7 +1115,7 @@ def first_block_hash(genesis: Mapping[str, Any]) -> bytes:
 
 SCHEMAS: dict[str, Check] = {"state": STATE, "account": ACCOUNT, "genesis": GENESIS}
 TABLES: Sequence[Check] = (STATE, CONTRACT, KEY_ENTRY, VALIDATOR, DELEGATION, TRANCHE, UNBONDING, ATTESTATION,
-                           SLASHED_VOTE, GOVERNANCE, PROTOCOL_PROPOSAL, DOUBLE_VOTE, TREASURY_PROPOSAL,
+                           SLASHED_VOTE, PENDING_SLASH, GOVERNANCE, PROTOCOL_PROPOSAL, DOUBLE_VOTE, TREASURY_PROPOSAL,
                            STATE_PARAMETERS, CONSTANTS, ACCOUNT, GENESIS)
 
 

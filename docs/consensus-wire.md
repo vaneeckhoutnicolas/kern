@@ -561,14 +561,16 @@ than the time an offence can be reported, and the offence was not slashed
 before (sections 9.5 and 9.17 of [api-stability.md](api-stability.md)).
 It takes 30 parts in 100 of the stake of the offender, a tenth of which
 goes to the reporter and the rest is burned, and 30 parts in 100 of what
-was delegated to it at that level, burned. The offender's consensus
-weight drops in the same block.
+was delegated to it at that level, burned. It takes them, and the
+consensus weight of the offender drops, at the first multiple of
+`weight_period_blocks` that comes `backup_key_delay_blocks` levels after
+the report, or more.
 
 **One validator set.** The validators of a level and their weights are
 `consensus_set`, a table of the state: the effective stake of each,
-written at genesis, taken again at the end of every block whose level is a
-multiple of `epoch_blocks`, and lowered at once by a slash or by the end of
-a delegation. BFT vote weights, quorum verification and block validation
+written at genesis, and taken again in every block whose level is a
+multiple of `weight_period_blocks`: a delegation, its end and a slash move
+it there and nowhere else. BFT vote weights, quorum verification and block validation
 all read it from the parent state. Proposer selection reads `draw_weights`
 from the same state, the weights the epoch opened with. So every node uses
 the same set for the same height.
@@ -672,9 +674,9 @@ that level. A validator whose database went back, after a power cut that
 took its last writes or because an older copy was put back, so finalizes
 again the blocks its journal holds, and signs no other block at their
 levels. The certificate of a level is checked against the validators of
-that level, those of the state after the block below it: a block that
-ends an epoch changes them, and the level it opens is weighed with the
-new ones.
+that level, those of the state after the block below it: the block of a
+boundary, a multiple of `weight_period_blocks`, changes them, and the
+level after it is weighed with the new ones.
 
 Every 64 levels the node moves what it wrote into its database file,
 syncs it, and then compacts the journal: the records below the highest

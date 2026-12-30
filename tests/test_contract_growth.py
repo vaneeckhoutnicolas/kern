@@ -88,7 +88,8 @@ def _judged(chain: Ledger, transactions: list, language: transition.Interpreter 
     header = {"version": 1, "level": 1, "payload_round": 0, "timestamp": chain_v1.MOMENT + 1,
               "parent_hash": schemas.block_hash(NETWORK, chain.head).hex(), "state_root": chain_v1.NO_ROOT,
               "txs_root": schemas.txs_root(NETWORK, transactions).hex(),
-              "witness_root": schemas.witness_root(NETWORK, transactions).hex(), "proposer": VALIDATOR.address}
+              "witness_root": schemas.witness_root(NETWORK, transactions).hex(),
+              "draw_salt": "5a" * 16, "proposer": VALIDATOR.address}
     block = {"header": {**header, "signature": schemas.sign_header(VALIDATOR, header)}, "transactions": transactions}
     return transition.transition(NETWORK, chain.state, block, language)
 
@@ -244,7 +245,7 @@ def test_the_interpreter_of_the_vectors_keeps_no_answer_of_an_execution_taken_ba
     the block. The same call taken by the block after it is kept whole."""
     chain, address = _chain(150, held="x" * 100)
     language = transition.Interpreter()
-    building = transition.begin(NETWORK, chain.state, VALIDATOR.address, language)
+    building = transition.begin(NETWORK, chain.state, VALIDATOR.address, language, chain.head_hash)
     first, second = _written(address, 0, "y" * 130), _written(address, 1, "z" * 260)
     assert building.offer(first) == (transition.TAKEN, None) and list(language.language) == ["0"]
     said = copy.deepcopy(language.language)
@@ -266,7 +267,7 @@ def test_the_proposer_runs_no_more_executions_than_a_block_holds(monkeypatch):
     ran: list = []
     original = skald.interpret_call
     monkeypatch.setattr(skald, "interpret_call", lambda *given, **named: (ran.append(1), original(*given, **named))[1])
-    building = transition.begin(NETWORK, chain.state, VALIDATOR.address)
+    building = transition.begin(NETWORK, chain.state, VALIDATOR.address, parent_hash=chain.head_hash)
     first = _written(address, 0, "x" * 10, pair=OTHER)
     assert building.offer(first) == (transition.TAKEN, None)
     more = [building.offer(_written(address, 0, "x" * (11 + n % 9))) for n in range(10)]
@@ -302,11 +303,11 @@ def test_blocks_drawn_at_random_get_the_answer_of_the_reference_and_a_built_bloc
             text = rng.choice(["x", "\n", "\u00e9"]) * rng.randrange(110)
             sent.append(_created(nonce, text[:20]) if rng.random() < 0.5 else _written(address, nonce, text))
         mine = _judged(chain, sent)
-        header = {"level": 1, "proposer": VALIDATOR.address, "parent_hash": "00" * 48}
+        header = {"level": 1, "proposer": VALIDATOR.address, "parent_hash": chain.head_hash}
         assert mine == sch.transition(NETWORK, chain.state, {"header": header, "transactions": sent},
                                       transition.Interpreter())
         seen["valid" if mine["valid"] else mine["rule"]] += 1
-        building = transition.begin(NETWORK, chain.state, VALIDATOR.address)
+        building = transition.begin(NETWORK, chain.state, VALIDATOR.address, parent_hash=chain.head_hash)
         for tx in sent:
             seen[building.offer(tx)[0]] += 1
         done = building.finish()
