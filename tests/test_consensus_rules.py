@@ -947,7 +947,7 @@ def test_the_certificate_a_node_keeps_is_one_no_signature_can_be_taken_from():
             continue
         kept = transition.smallest_certificate(value, certificate)
         assert (snapshot, certificate) == before and set(value.read) == {"level", "consensus_set"}
-        # The four fields the votes share, and signatures that are among those it was given.
+        # The fields the votes share, and signatures that are among those it was given.
         assert set(kept) == set(certificate) and all(kept[name] == certificate[name] for name in FOUR)
         assert kept["signatures"].items() <= certificate["signatures"].items() and kept["signatures"]
         places = [place_of[address] for address in kept["signatures"]]
@@ -1791,7 +1791,7 @@ def test_a_proposer_that_has_no_key_at_the_level_of_its_header_signed_nothing():
 
 
 def test_the_certificate_a_node_keeps_is_of_the_kind_it_was_given():
-    """The four fields the votes share are kept as they are: a certificate
+    """The fields the votes share are kept as they are: a certificate
     of pre-endorsements, the proof that travels with a block proposed
     again, stays of its kind."""
     pairs, first, zero, named = _small()

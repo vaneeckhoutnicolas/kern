@@ -44,9 +44,10 @@ Adversaries: a byzantine node can be "silent" (sends nothing) or
 "equivocate": as proposer it sends two different payloads to the two
 halves of the network, and it pre-endorses and endorses every block it
 hears of, in every round, ignoring all lock rules. One that "chooses" does
-the same, and signs in each round for one or two blocks that nobody
-proposed too: it gives each node the votes it likes, one node the vote for
-the block it heard of and the others another one first.
+the same, and signs one or two other votes in each round, for a block that
+nobody proposed or for the same block under another valid round: it gives
+each node the votes it likes, one node the vote for the proposal it heard
+of and the others another one first.
 
 With `relays`, a node relays each vote its engine wants, once, and sends
 again those its engine says, as `kern.node.Node` does. Without it, a vote
@@ -170,7 +171,7 @@ class SimNode:
             j = SigningJournal(self.journal_path, NETWORK.hex())
             rec = j.restore(self.level)
             self.engine.restore_lock(self.level, rec.locked_round, rec.locked_hash,
-                                     rec.valid_round, rec.valid_hash, rec.valid_qc, rec.locked_qc)
+                                     rec.valid_round, rec.valid_hash, rec.valid_qc, rec.locked_qc, rec.endorsed)
             self.round = max(0, rec.max_round)
             self.engine.journal = j
         self.engine.current_round = self.round
@@ -366,30 +367,35 @@ class ByzantineNode(SimNode):
     def __init__(self, *args, mode: str = "equivocate", **kwargs):
         self.mode = mode
         super().__init__(*args, **kwargs)
-        self.voted: Set[Tuple[str, int, int, str]] = set()
+        self.voted: Set[Tuple[str, int, int, str, int]] = set()
         self.heard: Dict[Tuple[int, int], Set[str]] = {}
-        self.voted_for: Set[Tuple[int, int, str]] = set()
+        self.voted_for: Set[Tuple[int, int, str, int]] = set()
 
-    def _sign_vote(self, kind: MsgKind, level: int, round_: int, h: str) -> None:
-        key = (kind.value, level, round_, h)
+    def _vote(self, kind: MsgKind, level: int, round_: int, h: str, valid_round: int = -1) -> ConsensusMessage:
+        m = ConsensusMessage(kind=kind, level=level, round=round_, block_hash=h, validator=self.kp.address,
+                             valid_round=valid_round)
+        m.sign(self.kp)
+        return m
+
+    def _sign_vote(self, kind: MsgKind, level: int, round_: int, h: str, valid_round: int = -1) -> None:
+        key = (kind.value, level, round_, h, valid_round)
         if key in self.voted:
             return
         self.voted.add(key)
-        m = ConsensusMessage(kind=kind, level=level, round=round_, block_hash=h, validator=self.kp.address)
-        m.sign(self.kp)
-        self.sim.broadcast(self.idx, m)
+        self.sim.broadcast(self.idx, self._vote(kind, level, round_, h, valid_round))
 
-    def _give_each_what_it_likes(self, level: int, round_: int, h: str) -> None:
-        if (level, round_, h) in self.voted_for:
+    def _give_each_what_it_likes(self, level: int, round_: int, h: str, valid_round: int) -> None:
+        if (level, round_, h, valid_round) in self.voted_for:
             return
-        self.voted_for.add((level, round_, h))
+        self.voted_for.add((level, round_, h, valid_round))
         draw = self.sim.draw
         for kind in (MsgKind.PREENDORSE, MsgKind.ENDORSE):
-            blocks = [h] + [block_hash(level, h, round_, self.kp.address, salt) for salt in "xy"[:draw.randint(1, 2)]]
-            votes = [ConsensusMessage(kind=kind, level=level, round=round_, block_hash=b, validator=self.kp.address)
-                     for b in blocks]
-            for m in votes:
-                m.sign(self.kp)
+            shown = valid_round if kind == MsgKind.PREENDORSE else -1
+            votes = [self._vote(kind, level, round_, h, shown)]
+            for salt in "xy"[:draw.randint(1, 2)]:
+                rounds = [r for r in range(-1, round_) if r != shown] if kind == MsgKind.PREENDORSE else []
+                votes.append(self._vote(kind, level, round_, h, draw.choice(rounds)) if rounds and draw.random() < 0.5
+                             else self._vote(kind, level, round_, block_hash(level, h, round_, self.kp.address, salt)))
             alone = draw.choice([n.idx for n in self.sim.honest]) if draw.random() < 0.8 else None
             for dst in range(len(self.sim.nodes)):
                 if dst == self.idx:
@@ -399,12 +405,17 @@ class ByzantineNode(SimNode):
                 for m in given:
                     self.sim.send(self.idx, dst, m)
 
-    def _vote_for_everything(self, level: int, round_: int, h: str) -> None:
+    def _vote_for_everything(self, level: int, round_: int, h: str, valid_round: Optional[int]) -> None:
+        """Vote for a block of a round it hears of, under the valid round it
+        was heard with: None when an endorsement, which says none, is what
+        brought it."""
         if self.mode == "chooses":
-            self._give_each_what_it_likes(level, round_, h)
+            if valid_round is not None:
+                self._give_each_what_it_likes(level, round_, h, valid_round)
             return
         self.heard.setdefault((level, round_), set()).add(h)
-        self._sign_vote(MsgKind.PREENDORSE, level, round_, h)
+        if valid_round is not None:
+            self._sign_vote(MsgKind.PREENDORSE, level, round_, h, valid_round)
         self._sign_vote(MsgKind.ENDORSE, level, round_, h)
 
     def tick(self, now: float) -> None:
@@ -428,15 +439,16 @@ class ByzantineNode(SimNode):
                 for dst in targets:
                     if dst != self.idx:
                         self.sim.send(self.idx, dst, p)
-                self._vote_for_everything(self.level, self.round, h)
+                self._vote_for_everything(self.level, self.round, h, -1)
 
     def deliver(self, payload: Payload, now: float) -> None:
         if self.mode == "silent" or self.down:
             return
         if isinstance(payload, Proposal) and payload.level == self.level:
-            self._vote_for_everything(payload.level, payload.round, payload.block_hash)
+            self._vote_for_everything(payload.level, payload.round, payload.block_hash, payload.valid_round)
         elif isinstance(payload, ConsensusMessage) and payload.level == self.level:
-            self._vote_for_everything(payload.level, payload.round, payload.block_hash)
+            self._vote_for_everything(payload.level, payload.round, payload.block_hash,
+                                      None if payload.kind == MsgKind.ENDORSE else payload.valid_round)
         elif isinstance(payload, Decided) and payload.level == self.level:
             self.decisions[payload.level] = payload
             self.level += 1

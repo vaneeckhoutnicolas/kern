@@ -178,10 +178,10 @@ def test_the_module_reads_neither_the_reference_nor_a_file():
 # ---------------------------------------------------------------------------
 
 def test_every_accepted_object_of_the_chapter_is_accepted(read):
-    assert len(read["accepted"]) == 79
+    assert len(read["accepted"]) == 85
     assert Counter(record["schema"] for record, _ in read["accepted"]) == {
-        "transaction": 42, "frame": 16, "block": 6, "final block": 4, "header": 3, "propose message": 3,
-        "certificate": 3, "vote": 2}
+        "transaction": 42, "frame": 19, "block": 6, "final block": 4, "header": 3, "propose message": 3,
+        "certificate": 4, "vote": 4}
     for record, value in read["accepted"]:
         assert said(record["schema"], value) == ("accepted", ""), record["name"]
         # Received as bytes, an object of ordinary size gives the same value.
@@ -300,7 +300,7 @@ def test_what_a_validator_signs_and_the_hash_of_a_block_are_what_the_file_gives(
         assert schemas.block_hash(OTHER, value) != schemas.block_hash(NETWORK, value)
     messages = [(record, value) for record, value in read["accepted"]
                 if record["schema"] in ("vote", "propose message")]
-    assert len(messages) == 5
+    assert len(messages) == 7
     for record, value in messages:
         assert schemas.PURPOSES[value["kind"]] == record["context"], record["name"]
         assert schemas.signed_message(value).decode("utf-8") == record["signed"], record["name"]
@@ -328,7 +328,7 @@ def test_the_two_roots_of_a_block_are_the_roots_of_its_transactions(read):
 
 
 def test_every_refused_object_of_the_chapter_is_refused_by_the_rule_the_file_names(read):
-    assert len(read["refused"]) == 187
+    assert len(read["refused"]) == 197
     rules: Counter = Counter()
     for record, schema, value in read["refused"]:
         rule, where = said(schema, value)
@@ -355,7 +355,7 @@ def test_every_mutation_the_file_asks_for_gets_the_verdict_and_the_rule_of_the_r
             assert (rule == "accepted") == expected, (record["name"], change, path, rule)
             assert (rule, where) == reference(record["schema"], changed), (record["name"], change, path)
             count += 1
-    assert (objects, count) == (36, 1661)
+    assert (objects, count) == (38, 1700)
 
 
 # ---------------------------------------------------------------------------
@@ -416,7 +416,7 @@ def test_a_text_is_measured_then_decoded_then_checked():
 
 def test_the_four_bytes_of_a_frame_are_what_the_file_gives(read):
     frames = [record for record, _ in read["accepted"] if record["schema"] == "frame"]
-    assert len(frames) == 16
+    assert len(frames) == 19
     for record in frames:
         assert schemas.frame_prefix(record["bytes"]).hex() == record["prefix"], record["name"]
         assert schemas.announced(bytes.fromhex(record["prefix"])) == record["bytes"], record["name"]
@@ -558,9 +558,9 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
     """One to three changes away from an accepted object of the chapter,
     with a fixed seed: the module and the reference, written apart, name
     the same rule at the same place, or both accept."""
-    rng = random.Random(20261202)
+    rng = random.Random(20261204)
     small = [(record, value) for record, value in read["accepted"] if record["bytes"] <= 200_000]
-    assert len(small) == 74                     # all but the five largest
+    assert len(small) == 79                     # all but the six largest
     answers: Counter = Counter()
     for _ in range(4000):
         record, value = rng.choice(small)
@@ -570,7 +570,7 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
         assert said(record["schema"], value) == theirs, (record["name"], theirs)
         answers[theirs[0]] += 1
     # What was drawn is worth the comparison: one object in nine is still accepted, and eleven rules refuse the others.
-    assert answers["accepted"] == 446 and sum(answers.values()) == 4000
+    assert answers["accepted"] == 448 and sum(answers.values()) == 4000
     assert set(answers) == {"accepted"} | (set(schemas.RULES) - {"not_canonical"})
 
 
@@ -606,10 +606,10 @@ def test_a_member_whose_name_is_empty_is_refused_at_the_place_the_reference_name
                 assert answer == reference(record["schema"], changed), (record["name"], path, content)
                 compared += 1
                 dotted += answer[1].endswith(".")
-    # Of the 462 changed objects, 298 are refused at a place that ends with the dot of the empty name, and 152 at
+    # Of the 474 changed objects, 302 are refused at a place that ends with the dot of the empty name, and 160 at
     # the head of the object, whose place is the empty string; six by a bound of the object that holds the member,
     # its 257th field or a claim past its size; and six are accepted, in a claim, which holds any member.
-    assert (compared, dotted) == (462, 298)
+    assert (compared, dotted) == (474, 302)
     block = sv.copy(read["objects"]["block_empty"])
     block["header"][""] = "1"
     assert said("block", block) == reference("block", block) == ("unknown_field", "header.")
@@ -834,7 +834,7 @@ def test_a_change_of_key_is_signed_by_the_old_key_and_by_the_new_one(read, pairs
 
 
 def test_the_signature_under_an_address_in_a_certificate_is_the_signature_of_a_vote(read, pairs):
-    """Section 9.6: the vote made of the four fields the certificate
+    """Section 9.6: the vote made of the fields the certificate
     holds and of that address as `validator`."""
     pair, other = pairs
     for kind, other_kind in (("preendorse", "endorse"), ("endorse", "preendorse")):

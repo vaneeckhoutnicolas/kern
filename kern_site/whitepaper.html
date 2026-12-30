@@ -771,7 +771,7 @@
 <p class="lede"><span class="dropcap">K</span>ern is a Layer-1 blockchain protocol designed around one idea, which we call <strong>institutional legibility</strong>: the rules of an application stand in its contract, apart from its functions, in a form that someone other than its author can read, and the chain checks them after every call.</p>
 <p>This document describes the design, says what the code of the repository does today, and says what is a target. The chain has a BFT consensus with bonded Proof-of-Stake delegation, a small contract language with declared invariants, a governance in two tracks, and attestations with a bond. Beside the chain, the repository holds a model of optimistic rollups and a verifier of zero-knowledge claims, which no block uses.</p>
 <p>Every signature the node makes or checks is a composite of ML-DSA-65 and ECDSA on P-384, valid only if both are. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum computers until one has (<a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/cryptographic-inventory.md" target="_blank" rel="noopener"><code>cryptographic-inventory.md</code></a>).</p>
-<p>The reference implementation is open-source under Apache-2.0 and ships with 5224 passing tests, none skipped. It has had no professional audit. A review by a cryptographer and a professional security audit come before any network that holds value.</p>
+<p>The reference implementation is open-source under Apache-2.0 and ships with 5273 passing tests, none skipped. It has had no professional audit. A review by a cryptographer and a professional security audit come before any network that holds value.</p>
 <hr />
 <h2 id="1-ambition"><span class="hash">§&nbsp;01</span><span class="htext">Ambition</span></h2>
 <h3 id="11-why-the-conviction-that-drives-kern">1.1 WHY — the conviction that drives Kern</h3>
@@ -1196,7 +1196,7 @@
 <pre><code class="language-bash">git clone https://github.com/vaneeckhoutnicolas/kern
 cd kern
 pip install -e &quot;.[dev,explorer,docs]&quot;
-pytest tests/                # 5224 tests should pass in several minutes
+pytest tests/                # 5273 tests should pass in several minutes
 python networks/devnet_bootstrap.py    # local 3-validator devnet
 python scripts/kern_wallet.py keygen --out ~/.kern/my-wallet.json --genesis networks/devnet/genesis.json
 </code></pre>
@@ -1223,7 +1223,7 @@ python scripts/kern_wallet.py keygen --out ~/.kern/my-wallet.json --genesis netw
 <li>About 24,000 lines of code, and 80,000 of tests</li>
 <li>About 70 markdown specifications and guides</li>
 <li>10 Skald example contracts (vault, counter, 3 STOs, QF, RPGF, 3 oracle/marketplace)</li>
-<li><strong>5224 passing tests</strong>, none skipped</li>
+<li><strong>5273 passing tests</strong>, none skipped</li>
 </ul>
 <p>Run the test suite:</p>
 <pre><code class="language-bash">git clone https://github.com/vaneeckhoutnicolas/kern

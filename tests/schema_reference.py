@@ -660,14 +660,26 @@ def _valid_round_below_round(message, cx, where):
         refuse("inconsistent", _join(where, "valid_round"), "not lower than the round")
 
 
+def _valid_round_of_an_endorsement(message, cx, where):
+    if message["kind"] == "endorse" and "valid_round" in message:
+        refuse("inconsistent", _join(where, "valid_round"), "an endorsement has none")
+
+
+VOTE_RULES = [
+    ("An endorsement has no `valid_round`, and neither has a certificate of endorsements.",
+     _valid_round_of_an_endorsement),
+    ("`valid_round` is lower than `round`.", _valid_round_below_round),
+]
+
 VOTE = Obj("vote", [
     ("kind", Choice(("preendorse", "endorse")), "required"),
     ("level", LEVEL, "required"),
     ("round", ROUND, "required"),
     ("block_hash", HASH, "required"),
     ("validator", ADDRESS, "required"),
+    ("valid_round", ROUND, "optional"),
     ("signature", SIGNATURE, "required"),
-])
+], VOTE_RULES)
 
 PROPOSE = Obj("propose message", [
     ("kind", Choice(("propose",)), "required"),
@@ -686,8 +698,9 @@ CERTIFICATE = Obj("certificate", [
     ("level", LEVEL, "required"),
     ("round", ROUND, "required"),
     ("block_hash", HASH, "required"),
+    ("valid_round", ROUND, "optional"),
     ("signatures", Map(ADDRESS, SIGNATURE, 1, LIMITS["certificate_signatures"]), "required"),
-])
+], VOTE_RULES)
 
 PURPOSES = {"propose": "kern.propose", "preendorse": "kern.preendorse", "endorse": "kern.endorse"}
 
@@ -3575,7 +3588,7 @@ def rules() -> dict[str, list[str]]:
     """The sentences of the document that state a rule tying fields
     together, by the heading they stand under."""
     out = {obj.name[0].upper() + obj.name[1:]: [sentence for sentence, _ in obj.rules]
-           for obj in (PROTOCOL_PAYLOAD, PARAMETERS, TREASURY_PAYLOAD, PROPOSE, BLOCK, FINAL_BLOCK)}
+           for obj in (PROTOCOL_PAYLOAD, PARAMETERS, TREASURY_PAYLOAD, VOTE, PROPOSE, CERTIFICATE, BLOCK, FINAL_BLOCK)}
     out["Fields of every transaction"] = [sentence for sentence, _ in TRANSACTION.variants["transfer"].rules]
     for kind, frame in FRAMES.items():
         if frame.rules:

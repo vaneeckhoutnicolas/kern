@@ -2076,8 +2076,9 @@ def certificate_rule(network_id: bytes, state: Mapping[str, Any], certificate: M
       of the stake.
     - `wrong_message_signature`: every signature verifies with the key of
       its address at that level. The signature under an address is the
-      one of the vote made of the four fields of the certificate and of
-      that address (`schemas.vote_of`).
+      one of the vote made of the other fields of the certificate and of
+      that address (`schemas.vote_of`): that of a pre-endorsement which
+      signs another valid round is no signature of the certificate.
 
     Every signature is verified, and not only those of a quorum: the
     document says every one. The order is that of section 9.6, in which
@@ -2109,7 +2110,7 @@ def smallest_certificate(state: Mapping[str, Any], certificate: Mapping[str, Any
     two thirds of the stake: no shorter part of the signatures it was
     given holds the quorum.
 
-    The four fields the votes share are kept as they are, and the
+    The fields the votes share are kept as they are, and the
     signatures that are kept stand in the order the certificate gave
     them. Nothing is verified here. This is asked once `certificate_rule`
     has accepted the certificate, on the same state, the one before the
@@ -2135,8 +2136,7 @@ def smallest_certificate(state: Mapping[str, Any], certificate: Mapping[str, Any
         running += weights[heaviest[count]]
         count += 1
     kept = frozenset(heaviest[:count])
-    return {"kind": certificate["kind"], "level": certificate["level"], "round": certificate["round"],
-            "block_hash": certificate["block_hash"],
+    return {**certificate,
             "signatures": {address: signature for address, signature in signed.items() if address in kept}}
 
 

@@ -1914,26 +1914,32 @@ func aClaim(v any) string {
 	return ""
 }
 
+// validRound is what a vote, a proposal and a certificate say of the valid round: it is below the round, and no
+// endorsement has one.
+func validRound(o map[string]any) string {
+	if hasMember(o, "valid_round") && (o["kind"] == "endorse" || number(o["valid_round"]) >= number(o["round"])) {
+		return "inconsistent"
+	}
+	return ""
+}
+
 var aVote = object(map[string]field{
 	"kind": required(oneOf("preendorse", "endorse")), "level": required(aLevel), "round": required(aRound),
-	"block_hash": required(aHash), "validator": required(anAddress), "signature": required(aSignature),
-})
+	"block_hash": required(aHash), "validator": required(anAddress), "valid_round": optional(aRound),
+	"signature": required(aSignature),
+}, validRound)
 
 var aProposeMessage = object(map[string]field{
 	"kind": required(oneOf("propose")), "level": required(aLevel), "round": required(aRound),
 	"block_hash": required(aHash), "validator": required(anAddress), "valid_round": optional(aRound),
 	"signature": required(aSignature),
-}, func(o map[string]any) string {
-	if hasMember(o, "valid_round") && number(o["valid_round"]) >= number(o["round"]) {
-		return "inconsistent"
-	}
-	return ""
-})
+}, validRound)
 
 var aCertificate = object(map[string]field{
 	"kind": required(oneOf("preendorse", "endorse")), "level": required(aLevel), "round": required(aRound),
-	"block_hash": required(aHash), "signatures": required(mapOf(anAddress, aSignature, 1, maxCertificateSignatures)),
-})
+	"block_hash": required(aHash), "valid_round": optional(aRound),
+	"signatures": required(mapOf(anAddress, aSignature, 1, maxCertificateSignatures)),
+}, validRound)
 
 var someParameters = object(map[string]field{
 	"i_min_ppm": optional(integer(0, 1000000)), "i_max_ppm": optional(integer(0, 1000000)),
@@ -4805,6 +4811,9 @@ func certificateRule(state, certificate map[string]any) string {
 		vote := map[string]any{"kind": certificate["kind"], "level": certificate["level"],
 			"round": certificate["round"], "block_hash": certificate["block_hash"], "validator": address,
 			"signature": signatures[address]}
+		if hasMember(certificate, "valid_round") {
+			vote["valid_round"] = certificate["valid_round"]
+		}
 		if !messageSigned(state, vote) {
 			return "wrong_message_signature"
 		}
@@ -6228,7 +6237,7 @@ func checkSigned(path string) {
 			theirs, _ := canonicalJSON(given[name])
 			fields = fields && bytes.Equal(mine, theirs)
 		}
-		check(why+": the four fields of the certificate it is made from", fields)
+		check(why+": the fields of the certificate it is made from", fields)
 		signers, ofGiven := sortedNames(mapAt(kept, "signatures")), mapAt(given, "signatures")
 		for _, address := range signers {
 			check(why+": a signature of the certificate it is made from, "+address,

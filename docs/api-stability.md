@@ -728,7 +728,11 @@ A validator makes three statements about a block, each signed in a context of it
 | `round` | `round` | required | The round of the vote |
 | `block_hash` | `hash` | required | The hash of the block |
 | `validator` | `address` | required | The validator that votes |
+| `valid_round` | `round` | optional | The `valid_round` of the proposal that a pre-endorsement answers. Absent when that proposal has none |
 | `signature` | `signature` | required | Its signature, in the context `kern.preendorse` or `kern.endorse` |
+
+- An endorsement has no `valid_round`, and neither has a certificate of endorsements.
+- `valid_round` is lower than `round`.
 
 #### Propose message
 
@@ -744,7 +748,7 @@ A validator makes three statements about a block, each signed in a context of it
 
 - `valid_round` is lower than `round`.
 
-**What is signed.** The message without `signature`, as canonical JSON, in the context of its kind. For a new payload, `valid_round` is absent.
+**What is signed.** The message without `signature`, as canonical JSON, in the context of its kind. For a new payload, `valid_round` is absent, from the propose message as from the pre-endorsements that answer it. A pre-endorsement of a block proposed again signs the valid round it was shown: the statement says for which block it is, and what justified proposing that block again.
 
 #### Certificate
 
@@ -754,9 +758,13 @@ A validator makes three statements about a block, each signed in a context of it
 | `level` | `level` | required | Their level |
 | `round` | `round` | required | Their round |
 | `block_hash` | `hash` | required | The block they are for |
+| `valid_round` | `round` | optional | The one that every pre-endorsement of the certificate signs. Absent when they sign none |
 | `signatures` | map of `address` to `signature`, 1 to 1,024 entries | required | For each validator, the signature of its vote |
 
-A certificate is the votes of one kind for one block at one round, without what they have in common. The signature under an address is the one of the `vote` made of the four fields above and of that address as `validator`. An address stands once, since it is the name of a member.
+- An endorsement has no `valid_round`, and neither has a certificate of endorsements.
+- `valid_round` is lower than `round`.
+
+A certificate is the votes of one kind for one block at one round, without what they have in common. The signature under an address is the one of the `vote` made of the other fields of the certificate, `valid_round` when it has one, and of that address as `validator`: pre-endorsements that sign two valid rounds make no certificate together. An address stands once, since it is the name of a member.
 
 What a schema does not check, and the consensus does: every address is a validator of the level, every signature verifies with the key of its address at that level, and the validators that signed hold more than two thirds of the stake. Which of the valid signatures a certificate holds is not a rule: two nodes can hold two certificates for one block, and nothing is derived from the difference. A node accepts any valid certificate. What it keeps and serves is a certificate from which no signature can be taken away without losing the quorum.
 
@@ -786,7 +794,7 @@ What each rule holds:
 - `wrong_header_signature`: the signature of the header verifies with the key of its proposer at its level, in the context `kern.header`.
 - `signer_not_a_validator`: the `validator` of a vote, and every address of a certificate, is in `consensus_set`.
 - `no_quorum`: the validators that signed the certificate, each counted once, hold more than two thirds of the weights of `consensus_set`: three times what they hold is more than twice the total. Nothing is divided, and neither product is cut to 64 bits: with a total near 2^63 - 1, both pass 2^64.
-- `wrong_message_signature`: the signature of a propose message or of a vote verifies with the key of its validator at its level, in the context of its kind. Every signature of a certificate verifies, as the signature of the vote made of its four fields and of its address, and not only those of a quorum.
+- `wrong_message_signature`: the signature of a propose message or of a vote verifies with the key of its validator at its level, in the context of its kind. Every signature of a certificate verifies, as the signature of the vote made of its other fields and of its address, and not only those of a quorum.
 - `not_the_certificate_of_the_block`: the certificate of a final block is of the kind `endorse`, for the level and the hash of its block, at a round that is not lower than its `payload_round`. It is the rule of the form of a final block, asked again before any signature is verified.
 
 The quorum costs no verification and is looked at before the signatures, which are verified last. Which block a vote or a certificate is for is not looked at: the form of a final block and of a frame ties a certificate to its block. The vectors whose signatures are real hold each of these rules (section 9.11), and the key of a level for a validator that rotates its key: the header of the block that holds its rotation is signed with the key the rotation replaces, and its header, its propose message, its votes and its signatures in a certificate of the level after it with the new key.
@@ -941,7 +949,7 @@ The node that asked checks the first two on what it receives, with the rule of t
 
 The node that asked asks again from the level after the last one it received, until it has what it asked for or an answer brings no block.
 
-**A block always fits.** The heaviest frame that carries one block is a `proposal` whose block holds 8,388,608 bytes of transactions and whose `proof` holds 1,024 signatures: 13,147,205 bytes in the vectors, under the 16,777,216 of a frame. A `block` frame with the same block and a certificate of the same size is lighter by one message. Only a `blocks` frame can reach the bound, and the vectors hold one of 16,777,216 bytes, to the byte.
+**A block always fits.** The heaviest frame that carries one block is a `proposal` whose block holds 8,388,608 bytes of transactions and whose `proof` holds 1,024 signatures of a round where the block was already proposed again, which sign a `valid_round`: 13,147,221 bytes in the vectors, at level 8 and round 2, under the 16,777,216 of a frame. A `block` frame with the same block and a certificate of the same size is lighter by one message. Only a `blocks` frame can reach the bound, and the vectors hold one of 16,777,216 bytes, to the byte.
 
 **The body of an injection request.** `POST /chain/inject_transaction` takes one `transaction`, in its canonical encoding: the body goes through the four checks of section 9.4, like a frame.
 
@@ -1098,7 +1106,7 @@ Neither is the node.
 
 `tests/vectors/kern/signed.json` holds the vectors whose signatures are real, which a schema cannot hold. It is built by [`tests/signed_vectors.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/tests/signed_vectors.py), which signs half of its vectors with `kern.keys`; `tests/vectors/kern/profile_check.go` signs the other half, in its deterministic mode. Its keys are those of numbered seeds, its states have the fee floor on, and each of its objects is a valid one or one change away from one, with the verdict that change gives; an object that holds the order of the rules is two changes away, breaks two rules, and names both in its member `breaks`:
 
-- **whole blocks**, with the state they lead to and its root, or `wrong_signature` and the transaction that breaks it (section 9.16): the first transaction of an account and the next one, a rotation and what its account signs in that block and in the next one, and reports of offences whose votes are signed with the key of their level or not, with what each one does (section 9.17);
+- **whole blocks**, with the state they lead to and its root, or `wrong_signature` and the transaction that breaks it (section 9.16): the first transaction of an account and the next one, a rotation and what its account signs in that block and in the next one, and reports of offences whose votes are signed with the key of their level or not, or sign a valid round, with what each one does (section 9.17);
 - **headers, propose messages, votes, certificates and final blocks**, each with the first rule of section 9.6 it breaks on the state before its block, among them the vote and the certificate of an account that has a key and is no validator, the header of the block that takes a snapshot, whose draw names another validator with the `draw_weights` of the state after it, those of blocks that follow a slash and the end of a delegation in the same epoch, whose draw names another validator with the weights of `consensus_set`, those of a validator that rotates its key, each signed with the key of its level and with the other one, certificates of a block that changes the weights, which hold on the state before it and not on the state after it, or the other way round, and certificates at the edge of 64 bits;
 - **certificates a node keeps**, of which a reader checks the property, not the choice; the validator a **draw** names, **quorums**, and the **backup key** of a level at both ends of its wait (note, section 6.4).
 

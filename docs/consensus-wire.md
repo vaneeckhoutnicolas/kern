@@ -245,12 +245,19 @@ Every validator, on a valid proposal or a vote:
 1. A vote received from a peer is taken only if the engine can use it
    (`BftEngine.wants`): a vote of a validator of the set, for a level and
    a round inside the window, that is the first vote of that validator
-   for that kind, level and round, or the first one that conflicts with
-   it, or, when neither is for the block of the round's proposal, the one
-   that is: it takes the place of the second. Only then is its signature
-   checked. Any other vote is dropped unchecked. A node keeps two votes of
-   a validator at most for one kind, level and round. A vote for a round
-   beyond the window goes another way ("Rounds and timeouts").
+   for that kind, level and round, or another one while the node keeps no
+   more than one, or, when neither is for the round's proposal, the one
+   that is: it takes the place of the second. A vote is for the proposal
+   when it is for its block and, if it is a pre-endorsement, signs its
+   valid round. When the two votes it keeps are for one block, the first
+   one for another block, at the level in progress, is checked and relayed
+   too, as evidence, and is not kept, unless it is the one for the
+   proposal; if the proposal it is for comes after it, it is taken once
+   more, and kept. While the node holds a round, it takes no other vote
+   twice. Only then is the signature of a vote checked, and any other vote
+   is dropped unchecked. A node keeps two votes of a validator at most for
+   one kind, level and round. A vote for a round beyond the window goes
+   another way ("Rounds and timeouts").
 2. Give the vote to the engine; broadcast the votes it returns, and give
    them to it as well.
 3. Relay the vote taken in step 1 to every peer, once. A vote the engine
@@ -268,7 +275,11 @@ Every validator, on a valid proposal or a vote:
 the node knows for its validator. If it does not verify, it is forgotten,
 and not marked as seen: another peer can bring it again. When the node
 reaches that level, what it kept is verified once more with the key of the
-level, since a rotation may have changed it.
+level, since a rotation may have changed it. Until then it takes two votes
+of a validator for one kind and round of that level, and no third one. If
+those two are for two blocks and verify with the key of the level, the node
+reports them once that level is in progress, and not before: a report of a
+level after the one of its block fails.
 
 **A validator that rotates its key** is given both key files at a start,
 and signs at each level with the key that the registry names for that
@@ -526,8 +537,9 @@ These rules hold in every client.
 **Certificates are bound to the proposed block.** A vote is stored with
 its block hash, two at most per validator and (kind, level, round). A
 quorum is weighed only over votes whose hash equals the round's proposed
-block, one of each validator, the certificate contains only those votes,
-and it is stored only after
+block, one of each validator, and that sign its valid round when they are
+pre-endorsements; the certificate contains only those votes, and it is
+stored only after
 `QuorumCertificate.verify` succeeds on the state before the block. Until a
 valid certificate exists, every new vote or the late arrival of the
 proposal re-evaluates the round. A vote for another block can therefore
@@ -537,8 +549,9 @@ neither poison a certificate nor freeze a round.
 of a validator reaches the engine and is relayed, once: every node then
 holds the two votes, and each counts for its own block. Further votes of
 that validator for the same kind, level and round are dropped, but the one
-for the block of the proposal when neither of the two is. The engine turns
-the first pair into
+for the proposal when neither of the two is. Two pre-endorsements of one
+block under two valid rounds are kept in the same way, and are no
+equivocation. The engine turns the first pair for two blocks into
 `SlashingEvidence` once per offence; the validator's node files a
 `slash_consensus_equivocation` transaction carrying both signed votes.
 Its operation slashes when both votes are of one validator, of one kind,
@@ -587,7 +600,10 @@ round).
    locked, or is locked on X, or the proposal carries
    `valid_round > locked_round` with a proof for X at `valid_round`
    (the proof that came with the proposal, or a certificate the engine
-   saw itself).
+   saw itself). If it endorsed another block at an earlier round of the
+   level, it does so only when that `valid_round` is above that round too,
+   be it locked on X since. Its pre-endorsement signs the `valid_round` of
+   the proposal, and counts for that proposal alone.
 3. On a pre-endorsement certificate for X in the current round, with the
    proposal for X seen, it endorses X and locks on (round, X). Once per
    round.
@@ -601,19 +617,19 @@ round).
 ENDORSE), the node appends a record to
 `<data-dir>/signing_journal.jsonl` and syncs it to disk. A record holds
 the format version `v` (3), `network_id`, `kind`, `level`, `round`,
-`block_hash`, `signed_valid_round` (the valid_round a PROPOSE signs, -1
-for votes and for a new block), the lock and valid state after the step, and `valid_qc`, the
+`block_hash`, `signed_valid_round` (the valid_round a PROPOSE or a
+PREENDORSE signs, -1 for a new block and for an ENDORSE), the lock and valid state after the step, and `valid_qc`, the
 pre-endorsement certificate of the valid round when the engine holds it. Before the first signature over a block, the block
 itself is appended to `<data-dir>/signing_journal.blocks.jsonl` and
 synced, so that a lock never names a block the node could lose. At start,
 the node restores the lock and the valid round, each with its certificate
 (that of the lock is in the record of the endorsement that took it; both are
-checked against the validators of the level before use), the round of the level in progress
+checked against the validators of the level before use), every endorsement of the level (rule 2), the round of the level in progress
 and the kept blocks of that level (validated again). A validator that
 is locked on its own block and holds the quorum alone proposes that block
 again with its proof, and finalizes it. It refuses to sign any (kind,
-level, round) already recorded for another block or, for PROPOSE, with
-another valid_round. A journal that
+level, round) already recorded for another block or, for PROPOSE and
+PREENDORSE, with another valid_round. A journal that
 cannot be read, is in another format, is for another network, or holds a
 malformed record is moved aside. A
 journal that holds no record does not say what

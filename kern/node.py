@@ -1075,7 +1075,7 @@ class Node:
             return
         self._refresh_engine()
         if self.bft.restore_lock(level, rec.locked_round, rec.locked_hash,
-                                 rec.valid_round, rec.valid_hash, rec.valid_qc, rec.locked_qc):
+                                 rec.valid_round, rec.valid_hash, rec.valid_qc, rec.locked_qc, rec.endorsed):
             LOG.info("restored the pre-endorsement certificate of round %d at level %d "
                      "from the signing journal", rec.valid_round, level)
         self._round = max(0, rec.max_round)
@@ -1229,6 +1229,8 @@ class Node:
             return
         self._engine_pos = pos
         self._refresh_engine()
+        if not self.stopping:
+            self._submit_evidence()         # of votes kept for this level before it was in progress
         await self._emit_consensus(self.bft.enter_round(*pos))
         if pos in self._first_of_later_rounds:
             self._first_of_later_rounds.discard(pos)
@@ -1963,7 +1965,7 @@ class Node:
         if self.network:
             asyncio.create_task(self.network.broadcast_proposal(envelope))
         if self.bft is not None:
-            self.bft.judged(level, r, h)        # the votes for it are told from the others from here
+            self.bft.judged(level, r, h, vr)        # the votes for it are told from the others from here
             self._send_again()
         # A valid proposal of a later round is kept as the first of its round and judged, and moves no
         # validator there: a validator moves to a later round by its timeout, or by the votes of that round
