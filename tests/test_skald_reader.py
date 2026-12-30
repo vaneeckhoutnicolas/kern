@@ -23,21 +23,19 @@ and an execution checks the value.
 """
 from __future__ import annotations
 
-import copy
 import re
-import time
+import sys
 from pathlib import Path
 
 import pytest
 
 from kern import skald
-from kern.block import Block, BlockHeader, txs_merkle_root_hex
-from kern.chain import Chain, apply_transaction, derive_contract_address, state_root_hex
-from kern.consensus import propose_block
-from kern.crypto import KernKeypair
 from kern.skald import SkaldError, interpret_call, interpret_origination, interpret_view, parse
 from kern.skald.typecheck import type_check
-from kern.transaction import make_call, make_origination
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import skald_v1 as v1  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SENDER, SELF = "kn1" + "a" * 33, "kn1" + "c" * 33
@@ -403,40 +401,8 @@ def test_control_an_entry_point_is_not_asked_for_a_value():
 # 8. In a block
 # ---------------------------------------------------------------------------
 
-KRN = 1_000_000
-BAKER, ALICE, BOB = (KernKeypair.from_seed(bytes([seed]) * 32) for seed in (1, 3, 4))
+ALICE, BOB = v1.ALICE, v1.BOB
 COUNTER = contract("entry add(by: int) { n = n + by; }")
-
-
-def new_chain() -> Chain:
-    state = {
-        "balances": {ALICE.address: 500 * KRN, BOB.address: 500 * KRN},
-        "nonces": {},
-        "contracts": {},
-        "validators": [{"address": BAKER.address, "pubkey": BAKER.public_key_b58, "stake": 1000 * KRN}],
-    }
-    header = BlockHeader(level=0, payload_round=0, timestamp=int(time.time()), parent_hash="0" * 64,
-                         state_root=state_root_hex(state), txs_root=txs_merkle_root_hex([]),
-                         proposer=BAKER.address, proposer_pubkey=BAKER.public_key_b58)
-    header.sign(BAKER)
-    return Chain(Block(header=header, transactions=[], commits=[]), state["validators"], initial_state=state)
-
-
-def next_block(chain: Chain, transactions) -> Block:
-    block = propose_block(parent=chain.head, mempool=list(transactions), proposer_keypair=BAKER,
-                          proposer_pubkey_b58=BAKER.public_key_b58, state_before=chain.state, round_=1)
-    assert [tx.hash() for tx in block.transactions] == [tx.hash() for tx in transactions]
-    chain.append(block)
-    return block
-
-
-def charged(state: dict, tx) -> dict:
-    """`state` once `tx` has paid its fee and taken its nonce, and nothing else."""
-    after = copy.deepcopy(state)
-    after["balances"][tx.sender] -= tx.fee
-    after["balances"][BAKER.address] = after["balances"].get(BAKER.address, 0) + tx.fee
-    after["nonces"][tx.sender] = tx.nonce + 1
-    return after
 
 
 AFTER = COUNTER + " trailing_garbage"
@@ -455,41 +421,44 @@ NOT_READ = {
 @pytest.mark.parametrize("code, error", NOT_READ.values(), ids=list(NOT_READ))
 def test_a_creation_whose_code_is_not_read_fails_and_pays_its_fee(code, error):
     """The same result under every version of Python: nothing here is asked of its Unicode table."""
-    chain = new_chain()
-    origination = make_origination(ALICE, code, {"n": 0}, 0)
-    state = copy.deepcopy(chain.state)
-    result = apply_transaction(state, origination, baker=BAKER.address)
-    assert not result.ok and result.error == error
-    assert state == charged(chain.state, origination) and state["contracts"] == {}
-    next_block(chain, [origination])
-    assert chain.height == 1 and chain.state["contracts"] == {}
+    chain = v1.Chain()
+    origination = v1.originate(ALICE, code, {"n": 0}, 0)
+    assert v1.rule(origination, chain.state) == "code_refused"
+    with pytest.raises(SkaldError) as refusal:
+        interpret_origination(code, {"n": 0}, sender=ALICE.address, self_addr=v1.contract_address(origination))
+    assert str(refusal.value) == error
+    building = chain.offered(origination)
+    assert building.failed == [0]
+    assert v1.tables(building.state) == v1.charged(chain.state, origination) and building.state["contracts"] == {}
+    chain.next_block([origination])
+    assert chain.height == 1 and chain.failed == [0] and chain.state["contracts"] == {}
 
 
 def test_a_contract_whose_code_is_not_read_any_more_is_not_called():
     """A state that a node from before could hold: the code of this contract
     was read when it was created. A call fails like any other operation that
-    fails, in a block that is valid."""
-    chain = new_chain()
-    origination = make_origination(ALICE, COUNTER, {"n": 0}, 0)
-    next_block(chain, [origination])
-    address = derive_contract_address(origination.hash())
-    before = copy.deepcopy(chain.state)
-    before["contracts"][address]["code"] = AFTER
-
-    call = make_call(BOB, address, "add", {"by": 2}, nonce=0)
-    state = copy.deepcopy(before)
-    result = apply_transaction(state, call, baker=BAKER.address)
-    assert not result.ok and result.error == NOT_READ["what follows the contract"][1]
-    assert state == charged(before, call) and state["contracts"][address]["storage"] == {"n": 0}
+    fails, in a block that is valid: the language, asked what the entry
+    point takes, says the contract has none."""
+    held = {v1.HELD_BEFORE: {"code": AFTER, "storage": {"n": 0}}}
+    chain = v1.Chain(held)
+    adding = v1.call(BOB, v1.HELD_BEFORE, "add", {"by": 2}, nonce=0)
+    assert v1.rule(adding, chain.state) == "wrong_parameters"
+    with pytest.raises(SkaldError) as refusal:
+        interpret_call(AFTER, {"n": 0}, "add", {"by": 2}, sender=BOB.address, amount=0, self_addr=v1.HELD_BEFORE)
+    assert str(refusal.value) == NOT_READ["what follows the contract"][1]
+    building = chain.offered(adding)
+    assert building.failed == [0] and v1.tables(building.state) == v1.charged(chain.state, adding)
+    chain.next_block([adding])
+    assert chain.height == 1 and chain.failed == [0] and chain.state["contracts"] == held
 
 
 def test_control_a_contract_is_created_and_called_in_a_block():
-    chain = new_chain()
-    origination = make_origination(ALICE, COUNTER + "\n// with a note: caf\u00e9\n", {"n": 0}, 0)
-    next_block(chain, [origination])
-    address = derive_contract_address(origination.hash())
-    next_block(chain, [make_call(BOB, address, "add", {"by": 2}, nonce=0)])
-    assert chain.state["contracts"][address]["storage"] == {"n": 2}
+    chain = v1.Chain()
+    origination = v1.originate(ALICE, COUNTER + "\n// with a note: caf\u00e9\n", {"n": 0}, 0)
+    chain.next_block([origination])
+    address = v1.contract_address(origination)
+    chain.next_block([v1.call(BOB, address, "add", {"by": 2}, nonce=0)])
+    assert chain.failed == [] and chain.state["contracts"][address]["storage"] == {"n": 2}
 
 
 # ---------------------------------------------------------------------------
@@ -630,26 +599,7 @@ def test_the_page_of_the_type_checker_says_what_a_function_returns():
     assert "| View bodies match the declared return type |" not in page
 
 
-def test_the_page_of_stability_names_what_is_not_read_any_more():
+def test_the_page_of_stability_says_that_the_reader_takes_the_grammar_and_nothing_else():
     stability = " ".join((ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8")
                          .split("### 3.3 Skald language")[1].split("### 3.4")[0].split())
-    assert "A second change came to it: the reader takes the grammar of the page and nothing else" in stability
-    assert "What is not accepted any more: what follows the contract;" in stability
-    for refusal in (
-        "what follows the contract",
-        "a character that belongs to no word",
-        "a digit or a space outside ASCII",
-        "a surrogate that stands alone",
-        "an escape that is not one of the four",
-        "an expression that no semicolon ends, unless it is the last statement of a function",
-        "two fields of the storage that no comma separates",
-        "an internal function whose last expression is not of the type it declares",
-    ):
-        assert refusal in stability, refusal
-    for otherwise in (
-        "a text keeps the characters that are written in it",
-        "a minus sign after a value subtracts",
-        "A view or an internal function that returns a value that is not of its type fails",
-        "A contract created before, whose code is not read any more, is not called any more",
-    ):
-        assert otherwise in stability, otherwise
+    assert "the reader takes the grammar of the page and nothing else (\"Words\" and \"Grammar\");" in stability

@@ -9,16 +9,20 @@ it on one line of the error output, after `error:`, and ends with the code
 1. Anything else is a defect of the node, and keeps the trace of the
 interpreter.
 
-`start` printed the refusals of `load_chain` and of the storage at the end
-of a trace of the interpreter, where `init` printed one line. A database
-file that SQLite refuses, a data directory that is a file, a key file or a
-genesis file that cannot be read stopped both commands by an error of the
-interpreter.
+A refusal of `load_chain` or of the storage, a database file that SQLite
+refuses, a data directory that is a file, a key file or a genesis file
+that cannot be read: `init` and `start` say each one on one line. A
+genesis of a network that holds value is refused as well, by `init` and
+at each `start`, when it is made of the seeds the repository publishes,
+when its fee floor is off and when its backup keys wait less than the
+note asks; and so is a genesis that names a main network and does not
+say that it holds value.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -27,30 +31,30 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import chain_v1
+import identities_v1
 import kern.node
+import kern.state
 import kern.storage
-from kern.crypto import KernKeypair
+import node_v1
+from kern import keys
+from kern.ledger import read_genesis
 from kern.node import cmd_init, cmd_start, load_chain
 from kern.storage import Storage
 
 ROOT = Path(__file__).resolve().parent.parent
-STAKE = 1_000_000_000
 DEEP = "[" * 100_000 + "]" * 100_000        # nested without end: decoding it can take a process down
+MAINNET = "kern-mainnet-midgard"            # a `chain_id` that names a main network
+NOTE = 1_209_600                            # the wait of a backup key the note gives a network that holds value
 
 
 def _files(directory):
-    """A genesis of one validator and the key file of that validator.
-    Returns the two paths."""
-    validator = KernKeypair.generate()
-    genesis = {
-        "timestamp": 1_794_000_000,
-        "genesis_proposer": {"address": validator.address, "pubkey": validator.public_key_b58},
-        "validators": [{"address": validator.address, "pubkey": validator.public_key_b58, "stake": STAKE}],
-        "balances": {validator.address: 10 * STAKE},
-    }
-    (directory / "genesis.json").write_text(json.dumps(genesis), encoding="utf-8")
-    (directory / "baker.json").write_text(json.dumps({"seed_hex": validator.seed.hex()}), encoding="utf-8")
-    return directory / "genesis.json", directory / "baker.json"
+    """A genesis of one validator in a file, and the key file of that
+    validator (tests/node_v1.py). Returns the two paths."""
+    made = node_v1.files(directory)
+    return made.genesis_file, made.key
 
 
 def _init(genesis, node, word=None):
@@ -59,7 +63,7 @@ def _init(genesis, node, word=None):
 
 def _start(node, key=None, word=None):
     return cmd_start(argparse.Namespace(
-        data_dir=str(node), baker_key=None if key is None else str(key), rpc_port=0, p2p_port=0, peer=[],
+        data_dir=str(node), baker_key=None if key is None else [str(key)], rpc_port=0, p2p_port=0, peer=[],
         block_time=1.0, rpc_bind="127.0.0.1", p2p_bind="127.0.0.1", sign_from_level=word))
 
 
@@ -122,18 +126,18 @@ def _one_line(said, words):
 DAMAGED = [
     ("state", "key", "chain_head", None, "the data directory does not hold the note of the head of its stored chain"),
     ("state", "key", "head_level", '"zero"', "the note of the level of the stored snapshot cannot be read (TypeError)"),
-    ("state", "key", "head", '{"balances": ', "the stored snapshot cannot be read (JSONDecodeError)"),
-    ("state", "key", "head", "[]", "the stored snapshot cannot be read (TypeError)"),
+    ("state", "key", "head", '{"balances": ', "the stored snapshot cannot be read (not_canonical at the value itself"),
+    ("state", "key", "head", "[]", "the stored snapshot cannot be read (wrong_type at the value itself: an object)"),
     ("state", "key", "head", None, "the data directory holds blocks up to level 0 and no state"),
-    ("blocks", "level", 0, "{not json", "the stored block of level 0 cannot be read"),
+    ("blocks", "level", 0, "{not json", "the genesis stored at level 0 cannot be read"),
 ]
 
 
 @pytest.mark.parametrize("table, where, value, text, words", DAMAGED,
                          ids=[f"{value}={text}" for _, _, value, text, _ in DAMAGED])
 def test_start_says_a_refusal_of_the_data_directory_on_one_line(tmp_path, capsys, table, where, value, text, words):
-    """The refusal was the last line of a trace of the interpreter, 15 to
-    27 lines long."""
+    """A refusal of what the data directory holds is one line after
+    `error:`, the one `load_chain` gives."""
     node, _, key = _initialised(tmp_path)
     _row(node, table, where, value, text)
     refusal = _refusal_of(node)
@@ -171,25 +175,61 @@ def test_start_closes_the_storage_of_a_directory_it_refuses(tmp_path, capsys, mo
     assert len(closed) == 1
 
 
-def test_control_start_on_a_directory_that_is_not_initialised_says_so_as_before(tmp_path, capsys):
+NOT_INITIALISED = "error: data-dir not initialized; run `init` first\n"
+
+
+def test_start_on_a_directory_that_does_not_exist_makes_nothing_and_names_it(tmp_path, capsys):
+    """A path that is mistyped leaves nothing behind, and the line names
+    it: neither the directory nor one above it is made."""
+    asked = tmp_path / "above" / "nodde"
+    assert _start(asked) == 1
+    said = capsys.readouterr()
+    assert said.err == f"error: there is no data-dir at {asked}; run `init` first\n" and said.out == ""
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_start_on_a_directory_without_a_database_says_so_and_makes_nothing_in_it(tmp_path, capsys):
+    (tmp_path / "node").mkdir()
+    (tmp_path / "node" / "notes.txt").write_text("kept", encoding="utf-8")
     assert _start(tmp_path / "node") == 1
     said = capsys.readouterr()
-    assert said.err == "data-dir not initialized; run `init` first\n" and said.out == ""
+    assert said.err == NOT_INITIALISED and said.out == ""
+    assert [path.name for path in (tmp_path / "node").iterdir()] == ["notes.txt"]
 
 
-def test_control_init_on_an_initialised_directory_says_so_as_before(tmp_path, capsys):
+def test_start_on_a_database_that_holds_no_block_says_that_it_is_not_initialised(tmp_path, capsys):
+    """What a process that stops before the end of `init` leaves."""
+    Storage(str(tmp_path / "node")).close()
+    assert _start(tmp_path / "node") == 1
+    said = capsys.readouterr()
+    assert said.err == NOT_INITIALISED and said.out == ""
+
+
+def test_control_start_says_what_is_wrong_with_a_directory_that_is_a_file(tmp_path, capsys):
+    """It is not a directory that lacks its `init`: the storage says what is
+    wrong with it."""
+    (tmp_path / "file").write_text("", encoding="utf-8")
+    assert _start(tmp_path / "file") == 1
+    said = capsys.readouterr()
+    _one_line(said, f"the data directory {tmp_path / 'file'} cannot be used (")
+    assert "run `init` first" not in said.err
+
+
+def test_init_on_an_initialised_directory_says_so_as_every_refusal(tmp_path, capsys):
     node, genesis, _ = _initialised(tmp_path)
     capsys.readouterr()
     assert _init(genesis, node) == 1
     said = capsys.readouterr()
-    assert said.err == "data-dir already initialized at level 0\n" and said.out == ""
+    assert said.err == "error: data-dir already initialized at level 0\n" and said.out == ""
 
 
 def test_start_closes_the_storage_of_a_directory_that_is_not_initialised(tmp_path, capsys, monkeypatch):
     closed, close = [], Storage.close
     monkeypatch.setattr(Storage, "close", lambda storage: (closed.append(storage), close(storage))[1])
+    Storage(str(tmp_path / "node")).close()
+    closed.clear()
     assert _start(tmp_path / "node") == 1
-    assert len(closed) == 1 and capsys.readouterr().err == "data-dir not initialized; run `init` first\n"
+    assert len(closed) == 1 and capsys.readouterr().err == NOT_INITIALISED
 
 
 def test_init_closes_the_storage_of_a_directory_that_is_initialised(tmp_path, capsys, monkeypatch):
@@ -198,7 +238,7 @@ def test_init_closes_the_storage_of_a_directory_that_is_initialised(tmp_path, ca
     monkeypatch.setattr(Storage, "close", lambda storage: (closed.append(storage), close(storage))[1])
     capsys.readouterr()
     assert _init(genesis, node) == 1
-    assert len(closed) == 1 and capsys.readouterr().err == "data-dir already initialized at level 0\n"
+    assert len(closed) == 1 and capsys.readouterr().err == "error: data-dir already initialized at level 0\n"
 
 
 @pytest.mark.parametrize("where", ["Storage", "load_chain"])
@@ -220,7 +260,7 @@ def test_control_an_error_that_is_not_a_refusal_keeps_its_trace(tmp_path, capsys
 
 
 def test_init_does_not_say_as_a_refusal_an_error_that_is_not_one(tmp_path, capsys, monkeypatch):
-    """`init` printed any RuntimeError of the storage after `error:`."""
+    """`init` prints a refusal after `error:`, and nothing else that way."""
     genesis, _ = _files(tmp_path)
     defect = RuntimeError("a defect")
 
@@ -263,8 +303,7 @@ SQLITE_END = ("the file is not a database, it is damaged, the node may not write
 
 @pytest.mark.parametrize("damage", [_not_a_database, _cut_short, _a_directory])
 def test_start_and_init_say_on_one_line_that_sqlite_refuses_the_database(tmp_path, capsys, damage):
-    """Each of them stopped by an error of SQLite, at the end of a trace.
-    The words of SQLite are in the refusal, and no test holds them: they
+    """The words of SQLite are in the refusal, and no test holds them: they
     are not the same on every system."""
     node, genesis, key = _initialised(tmp_path)
     damage(node)
@@ -315,10 +354,10 @@ def test_what_sqlite_refuses_once_the_database_is_open_is_said_on_one_line_too(t
 
 @pytest.mark.parametrize("write", ["note_format", "save_state", "save_block"])
 def test_init_says_on_one_line_that_sqlite_refuses_what_it_writes(tmp_path, capsys, monkeypatch, write):
-    """`init` writes the format number, the state, then the block of
+    """`init` writes the format number, the state, then the genesis at
     level 0. A database that opens and that the node may not write, or a
-    disk that is full, stopped it at the end of a trace. What a refused
-    `init` wrote holds no block, and `init` takes the directory again."""
+    disk that is full, is said on one line. What a refused `init` wrote
+    holds no block, and `init` takes the directory again."""
     genesis, _ = _files(tmp_path)
     closed, close = [], Storage.close
 
@@ -428,8 +467,8 @@ KEY_FILES = [None, "not json", "{}", "[]", '{"seed_hex": 12}', '{"seed_hex": "zz
                                                  "two bytes", "nested without end"])
 def test_start_says_on_one_line_that_it_cannot_read_the_key_file(tmp_path, capsys, monkeypatch, text):
     """A key file that is not there, that is not JSON, that holds no seed
-    or holds a seed that is not one: each stopped `start` by its own error
-    of the interpreter, after the chain was loaded."""
+    or holds a seed that is not one is said on one line, after the chain
+    was loaded, and the storage is closed."""
     node, _, key = _initialised(tmp_path)
     if text is None:
         key.unlink()
@@ -440,7 +479,7 @@ def test_start_says_on_one_line_that_it_cannot_read_the_key_file(tmp_path, capsy
     capsys.readouterr()
 
     assert _start(node, key) == 1
-    _one_line(capsys.readouterr(), f"the key file {key} cannot be read: ")
+    _one_line(capsys.readouterr(), f"a key file of {key} cannot be read: ")
     assert len(closed) == 1
 
 
@@ -449,30 +488,73 @@ def test_start_names_what_a_key_file_lacks(tmp_path, capsys):
     key.write_text('{"seed": "00"}', encoding="utf-8")
     capsys.readouterr()
     assert _start(node, key) == 1
-    assert capsys.readouterr().err == f"error: the key file {key} cannot be read: it holds no `seed_hex` in text\n"
+    assert capsys.readouterr().err == f"error: a key file of {key} cannot be read: {key} holds no `seed_hex` in text\n"
 
 
 GENESIS_FILES = [
     (None, "the genesis file cannot be read: "),
-    ("not json", "invalid genesis: "),
-    ("[]", "invalid genesis: a genesis is an object\n"),
-    (DEEP, "invalid genesis: "),
-    ('{"chain_id": "kern-mainnet", "placeholder_keys": true}', "invalid genesis: genesis 'kern-mainnet' is marked"),
+    ("not json", "invalid genesis: not a genesis of structure version 1: not_canonical at the value itself"),
+    ("[]", "invalid genesis: not a genesis of structure version 1: wrong_type at the value itself: an object\n"),
+    (DEEP, "invalid genesis: not a genesis of structure version 1: too_deep at the value itself"),
+    ("mainnet", f"invalid genesis: genesis '{MAINNET}' holds value, and its validators hold keys made from public "
+                "seeds: "),
 ]
+
+
+# What a network that holds value keeps of its constants, beside the wait of a backup key: one creation and one call of
+# a contract a block, the bytes they add to the contracts, and the length of an epoch, which an unbonding covers.
+OF_VALUE = {"creations_per_block": 1, "calls_per_block": 1, "contract_bytes_per_block": 81_920, "epoch_blocks": 14_400,
+            "delegation_unbonding_blocks": 14_400}
+
+
+def _on_the_main_network(genesis):
+    """The same genesis, of a network that holds value and says so: its
+    first state named for a main network, its backup keys waiting the
+    value of the note, its other constants those of OF_VALUE. Its fee floor
+    is on, as in every genesis of the helpers that does not turn it off."""
+    state = genesis["state"]
+    constants = {**state["constants"], **OF_VALUE, "backup_key_delay_blocks": NOTE}
+    assert state["parameters"]["fee_floor_enabled"] is True
+    return {**genesis, "holds_value": True, "state": {**state, "chain_id": MAINNET, "constants": constants}}
 
 
 @pytest.mark.parametrize("text, words", GENESIS_FILES, ids=["absent", "not json", "[]", "nested without end",
                                                             "refused for a mainnet"])
 def test_init_says_on_one_line_that_it_cannot_read_the_genesis_file(tmp_path, capsys, text, words):
     """And writes nothing: the genesis is read before the data directory
-    is made."""
+    is made. A genesis that names a main network and whose validators are
+    the numbered identities of the tests is refused by what it is
+    (kern.node.check_genesis_safety)."""
     genesis = tmp_path / "genesis.json"
-    if text is not None:
+    if text == "mainnet":
+        genesis.write_bytes(keys.canonical_json(_on_the_main_network(node_v1.genesis(4))))
+    elif text is not None:
         genesis.write_text(text, encoding="utf-8")
 
     assert _init(genesis, tmp_path / "node") == 1
     _one_line(capsys.readouterr(), words)
     assert not (tmp_path / "node").exists()
+
+
+def test_init_says_what_the_table_of_the_distribution_is_and_what_the_guides_do(tmp_path, capsys):
+    """The genesis.json at the root of the repository has the name of a
+    genesis and is a table: whoever gives it to `init` is told so, and how
+    the guides have one written: the program and the two pages are there,
+    and each page gives its command."""
+    assert _init(ROOT / "genesis.json", tmp_path / "node") == 1
+    said = capsys.readouterr()
+    assert said.out == "" and said.err == (
+        "error: invalid genesis: this file is the table of the planned distribution, and no node starts from it. The "
+        "guides write a genesis first, with networks/devnet_bootstrap.py for a devnet (README.md) or with the genesis "
+        "program for another network (docs/running-a-node.md), and give that one to `init`\n")
+    assert not (tmp_path / "node").exists()
+    for page, command in (("README.md", "python networks/devnet_bootstrap.py "),
+                          ("docs/running-a-node.md", "python scripts/genesis_v1.py ")):
+        assert page in said.err and command in (ROOT / page).read_text(encoding="utf-8")
+    # A file that holds neither a genesis nor that table is refused by the rule it breaks.
+    (tmp_path / "other.json").write_text('{"balances": {}, "chain_id": "x"}', encoding="utf-8")
+    assert _init(tmp_path / "other.json", tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), "invalid genesis: not a genesis of structure version 1: ")
 
 
 def test_control_a_key_file_and_a_genesis_file_that_read_start_a_node_as_before(tmp_path, capsys, monkeypatch):
@@ -490,9 +572,418 @@ def test_control_a_key_file_and_a_genesis_file_that_read_start_a_node_as_before(
     monkeypatch.setattr(kern.node, "Node", node_of)
     with pytest.raises(Built):
         _start(node, key)
-    assert built[0]["baker"].keypair.seed.hex() == json.loads(key.read_text(encoding="utf-8"))["seed_hex"]
+    assert json.loads(key.read_text(encoding="utf-8")) == {"seed_hex": identities_v1.seed(0).hex()}
+    assert built[0]["baker"].keyring.address == node_v1.validators(1)[0].address
     assert built[0]["chain"].height == 0
     built[0]["storage"].close()
+
+
+# ---------------------------------------------------------------------------
+# 3b. A main network made of public seeds
+# ---------------------------------------------------------------------------
+
+def test_a_main_network_whose_validators_are_identities_of_the_tests_is_refused(tmp_path):
+    """Whoever reads the repository holds the keys of the numbered
+    identities of the tests, whose seed is their number on 32 bytes: a
+    genesis that names a main network and makes them its validators is
+    refused, with the validators it names."""
+    genesis = _on_the_main_network(node_v1.genesis(4))
+    with pytest.raises(ValueError) as refusal:
+        kern.node.check_genesis_safety(genesis)
+    assert type(refusal.value) is kern.node.GenesisRefused
+    named = sorted(pair.address for pair in node_v1.validators(4))
+    assert str(refusal.value) == (f"genesis '{MAINNET}' holds value, and its validators hold keys made from public "
+                                  f"seeds: {named}")
+
+
+def _repeated(*numbers) -> list:
+    """The seeds of one byte repeated 32 times."""
+    return [bytes([number]) * 32 for number in numbers]
+
+
+# The seeds whose addresses are looked for: those of the six placeholder accounts of the genesis.json at the root, and
+# those of a devnet of four validators, its faucet and its three guardians.
+OF_ADDRESSES = {"a placeholder account": _repeated(0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xB0),
+                "a validator of the devnet": _repeated(1, 2, 3, 4), "the faucet of the devnet": _repeated(0xFA),
+                "a guardian of the devnet": _repeated(0x9A, 0x9B, 0x9C)}
+
+
+def _address(seed: bytes) -> str:
+    return keys.Keypair(seed, identities_v1.NETWORK).address
+
+
+def _holding(validators=(), funded=(), guardian=None) -> dict:
+    """The genesis of _of_unpublished_seeds, with more validators, funded
+    addresses, or a guardian."""
+    constants = {**OF_VALUE, "backup_key_delay_blocks": NOTE}
+    pairs = [identities_v1.fresh(), *(keys.Keypair(seed, identities_v1.NETWORK) for seed in validators)]
+    state = chain_v1.first_state([(pair, chain_v1.STAKE) for pair in pairs], {address: 5 for address in funded},
+                                 {}, constants)
+    if guardian is not None:
+        state["guardians"] = [*state["guardians"][:2], guardian]
+    return {**chain_v1.genesis({**state, "chain_id": MAINNET}), "holds_value": True}
+
+
+def _said_of(tmp_path, genesis) -> str | None:
+    """What a node says of a genesis it reads from a file, whole: its text,
+    its schema and its keys first, then the guard. None when it takes it."""
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(genesis))
+    try:
+        assert kern.node.load_genesis(str(path)) == genesis
+    except kern.node.GenesisRefused as refusal:
+        return str(refusal)
+    return None
+
+
+@pytest.mark.parametrize("family", OF_ADDRESSES)
+def test_a_network_that_holds_value_and_funds_an_address_made_from_a_public_seed_is_refused(tmp_path, capsys, family):
+    """A genesis gives no key to an account it funds, only its address: one
+    made from a seed of the placeholder accounts, or of a devnet of four
+    validators, is refused, with the addresses it names. `init` says so and
+    writes nothing."""
+    known = sorted(_address(seed) for seed in OF_ADDRESSES[family])
+    genesis = _holding(funded=[*known, chain_v1.address("somebody")])
+    said = f"genesis '{MAINNET}' holds value, and funds addresses made from public seeds: {known}"
+    assert _said_of(tmp_path, genesis) == said
+    assert _init(tmp_path / "genesis.json", tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), f"invalid genesis: {said}")
+    assert not (tmp_path / "node").exists()
+
+
+def test_a_network_that_holds_value_and_has_a_validator_of_any_devnet_or_of_the_tests_is_refused(tmp_path, capsys):
+    """A validator is looked for by its key. A devnet gives its validators
+    the seeds of one byte repeated 32 times, in their order, as many as it
+    has: all of them are known, up to the last, and so are the placeholder
+    accounts and the numbered identities of the tests. The refusal names
+    those, and not the validator that is none of them."""
+    public = [*_repeated(1, 4, 5, 6, 0x5A, 0xF3, 0xFF), *(identities_v1.seed(number) for number in (0, 500, 999))]
+    said = (f"genesis '{MAINNET}' holds value, and its validators hold keys made from public seeds: "
+            f"{sorted(_address(seed) for seed in public)}")
+    assert _said_of(tmp_path, _holding(validators=public)) == said
+    assert _init(tmp_path / "genesis.json", tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), f"invalid genesis: {said}")
+    assert not (tmp_path / "node").exists()
+
+
+# What section 9.15 of docs/api-stability.md says of the seeds the guard looks for.
+LOOKED_FOR = (
+    "when one of its validators holds a key made from one of the seeds below, or when the backup key of a "
+    "validator, or the address of an account it funds or of one of its guardians, is the one that a seed of the "
+    "placeholder accounts, or of a devnet of four validators, its faucet and its guardians, gives. The keys of the "
+    "validators are looked for among those of the seeds of one byte repeated 32 times, from 1 to 255, which hold "
+    "the seeds of the placeholder accounts and of a devnet of any number of validators, and those of the numbered "
+    "identities of the tests, a number from 0 to 999 on 32 bytes. Among the backup keys and the addresses, neither "
+    "the numbered identities nor the validators of a devnet beyond the fourth are looked for: an address is made "
+    "from a backup key too, which takes long to derive. The genesis program, which is given key files, refuses as "
+    "well one that holds any of these seeds. Both refuse as well a genesis whose `chain_id` holds")
+
+
+@pytest.mark.parametrize("family", OF_ADDRESSES)
+def test_a_network_that_holds_value_whose_validator_has_the_backup_key_of_a_public_seed_is_refused(tmp_path, family):
+    """The key of the validator is its own, and nobody else's; its backup
+    key is one that whoever reads the repository can sign with."""
+    mine, known = identities_v1.fresh(), keys.Keypair(OF_ADDRESSES[family][-1], identities_v1.NETWORK)
+    address = keys.account_address(identities_v1.NETWORK, mine.public_key, known.backup_key)
+    genesis = _holding()
+    [validator] = genesis["state"]["validators"]
+    text = keys.canonical_json(genesis).decode("utf-8").replace(validator["address"], address)
+    genesis = json.loads(text)
+    genesis["state"]["keys"] = {address: [{"from": 0, "public_key": keys.public_key_text(mine.public_key),
+                                           "backup_key": keys.backup_key_text(known.backup_key)}]}
+    assert _said_of(tmp_path, genesis) == (f"genesis '{MAINNET}' holds value, and its validators hold backup keys made "
+                                           f"from public seeds: {[address]}")
+
+
+def test_the_seeds_whose_addresses_are_not_looked_for_are_the_ones_the_page_names(tmp_path):
+    """The address of a seed takes long to derive, and its key does not: an
+    account that is funded, or a guardian, made from a numbered identity of
+    the tests or from the fifth validator of a devnet, is taken, and the
+    page says so."""
+    beyond = [_address(identities_v1.seed(500)), _address(*_repeated(5))]
+    assert _said_of(tmp_path, _holding(funded=beyond, guardian=beyond[0])) is None
+    page = (ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8")
+    assert LOOKED_FOR in page
+
+
+def test_a_genesis_that_gives_a_key_to_an_account_it_funds_is_no_genesis():
+    """So that an account a genesis funds is looked for by its address, and
+    by nothing else: the registry of a first state holds the keys of its
+    validators alone."""
+    validator, funded = identities_v1.fresh(), identities_v1.identity(500)
+    state = chain_v1.first_state([(validator, chain_v1.STAKE)], {funded.address: 5})
+    read_genesis(keys.canonical_json(chain_v1.genesis(state)))
+    state["keys"][funded.address] = [{"from": 0, **chain_v1.carried(funded)}]
+    with pytest.raises(kern.node.GenesisRefused, match="not a genesis of structure version 1: "):
+        read_genesis(keys.canonical_json(chain_v1.genesis(state)))
+
+
+def test_control_what_refuses_a_main_network_made_of_public_seeds_is_the_guard(tmp_path, monkeypatch, capsys):
+    """Without the seeds it looks for, the same genesis is one `init`
+    takes: nothing else refuses it. And a network of tests may use the
+    identities of the tests on purpose, with a backup key that waits 400
+    levels: only a genesis that says it holds value is looked at."""
+    devnet = node_v1.genesis(4)
+    kern.node.check_genesis_safety(devnet)
+    monkeypatch.setattr(kern.node, "NUMBERED_TEST_SEEDS", 0)
+    monkeypatch.setattr(kern.node, "PLACEHOLDER_SEEDS", ())
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(_on_the_main_network(devnet)))
+    assert _init(path, tmp_path / "node") == 0
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("seed", [bytes([0xF3]) * 32, bytes([0x9B]) * 32], ids=["a placeholder seed",
+                                                                               "a seed of the devnet"])
+def test_a_network_that_holds_value_and_has_a_guardian_made_from_a_public_seed_is_refused(tmp_path, capsys, seed):
+    """A guardian releases or stops the payments of the treasury: whoever
+    reads the repository would sign in its place. A genesis names it by its
+    address alone, which is looked for among those of the placeholder seeds
+    and of the seeds of the devnet. A network of tests names whom it likes."""
+    known = keys.Keypair(seed, identities_v1.NETWORK).address
+    held = _of_unpublished_seeds()
+    state = {**held["state"], "guardians": [*held["state"]["guardians"][:2], known]}
+    genesis = {**held, "state": state}
+    said = f"genesis '{MAINNET}' holds value, and its guardians are made from public seeds: {[known]}"
+    with pytest.raises(kern.node.GenesisRefused) as refusal:
+        kern.node.check_genesis_safety(genesis)
+    assert str(refusal.value) == said
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(genesis))
+    assert _init(path, tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), f"invalid genesis: {said}")
+    assert not (tmp_path / "node").exists()
+    kern.node.check_genesis_safety(held)
+    tests = {member: value for member, value in genesis.items() if member != "holds_value"}
+    kern.node.check_genesis_safety({**tests, "state": {**state, "chain_id": chain_v1.CHAIN}})
+
+
+def _of_unpublished_seeds(parameters=None) -> dict:
+    """A genesis of a network that holds value and says so, its first state
+    named for a main network, its backup keys waiting the value of the
+    note, its other constants those of OF_VALUE, and its validator an
+    identity of the reserve, which the guard does not look for: inside a
+    test only."""
+    constants = {**OF_VALUE, "backup_key_delay_blocks": NOTE}
+    state = chain_v1.first_state([(identities_v1.fresh(), chain_v1.STAKE)], {}, parameters or {}, constants)
+    return {**chain_v1.genesis({**state, "chain_id": MAINNET}), "holds_value": True}
+
+
+def test_a_network_that_holds_value_and_turns_its_fee_floor_off_is_refused(tmp_path, capsys):
+    """Such a network keeps its fee floor on: a node does not start from a
+    genesis of a network that holds value whose fee floor is off, and
+    `init` says so on one line and writes nothing."""
+    genesis = _of_unpublished_seeds({"fee_floor_enabled": False})
+    with pytest.raises(kern.node.GenesisRefused) as refusal:
+        kern.node.check_genesis_safety(genesis)
+    assert str(refusal.value) == f"genesis '{MAINNET}' holds value, and its fee floor is off"
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(genesis))
+    assert _init(path, tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), f"invalid genesis: genesis '{MAINNET}' holds value, and its fee floor is off")
+    assert not (tmp_path / "node").exists()
+
+
+def test_a_network_that_holds_value_and_whose_fee_floor_refuses_no_fee_is_refused(tmp_path, capsys):
+    """A fee floor that is on, with its two values at 0, refuses no fee: it
+    is refused as one that is off, by the node and by `init`. One value
+    above 0 is a floor."""
+    nothing = {"fee_floor_base": 0, "fee_floor_per_byte": 0}
+    genesis = _of_unpublished_seeds(nothing)
+    assert genesis["state"]["parameters"]["fee_floor_enabled"] is True
+    said = f"genesis '{MAINNET}' holds value, and its fee floor of 0 mukrn and 0 per byte refuses no fee"
+    with pytest.raises(kern.node.GenesisRefused) as refusal:
+        kern.node.check_genesis_safety(genesis)
+    assert str(refusal.value) == said
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(genesis))
+    assert _init(path, tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), f"invalid genesis: {said}")
+    assert not (tmp_path / "node").exists()
+    for name in nothing:
+        kern.node.check_genesis_safety(_of_unpublished_seeds({**nothing, name: 1}))
+    kern.node.check_genesis_safety({name: value for name, value in genesis.items() if name != "holds_value"}
+                                   | {"state": {**genesis["state"], "chain_id": chain_v1.CHAIN}})
+
+
+def test_a_network_that_holds_value_whose_backup_keys_wait_less_than_the_note_is_refused():
+    """The wait of a backup key is what protects a network from whoever
+    forges hybrid signatures (note, section 6.4): a network that holds
+    value waits the value of the note at least, 1,209,600 levels."""
+    held = _of_unpublished_seeds()
+    for delay, refused in ((400, True), (NOTE - 1, True), (NOTE, False), (2**32 - 1, False)):
+        genesis = {**held, "state": {**held["state"], "constants": {**held["state"]["constants"],
+                                                                     "backup_key_delay_blocks": delay}}}
+        if not refused:
+            kern.node.check_genesis_safety(genesis)
+            continue
+        with pytest.raises(kern.node.GenesisRefused) as refusal:
+            kern.node.check_genesis_safety(genesis)
+        assert str(refusal.value) == (f"genesis '{MAINNET}' holds value, and its backup keys wait {delay:,} levels, "
+                                      "fewer than the 1,209,600 of the note")
+    assert kern.node.NOTE_BACKUP_KEY_DELAY_BLOCKS == NOTE
+
+
+def test_a_network_that_holds_value_dates_a_first_proposal_10_to_300_seconds_behind(tmp_path, capsys):
+    """How far behind the clock of a validator a first proposal may be
+    dated: on a network that holds value, 10 seconds at least and 300 at
+    most. A network of tests takes another."""
+    held = _of_unpublished_seeds()
+
+    def dated(behind: int) -> dict:
+        return {**held, "state": {**held["state"], "constants": {**held["state"]["constants"],
+                                                                 "behind_seconds": behind}}}
+
+    for behind in (10, 30, 300):
+        kern.node.check_genesis_safety(dated(behind))
+    for behind in (1, 9, 301, 2**32 - 1):
+        with pytest.raises(kern.node.GenesisRefused) as refusal:
+            kern.node.check_genesis_safety(dated(behind))
+        assert str(refusal.value) == (f"genesis '{MAINNET}' holds value, and its validators vote for a first proposal "
+                                      f"dated up to {behind:,} seconds behind their clock, which is not within 10 "
+                                      "and 300")
+    tests = {name: value for name, value in dated(9).items() if name != "holds_value"}
+    kern.node.check_genesis_safety({**tests, "state": {**tests["state"], "chain_id": chain_v1.CHAIN}})
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(dated(301)))
+    assert _init(path, tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), f"invalid genesis: genesis '{MAINNET}' holds value, and its validators vote for")
+    assert not (tmp_path / "node").exists()
+
+
+@pytest.mark.parametrize("name, what", [("creations_per_block", "creations"), ("calls_per_block", "calls")])
+def test_a_network_that_holds_value_has_one_creation_and_one_call_a_block_at_most(tmp_path, capsys, name, what):
+    """The cost of a block to a node is measured with one creation and one
+    call of a contract: a network that holds value takes no more of either,
+    whoever wrote its genesis. A network of tests takes what it is given."""
+    held = _of_unpublished_seeds()
+
+    def bounded(most: int) -> dict:
+        return {**held, "state": {**held["state"], "constants": {**held["state"]["constants"], name: most}}}
+
+    kern.node.check_genesis_safety(bounded(1))
+    for most in (2, 1_024, 2**32 - 1):
+        with pytest.raises(kern.node.GenesisRefused) as refusal:
+            kern.node.check_genesis_safety(bounded(most))
+        assert str(refusal.value) == (f"genesis '{MAINNET}' holds value, and its blocks hold up to {most:,} {what} of "
+                                      "contracts, more than the 1 whose cost to a node is measured")
+    tests = {member: value for member, value in bounded(2**32 - 1).items() if member != "holds_value"}
+    kern.node.check_genesis_safety({**tests, "state": {**tests["state"], "chain_id": chain_v1.CHAIN}})
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(bounded(2)))
+    assert _init(path, tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), f"invalid genesis: genesis '{MAINNET}' holds value, and its blocks hold up to 2 ")
+    assert not (tmp_path / "node").exists()
+
+
+@pytest.mark.parametrize("name, kept, refused, words", [
+    ("contract_bytes_per_block", (1, 81_920), (81_921, 1_048_576, 2**32 - 1),
+     "its blocks add up to {:,} bytes to the contracts of the state, more than 81,920"),
+    ("epoch_blocks", (14_400, 1_000_000), (1, 120, 14_399), "its epochs last {:,} levels, fewer than 14,400"),
+])
+def test_a_network_that_holds_value_bounds_what_a_block_adds_and_the_length_of_an_epoch(tmp_path, capsys, name, kept,
+                                                                                        refused, words):
+    """The most bytes a block adds to the contracts, and the fewest levels of
+    an epoch: a network that holds value keeps both, whoever wrote its
+    genesis. A network of tests takes what it is given."""
+    held = _of_unpublished_seeds()
+
+    def given(value: int) -> dict:
+        constants = {**held["state"]["constants"], "delegation_unbonding_blocks": 2_000_000, name: value}
+        return {**held, "state": {**held["state"], "constants": constants}}
+
+    for value in kept:
+        kern.node.check_genesis_safety(given(value))
+    for value in refused:
+        with pytest.raises(kern.node.GenesisRefused) as refusal:
+            kern.node.check_genesis_safety(given(value))
+        assert str(refusal.value) == f"genesis '{MAINNET}' holds value, and " + words.format(value)
+        tests = {member: found for member, found in given(value).items() if member != "holds_value"}
+        kern.node.check_genesis_safety({**tests, "state": {**tests["state"], "chain_id": chain_v1.CHAIN}})
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(given(refused[-1])))
+    assert _init(path, tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), f"invalid genesis: genesis '{MAINNET}' holds value, and {words[:15]}")
+    assert not (tmp_path / "node").exists()
+
+
+@pytest.mark.parametrize("holds_value", [True, False], ids=["it holds value", "it does not say so"])
+def test_a_node_says_at_start_whether_its_genesis_says_it_holds_value(tmp_path, monkeypatch, caplog, holds_value):
+    """One line of the operator's log, at each start: the genesis says that
+    its network holds value, and the guards of such a network ran on it, or
+    it does not say so, and they did not."""
+    genesis = _of_unpublished_seeds() if holds_value else node_v1.genesis(1)
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(genesis))
+    assert _init(path, tmp_path / "node") == 0
+
+    class Built(Exception):
+        pass
+
+    def node_of(**arguments):
+        arguments["storage"].close()
+        raise Built()
+
+    monkeypatch.setattr(kern.node, "Node", node_of)
+    with caplog.at_level(logging.INFO, "kern.node"), pytest.raises(Built):
+        _start(tmp_path / "node")
+    said = [record.getMessage() for record in caplog.records if "holds value" in record.getMessage()]
+    kept = "the genesis says that its network holds value: it keeps the guards of such a network"
+    not_asked = ("the genesis does not say that its network holds value: the guards of such a network are not asked "
+                 "of it")
+    assert said == [kept if holds_value else not_asked]
+
+
+def test_a_genesis_that_names_a_main_network_and_does_not_say_it_holds_value_is_refused(tmp_path, capsys):
+    """A main network holds value: a genesis whose `chain_id` holds
+    `mainnet` says so, or the node does not start from it, whatever else
+    it holds. Under another name, the same genesis without the member is a
+    network of tests, which the guard does not look at."""
+    held = _of_unpublished_seeds()
+    unsaid = {name: value for name, value in held.items() if name != "holds_value"}
+    with pytest.raises(kern.node.GenesisRefused) as refusal:
+        kern.node.check_genesis_safety(unsaid)
+    assert str(refusal.value) == (f"genesis '{MAINNET}' names a main network, and does not say that it holds value: "
+                                  "a main network holds value, and its genesis says so by holds_value")
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(unsaid))
+    assert _init(path, tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), f"invalid genesis: genesis '{MAINNET}' names a main network, and does not say")
+    assert not (tmp_path / "node").exists()
+    kern.node.check_genesis_safety({**unsaid, "state": {**unsaid["state"], "chain_id": chain_v1.CHAIN}})
+
+
+def test_control_a_network_that_holds_value_and_keeps_what_it_must_starts(tmp_path, capsys):
+    """Its fee floor on, its backup keys waiting the value of the note, a
+    validator of a seed nobody published: `init` takes the genesis, and
+    the node keeps the member it reads."""
+    genesis = _of_unpublished_seeds()
+    kern.node.check_genesis_safety(genesis)
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(genesis))
+    assert _init(path, tmp_path / "node") == 0
+    assert capsys.readouterr().err == ""
+    assert kern.node.load_genesis(str(path))["holds_value"] is True
+
+
+def test_start_refuses_a_stored_genesis_that_names_a_main_network_made_of_public_seeds(tmp_path, capsys):
+    """The genesis stored at level 0 is read again at each start, as a node
+    reads a genesis: a data directory whose genesis was replaced by a
+    genesis of a main network made of public seeds does not start, and the
+    node says why on one line."""
+    node, _, key = _initialised(tmp_path)
+    genesis = _on_the_main_network(node_v1.genesis(1))
+    first = kern.state.first_header(genesis)
+    conn = sqlite3.connect(str(node / "kern.sqlite"), isolation_level=None)
+    text = keys.canonical_json(genesis)
+    conn.execute("UPDATE blocks SET json = ?, size = ?, hash = ? WHERE level = 0",
+                 (text.decode("utf-8"), len(text), node_v1.block_hash(first)))
+    conn.close()
+    capsys.readouterr()
+
+    assert _start(node, key) == 1
+    _one_line(capsys.readouterr(), f"the genesis stored at level 0 cannot be read (genesis '{MAINNET}' holds "
+                                   "value, and its validators hold keys made from public seeds: ")
 
 
 # ---------------------------------------------------------------------------
@@ -511,7 +1002,8 @@ def test_a_node_process_that_does_not_start_ends_with_one_line_and_the_code_1(tm
     done = _process("start", "--data-dir", str(node), "--baker-key", str(key))
     assert done.returncode == 1 and done.stdout == ""
     lines = done.stderr.splitlines()
-    assert len(lines) == 1 and lines[0].startswith("error: the stored snapshot cannot be read (TypeError): ")
+    assert len(lines) == 1 and lines[0].startswith("error: the stored snapshot cannot be read (wrong_type at the "
+                                                   "value itself: an object): ")
     assert "Traceback" not in done.stderr
 
 

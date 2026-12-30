@@ -41,3 +41,4 @@ results.json
 Thumbs.db
 site/
 networks/devnet/
+docker/devnet/

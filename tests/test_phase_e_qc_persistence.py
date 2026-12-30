@@ -14,50 +14,57 @@ certificate of its valid round, synced with the signature that depends on
 it, and the engine checks it and puts it back at start.
 
 P2. The journal is a security boundary and now fails closed: a format
-version, the chain id and every field are required and checked; a journal
-in the older format, for another chain, or with a malformed record is
-unreadable, and the node does not sign at the level in progress."""
+version, the identifier of the network and every field are required and
+checked; a journal in another format, for another network, or with a
+malformed record is unreadable, and the node does not sign at the level in
+progress. The journal of structure version 1 is of format 3, and each of
+its records names the network (note, section 6.2): a journal of format
+2, which named a chain, is not trusted."""
 
 import json
 import sys
-import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
 
-from kern.bft import BftEngine, ConsensusMessage, MsgKind, QuorumCertificate
-from kern.block import Block, BlockHeader, txs_merkle_root_hex
-from kern.chain import Chain, state_root_hex
+import chain_v1
+import identities_v1
+from kern.bft import BftEngine, ConsensusMessage, Keyring, MsgKind, QuorumCertificate
 from kern.consensus import BakerConfig
-from kern.crypto import KernKeypair
+from kern.ledger import Ledger
 from kern.signing_journal import JOURNAL_FILE, JOURNAL_VERSION, JournalError, SigningJournal
 
-B, C = "bb" * 32, "cc" * 32
+B, C = "bb" * 48, "cc" * 48
+NETWORK = identities_v1.NETWORK
 
 
 def _keys(n=4):
-    return [KernKeypair.from_seed(bytes([0xA0 + i]) * 32) for i in range(n)]
+    return [identities_v1.identity(150 + i) for i in range(n)]
 
 
-def _vs(keys):
-    return [{"address": k.address, "pubkey": k.public_key_b58, "stake": 100} for k in keys]
+def _state(keys):
+    return chain_v1.first_state([(k, 100) for k in keys])
 
 
 def _vote(kp, kind, h, level=1, round_=0):
-    m = ConsensusMessage(kind=kind, level=level, round=round_, block_hash=h,
-                         validator=kp.address, validator_pubkey=kp.public_key_b58)
+    m = ConsensusMessage(kind=kind, level=level, round=round_, block_hash=h, validator=kp.address)
     m.sign(kp)
     return m
 
 
 def _engine(keys, me, journal=None, current_round=0):
-    e = BftEngine(own_keypair=keys[me], own_pubkey_b58=keys[me].public_key_b58,
-                  validator_set=_vs(keys), current_round=current_round)
+    e = BftEngine(network_id=NETWORK, keyring=Keyring(keys[me].address, [keys[me]]), state=_state(keys),
+                  current_round=current_round)
     e.min_level = 1
     e.journal = journal
     return e
+
+
+def _journal(path):
+    return SigningJournal(str(path), NETWORK.hex())
 
 
 def _polka(keys, h=B, level=1, round_=0, who=(0, 1, 2, 3)):
@@ -71,21 +78,21 @@ def _endorse_then_crash(tmp_path, keys):
     """Every validator pre-endorses B at round 0, sees the certificate and
     endorses; no endorsement is delivered. Returns the journal paths."""
     paths = [str(tmp_path / f"v{i}.jsonl") for i in range(len(keys))]
-    engines = [_engine(keys, i, SigningJournal(p)) for i, p in enumerate(paths)]
+    engines = [_engine(keys, i, _journal(p)) for i, p in enumerate(paths)]
     pre = []
     for e in engines:
         pre += [m for m in e.on_proposal(1, 0, B) if m.kind == MsgKind.PREENDORSE]
     endorsed = []
     for e in engines:
         for m in pre:
-            if m.validator != e.own_keypair.address:
+            if m.validator != e.keyring.address:
                 endorsed += [x for x in e.on_message(m) if x.kind == MsgKind.ENDORSE]
     assert len(endorsed) == len(keys)                       # all signed, none delivered
     return paths
 
 
 def _restart(keys, i, path):
-    j = SigningJournal(path)
+    j = _journal(path)
     e = _engine(keys, i, j, current_round=0)
     rec = j.restore(1)
     restored = e.restore_lock(1, rec.locked_round, rec.locked_hash, rec.valid_round,
@@ -99,10 +106,10 @@ def _restart(keys, i, path):
 def test_endorse_record_carries_a_valid_certificate(tmp_path):
     keys = _keys()
     paths = _endorse_then_crash(tmp_path, keys)
-    rec = [r for r in SigningJournal(paths[0]).records if r["kind"] == "endorse"][0]
-    qc = QuorumCertificate.from_dict(rec["valid_qc"])
+    rec = [r for r in _journal(paths[0]).records if r["kind"] == "endorse"][0]
+    qc = QuorumCertificate.from_dict(rec["valid_qc"], NETWORK)
     assert (qc.kind, qc.level, qc.round, qc.block_hash) == (MsgKind.PREENDORSE, 1, 0, B)
-    assert qc.verify(_vs(keys))[0]
+    assert qc.verify(NETWORK, _state(keys))[0]
 
 
 def test_whole_cluster_restart_can_propose_the_locked_block_again(tmp_path):
@@ -115,7 +122,7 @@ def test_whole_cluster_restart_can_propose_the_locked_block_again(tmp_path):
         lv = e.level_state(1)
         assert (lv.locked_round, lv.locked_hash, lv.valid_round) == (0, B, 0)
         proof = e.find_preendorse_qc(1, 0, B)
-        assert proof is not None and proof.verify(_vs(keys))[0]
+        assert proof is not None and proof.verify(NETWORK, _state(keys))[0]
     # Round 1: the proposer offers B again with its proof; every locked
     # validator pre-endorses it, then endorses: B becomes final.
     for e in engines:
@@ -127,7 +134,7 @@ def test_whole_cluster_restart_can_propose_the_locked_block_again(tmp_path):
     while out:
         m, out = out[0], out[1:]
         for e in engines:
-            if m.validator != e.own_keypair.address:
+            if m.validator != e.keyring.address:
                 out += e.on_message(m)
     for e in engines:
         qc = e.find_endorse_qc(1, B)
@@ -140,7 +147,7 @@ def test_without_the_certificate_the_locked_cluster_cannot_propose_it(tmp_path):
     keys = _keys()
     paths = _endorse_then_crash(tmp_path, keys)
     for i, p in enumerate(paths):
-        j = SigningJournal(p)
+        j = _journal(p)
         e = _engine(keys, i, j)
         rec = j.restore(1)
         e.restore_lock(1, rec.locked_round, rec.locked_hash, rec.valid_round, rec.valid_hash)
@@ -174,7 +181,7 @@ def test_a_bad_certificate_is_ignored_and_the_lock_kept(case):
 # ------------------------------------------------------------------- P2
 
 def _rec(**over):
-    r = {"v": JOURNAL_VERSION, "chain_id": "devnet", "kind": "endorse", "level": 1, "round": 0,
+    r = {"v": JOURNAL_VERSION, "network_id": NETWORK.hex(), "kind": "endorse", "level": 1, "round": 0,
          "block_hash": B, "signed_valid_round": -1, "locked_round": 0, "locked_hash": B,
          "valid_round": 0, "valid_hash": B, "valid_qc": None}
     r.update(over)
@@ -188,15 +195,17 @@ def _write(path, *records):
 def test_a_well_formed_journal_loads(tmp_path):
     p = tmp_path / JOURNAL_FILE
     _write(p, _rec(), _rec(kind="propose", round=2, signed_valid_round=1, locked_round=0))
-    assert len(SigningJournal(str(p), "devnet").records) == 2
+    assert len(_journal(p).records) == 2
 
 
 @pytest.mark.parametrize("record,why", [
     ({k: v for k, v in _rec().items() if k != "v"}, "format"),          # older format
     ({k: v for k, v in _rec().items() if k not in ("v", "signed_valid_round")}, "format"),
-    (_rec(v=3), "format"),
-    (_rec(chain_id="mainnet"), "chain"),
-    ({k: v for k, v in _rec().items() if k != "chain_id"}, "without chain_id"),
+    (_rec(v=2), "format"),                                               # the format that named a chain
+    ({**{k: v for k, v in _rec(v=2).items() if k != "network_id"}, "chain_id": "devnet"}, "format"),
+    (_rec(v=4), "format"),
+    (_rec(network_id="ff" * 32), "network"),
+    ({k: v for k, v in _rec().items() if k != "network_id"}, "without network_id"),
     ({k: v for k, v in _rec().items() if k != "signed_valid_round"}, "signed_valid_round"),
     (_rec(signed_valid_round=0), "vote with"),
     (_rec(kind="propose", round=1, signed_valid_round=1), "below its round"),
@@ -210,11 +219,11 @@ def test_journal_fails_closed(tmp_path, record, why):
     p = tmp_path / JOURNAL_FILE
     _write(p, record)
     with pytest.raises(JournalError, match=why):
-        SigningJournal(str(p), "devnet")
+        _journal(p)
 
 
 def test_append_refuses_a_record_that_would_not_reload(tmp_path):
-    j = SigningJournal(str(tmp_path / JOURNAL_FILE), "devnet")
+    j = _journal(tmp_path / JOURNAL_FILE)
     with pytest.raises(ValueError):
         j.append("endorse", 1, 0, B, locked_round=0, locked_hash=None,
                  valid_round=-1, valid_hash=None)
@@ -225,22 +234,17 @@ def _node(tmp_path):
     from kern.node import Node
     from kern.storage import Storage
     keys = _keys()
-    vs = _vs(keys)
-    state = {"balances": {}, "nonces": {}, "contracts": {}, "validators": vs, "chain_id": "devnet"}
-    h = BlockHeader(level=0, payload_round=0, timestamp=int(time.time()), parent_hash="0" * 64,
-                    state_root=state_root_hex(state), txs_root=txs_merkle_root_hex([]),
-                    proposer=keys[0].address, proposer_pubkey=keys[0].public_key_b58)
-    h.sign(keys[0])
     storage = Storage(str(tmp_path))
-    node = Node(str(tmp_path), Chain(Block(header=h), vs, initial_state=state), storage,
-                BakerConfig(keys[0], keys[0].public_key_b58), rpc_port=0, p2p_port=0,
-                peers=[], block_time=1.0)
+    node = Node(str(tmp_path), Ledger(chain_v1.genesis(_state(keys))), storage,
+                BakerConfig(Keyring(keys[0].address, [keys[0]])), rpc_port=0, p2p_port=0,
+                peers=[], block_time=1.0, clock=lambda: chain_v1.MOMENT + 1_000)
     return node, storage
 
 
 @pytest.mark.parametrize("record", [
     {k: v for k, v in _rec().items() if k != "v"},          # journal of an older node
-    _rec(chain_id="another-chain"),
+    {**{k: v for k, v in _rec(v=2).items() if k != "network_id"}, "chain_id": "devnet"},   # format 2, of a chain
+    _rec(network_id="ff" * 32),                              # of another network
 ])
 def test_node_does_not_sign_with_an_untrusted_journal(tmp_path, record):
     _write(tmp_path / JOURNAL_FILE, record)

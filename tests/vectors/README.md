@@ -9,7 +9,7 @@ the same files.
 | `rfc10073/` | Composite ML-DSA, every combination of the standard; Kern uses `id-MLDSA65-ECDSA-P384-SHA512` | IETF, LAMPS working group |
 | `nist-acvp/` | ML-DSA key generation and signature verification (FIPS 204); Kern uses the ML-DSA-65 groups, and for verification the external, pure interface. SLH-DSA key generation, signature generation and signature verification (FIPS 205), as three extracts: the test groups of the two parameter sets of `kern/slhdsa.py` | NIST, ACVP Server |
 | `wycheproof/` | ML-DSA-65 (verification, and signing from seeds), ECDSA on P-384 with SHA-384, and Ed25519, with many malformed inputs | Project Wycheproof, C2SP |
-| `kern/` | The reference vectors of the signature profile (`docs/hybrid-signatures.md`, section 17): its byte rules, the cases of the rules for ECDSA on P-384 and for Ed25519 on which implementations disagree, composite signatures exchanged between two programs. The vectors of the schemas of structure version 1 (`docs/api-stability.md`, section 9), and those of that structure whose signatures are real. And the Go program that recomputes them | This repository |
+| `kern/` | The reference vectors of the signature profile (`docs/hybrid-signatures.md`, section 17): its byte rules, the cases of the rules for ECDSA on P-384 and for Ed25519 on which implementations disagree, what precompile 0x01 answers to those of Ed25519 its input can hold, composite signatures exchanged between two programs. The vectors of the schemas of structure version 1 (`docs/api-stability.md`, section 9), and those of that structure whose signatures are real. And the Go program that recomputes them | This repository |
 
 `SOURCES.json` lists every file of this directory with its origin.
 
@@ -18,6 +18,9 @@ the same files.
 - `tests/test_composite.py` and `tests/test_keys.py` run all of them
   against `kern.composite` and `kern.keys`, and `tests/test_profile_vectors.py`
   recomputes those of `kern/` with the Python references.
+- `tests/test_precompile_0x01.py` runs `kern/precompile_0x01.json` through
+  precompile 0x01 of the Mini-EVM, and builds that file again with
+  `tests/ed25519_reference.py`.
 - `tests/test_schema_vectors.py` runs `kern/schemas.json` through
   `tests/schema_reference.py`, which is section 9 of `docs/api-stability.md`
   as executable text.
@@ -100,6 +103,11 @@ made in Python are drawn at random, so the tests do not build it again.
 `tests/signed_vectors.py` writes from the signatures it holds. Its states
 have the fee floor on, at two values the program takes as arguments: a
 file built again for other values takes a new digest.
+
+`kern/precompile_0x01.json` is not one of them either: it is an addition,
+for a rule that exists. `tests/test_vectors.py` holds a digest of it too,
+and `tests/ed25519_reference.py` builds it again, to the last value:
+nothing in it is drawn at random.
 
 ## Licences
 

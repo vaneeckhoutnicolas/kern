@@ -32,10 +32,12 @@ kept with the tests and that this module does not read. The addresses of
 the Mini-EVM are held by the vectors of the note,
 tests/vectors/kern/profile.json.
 
-Nothing in the node uses this module yet: it still writes the formats of
-sections 2.1 to 2.7 of that document. Nor do kern/rollup.py,
-kern/forced_inclusion.py, kern/evm and kern/zk_claims.py, which hash with
-BLAKE2b what they build. The schemas of what is kept are in kern.state.
+The node uses this module: every block, vote and transaction it receives
+or keeps is one of its schemas. So do kern/rollup.py,
+kern/forced_inclusion.py, kern/evm and kern/zk_claims.py, which build what
+is hashed outside blocks: its schemas, its hashes, the signature of a
+batch and the three addresses of the Mini-EVM. The schemas of what is kept
+are in kern.state.
 """
 
 from __future__ import annotations
@@ -171,11 +173,13 @@ _DECIMAL = re.compile(r"0|[1-9][0-9]*").fullmatch
 def hex_bytes(low: int, high: int, step: int = 1) -> Check:
     """Bytes written in hexadecimal, in lower case, with no prefix: two
     characters for each byte (section 9.2). The bounds count bytes, and
-    `step` is 32 where the bytes grow by words of the Mini-EVM."""
+    `step` is 32 where the bytes grow by words of the Mini-EVM. The length
+    of a text is read before its characters, so that no text beyond the
+    bound is ever read as hexadecimal."""
     def check(value: Any, network_id: bytes) -> None:
         written = _text(value)
         size, odd = divmod(len(written), 2)
-        if odd or not _HEXADECIMAL(written) or not low <= size <= high or size % step:
+        if odd or not low <= size <= high or size % step or not _HEXADECIMAL(written):
             raise Refused("bad_text", detail=f"{low} to {high} bytes in lower-case hexadecimal, by {step}")
     return check
 
@@ -892,17 +896,23 @@ def receive(schema: str, data: bytes, network_id: bytes) -> Any:
     """The value of bytes received from outside, a frame or the body of a
     request that injects a transaction, or Refused: their length, then
     their nesting, measured before anything is decoded, then the canonical
-    encoding, then the schema."""
+    encoding, then the schema. The nesting is measured once, and the value
+    encoded once, to be compared with the bytes; the size of a frame is
+    then the length of its bytes, which the first check bounds, and the
+    value is not encoded again to measure it."""
     longest = _LONGEST.get(schema)
     if longest is not None and len(data) > longest:
         raise Refused("too_long", detail=f"{len(data)} bytes")
     if json_depth(data) > LIMITS["json_nesting"]:
         raise Refused("too_deep", detail=f"a text nested more than {LIMITS['json_nesting']} deep")
     try:
-        value = keys.decode_canonical(data)
+        value = keys.decode_canonical(data, nesting_measured=True)
     except ValueError as exc:
         raise Refused("not_canonical", detail=str(exc)) from None
-    check(schema, value, network_id)
+    if schema == "frame":
+        _FRAME_BY_KIND(value, network_id)          # its canonical encoding is `data`, within the bound of a frame
+    else:
+        check(schema, value, network_id)
     return value
 
 

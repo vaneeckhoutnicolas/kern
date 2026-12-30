@@ -1,0 +1,291 @@
+{
+ "description": "What precompile 0x01 answers, on the network `network_id`. `twins`: for each of the 27 cases of ed25519_edge_cases.json whose key has 32 bytes and signature 64, the same construction with a message of 32 bytes; `valid` and `lenient` are its two verdicts, those of its case (docs/hybrid-signatures.md, section 2.5), and the input is the message, the key and the signature. `lengths`: inputs of another length than 128 bytes, refused on their length alone. `answer`: 12 zero bytes and the address of the key inside the Mini-EVM for a valid signature (section 8), 32 zero bytes otherwise.",
+ "generator": "tests/ed25519_reference.py",
+ "network_id": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+ "twins": [
+  {
+   "name": "honest",
+   "public_key": "1a532ac3aab123c61d37c5e916422f8446069dc637a030ba1a5615cc5894616d",
+   "message": "65e2d70166c9a802b7ad2a87129b8945f083e5f268878790a9d1f1c03f47938d",
+   "signature": "35e641d2ace93178e53306d2c697c028a7ac536e7df52c2f16eaf0baa0226149261a93e7284ea1e8cef42625b1786299c76b8761014b3a4660acd9dea8304806",
+   "comment": "An ordinary signature.",
+   "valid": true,
+   "lenient": true,
+   "answer": "000000000000000000000000c285d6fec77d8e902d65501b67b0de039d3c6876"
+  },
+  {
+   "name": "honest, another message",
+   "public_key": "1a532ac3aab123c61d37c5e916422f8446069dc637a030ba1a5615cc5894616d",
+   "message": "883949666eb3ebb3de2e174af01dcd8c1f83d22178a647c3c69b0e1449aad788",
+   "signature": "35e641d2ace93178e53306d2c697c028a7ac536e7df52c2f16eaf0baa0226149261a93e7284ea1e8cef42625b1786299c76b8761014b3a4660acd9dea8304806",
+   "comment": "An ordinary signature, checked against another message.",
+   "valid": false,
+   "lenient": false,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "S plus the group order",
+   "public_key": "1a532ac3aab123c61d37c5e916422f8446069dc637a030ba1a5615cc5894616d",
+   "message": "65e2d70166c9a802b7ad2a87129b8945f083e5f268878790a9d1f1c03f47938d",
+   "signature": "35e641d2ace93178e53306d2c697c028a7ac536e7df52c2f16eaf0baa022614913ee884443b1b340a5911ec88f7241aec76b8761014b3a4660acd9dea8304816",
+   "comment": "The scalar S of a valid signature replaced by S + L: the same value modulo the group order, another encoding.",
+   "valid": false,
+   "lenient": false,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "S with the top bits set",
+   "public_key": "1a532ac3aab123c61d37c5e916422f8446069dc637a030ba1a5615cc5894616d",
+   "message": "65e2d70166c9a802b7ad2a87129b8945f083e5f268878790a9d1f1c03f47938d",
+   "signature": "35e641d2ace93178e53306d2c697c028a7ac536e7df52c2f16eaf0baa0226149261a93e7284ea1e8cef42625b1786299c76b8761014b3a4660acd9dea83048e6",
+   "comment": "The scalar S of a valid signature with its three top bits set.",
+   "valid": false,
+   "lenient": false,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of order 1 (canonical), R of order 1, S zero",
+   "public_key": "0100000000000000000000000000000000000000000000000000000000000000",
+   "message": "fddb79eeea3d5e0eafa076bf33b428f2f59ff7793a67d0d6dc977a4a6bb310f5",
+   "signature": "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "comment": "Nobody holds a secret for this key. [S]B = R + [k]A holds because everything lies in the small subgroup.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of order 1 (sign bit set although x is 0), R of order 1, S zero",
+   "public_key": "0100000000000000000000000000000000000000000000000000000000000080",
+   "message": "fddb79eeea3d5e0eafa076bf33b428f2f59ff7793a67d0d6dc977a4a6bb310f5",
+   "signature": "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "comment": "Nobody holds a secret for this key. [S]B = R + [k]A holds because everything lies in the small subgroup.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of order 1 (y written as y + p), R of order 1, S zero",
+   "public_key": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+   "message": "fddb79eeea3d5e0eafa076bf33b428f2f59ff7793a67d0d6dc977a4a6bb310f5",
+   "signature": "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "comment": "Nobody holds a secret for this key. [S]B = R + [k]A holds because everything lies in the small subgroup.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of order 2 (canonical), R of order 2, S zero",
+   "public_key": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+   "message": "fddb79eeea3d5e0eafa076bf33b428f2f59ff7793a67d0d6dc977a4a6bb310f5",
+   "signature": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000",
+   "comment": "Nobody holds a secret for this key. [S]B = R + [k]A holds because everything lies in the small subgroup.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of order 2 (sign bit set although x is 0), R of order 1, S zero",
+   "public_key": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "message": "fddb79eeea3d5e0eafa076bf33b428f2f59ff7793a67d0d6dc977a4a6bb310f5",
+   "signature": "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "comment": "Nobody holds a secret for this key. [S]B = R + [k]A holds because everything lies in the small subgroup.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of order 4, point 1 (canonical), R of order 2, S zero",
+   "public_key": "0000000000000000000000000000000000000000000000000000000000000000",
+   "message": "b1e5b03fc42dfa6094886227e48610f7e30da6fbede1c4495172e3d8a6842ac6",
+   "signature": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000",
+   "comment": "Nobody holds a secret for this key. [S]B = R + [k]A holds because everything lies in the small subgroup.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of order 4, point 1 (y written as y + p), R of order 2, S zero",
+   "public_key": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+   "message": "b1e5b03fc42dfa6094886227e48610f7e30da6fbede1c4495172e3d8a6842ac6",
+   "signature": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000",
+   "comment": "Nobody holds a secret for this key. [S]B = R + [k]A holds because everything lies in the small subgroup.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of order 4, point 2 (canonical), R of order 1, S zero",
+   "public_key": "0000000000000000000000000000000000000000000000000000000000000080",
+   "message": "f6435d49e38981f7fb1ae4dc5e98bc66507724f6a8b9e30ce7edc39b2b2690f9",
+   "signature": "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "comment": "Nobody holds a secret for this key. [S]B = R + [k]A holds because everything lies in the small subgroup.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of order 4, point 2 (y written as y + p), R of order 4, S zero",
+   "public_key": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "message": "1b35988ecd303241c025eb6668a44db3c1aacf7b2ea6731639d374fd7c5856d0",
+   "signature": "00000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000000",
+   "comment": "Nobody holds a secret for this key. [S]B = R + [k]A holds because everything lies in the small subgroup.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of order 8, point 1 (canonical), R of order 8, S zero",
+   "public_key": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+   "message": "1b35988ecd303241c025eb6668a44db3c1aacf7b2ea6731639d374fd7c5856d0",
+   "signature": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa0000000000000000000000000000000000000000000000000000000000000000",
+   "comment": "Nobody holds a secret for this key. [S]B = R + [k]A holds because everything lies in the small subgroup.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of order 8, point 2 (canonical), R of order 8, S zero",
+   "public_key": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+   "message": "254c599dd68ba8193f861938cef5021e8bd562d07e7f84b2b0ddf7de8207f963",
+   "signature": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc050000000000000000000000000000000000000000000000000000000000000000",
+   "comment": "Nobody holds a secret for this key. [S]B = R + [k]A holds because everything lies in the small subgroup.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of order 8, point 3 (canonical), R of order 8, S zero",
+   "public_key": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+   "message": "36f09b9bc13a354c6477ee75624e69c7c159529d959d077fda8bc44ce8a55067",
+   "signature": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc850000000000000000000000000000000000000000000000000000000000000000",
+   "comment": "Nobody holds a secret for this key. [S]B = R + [k]A holds because everything lies in the small subgroup.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of order 8, point 4 (canonical), R of order 8, S zero",
+   "public_key": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+   "message": "6696359188bebc938918bbe0bab33e9787a4b592cdab47ae05381d344a4eecd5",
+   "signature": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc050000000000000000000000000000000000000000000000000000000000000000",
+   "comment": "Nobody holds a secret for this key. [S]B = R + [k]A holds because everything lies in the small subgroup.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "honest key, R is the identity",
+   "public_key": "1a532ac3aab123c61d37c5e916422f8446069dc637a030ba1a5615cc5894616d",
+   "message": "b75cedea4bf047b92aa1e7be023654914d73071f6f668a74b2d7c0203e4fdfd1",
+   "signature": "0100000000000000000000000000000000000000000000000000000000000000295d54f4304d03bc8375a6f972ba6e7eb465a78bdc87cadf638b257638016a0b",
+   "comment": "Made by the key holder with the nonce 0. [S]B = R + [k]A holds exactly, and S / k is the secret scalar: such a signature gives the key away.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "honest key, R is the identity written as p + 1",
+   "public_key": "1a532ac3aab123c61d37c5e916422f8446069dc637a030ba1a5615cc5894616d",
+   "message": "b75cedea4bf047b92aa1e7be023654914d73071f6f668a74b2d7c0203e4fdfd1",
+   "signature": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f9ad9e2e1f46c4cd3cf01dafcfce75edf5a8df44d1a00169602f82ea385abf201",
+   "comment": "The same with the identity encoded as y = p + 1.",
+   "valid": false,
+   "lenient": false,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "honest key, R is the identity with the sign bit set",
+   "public_key": "1a532ac3aab123c61d37c5e916422f8446069dc637a030ba1a5615cc5894616d",
+   "message": "b75cedea4bf047b92aa1e7be023654914d73071f6f668a74b2d7c0203e4fdfd1",
+   "signature": "01000000000000000000000000000000000000000000000000000000000000809959867be4d4a3badf55ae223ad64f64cdd5ee13897e69830675b54b0d1c7309",
+   "comment": "The same with the sign bit set although x is 0.",
+   "valid": false,
+   "lenient": false,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "honest key, R of order 8",
+   "public_key": "1a532ac3aab123c61d37c5e916422f8446069dc637a030ba1a5615cc5894616d",
+   "message": "b75cedea4bf047b92aa1e7be023654914d73071f6f668a74b2d7c0203e4fdfd1",
+   "signature": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05176734531be230241dfd83d1ea361e366c7240eb4b740241e079d87b691bd30c",
+   "comment": "8[S]B = 8R + 8[k]A holds, [S]B = R + [k]A does not.",
+   "valid": false,
+   "lenient": false,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of mixed order, challenge multiple of 8",
+   "public_key": "1bad1d43116a7bc3268364dc50420617e512f41f3f6067b2348f4004ae796f60",
+   "message": "6483c3ec5970bbcd2af22246327ec1e82ecc8b95a874f1db8673e27a207fe38e",
+   "signature": "ce0835d5eef35d3d7194904428ab19ee30b76afce559883b3b3542994e42af45d28d38fa474249f4d861e1fc0d826a8983307cdfd27e67f6fcf83e54f5a77b00",
+   "comment": "The key is an ordinary key plus a point of order 8. [S]B = R + [k]A holds because [k] cancels the small part, but the key is not in the subgroup of prime order.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key of mixed order, challenge not multiple of 8",
+   "public_key": "1bad1d43116a7bc3268364dc50420617e512f41f3f6067b2348f4004ae796f60",
+   "message": "dcc67c2c21d33b0f72ebebec7b545ed675b229b849931a76d642dd2891d7830e",
+   "signature": "ce0835d5eef35d3d7194904428ab19ee30b76afce559883b3b3542994e42af45ffdd407dcbc4eead61a0440201eb711c34fd54809b9aef8658d01f5e427c0c0f",
+   "comment": "8[S]B = 8R + 8[k]A holds, [S]B = R + [k]A does not.",
+   "valid": false,
+   "lenient": false,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "honest key, R of mixed order",
+   "public_key": "1a532ac3aab123c61d37c5e916422f8446069dc637a030ba1a5615cc5894616d",
+   "message": "f42c3443110d8e216480850f20ab01e2e585b83da2aec13c90742e5b0722a15c",
+   "signature": "3deb8ca9e3d031548d729bed3aa7f3840e256888362f1ea239c189f03b281f24560cfd5ba003e774c2bc5475ee9124fd96e38f497e00292afa0724da4b6b520f",
+   "comment": "8[S]B = 8R + 8[k]A holds, [S]B = R + [k]A does not.",
+   "valid": false,
+   "lenient": false,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key and R of mixed order, small parts cancel",
+   "public_key": "1bad1d43116a7bc3268364dc50420617e512f41f3f6067b2348f4004ae796f60",
+   "message": "b1bbd853ff62ebada63925d55868d8bc70202f28f8d1a827297d24b1dc145f22",
+   "signature": "90d4774af9430c410b721f1f2b2d685adf08dfb581c65e3c4830eb8320dc005088676c5feac3012492265ebdd5de2a3fdbde25b27ef42cf81506b5cd3a028702",
+   "comment": "[S]B = R + [k]A holds exactly, with a key and a nonce point that both carry a point of small order: neither is in the subgroup of prime order.",
+   "valid": false,
+   "lenient": true,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key written as y + p (y = 3), ordinary signature bytes",
+   "public_key": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+   "message": "65e2d70166c9a802b7ad2a87129b8945f083e5f268878790a9d1f1c03f47938d",
+   "signature": "35e641d2ace93178e53306d2c697c028a7ac536e7df52c2f16eaf0baa0226149261a93e7284ea1e8cef42625b1786299c76b8761014b3a4660acd9dea8304806",
+   "comment": "An encoding that is not canonical, of a point nobody holds a secret for.",
+   "valid": false,
+   "lenient": false,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "public key that is not a point",
+   "public_key": "0200000000000000000000000000000000000000000000000000000000000000",
+   "message": "65e2d70166c9a802b7ad2a87129b8945f083e5f268878790a9d1f1c03f47938d",
+   "signature": "35e641d2ace93178e53306d2c697c028a7ac536e7df52c2f16eaf0baa0226149261a93e7284ea1e8cef42625b1786299c76b8761014b3a4660acd9dea8304806",
+   "comment": "No point of the curve has y = 2.",
+   "valid": false,
+   "lenient": false,
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+ ],
+ "lengths": [
+  {
+   "name": "input of 127 bytes",
+   "input": "65e2d70166c9a802b7ad2a87129b8945f083e5f268878790a9d1f1c03f47938d1a532ac3aab123c61d37c5e916422f8446069dc637a030ba1a5615cc5894616d35e641d2ace93178e53306d2c697c028a7ac536e7df52c2f16eaf0baa0226149261a93e7284ea1e8cef42625b1786299c76b8761014b3a4660acd9dea83048",
+   "comment": "The input of the honest twin without its last byte.",
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "name": "input of 129 bytes",
+   "input": "65e2d70166c9a802b7ad2a87129b8945f083e5f268878790a9d1f1c03f47938d1a532ac3aab123c61d37c5e916422f8446069dc637a030ba1a5615cc5894616d35e641d2ace93178e53306d2c697c028a7ac536e7df52c2f16eaf0baa0226149261a93e7284ea1e8cef42625b1786299c76b8761014b3a4660acd9dea830480600",
+   "comment": "The input of the honest twin, then one byte more.",
+   "answer": "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+ ]
+}

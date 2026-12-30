@@ -1,6 +1,6 @@
 # Hybrid signatures (design)
 
-> **Status.** Seventh version of the profile, frozen on 25 December 2026 after its reviews; it replaces the sixth, frozen on 12 November 2026 after five reviews. Section 19 says what the seventh changes, what it leaves and when it was reviewed. Nothing in this note is implemented. The [cryptographic inventory](cryptographic-inventory.md) describes what the code does today: every signature is Ed25519, and no part of Kern is post-quantum.
+> **Status.** Seventh version of the profile, frozen on 25 December 2026 after its reviews; it replaces the sixth, frozen on 12 November 2026 after five reviews. Section 19 says what the seventh changes, what it leaves and when it was reviewed. The node follows this seventh version. The rules of an emergency (section 6.6) are not implemented: a backup key signs nothing in this version. The [cryptographic inventory](cryptographic-inventory.md) describes what the code does. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum computers until one has.
 
 Kern is not in production, so its formats can still change without migrating anyone. The decision is to make the protocol post-quantum by construction, in a dedicated release (1.2), before any network beyond the devnet exists. This note is the cryptographic profile of that release: what is signed and how, how keys are derived, how objects are encoded and hashed.
 
@@ -21,7 +21,7 @@ This seventh version makes two changes. The first, decided on 4 and 8 December 2
 | Encoding | Canonical JSON, with one encoding per object (**decided**) |
 | Merkle trees | The structure of RFC 6962, with separate domains for the empty tree, leaves and nodes |
 | State root | Every field of the state, whichever function computes it (**decided**) |
-| Addresses | `kn1` and base 58 as today, 75 characters, valid on one network. The address of an account commits to its hybrid key and to its backup key (**decided**) |
+| Addresses | `kn1` and base 58, 75 characters, valid on one network. The address of an account commits to its hybrid key and to its backup key (**decided**) |
 | Text forms | `kpk1.` and `ksig1.` followed by base64url, one text per value; `kbk1.` for a backup key, and `kpk2.`, `ksig2.`, `kpk3.`, `ksig3.` for the two schemes of an emergency |
 | Where keys live | Stored once in the state (the account key registry), never repeated in messages; registry and rotation in this release (**decided**) |
 | Key reuse | A public key is recorded once on a network, for one address; a rotation takes no part of an earlier key of the address; one rotation per address and per block (**decided**). Between addresses, never reusing a component is an obligation of wallets, which the chain does not check |
@@ -77,7 +77,7 @@ This construction has been run against the test vectors published with the RFC f
 - **Hybrid.** ML-DSA was standardized in 2024 and is younger than elliptic curves. With both required, forging a signature takes breaking both: Kern keeps a classical security if a flaw is found in ML-DSA or in a library, and resists a quantum computer if the classical component falls. That classical security is no margin against a quantum computer, which breaks ECDSA on P-384 as it breaks Ed25519.
 - **P-384, not Ed25519** (**decided**, 17 December 2026). A curve of 384 bits: about 192 bits of security against the best known generic attack, where Ed25519 has about 128, and the classical component that RFC 10073 pairs with ML-DSA-65 at this level. The margin it adds is classical only. The German federal office for information security (BSI) asks for ML-DSA to be used in hybrid, and the French agency (ANSSI) states that the concatenation of a classical and a post-quantum signature meets its requirement.
 - **ML-DSA-65, not ML-DSA-44.** The BSI recommends ML-DSA-65 or ML-DSA-87 only (TR-02102-1, version of January 2026). For a protocol that addresses European institutions, the smaller parameter set would be a weakness in every due diligence. The price is about a third more bytes than ML-DSA-44. ANSSI states a preference for the highest level; the standard pairs ML-DSA-87 with other classical algorithms than Ed25519, and the scheme number of section 5 leaves room for such a combination later.
-- **Libraries.** ML-DSA comes from the `cryptography` package, version 48 or later (version 47 does not provide it), which is licensed under Apache 2.0 or BSD. It installs without compiling on Linux (checked under Python 3.11 and 3.13), a Windows build is published, and it passes the test vectors of NIST for ML-DSA-65, invalid cases included. ECDSA on P-384 comes from the same package, over OpenSSL, under the checks of section 2.6. Ed25519 stays on PyNaCl, for precompile 0x01 and for the node until it signs with the composite. The Go client has both components in its standard library (`crypto/mldsa` from Go 1.27, `crypto/ecdsa`).
+- **Libraries.** ML-DSA comes from the `cryptography` package, version 48 or later (version 47 does not provide it), which is licensed under Apache 2.0 or BSD. It installs without compiling on Linux (checked under Python 3.11 and 3.13), a Windows build is published, and it passes the test vectors of NIST for ML-DSA-65, invalid cases included. ECDSA on P-384 comes from the same package, over OpenSSL, under the checks of section 2.6. Ed25519 stays on PyNaCl, for precompile 0x01. The Go client has both components in its standard library (`crypto/mldsa` from Go 1.27, `crypto/ecdsa`).
 
 ### 2.3 What it guarantees, and what it does not
 
@@ -155,7 +155,7 @@ A network is identified by `network_id` (**decided**): 32 bytes drawn from the g
 A name is not an identity. Two operators can pick the same chain name, and the devnet generator of this repository writes the same one every time. With a random identifier, every genesis that is built is another network: the keys, addresses, hashes and signatures of one mean nothing on another.
 
 - **Immutable.** The identifier of a network never changes during the life of a chain: it is in its keys, its addresses and all its hashes. A fork that wants to be distinct is a new network, with a new identifier, started from a new genesis or from an explicit transition checkpoint. How accounts, contracts, keys and state would be carried over to it is a migration, to be defined by whoever makes that fork; this profile defines none.
-- **The genesis is the reference.** A wallet takes the network identifier from a genesis it trusts, or from a key file made for that network, which records the identifier next to the seed. It asks the node for its identifier and refuses to sign when the two differ. A node is never the authority on which network this is, and no key is ever derived from a value a node supplied. Today the wallet asks the node for the chain name and signs for it.
+- **The genesis is the reference.** A wallet takes the network identifier from a genesis it trusts, or from a key file made for that network, which records the identifier next to the seed. It asks the node for its identifier and refuses to sign when the two differ. A node is never the authority on which network this is, and no key is ever derived from a value a node supplied. The wallet takes the name of the chain, a label, from the node.
 - **The chain name stays, as a label.** `chain_id` is 1 to 64 characters, each a lowercase letter from a to z, a digit or a hyphen, the first one a letter. It becomes mandatory in the genesis and stays in the signed payload of a transaction, where tools and people read it. A node still refuses a transaction that names another chain. That check is a courtesy; the protection is the network identifier.
 - **The limit.** Two networks started from the same genesis file are the same network at that point, with the same identifier.
 
@@ -215,7 +215,7 @@ Section 17 gives a complete vector: seed, PRK, the infos, the outputs and the pu
 - **Rotation, and its limit.** The operation `rotate_key` (section 6.4) lets an account replace its keys. It does not save an account whose seed is stolen if the thief acts first. The backup key is not that second key: it comes from the same seed, and it answers another threat, a hybrid signature that can be forged (section 6.6). A key kept offline and able to take an account back from a thief stays a possible later addition.
 - **The backup key signs once.** It signs one statement in the life of an identity: the rescue of an account, or the declaration of a validator (section 6.6). No tool of Kern signs anything else with it, and the chain accepts nothing else from it. A hash-based signature is large and slow, which one signature can afford.
 - **An emergency key signs only in an emergency.** No tool of Kern signs with a key of scheme 2 or 3 before an emergency has started on the network it is derived for.
-- **Storage.** A seed is a file in clear text today, and this release does not change that: whoever reads the file holds the account. A hybrid scheme does nothing for a stolen seed. Encrypted key files and hardware modules are listed in section 8.
+- **Storage.** A seed is a file in clear text: whoever reads the file holds the account. A hybrid scheme does nothing for a stolen seed. Encrypted key files and hardware modules are listed in section 8.
 
 ## 4. Hashes and encoding
 
@@ -231,7 +231,7 @@ H(domain, data) = SHA3-384( len(domain) || domain || network_id || data )
 
 With the network identifier in every preimage, two networks never share a hash because they hold the same data: a transaction identifier, a block hash, a state root or an address of one network means nothing on another.
 
-Today the code hashes with BLAKE2b, keyed with the same names. BLAKE2b has no known weakness. But it is not a standard of NIST, and it is not among the hash functions that the selection guide of ANSSI recommends, which are those of the SHA-2 and SHA-3 families. A protocol that addresses institutions is asked about both. Every hash changes size in this release, so changing the function at the same time costs nothing more. SHA3-384 is in the standard library of both client languages.
+SHA3-384 rather than BLAKE2b, which has no known weakness. But BLAKE2b is not a standard of NIST, and it is not among the hash functions that the selection guide of ANSSI recommends, which are those of the SHA-2 and SHA-3 families. A protocol that addresses institutions is asked about both. SHA3-384 is in the standard library of both client languages.
 
 The domains are the following, and there is no other. A hash under a name that is not in these tables is not a hash of the protocol.
 
@@ -251,7 +251,7 @@ Domains whose data is a string of bytes:
 | `kern.addr` | The scheme number, `0x01` (1), the public key (2,049), the backup key (48) | The hash inside the address of an account (section 5) |
 | `kern.addr.contract` | The identifier of the transaction that originates the contract (48) | The hash inside the address of a contract |
 | `kern.checksum` | The prefix of an address (3), the hash inside it (48) | Its first 4 bytes are the checksum of the address |
-| `kern.proposer` | The hash of the parent block (48), the round (4) | Its first 8 bytes, read as a number, are the public draw of the proposer of that round |
+| `kern.proposer` | The entry of the level (48), the round (4) | Its first 8 bytes, read as a number, are the public draw of the proposer of that round |
 | `kern.trie.key` | The address (75) | The position of an account in the state trie (section 4.6) |
 | `kern.trie.leaf` | The number of bits (2), the bits, the length of the value (4), the value | A leaf of the state trie (section 4.6) |
 | `kern.trie.branch` | The left child (48), the right child (48) | A branch of the state trie |
@@ -277,7 +277,7 @@ Domains whose data is an object:
 | `kern.zk_claims.vk` | A Groth16 verifier key. The hash is its identifier | `alpha1`, `beta2`, `gamma2`, `delta2`, `ic`. Every coordinate is a string of decimal digits |
 | `kern.evm` | A state of the Mini-EVM, for fraud proofs | `pc`, `stack`, `memory`, `gas`, `halted`, `output`, `reverted`, `storage`, `context`. A word of the machine is a string of decimal digits, bytes are hexadecimal text, and `storage` is an object that maps a word to a word |
 
-The draw of `kern.proposer` picks the proposer as today: the number is taken modulo the total stake, and the proposer is the first validator, in the order of the epoch snapshot, at which the running total of the stakes exceeds it.
+The entry of a level is the seed of its epoch, the hash of the parent of the block that took the snapshot of the epoch, whose last 8 bytes are XORed with the level, written on 8 bytes, most significant byte first ([`api-stability.md`](api-stability.md), section 9.6): every level of an epoch reads the same seed. The number picks the proposer: it is taken modulo the total of the weights the epoch opened with, `draw_weights` in the state ([`api-stability.md`](api-stability.md), section 9.12), and the proposer is the first validator, in the order of that list, at which the running total of the weights exceeds it.
 
 What is not `H`, and stays as it is: the hashes inside the signatures (SHA-512, the pre-hash of RFC 10073; SHA-384, inside ECDSA; SHA-512 inside Ed25519, for precompile 0x01) and SHA-512 in the key derivation; the hash functions inside ML-DSA; and the hash functions that contracts call (the `SHA3` opcode, precompiles 0x02 and 0x03, the placeholder at 0x09), which are interfaces for contracts and not commitments of the protocol.
 
@@ -346,7 +346,7 @@ root(D[0:n])    = H("kern.merkle.node", root(D[0:k]) || root(D[k:n]))      for n
 `k` is the largest power of two strictly below `n`: 1 for two items, 2 for three or four, 4 for five to eight. The left subtree is always a complete tree, and the right one takes the rest.
 
 - The order of the items is part of the root.
-- Nothing is repeated to fill a level. The tree used today repeats the last hash when a level is odd, which gives one root to a list and to the same list with its last item twice.
+- Nothing is repeated to fill a level. A tree that repeats the last hash when a level is odd gives one root to a list and to the same list with its last item twice.
 - A leaf is never taken for a node: they are hashed under two domains, so an item that happens to be the concatenation of two hashes is still an item.
 
 The transactions of a block have two such trees (section 6.3). The state trie has its own structure and its own domains (section 4.6).
@@ -391,7 +391,7 @@ accounts_root = node(every account, 0)
 
 - **Accounts.** An account is an address that is a key of `balances`, `nonces` or `contracts`. Its object has a `balance` and a `nonce`, zero when the address is not in that map. For a contract it also has `code_hash` and `storage_root`, the hashes of its code and of its storage under `kern.code` and `kern.storage`, each as 96 hexadecimal characters.
 - **One shape.** The trie depends on the set of accounts alone, not on the order in which they appeared. A leaf sits at the first depth where no other key shares its path. Where several keys share a run of bits, the branches of that run have one child; the other one is empty, 48 zero bytes.
-- **A leaf states its number of bits.** Today it states a number of bytes, so the paths `1` and `10`, which fill the same byte, are hashed alike.
+- **A leaf states its number of bits.** With a number of bytes, the paths `1` and `10`, which fill the same byte, would be hashed alike.
 - **One position per address.** Two addresses at the same position would take a collision of `H`.
 
 ## 5. Identifiers and text forms
@@ -416,7 +416,7 @@ A backup key and an emergency key of scheme 2 are both public keys of SLH-DSA-SH
 
 Base 58 is not used for keys and signatures because the conversion in this repository is quadratic in the length. Measured on one machine: 16 milliseconds to encode a signature of this size and 4 to decode it, against less than 20 microseconds for base64, and against 0.4 millisecond to verify the signature itself.
 
-**Addresses.** An address is 55 bytes written in base 58, with the alphabet Kern uses today: a prefix, a 384-bit hash and a checksum.
+**Addresses.** An address is 55 bytes written in base 58, with the usual alphabet of that base: a prefix, a 384-bit hash and a checksum.
 
 ```
 hash     = H("kern.addr", 0x01 || public_key || backup_key)   for an account
@@ -432,13 +432,13 @@ address  = base58( prefix || hash || checksum )
 - **Not Base58Check.** The alphabet is the one of Bitcoin, but the checksum is Kern's own: SHA3-384 under a domain, not a double SHA-256. A tool written for Base58Check will not validate a Kern address.
 - **One network.** The public key depends on the network, and so do the hash and the checksum. An address typed into a wallet of another network fails its checksum.
 
-**Hashes.** A hash is written as 96 hexadecimal characters, in lowercase, where it is 64 today, or 32 for three identifiers.
+**Hashes.** A hash is written as 96 hexadecimal characters, in lowercase.
 
 ## 6. Keys in the state, contexts, blocks, rotation
 
 ### 6.1 A public key is stored once
 
-A composite public key is 2.6 kilobytes of text; today a 53-character key travels in every transaction, block header and vote.
+A composite public key is 2.7 kilobytes of text: it does not travel in every transaction, block header and vote.
 
 - **The registry** (**decided**: in this release). The state gains a key registry, under the rules of section 4.5. For each address it holds the public key and the backup key that are current, and the keys the address had before, each pair with the level from which its public key was current: the backup key of a pair that a rotation records is current later (section 6.4). Nothing is ever removed from it, and a public key is recorded in it once (section 6.4).
 - **Accounts.** The first transaction of an account carries its public key and its backup key, which together must hash to the address and are recorded. Later transactions carry none.
@@ -472,21 +472,21 @@ A signature made for one purpose or one network is invalid for any other. For th
 
 ### 6.3 What a block commits to
 
-Today a header commits to its transactions through the root of their identifiers, and an identifier leaves the signature out. That is right for a transaction and not enough for a block: two copies of one block can carry different signature bytes under the same header.
+A root of the identifiers of the transactions is not enough for a block. An identifier leaves the signature out, which is right for a transaction; with that root alone, two copies of one block could carry different signature bytes under the same header.
 
-The header of a block becomes:
+The header of a block is:
 
 | Field | Content |
 |---|---|
 | `version` | The structure version of the block, 1. Another structure is another number, never guessed from the fields present |
-| `level`, `payload_round`, `timestamp` | As today |
+| `level`, `payload_round`, `timestamp` | The height of the block, the round at which it was first proposed, the moment its proposer built it |
 | `parent_hash` | The hash of the parent block |
 | `state_root` | The root of the state after the block |
 | `txs_root` | The root of the transaction identifiers, in block order |
 | `witness_root` | The root of the witness leaves, in the same order |
 | `proposer` | The address of the proposer |
 
-The hash of the block is `H("kern.block", ...)` of the canonical JSON of these fields. It therefore covers both roots, and so do the header signature, the proposals and the votes, which all name the block by that hash. The quorum certificate stays outside the header, as today.
+The hash of the block is `H("kern.block", ...)` of the canonical JSON of these fields. It therefore covers both roots, and so do the header signature, the proposals and the votes, which all name the block by that hash. The quorum certificate stays outside the header.
 
 Both roots are trees of section 4.4. The items of the first are the transaction identifiers, 48 bytes each. The items of the second are the witness leaves, one per transaction:
 
@@ -499,7 +499,7 @@ leaf = H("kern.witness", transaction_id || flags || [public key || backup key] |
 - A copy of a block is that block only if both roots match, which is checked by hashing alone, before any signature is verified.
 - Every node holds the same bytes for a block. Two blocks with the same transactions and other signature bytes are two blocks, with two hashes. That is the intended consequence.
 - The rule of section 2.3 is unchanged for statements: the identifier of a transaction, a vote or a proposal never includes its own signature. A header is a statement of its proposer about transactions and their signatures.
-- **A block that contains a transaction whose signature does not verify is invalid.** Today such a transaction is skipped and the block stands.
+- **A block that contains a transaction whose signature does not verify is invalid.** Such a transaction is not skipped.
 
 ### 6.4 Replacing a key
 
@@ -583,9 +583,9 @@ An emergency is the state of a network on which the hybrid signature is no longe
 
 ## 7. Sizes and measurements
 
-`Transaction.encoded_size()` becomes the size of the whole transaction, signature and key included, so that the fee floor and the block size cap see what a transaction really weighs. Estimates with the text forms above:
+The size of a transaction is that of the whole transaction, signature and keys included (`transaction_size`, in `kern/schemas.py`), so that the fee floor and the block size cap see what a transaction really weighs. Estimates with the text forms above, next to those of the devnet that signed with Ed25519:
 
-| | Today | Composite |
+| | Ed25519 | Composite |
 |---|---:|---:|
 | Transfer, first of an account | 458 bytes | about 7.7 kilobytes |
 | Transfer, later ones | 458 bytes | about 4.8 kilobytes |
@@ -615,7 +615,7 @@ The column of P-384 is measured on the objects of the vectors of the schemas, wi
 
 Durations, measured in pure Python outside the repository, on one machine, under two versions of the interpreter, the shortest and the longest of several runs: a key of the set 192s is generated in 0.29 to 0.54 second, signs in 2.8 to 4.3 seconds and is verified in 2.2 to 7.0 milliseconds; a key of the set 192f is generated in 0.01 second at most, signs in 0.11 to 0.24 second and is verified in 6.7 to 13.9 milliseconds. Signing twice and comparing doubles the time to sign. Validators vote with the set 192f for that reason (**decided**): a level takes seconds where the set 192s would take half a minute, at the price of certificates about twice as large. Accounts take the set 192s, for smaller transactions.
 
-With the present default cap of one mebibyte per block, a block holds about 210 later transfers. That default is not chosen here. It is chosen from measurements made with the implementation, on a devnet of 4, 30 and 100 validators and by projection beyond: signatures per second on one core, verification in parallel, time for a certificate to reach every validator, block size, bandwidth per validator.
+With a cap of one mebibyte per block, which is the one of the devnet, a block holds about 216 later transfers. That value is not chosen here. It is chosen from measurements made with the implementation, on a devnet of 4, 30 and 100 validators and by projection beyond: signatures per second on one core, verification in parallel, time for a certificate to reach every validator, block size, bandwidth per validator.
 
 ## 8. What stays classical, and what comes later
 
@@ -631,25 +631,25 @@ Replacing signatures does not make a chain post-quantum everywhere. What this re
 
 ## 9. Consequences in the code
 
-- **Nothing identifies a statement by its signature.** Checked: a transaction identifier is the hash of the signed payload, without the signature (`Transaction.hash`); a block hash is the hash of the header without its signature, and the certificate is outside it; the vote deduplication key in `kern/node.py` is (kind, level, round, validator, block hash); a slashing offence is identified in `kern/chain.py` by (validator, kind, level, round); proposal evidence compares what is signed; the signing journal records what was signed. The second review found one exception, since corrected: the node compared two proposals of a round with their signatures ([consensus-locking.md](consensus-locking.md), section 10.11). To change: the comment of `kern/signing_journal.py` which says that signing a message again reproduces the same signature.
-- **Two clients, one verdict.** The rule of section 2.6 is applied by both clients: each makes the checks of rules 1 to 4 itself, and asks its library for the equation, the `cryptography` package in Python and `crypto/ecdsa` in Go. The rule of section 2.5 too, for precompile 0x01. The Python client asks libsodium whether the key is a valid point of the subgroup; the Go client makes the checks itself, since its standard library does not. [go-port-breakpoints.md](go-port-breakpoints.md) lists Ed25519 as interoperable without this caveat today.
-- **One hash function.** Every protocol hash becomes a call of `H`, with the network identifier. The table of domains in the inventory changes with the code, and a test holds the two together.
-- **One encoding.** The encoder writes characters outside ASCII as UTF-8, where it writes escapes today; for ASCII content the bytes do not change. Decoding gains the check of section 4.3: what is not canonical is refused.
-- **Another tree.** The transactions of a block are hashed into the tree of section 4.4, and a second root is added to the header, with a structure version.
-- **Invalid signatures invalidate blocks.** The node stops skipping a transaction whose signature does not verify.
-- **The network identifier is mandatory.** A genesis without one is refused. Chains built by the tests get one, and the devnet generator draws one each time it builds a genesis.
-- **Hashes and addresses grow.** Every hash field goes to 96 hexadecimal characters and every address to 75; strict decoding and its tests follow.
-- **Keys leave the validator set.** The snapshot of an epoch holds addresses and stakes; keys are read from the registry.
-- **Everything is regenerated.** Every address changes. The genesis of the repository, the devnet generator, the wallet, the explorer and the examples of the documentation are regenerated; a devnet has to be reset.
-- **One more dependency.** The `cryptography` package joins PyNaCl and py_ecc in the inventory.
+- **Nothing identifies a statement by its signature.** A transaction identifier is the hash of the signed payload, without the signature (`transaction_id`, in `kern/schemas.py`); a block hash is the hash of the header without its signature, and the certificate is outside it; the vote deduplication key in `kern/node.py` is (kind, level, round, validator, block hash); a slashing offence is identified in `kern/transition.py` by (validator, kind, level, round); proposal evidence compares what is signed ([consensus-locking.md](consensus-locking.md), section 10.11); the signing journal records what was signed, and signing a message again gives other bytes.
+- **Two clients, one verdict.** The rule of section 2.6 is applied by both clients: each makes the checks of rules 1 to 4 itself, and asks its library for the equation, the `cryptography` package in Python and `crypto/ecdsa` in Go. The rule of section 2.5 too, for precompile 0x01. The Python client asks libsodium whether the key is a valid point of the subgroup; the Go client makes the checks itself, since its standard library does not.
+- **One hash function.** Every protocol hash is a call of `H`, with the network identifier. The inventory has the table of domains, and a test compares it with the code.
+- **One encoding.** The encoder writes characters outside ASCII as UTF-8. Decoding makes the check of section 4.3: what is not canonical is refused.
+- **Two trees.** The transactions of a block are hashed into the tree of section 4.4. The header has a second root, for their witness, and a structure version.
+- **Invalid signatures invalidate blocks.** No block holds a transaction whose signature does not verify.
+- **The network identifier is mandatory.** A genesis without one is refused. Chains built by the tests have one, and the devnet generator draws one each time it builds a genesis.
+- **Hashes and addresses.** Every hash field has 96 hexadecimal characters and every address 75, and strict decoding refuses any other length.
+- **No keys in the validator set.** The snapshot of an epoch holds addresses and stakes; keys are read from the registry.
+- **Nothing is migrated.** Every address is new. A devnet started with an earlier version has to be reset.
+- **Dependencies.** The `cryptography` package stands beside PyNaCl and py_ecc in the inventory.
 - **The state root.** With the function `trie`, what is hashed is the state with its accounts replaced by the root of the trie (section 4.6). The leaf of the trie states a number of bits, and the name of the function is hashed with the rest of the state.
 - **A registry that remembers.** It refuses a key it has ever recorded, a second rotation of an address in a block, and a rotation that takes a part of an earlier key of the address (section 6.4).
-- **The proposer draw.** It hashes the 48 bytes of the parent hash under `kern.proposer`, where it hashes their hexadecimal text without a domain today.
-- **The Mini-EVM.** `CREATE` and `CREATE2` hash with `H`, the code hash of `CREATE2` is 48 bytes, and the state of the machine writes its storage as an object. Precompile 0x01 hashes the key it verified under `kern.evm.signer`, where it uses the domain of account addresses today.
+- **The proposer draw.** It hashes the entry of the level, made from the seed of the epoch, and the round under `kern.proposer` (section 4.1).
+- **The Mini-EVM.** `CREATE` and `CREATE2` hash with `H`, the code hash of `CREATE2` is 48 bytes, and the state of the machine writes its storage as an object. Precompile 0x01 hashes the key it verified under `kern.evm.signer`.
 
 ## 10. Tests that come before the words
 
-The [inventory](cryptographic-inventory.md) refuses any claim of resistance until the following exist and pass. The Go client runs the same vectors, from the same files, and must give the same answers.
+The [inventory](cryptographic-inventory.md) refuses any claim of resistance until the following exist and pass, and a cryptographer has reviewed the implementation. The Go client runs the same vectors, from the same files, and must give the same answers.
 
 1. **The standard.** The test vectors of RFC 10073 for this combination: the published signatures verify, the published seeds give the published public keys, and keys and signatures have the published serialization.
 2. **NIST and Wycheproof.** The vectors of NIST for ML-DSA-65 (key generation and signature verification, with the invalid cases) and those of Project Wycheproof for ML-DSA-65, ECDSA on P-384 with SHA-384, and Ed25519. The files are kept whole in the repository, each with its origin and its hash. The list of errata on the page of FIPS 204 is read again at each release.
@@ -818,7 +818,7 @@ libsodium is a third opinion on the Ed25519 public keys and on its rule, and the
 
 The test suite also runs the official vectors of RFC 10073, NIST and Wycheproof through `kern.composite`, and the Go program runs them with `-official`.
 
-Neither reference is the node, which still hashes with BLAKE2b and signs with Ed25519.
+Neither reference is the node, whose own code the tests compare with the same vectors.
 
 ## 18. The freeze
 
@@ -839,9 +839,9 @@ The third review made the freeze depend on ten conditions. The fourth found six 
 
 **What frozen means.** The rules of this note and the values of its vectors no longer change. Vectors can be added for a rule that exists. An error found while implementing is corrected as an erratum, dated and listed in this section. A change of rule is a new version of the profile, reviewed as this one was.
 
-**What the freeze is not.** It is not the implementation of the profile in the node, nor the proof that the consensus and the state follow it, nor an audit. The status at the top of this note stays true until the code exists, passes the tests of section 10 in both clients and has been reviewed: no part of Kern is post-quantum today. An external cryptographic audit comes with the implementation, and before any open network.
+**What the freeze is not.** It is not the implementation of the profile in the node, nor the proof that the consensus and the state follow it, nor an audit. The status at the top of this note says what the node follows and what nobody has reviewed yet. An external cryptographic audit comes before any open network.
 
-**What comes first.** The schemas of version 1 are written and reviewed before the formats are implemented, and the whole verification of signatures in Python enters the continuous integration with the implementation (section 11).
+**What came first.** The schemas of version 1 were written and reviewed before the formats were implemented (section 11).
 
 ## 19. The seventh version
 
@@ -868,7 +868,7 @@ The freeze says that a change of rule is a new version of the profile, reviewed 
 
 **Decided for the classical component**, on 17 December 2026: ECDSA on P-384 in place of Ed25519; the low s; the DER of the RFC, of variable length; scheme 1 redefined, since no network of the sixth version exists. On 18 December 2026: the nonce drawn afresh to sign, and the one of RFC 6979 for the vectors. And for the emergency: a declaration counts for 1,209,600 levels after its block and names no end; declarations suffice by themselves, however they arrive; a backup key that a rotation records is current 1,209,600 levels after the new hybrid key. On 22 December 2026: that wait is a constant each network fixes at its genesis, `backup_key_delay_blocks`, 1,209,600 for a network that holds value; and the derivation of keys takes a label of its own, `KERN-KEY-DERIVATION-V2`.
 
-**What the seventh version is not.** It is not implemented in the node, like the rest of this note. And it does not make a network safe against a forger who acts before an emergency is declared: section 6.6 says what the mechanism does not cover.
+**What the seventh version is not.** No cryptographer has reviewed it, nor its implementation in the node, which leaves out the rules of an emergency (section 6.6). And it does not make a network safe against a forger who acts before an emergency is declared: section 6.6 says what the mechanism does not cover.
 
 ## References
 

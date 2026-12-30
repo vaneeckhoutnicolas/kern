@@ -5,10 +5,11 @@
 devnet_bootstrap.py
 ===================
 
-Generate a local Kern devnet: N validators, each with its own keypair, a
-shared genesis with all of them pre-funded and registered as validators,
-and a docker-compose file that runs them (one container each), the
-Heimdall explorer, and optionally Prometheus and Grafana.
+Generate a local Kern devnet of structure version 1: N validators, each
+with its own key file, a shared genesis that registers them and funds them,
+three guardians of the treasury and a faucet whose key files are here too,
+and a docker-compose file that runs the validators (one container each),
+the Heimdall explorer, and optionally Prometheus and Grafana.
 
 Most people should use the launcher, which calls this module:
 
@@ -20,12 +21,21 @@ Direct use:
 
 This writes:
     networks/devnet/
-        genesis.json                     # shared genesis
-        keys/baker0.json … bakerN-1.json # validator keypairs (public test keys)
-        keys/faucet.json                 # extra funded account for test transfers
+        genesis.json                     # shared genesis (docs/api-stability.md, section 9.15)
+        keys/baker0.json ... bakerN-1.json # validator key files (public test keys)
+        keys/faucet.json                 # funded account for test transfers
+        keys/guardian0.json ... guardian2.json # the three guardians of the treasury (public test keys)
         docker-compose.yml               # validators, Heimdall, monitoring
         prometheus.yml                   # with --monitoring
         README.md                        # how to start, query, stop
+
+The genesis is built in the order the note asks for: the network
+identifier first, drawn here, then the keys of every account derived for
+that network (docs/hybrid-signatures.md, sections 3.1 and 3.2), written in
+key files of structure version 1 (kern.keyfile), then the genesis, by
+scripts/genesis_v1.py, dated the moment it is generated. The treasury has
+no key: its address is made from a hash nobody holds a key for. The values
+of the parameters and of the constants are the DEVNET_* tables below.
 
 See docs/devnet.md.
 """
@@ -33,28 +43,92 @@ See docs/devnet.md.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shlex
 import time
 from pathlib import Path
+from typing import Optional
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from kern.crypto import KernKeypair
+import genesis_v1  # noqa: E402
+from kern import keyfile, keys  # noqa: E402
+
+# The name of the chain of a devnet.
+CHAIN_ID = "kern-devnet"
+# The seeds of the devnet, public: whoever reads this file holds their keys on every devnet. The guards of a network
+# that holds value know the keys of them all, whatever the number of validators (kern.node.ONE_BYTE_SEEDS), and the
+# addresses of those of a devnet of four validators (kern.node.DEVNET_SEEDS).
+VALIDATOR_SEED = lambda i: bytes([i + 1]) * 32  # noqa: E731
+FAUCET_SEED = bytes([0xFA]) * 32
+GUARDIAN_SEEDS = tuple(bytes([b]) * 32 for b in (0x9A, 0x9B, 0x9C))
+# The most validators a devnet has: under 0x9A, so that none has the seed of a guardian.
+MOST_VALIDATORS = 100
+# The hash inside the address of the treasury, which nobody holds a key for.
+TREASURY_HASH = hashlib.sha3_384(b"kern devnet: the treasury").digest()
+# The eight parameters a devnet gives, the fee floor being on (scripts/genesis_v1.py): the rates of the issuance
+# and the sizes of a devnet, written in integers.
+DEVNET_PARAMETERS = {
+    "i_min_ppm": 2_500, "i_max_ppm": 60_000, "target_staking_ratio_ppm": 500_000, "target_block_time_ms": 1_000,
+    "treasury_share_ppm": 50_000, "fee_floor_base": 100, "fee_floor_per_byte": 2, "max_block_bytes": 1_048_576,
+}
+# The wait of a backup key on a devnet: short, so that a rotation and its backup key can be exercised there, about
+# seven minutes at a block a second; the value of the vectors and of the helpers of the tests. Provisional: an
+# exercise of the network measures it. A network that holds value waits the value of the note.
+DEVNET_BACKUP_KEY_DELAY_BLOCKS = 400
+# The time a declaration counts on a devnet: as short as the wait of its backup keys, and provisional too.
+DEVNET_DECLARATION_BLOCKS = 400
+# The base length of a round of the instance of the emergency on a devnet of a few validators on one machine, in
+# milliseconds: provisional, the exercise of the network measures it.
+DEVNET_EMERGENCY_ROUND_MS = 5_000
+# The twenty one constants of a devnet: its periods and its bonds, short waits for a payment of the treasury, for a
+# backup key and for a declaration, a block a second at most, the 30 seconds of the genesis program by which a
+# first proposal may be dated behind the clock of a validator, and its bounds of the creations and the calls of a
+# block and of what they add to the contracts of the state.
+DEVNET_CONSTANTS = {
+    "epoch_blocks": 120, "delegation_unbonding_blocks": 86_400, "attestation_unbonding_blocks": 86_400,
+    "protocol_proposal_blocks": 100, "protocol_exploration_blocks": 100, "protocol_cooldown_blocks": 100,
+    "protocol_adoption_blocks": 100, "treasury_proposal_blocks": 200, "treasury_vote_blocks": 100,
+    "guardian_delay_blocks": 50, "treasury_release_blocks": 150,
+    "protocol_bond": 100_000_000, "treasury_bond": 10_000_000,
+    "backup_key_delay_blocks": DEVNET_BACKUP_KEY_DELAY_BLOCKS, "min_block_seconds": 1, "behind_seconds": 30,
+    "declaration_blocks": DEVNET_DECLARATION_BLOCKS, "emergency_round_ms": DEVNET_EMERGENCY_ROUND_MS,
+    "creations_per_block": 1, "calls_per_block": 1, "contract_bytes_per_block": 81_920,
+}
 
 
-def write_keypair(path: Path, seed_hex: str) -> dict:
-    kp = KernKeypair.from_seed(bytes.fromhex(seed_hex))
-    data = {
-        "address": kp.address,
-        "public_key": kp.public_key_b58,
-        "seed_hex": seed_hex,
-    }
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _from_the_repository(out_dir: Path) -> str:
+    """A directory as a command run from the root of the repository names it."""
+    here = out_dir.resolve()
+    return (here.relative_to(ROOT) if here.is_relative_to(ROOT) else here).as_posix()
+
+
+def _quoted(path: str) -> str:
+    """A path of a command: between double quotes, which every shell reads, when it holds a space."""
+    return f'"{path}"' if " " in path else path
+
+
+def launcher(out_dir: Path) -> str:
+    """The command of scripts/devnet.py for the devnet of a directory: it
+    names the directory, unless it is the one the launcher takes when none
+    is given, networks/devnet."""
+    where = _from_the_repository(out_dir)
+    return "python scripts/devnet.py" + ("" if where == "networks/devnet" else f" --out {_quoted(where)}")
+
+
+def write_keypair(path: Path, seed: bytes, network_id: bytes) -> keys.Keypair:
+    """The key file of a public test seed on the network of the devnet, written
+    again when it exists: a devnet is made, and wiped, as a whole."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    return data
+    keyfile.write(path, seed, network_id, replace=True)
+    return keys.Keypair(seed, network_id)
 
 
 # Ports published on this machine's loopback only (127.0.0.1).
@@ -96,45 +170,26 @@ def prometheus_config(names: list, explorer: bool) -> str:
 
 def build(out_dir: Path, n_validators: int, initial_stake: int,
           initial_balance: int, faucet_balance: int, *,
-          explorer: bool = True, monitoring: bool = False) -> None:
+          explorer: bool = True, monitoring: bool = False, network_id: Optional[bytes] = None,
+          timestamp: Optional[int] = None) -> None:
     keys_dir = out_dir / "keys"
     keys_dir.mkdir(parents=True, exist_ok=True)
-
-    validators = []
-    balances = {}
-    # Validators
-    for i in range(n_validators):
-        seed = f"{i + 1:02x}" * 32
-        data = write_keypair(keys_dir / f"baker{i}.json", seed)
-        validators.append({
-            "address": data["address"],
-            "pubkey": data["public_key"],
-            "stake": initial_stake,
-        })
-        balances[data["address"]] = initial_balance
-
-    # Faucet
-    faucet = write_keypair(keys_dir / "faucet.json", "fa" * 32)
-    balances[faucet["address"]] = faucet_balance
-
-    # Treasury
-    treasury = write_keypair(keys_dir / "treasury.json", "7e" * 32)
-    balances[treasury["address"]] = 0  # filled by issuance
-
-    genesis = {
-        "chain_id": "kern-devnet",
-        "timestamp": int(time.time()),
-        # Same placeholder convention as scripts/build_genesis.py: the
-        # genesis block is accepted because it matches this file.
-        "genesis_proposer": {"address": validators[0]["address"],
-                             "pubkey": validators[0]["pubkey"]},
-        "genesis_signature": "ksig" + "0" * 95,
-        "balances": balances,
-        "validators": validators,
-        "treasury_address": treasury["address"],
-        "issuance_params": None,
-    }
-    (out_dir / "genesis.json").write_text(json.dumps(genesis, indent=2), encoding="utf-8")
+    # The network first: every key and every address is of it.
+    if network_id is None:
+        network_id = genesis_v1.draw_network_id()
+    validators = [write_keypair(keys_dir / f"baker{i}.json", VALIDATOR_SEED(i), network_id)
+                  for i in range(n_validators)]
+    faucet = write_keypair(keys_dir / "faucet.json", FAUCET_SEED, network_id)
+    guardians = [write_keypair(keys_dir / f"guardian{i}.json", seed, network_id)
+                 for i, seed in enumerate(GUARDIAN_SEEDS)]
+    funded = ([(pair.address, initial_balance) for pair in validators] + [(faucet.address, faucet_balance)]
+              + [(pair.address, initial_balance) for pair in guardians])
+    genesis = genesis_v1.build(
+        network_id, int(time.time()) if timestamp is None else timestamp, CHAIN_ID, "json",
+        keys.address_from_hash(network_id, TREASURY_HASH), [pair.address for pair in guardians],
+        [(pair.public_key, pair.backup_key, initial_stake) for pair in validators], funded,
+        dict(DEVNET_PARAMETERS), dict(DEVNET_CONSTANTS))
+    (out_dir / "genesis.json").write_bytes(keys.canonical_json(genesis))
 
     # Docker-compose. One image (docker/Dockerfile) serves every node and
     # Heimdall; it is built once, under IMAGE. Each node runs a shell instead
@@ -150,8 +205,7 @@ def build(out_dir: Path, n_validators: int, initial_stake: int,
     services: dict = {}
     base_rpc = BASE_RPC_PORT
     rpc_port, p2p_port = 8732, 9732
-    repo_root = Path(__file__).resolve().parent.parent
-    context = os.path.relpath(repo_root, out_dir.resolve())
+    context = os.path.relpath(ROOT, out_dir.resolve())
     build_spec = {"context": context, "dockerfile": "docker/Dockerfile"}
     names = [f"baker{i}" for i in range(n_validators)]
 
@@ -249,8 +303,10 @@ def build(out_dir: Path, n_validators: int, initial_stake: int,
 
     # README. The list is built outside the f-string: Python 3.11 refuses a
     # backslash inside an f-string expression.
-    more_rpc = "".join(f"- baker{i} → http://localhost:{base_rpc + i}\n"
-                       for i in range(2, n_validators))
+    rpc_urls = "".join(f"- baker{i} → http://localhost:{base_rpc + i}\n" for i in range(n_validators))
+    count = f"{n_validators} validator" + ("" if n_validators == 1 else "s")
+    key_files = "`keys/baker0.json`" + ("" if n_validators == 1 else f" to `baker{n_validators - 1}.json`")
+    run, where = launcher(out_dir), _from_the_repository(out_dir)
     explorer_line = ", Heimdall explorer" if explorer else ""
     monitoring_line = ", Prometheus and Grafana" if monitoring else ""
     urls_extra = ""
@@ -259,21 +315,25 @@ def build(out_dir: Path, n_validators: int, initial_stake: int,
     if monitoring:
         urls_extra += (f"- Prometheus → http://localhost:{PROMETHEUS_PORT}\n"
                        f"- Grafana → http://localhost:{GRAFANA_PORT} (admin / admin)\n")
-    readme = f"""# Kern Devnet — {n_validators} validators
+    readme = f"""# Kern Devnet — {count}
 
-This is a local devnet bootstrap with {n_validators} validators that
+This is a local devnet bootstrap with {count} that
 will run in lock-step via BFT consensus, baking blocks every ~1 second.
 
 ## What's here
 
-- `genesis.json`: chain genesis. {n_validators} validators, each with
+- `genesis.json`: chain genesis of structure version 1, on the network
+  {network_id.hex()}. {count}, each with
   {initial_stake:,} mukrn stake and {initial_balance:,} starting balance.
   A faucet account with {faucet_balance:,} mukrn for distributing test
-  tokens, and a treasury account that will fill from block rewards.
-- `keys/baker0.json` … `baker{n_validators - 1}.json`: validator keypairs.
+  tokens, three guardians of the treasury, each with {initial_balance:,}
+  mukrn for its fees, and a treasury that has no key and fills from block
+  rewards.
+- {key_files}: validator key files.
   **Devnet only — never use these for anything else.**
 - `keys/faucet.json`: pre-funded account for sending test transfers.
-- `keys/treasury.json`: the on-chain treasury (do not spend manually).
+- `keys/guardian0.json` to `guardian2.json`: the guardians, who release or,
+  for the first, cancel a payment of the treasury that a vote passed.
 - `docker-compose.yml`: one container per validator{explorer_line}{monitoring_line}.
 
 ## Bring it up
@@ -282,21 +342,21 @@ From the repository root, the launcher does everything (generate if
 needed, build, start, wait for the first blocks):
 
 ```bash
-python scripts/devnet.py up
-python scripts/devnet.py status   # head of every node
-python scripts/devnet.py check    # every node holds the same block at every level
-python scripts/devnet.py down     # stop (add --reset to delete the chain data)
+{run} up
+{run} status   # head of every node
+{run} check    # every node holds the same block at every level
+{run} down     # stop (add --reset to delete the chain data)
 ```
 
 Or by hand: `docker compose up -d --build` in this directory.
 
 Each validator exposes its RPC on a different port of this machine
 (published on 127.0.0.1 only):
-- baker0 → http://localhost:{base_rpc + 0}
-- baker1 → http://localhost:{base_rpc + 1}
-{more_rpc}{urls_extra}
+{rpc_urls}{urls_extra}
 
 ## Query
+
+The commands of this section and of the next are written for a Unix shell.
 
 ```bash
 # Chain head
@@ -314,29 +374,26 @@ curl http://localhost:{base_rpc}/chain/health
 
 ## Send a test transfer
 
+The wallet signs for the network of its key file, which must be the one
+the node runs, and pays the fee floor of its state:
+
 ```bash
-python -c "
-from kern.crypto import KernKeypair
-from kern.transaction import make_transfer
-import json, urllib.request
+KERN_RPC=http://localhost:{base_rpc} python scripts/kern_wallet.py transfer \\
+    {_quoted(f"{where}/keys/faucet.json")} --to $(python -c "import json; \\
+    print(json.load(open('{where}/keys/baker0.json'))['address'])") --amount 1 --yes
+```
 
-with open('keys/faucet.json') as f: faucet = json.load(f)
-with open('keys/baker0.json') as f: dest = json.load(f)
+A guardian releases a payment that passed, from its key file:
 
-kp = KernKeypair.from_seed(bytes.fromhex(faucet['seed_hex']))
-tx = make_transfer(kp, dest['address'], 1_000_000, nonce=0)
-
-body = json.dumps(tx.to_dict()).encode()
-req = urllib.request.Request('http://localhost:{base_rpc}/chain/inject_transaction',
-                              data=body, headers={{'Content-Type': 'application/json'}})
-print(urllib.request.urlopen(req).read().decode())
-"
+```bash
+KERN_RPC=http://localhost:{base_rpc} python scripts/kern_wallet.py release_payment \\
+    {_quoted(f"{where}/keys/guardian1.json")} --proposal PROPOSAL_ID --yes
 ```
 
 ## Tear down
 
 ```bash
-python scripts/devnet.py down --reset   # or: docker compose down -v
+{run} down --reset   # or: docker compose down -v
 ```
 
 ## Status
@@ -347,9 +404,11 @@ For the next step on the network track, see `docs/roadmap.md`
 """
     (out_dir / "README.md").write_text(readme, encoding="utf-8")
     print(f"Devnet bootstrap written to {out_dir}/")
-    print(f"  - {n_validators} validators + 1 faucet + 1 treasury account")
-    print(f"  - docker-compose with RPC ports {base_rpc}..{base_rpc + n_validators - 1}")
-    print("  - Run: python scripts/devnet.py up")
+    print(f"  - network {network_id.hex()}")
+    print(f"  - {count} + 1 faucet + 3 guardians, and a treasury without a key")
+    print("  - docker-compose with RPC port" + (f" {base_rpc}" if n_validators == 1 else
+                                              f"s {base_rpc}..{base_rpc + n_validators - 1}"))
+    print(f"  - Run: {run} up")
 
 
 def main():
@@ -370,8 +429,8 @@ def main():
                     help="Add Prometheus and Grafana (images from Docker Hub)")
     args = ap.parse_args()
 
-    if args.validators < 1:
-        ap.error("--validators must be at least 1")
+    if not 1 <= args.validators <= MOST_VALIDATORS:
+        ap.error(f"--validators must be from 1 to {MOST_VALIDATORS}")
     build(args.out, args.validators, args.stake, args.balance, args.faucet,
           explorer=not args.no_explorer, monitoring=args.monitoring)
 

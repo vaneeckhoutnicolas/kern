@@ -17,7 +17,7 @@
 // Slashing:
 //   Feeder equivocation (same value, different reading) is slashable
 //   via the standard attestation registry SLASH_ATTESTATION_EQUIVOCATION
-//   transaction — see kern/attestation.py.
+//   transaction — see kern/transition.py.
 //
 // Tolerance:
 //   The aggregator allows feeder readings within `tolerance_band_bps`

@@ -6,8 +6,9 @@
 
 **Prerequisites**:
 - Python 3.11 or later (`python3 --version`)
-- OpenSSL 3.2 or later, as linked by the `cryptography` package (`python3 -c "from cryptography.hazmat.backends.openssl.backend import backend; print(backend.openssl_version_text())"`): `kern/composite.py` does not load on an older one, which cannot sign deterministically (RFC 6979)
+- OpenSSL 3.5 or later, as linked by the `cryptography` package (`python3 -c "from cryptography.hazmat.backends.openssl.backend import backend; print(backend.openssl_version_text())"`): `kern/composite.py` does not load on an older one, which has no ML-DSA
 - Git 2.30 or later (`git --version`)
+- A Unix shell for the commands below: PowerShell does not read them as they are
 - 4 GB RAM, 10 GB disk free
 - Familiarity with Python, pytest, and basic git workflow
 
@@ -60,7 +61,7 @@ python -c "import kern; print(kern.__file__)"
 # Expected: path inside the cloned repo's kern/__init__.py
 
 pip show kern | head -5
-# Expected: Name: kern, Version: 1.0.0rc1
+# Expected: Name: kern, and the version of pyproject.toml
 ```
 
 ---
@@ -73,14 +74,14 @@ pytest tests/ -v
 
 **Verification**: You should see exactly:
 ```
-======================= 4642 passed in several minutes ========================
+======================= 5178 passed in several minutes ========================
 ```
 
 If any test fails on a fresh clone, that's a bug. Open an issue immediately.
 
 To run a single test file:
 ```bash
-pytest tests/test_delegation.py -v
+pytest tests/test_skald.py -v
 ```
 
 To run with coverage (optional, requires `pip install coverage`):
@@ -175,7 +176,7 @@ Push to your fork:
 git push origin feature/<short-description>
 ```
 
-Then open a pull request on GitHub against `kern-protocol/kern:main`.
+Then open a pull request on GitHub against `vaneeckhoutnicolas/kern:main`.
 
 ---
 
@@ -206,9 +207,9 @@ git status
 |---|---|---|
 | `ModuleNotFoundError: No module named 'kern'` | Not installed in editable mode | `pip install -e .` |
 | `pytest` collects 0 tests | Running from wrong directory | `cd` to repo root |
-| `py_ecc` import errors during BN254 tests | Missing dep | `pip install -e ".[dev]"` |
+| `py_ecc` import errors during BN254 tests | Missing dep | `pip install -e ".[dev]"`. The node starts without it: only the BN254 precompiles of the Mini-EVM and the verifier of zero-knowledge claims use it |
 | Markdown link check fails on `../kern/X.py` | False positive — mkdocs links to source code | Expected; ignore source-file warnings outside `docs/` |
-| Tests pass locally, fail on CI | Different Python version | Pin to 3.11 in pyproject.toml `requires-python` |
+| Tests pass locally, fail on CI | Different Python version | The continuous integration runs the tests under Python 3.11: run them under it too |
 | Commit rejected: "missing signoff" | Project requires signed commits | `git commit -s` or configure GPG signing (Step 4) |
 
 ---
@@ -217,11 +218,11 @@ git status
 
 If you don't know what to contribute, the [roadmap](roadmap.md) lists open milestones. Specifically:
 
-- **v1.0-rc → v1.0**: audit findings remediation, doc polish, edge-case test coverage
-- **v1.x**: BN254 via a compiled pairing backend (mcl/arkworks FFI; blst is BLS12-381-only and not applicable to BN254), more EVM opcodes, additional Skald examples
-- **Heimdall** (the official explorer): Sessions 2-4 of the Heimdall delivery plan — per-vertical dashboards, Grafana stack, UI polish (see [setup-heimdall-operator.md](setup-heimdall-operator.md))
+- **Before the first stable release**: audit findings remediation, doc polish, edge-case test coverage
+- **Later**: BN254 via a compiled pairing backend (mcl/arkworks FFI; blst is BLS12-381-only and not applicable to BN254), more EVM opcodes, additional Skald examples
+- **Heimdall** (the official explorer): what it shows of the chain, its dashboards and its alerts (see [setup-heimdall-operator.md](setup-heimdall-operator.md))
 - **Tooling**: wallet integrations, IDE tools for Skald
-- **Skald applications**: AMMs, lending, identity contracts demonstrating the invariants pattern
+- **Skald applications**: contracts that show the invariants pattern, within what the language does today ([skald-language.md](skald-language.md))
 
 Contributions that qualify for KRN grants from the contributors pool are tracked per [contributors-program.md](contributors-program.md).
 
@@ -230,7 +231,7 @@ Contributions that qualify for KRN grants from the contributors pool are tracked
 ## Next steps
 
 - Read [architecture.md](architecture.md) to understand the code layout.
-- Read [api-stability.md](api-stability.md) to know which surfaces you can rely on or extend.
+- Read [api-stability.md](api-stability.md) for the formats and the rules of the chain, and for what is not frozen yet.
 - Read [skald-language.md](skald-language.md) if you'll work on the contract language.
 - Read [governance.md](governance.md) if you'll work on the on-chain governance.
 - Once your devnet runs, point [Heimdall](setup-heimdall-operator.md) at it — you get a live block explorer and Prometheus metrics for the chain you're hacking on, which is the fastest way to verify your changes have the effect you expect.

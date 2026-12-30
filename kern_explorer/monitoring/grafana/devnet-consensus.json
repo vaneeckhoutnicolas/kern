@@ -531,7 +531,7 @@
       "type": "timeseries",
       "gridPos": {
         "h": 8,
-        "w": 12,
+        "w": 24,
         "x": 0,
         "y": 29
       },
@@ -546,50 +546,6 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "rate(kern_blocks_produced_total{job=\"kern_node\"}[1m]) * 60",
-          "legendFormat": "{{node}}",
-          "refId": "A"
-        }
-      ],
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "none"
-        }
-      }
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "description": "Includes the validation of proposals, so most blocks are counted twice.",
-      "id": 12,
-      "title": "Block apply time, p95",
-      "type": "timeseries",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 29
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.95, sum by (node, le) (rate(kern_block_apply_seconds_bucket{job=\"kern_node\"}[5m])))",
           "legendFormat": "{{node}}",
           "refId": "A"
         }

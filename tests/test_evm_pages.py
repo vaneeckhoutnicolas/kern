@@ -30,6 +30,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from nacl.signing import SigningKey
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -37,7 +38,12 @@ sys.path.insert(0, str(ROOT))
 from kern.evm import VmState, execute, step
 from kern.evm import frames
 from kern.evm.frames import FrameKind, WorldState, call_contract
+from kern import keys
 from kern.evm.opcodes import GAS_COST, Op
+
+import identities_v1  # noqa: E402
+
+NETWORK = identities_v1.NETWORK                 # the network identifier of the vectors
 
 STABILITY = ROOT / "docs" / "api-stability.md"
 CALLS_PAGE = ROOT / "docs" / "multi-frame-evm.md"
@@ -156,14 +162,14 @@ def test_control_a_program_cannot_call_another_program_nor_create_one(name):
     """Seven words are on the stack, the most any of these takes, and the
     contract it would call is there with a program that writes."""
     reaches_it = bytes([PUSH1, 0] * 5 + [PUSH1, CALLED, PUSH1, 0xFF, Op[name], Op.STOP])
-    last = execute(reaches_it, gas=100_000).states[-1]
+    last = execute(NETWORK, reaches_it, gas=100_000).states[-1]
     assert last.halted and last.reverted and "unknown opcode" in last.last_error
 
     world = WorldState()
     world.get(CALLER).balance = 1_000
     world.get(CALLED).code = WRITES
     world.get(CALLING).code = reaches_it
-    result = call_contract(world, kind=FrameKind.CALL, caller=CALLER, address=CALLING, value=0, calldata=b"",
+    result = call_contract(NETWORK, world, kind=FrameKind.CALL, caller=CALLER, address=CALLING, value=0, calldata=b"",
                            gas=100_000)
     assert not result.success
     assert world.get(CALLED).storage == {} and world.get(CALLING).storage == {}
@@ -172,7 +178,7 @@ def test_control_a_program_cannot_call_another_program_nor_create_one(name):
 def test_control_the_contract_the_others_would_call_writes_when_it_is_called_from_outside():
     world = WorldState()
     world.get(CALLED).code = WRITES
-    result = call_contract(world, kind=FrameKind.CALL, caller=CALLER, address=CALLED, value=0, calldata=b"",
+    result = call_contract(NETWORK, world, kind=FrameKind.CALL, caller=CALLER, address=CALLED, value=0, calldata=b"",
                            gas=100_000)
     assert result.success and world.get(CALLED).storage == {7: 9}
 
@@ -182,7 +188,7 @@ def test_control_a_program_emits_no_event(topics):
     emits = bytes([PUSH1, 0] * (2 + topics) + [Op.LOG0 + topics, Op.STOP])
     world = WorldState()
     world.get(CALLING).code = emits
-    result = call_contract(world, kind=FrameKind.CALL, caller=CALLER, address=CALLING, value=0, calldata=b"",
+    result = call_contract(NETWORK, world, kind=FrameKind.CALL, caller=CALLER, address=CALLING, value=0, calldata=b"",
                            gas=100_000)
     assert not result.success and result.logs == []
 
@@ -224,7 +230,7 @@ def test_the_precompiles_of_the_page_of_calls_are_the_ones_a_call_reaches():
     assert said and NUMBERS[said.group(1)] == len(listed)
     for address in listed:
         assert frames.is_precompile(address)
-        result = call_contract(WorldState(), kind=FrameKind.CALL, caller=CALLER, address=address, value=0,
+        result = call_contract(NETWORK, WorldState(), kind=FrameKind.CALL, caller=CALLER, address=address, value=0,
                                calldata=bytes(213), gas=100_000)
         assert isinstance(result.return_data, bytes), hex(address)
 
@@ -250,6 +256,18 @@ def test_the_fraud_proof_example_of_the_readme_prints_what_its_comments_say():
     assert len(lines) == 4
     for line, comment in zip(lines, announced):
         assert line.endswith(comment.strip()), (line, comment)
+
+
+def test_the_fraud_proof_example_of_the_readme_changes_the_value_of_a_commitment_and_not_its_length():
+    """The sequencer of the example writes a false final commitment of the
+    length of the commitments of the machine, that of a hash of structure
+    version 1 (docs/api-stability.md, section 9.22): only its value differs."""
+    names: dict = {}
+    with contextlib.redirect_stdout(io.StringIO()):
+        exec(compile(the_fraud_proof_example(), "README.md", "exec"), names)
+    honest, fake = names["honest"].commitments, names["fake_commitments"]
+    assert [len(c) for c in fake] == [len(c) for c in honest] == [keys.HASH_BYTES] * len(honest)
+    assert fake[:-1] == honest[:-1] and fake[-1] != honest[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -289,6 +307,39 @@ def test_the_page_of_fraud_proofs_describes_the_machine_of_today():
     assert "the nine fields of a state" in text
     assert "❌ Calls (CALL / DELEGATECALL / STATICCALL) — single-frame execution only." in text
     assert "❌ Storage (SSTORE / SLOAD)" not in text
+
+
+def test_the_examples_of_the_pages_of_the_machine_run_as_they_are_written():
+    """The walkthrough of the page of fraud proofs says the step and the
+    rounds it finds, and the two calls of the page of calls take what the
+    page gives them."""
+    text = (ROOT / "docs" / "evm-fraud-proofs.md").read_text(encoding="utf-8")
+    walk = text.split("## Practical example walkthrough")[1].split("```python\n")[1].split("```")[0]
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        exec(compile(walk, "evm-fraud-proofs.md", "exec"), {})
+    assert said.getvalue().split() == "Divergence at step 5 Bisection rounds: 3".split()
+    assert re.findall(r"# (\d+)$", walk, re.M)[:2] == ["5", "3"]
+    calls = CALLS_PAGE.read_text(encoding="utf-8")
+    names = {**vars(frames), "network_id": bytes(32), "world": frames.WorldState(), "init_bytecode": b""}
+    for name in ("call_contract", "create_contract"):
+        [example] = [block for block in re.findall(r"```python\n(.*?)```", calls, re.S) if f"= {name}(" in block]
+        exec(compile(example, "multi-frame-evm.md", "exec"), names)
+        assert names["result"].success, name
+
+
+def test_the_page_of_calls_gives_the_length_the_signature_precompile_takes():
+    """Exactly 128 bytes: one byte less or one more, and the answer is the
+    one a signature that does not verify gets."""
+    said = " ".join(CALLS_PAGE.read_text(encoding="utf-8").split())
+    assert ("It takes exactly 128 bytes, a 32-byte message, a 32-byte Ed25519 public key and a 64-byte signature") in said
+    assert "It returns 32 zero bytes when the input has another length, shorter or longer," in said
+    assert "BLAKE2b over" not in said
+    signer, message = SigningKey(bytes(range(32))), bytes(32)
+    whole = message + bytes(signer.verify_key) + signer.sign(message).signature
+    answers = [frames.execute_precompile(bytes(32), 0x01, given, 100_000).return_data
+               for given in (whole, whole[:-1], whole + bytes(1))]
+    assert len(whole) == 128 and answers[0][12:] != bytes(20) and answers[1:] == [bytes(32)] * 2
 
 
 def test_the_page_of_rollups_lists_what_the_model_has_today():

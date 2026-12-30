@@ -56,6 +56,10 @@ from kern.evm import (
 )
 from kern.evm import dynamic_gas, vm
 
+import identities_v1  # noqa: E402
+
+NETWORK = identities_v1.NETWORK                 # the network identifier of the vectors
+
 ROOT = Path(__file__).resolve().parent.parent
 STABILITY = ROOT / "docs" / "api-stability.md"
 CALLS_PAGE = ROOT / "docs" / "multi-frame-evm.md"
@@ -116,7 +120,7 @@ def test_a_jump_does_not_land_on_a_byte_of_data(name):
     """The program went on from the data of the PUSH and stopped as if
     nothing had happened."""
     code, left = REFUSED[name]
-    trace = execute(code, gas=GAS)
+    trace = execute(NETWORK, code, gas=GAS)
     is_refused(trace.states[-1], **left)
 
 
@@ -136,9 +140,9 @@ def test_a_single_step_refuses_the_same_jump(name):
 
 
 def test_a_state_read_from_a_trace_is_the_refused_one():
-    trace = execute(INTO_DATA, gas=GAS)
+    trace = execute(NETWORK, INTO_DATA, gas=GAS)
     assert trace.n_steps == 2
-    assert [state.commitment() for state in trace.states] == trace.commitments
+    assert [state.commitment(NETWORK) for state in trace.states] == trace.commitments
     is_refused(trace.states[2], **REFUSED["JUMP"][1])
 
 
@@ -149,29 +153,30 @@ def test_the_referee_of_a_step_refutes_a_sequencer_whose_jump_landed_on_data():
     agreed = VmState(pc=2, stack=[4], gas=GAS - 3)
     landed = VmState(pc=4, stack=[], gas=GAS - 3 - 8)
     refused = VmState(pc=2, stack=[], gas=GAS - 3 - 8, halted=True, reverted=True)
-    verdict = single_step_verify(INTO_DATA, agreed, landed.commitment_hex(), refused.commitment_hex(), 2)
+    verdict = single_step_verify(NETWORK, INTO_DATA, agreed, landed.commitment_hex(NETWORK),
+                                 refused.commitment_hex(NETWORK), 2)
     assert verdict.challenger_wins
-    assert verdict.verified_commitment == refused.commitment_hex()
+    assert verdict.verified_commitment == refused.commitment_hex(NETWORK)
 
 
 def test_control_the_referee_gives_the_step_to_a_sequencer_whose_jump_landed_on_a_jumpdest():
     agreed = VmState(pc=2, stack=[4], gas=GAS - 3)
     landed = VmState(pc=4, stack=[], gas=GAS - 3 - 8)
-    verdict = single_step_verify(ONTO_A_JUMPDEST, agreed, landed.commitment_hex(), "dd" * 32, 2)
+    verdict = single_step_verify(NETWORK, ONTO_A_JUMPDEST, agreed, landed.commitment_hex(NETWORK), "dd" * 32, 2)
     assert verdict.sequencer_wins
 
 
 def test_control_a_jump_lands_on_a_jumpdest():
-    last = execute(ONTO_A_JUMPDEST, gas=GAS).states[-1]
+    last = execute(NETWORK, ONTO_A_JUMPDEST, gas=GAS).states[-1]
     assert (last.halted, last.reverted, last.pc, last.gas) == (True, False, 5, GAS - 3 - 8 - 1)
 
 
 def test_control_a_jump_to_another_instruction_is_refused():
-    is_refused(execute(ONTO_A_STOP, gas=GAS).states[-1], pc=2, gas=GAS - 3 - 8, error="invalid jump dest 3")
+    is_refused(execute(NETWORK, ONTO_A_STOP, gas=GAS).states[-1], pc=2, gas=GAS - 3 - 8, error="invalid jump dest 3")
 
 
 def test_control_a_conditional_jump_that_is_not_taken_looks_at_no_destination():
-    last = execute(NOT_TAKEN, gas=GAS).states[-1]
+    last = execute(NETWORK, NOT_TAKEN, gas=GAS).states[-1]
     assert (last.halted, last.reverted, last.stack) == (True, False, [JUMPDEST])
 
 
@@ -288,7 +293,7 @@ def counted(patch) -> list:
 
 
 def test_control_the_program_that_counts_down_reaches_its_jump_five_times_and_takes_it_four_times():
-    trace = execute(COUNTS_DOWN, gas=GAS)
+    trace = execute(NETWORK, COUNTS_DOWN, gas=GAS)
     at_the_jump = [position for position in range(trace.n_steps) if trace.states[position].pc == 10]
     taken = [position for position in at_the_jump if trace.states[position + 1].pc == 2]
     assert (len(at_the_jump), len(taken)) == (5, 4)
@@ -297,20 +302,20 @@ def test_control_the_program_that_counts_down_reaches_its_jump_five_times_and_ta
 
 def test_an_execution_reads_its_program_once_and_its_trace_does_not_read_it_again(monkeypatch):
     read = counted(monkeypatch)
-    trace = execute(COUNTS_DOWN, gas=GAS)
+    trace = execute(NETWORK, COUNTS_DOWN, gas=GAS)
     assert read == [len(COUNTS_DOWN)]
-    assert [state.commitment() for state in trace.states] == trace.commitments
-    assert trace.states[7].commitment() == trace.commitments[7]
+    assert [state.commitment(NETWORK) for state in trace.states] == trace.commitments
+    assert trace.states[7].commitment(NETWORK) == trace.commitments[7]
     assert read == [len(COUNTS_DOWN)]
 
 
 def test_control_a_trace_built_from_its_two_ends_gives_the_states_of_the_execution():
     """`TraceStates` is built here as `execute` builds it, from the program,
     the first state, the last one and the number of steps."""
-    trace = execute(COUNTS_DOWN, gas=GAS)
+    trace = execute(NETWORK, COUNTS_DOWN, gas=GAS)
     by_hand = vm.TraceStates(COUNTS_DOWN, trace.states[0], trace.states[-1], trace.n_steps)
-    assert [state.commitment() for state in by_hand] == trace.commitments
-    assert by_hand[7].commitment() == trace.commitments[7]
+    assert [state.commitment(NETWORK) for state in by_hand] == trace.commitments
+    assert by_hand[7].commitment(NETWORK) == trace.commitments[7]
 
 
 def test_a_run_reads_its_program_once(monkeypatch):
@@ -322,9 +327,9 @@ def test_a_run_reads_its_program_once(monkeypatch):
 
 def test_a_program_is_not_read_when_no_jump_aims_at_a_byte_0x5b(monkeypatch):
     read = counted(monkeypatch)
-    execute(bytes([Op.PUSH1, 1, Op.PUSH1, 2, Op.ADD, Op.STOP]), gas=GAS)     # no jump
-    execute(ONTO_A_STOP, gas=GAS)                                           # a jump to another byte
-    execute(NOT_TAKEN, gas=GAS)                                             # a jump that is not taken
+    execute(NETWORK, bytes([Op.PUSH1, 1, Op.PUSH1, 2, Op.ADD, Op.STOP]), gas=GAS)     # no jump
+    execute(NETWORK, ONTO_A_STOP, gas=GAS)                                           # a jump to another byte
+    execute(NETWORK, NOT_TAKEN, gas=GAS)                                             # a jump that is not taken
     step(VmState(pc=0, gas=1_000), ONTO_A_JUMPDEST)                         # a step that is not a jump
     assert read == []
     step(VmState(pc=2, stack=[4], gas=1_000), ONTO_A_JUMPDEST)              # a single step reads for itself
@@ -359,7 +364,7 @@ def world(code: bytes, storage: dict | None = None) -> WorldState:
 
 def call(w: WorldState, **how):
     how = {**dict(caller=CALLER, address=CONTRACT, value=0, calldata=b"", gas=GAS), **how}
-    result = call_contract(w, **how)
+    result = call_contract(NETWORK, w, **how)
     return result.success, result.return_data, result.gas_remaining
 
 
@@ -425,9 +430,9 @@ def test_a_static_run_halts_before_the_write_and_leaves_the_state_as_it_was():
     assert (last.pc, last.stack, last.gas, last.storage, bytes(last.memory), last.output) == (
         4, [9, 1], BEFORE_THE_WRITE, {}, b"", b"")
     # It is the state of the execution before its write, halted and reverted.
-    expected = execute(WRITES, gas=GAS).states[2]
+    expected = execute(NETWORK, WRITES, gas=GAS).states[2]
     expected.halted = expected.reverted = True
-    assert last.commitment() == expected.commitment()
+    assert last.commitment(NETWORK) == expected.commitment(NETWORK)
 
 
 def test_a_static_run_refuses_a_write_before_it_looks_at_its_price():
@@ -441,12 +446,12 @@ def test_a_static_run_refuses_a_write_before_it_looks_at_its_price():
 def test_a_static_run_of_a_program_that_does_not_write_is_its_run(code):
     static = kern.evm.run(code, gas=GAS, initial_storage={1: 5}, static=True)
     plain = kern.evm.run(code, gas=GAS, initial_storage={1: 5})
-    assert static.commitment() == plain.commitment() and static.halted and not static.reverted
+    assert static.commitment(NETWORK) == plain.commitment(NETWORK) and static.halted and not static.reverted
 
 
 def test_control_a_run_ends_where_the_execution_ends():
     for code in (WRITES, READS, SKIPS_ITS_WRITE, INTO_DATA, COUNTS_DOWN):
-        assert kern.evm.run(code, gas=GAS).commitment() == execute(code, gas=GAS).commitments[-1]
+        assert kern.evm.run(code, gas=GAS).commitment(NETWORK) == execute(NETWORK, code, gas=GAS).commitments[-1]
 
 
 def test_only_a_run_has_a_static_mode():
@@ -517,52 +522,52 @@ def test_a_context_cannot_be_assigned_to(name):
 def test_the_context_of_a_state_read_from_a_trace_cannot_be_changed_and_the_trace_holds():
     """Changing the address of the context of one state read from a trace
     changed every state of the trace: none hashed to its commitment."""
-    trace = execute(READS_ITS_CALLDATA, gas=GAS, context=ExecContext(**CONTEXT))
+    trace = execute(NETWORK, READS_ITS_CALLDATA, gas=GAS, context=ExecContext(**CONTEXT))
     for position in (0, 2, trace.n_steps):
         with pytest.raises(dataclasses.FrozenInstanceError):
             trace.states[position].context.address = 123
     for state in trace.states:
         with pytest.raises(dataclasses.FrozenInstanceError):
             state.context.calldata = b"\x01" * 32
-    assert [state.commitment() for state in trace.states] == trace.commitments
-    assert [trace.states[position].commitment() for position in range(trace.n_steps + 1)] == trace.commitments
+    assert [state.commitment(NETWORK) for state in trace.states] == trace.commitments
+    assert [trace.states[position].commitment(NETWORK) for position in range(trace.n_steps + 1)] == trace.commitments
 
 
 def test_the_caller_cannot_change_the_context_it_gave_once_the_execution_is_made():
     """With other calldata the states read from the trace took the other
     branch of the program."""
     given = ExecContext(**CONTEXT)
-    trace = execute(READS_ITS_CALLDATA, gas=GAS, context=given)
+    trace = execute(NETWORK, READS_ITS_CALLDATA, gas=GAS, context=given)
     with pytest.raises(dataclasses.FrozenInstanceError):
         given.calldata = b"\x01" * 32
-    assert [state.commitment() for state in trace.states] == trace.commitments
+    assert [state.commitment(NETWORK) for state in trace.states] == trace.commitments
     assert trace.states[-1].storage == {}
 
 
 def test_the_state_a_step_returns_cannot_change_the_context_of_the_state_it_was_given():
     before = VmState(gas=1_000, context=ExecContext(**CONTEXT))
-    was = before.commitment()
+    was = before.commitment(NETWORK)
     after = step(before, bytes([Op.PUSH1, 1, Op.STOP]))
     with pytest.raises(dataclasses.FrozenInstanceError):
         after.context.value = 99
-    assert before.commitment() == was
+    assert before.commitment(NETWORK) == was
 
 
 def test_control_a_state_read_from_a_trace_is_a_copy_of_the_rest():
-    trace = execute(READS_ITS_CALLDATA, gas=GAS, context=ExecContext(**CONTEXT))
+    trace = execute(NETWORK, READS_ITS_CALLDATA, gas=GAS, context=ExecContext(**CONTEXT))
     for state in trace.states:
         state.stack.append(5)
         state.memory.extend(b"\x01" * 32)
         state.storage[9] = 9
         state.pc, state.gas = 77, 0
-    assert [state.commitment() for state in trace.states] == trace.commitments
+    assert [state.commitment(NETWORK) for state in trace.states] == trace.commitments
 
 
 def test_control_another_context_is_made_from_one():
     given = ExecContext(**CONTEXT)
     other = dataclasses.replace(given, calldata=b"\x01" * 32)
     assert given == ExecContext(**CONTEXT) and other.calldata == b"\x01" * 32 and other.address == given.address
-    taken = execute(READS_ITS_CALLDATA, gas=GAS, context=other).states[-1]
+    taken = execute(NETWORK, READS_ITS_CALLDATA, gas=GAS, context=other).states[-1]
     assert taken.storage == {1: 7}
 
 

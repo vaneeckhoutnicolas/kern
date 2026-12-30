@@ -3,46 +3,37 @@
 """The cryptographic inventory describes the code, not an intention.
 
 docs/cryptographic-inventory.md lists every cryptographic primitive Kern
-uses, what a quantum computer would do to each, and what the planned
-hybrid signatures would cost. A list like that goes stale silently: one
-more hash domain or one more library, and it is wrong. These tests read
-the code through its syntax tree (imports and hash calls) and compare it
-with the inventory and with the formats frozen in docs/api-stability.md.
+uses, what a quantum computer would do to each, and what the signatures
+cost. A list like that goes stale silently: one more hash domain or one
+more library, and it is wrong. These tests read the code through its
+syntax tree (imports and hash calls) and compare it with the inventory.
 
-They also keep the public texts honest: while every signature is plain
-Ed25519, the inventory and the README must say that no part of Kern is
-post-quantum, and any other line that mentions quantum computers has to
-link to the inventory, where that status is stated. The design note on
-hybrid signatures is the one other page allowed to discuss the subject,
-for as long as it says at its top that nothing in it is implemented.
+They also keep the public texts honest: the inventory and the README say
+in the same words what the node signs and checks with, and that Kern
+claims no resistance to quantum computers before a cryptographer has
+reviewed the implementation. Any other line that mentions quantum
+computers has to link to the inventory, where that status is stated, and
+the words that would claim a resistance are refused outside the inventory
+and the design note on hybrid signatures.
 
 The signature mechanism of that note, the functions of its profile, the
 schemas of what is signed and what travels, the state of structure
 version 1 and what a block does to it are written, in kern/composite.py,
-kern/keys.py, kern/schemas.py, kern/state.py and kern/transition.py. They
-count here as what they are: code the node does not use. A test fails
-the day something imports them, which is the day the inventory and the
-status change. kern/slhdsa.py, the signature of FIPS 205 for two
-parameter sets, counts the same way.
+kern/keys.py, kern/schemas.py, kern/state.py and kern/transition.py, with
+kern/slhdsa.py, the signature of FIPS 205 for two parameter sets. The
+node runs on them: the files that import them are named, one by one, and
+the modules of the devnet they replace are gone, with nothing that
+imports them.
 """
 
 from __future__ import annotations
 
 import ast
-import json
 import re
 import tomllib
 from pathlib import Path
 
-from kern.crypto import (
-    PREFIX_ADDRESS,
-    PREFIX_PUBKEY,
-    PREFIX_SIGNATURE,
-    KernKeypair,
-    b58check_encode,
-    verify,
-)
-from kern.transaction import make_transfer
+from kern import keys, schemas
 
 ROOT = Path(__file__).resolve().parent.parent
 INVENTORY = ROOT / "docs" / "cryptographic-inventory.md"
@@ -50,8 +41,10 @@ DESIGN = ROOT / "docs" / "hybrid-signatures.md"
 STABILITY = ROOT / "docs" / "api-stability.md"
 README = ROOT / "README.md"
 
-# The sentence the inventory and the README carry for as long as it is true.
-STATUS = "No part of Kern is post-quantum today."
+# The sentences the inventory and the README carry, word for word, for as long as they are true.
+STATUS = ("Every signature the node makes or checks is a composite of ML-DSA-65 and ECDSA on P-384, valid only if both "
+          "are. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum "
+          "computers until one has.")
 
 
 # ---------------------------------------------------------------------------
@@ -87,50 +80,49 @@ def _constant_keywords(call: ast.Call) -> dict[str, object]:
 
 
 def _hash_calls() -> list[dict]:
-    """Every hash computation in kern/: hashlib calls, and calls of the
-    blake2b256 helper of kern.crypto. The helper's own body (a key passed
-    through as a variable) is skipped: its callers are what matters."""
+    """Every call of hashlib in kern/ and kern_explorer/. HMAC is given its
+    hash function as a name, and is no call of it."""
     found = []
-    for path in _sources("kern"):
+    for path in _sources("kern", "kern_explorer"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         owner = _enclosing_functions(tree)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
-            kw = _constant_keywords(node)
-            if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+            if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
                     and func.value.id == "hashlib"):
-                algo = func.attr
-                if algo == "new":
-                    assert node.args and isinstance(node.args[0], ast.Constant), _rel(path)
-                    algo = str(node.args[0].value)
-                size = kw.get("digest_size")
-                key = kw.get("key")
-            elif isinstance(func, ast.Name) and func.id == "blake2b256":
-                algo, size, key = "blake2b", 32, kw.get("key")
-            else:
                 continue
-            if key is ...:                       # kern.crypto.blake2b256 itself
-                assert owner[node] == "blake2b256", (_rel(path), owner[node])
-                continue
-            found.append({
-                "file": _rel(path), "function": owner[node], "algo": algo,
-                "bytes": size, "key": key.decode() if isinstance(key, bytes) else None,
-            })
+            kw = _constant_keywords(node)
+            algo = func.attr
+            if algo == "new":
+                assert node.args and isinstance(node.args[0], ast.Constant), _rel(path)
+                algo = str(node.args[0].value)
+            found.append({"file": _rel(path), "function": owner[node], "algo": algo,
+                          "bytes": kw.get("digest_size"), "keyed": "key" in kw})
     return found
 
 
-def _keyed_domains() -> dict[str, int]:
-    """BLAKE2b domain key -> output size in bits, as the code has them."""
-    domains: dict[str, int] = {}
-    for call in _hash_calls():
-        if call["key"] is None:
-            continue
-        assert call["algo"] == "blake2b", call
-        bits = call["bytes"] * 8
-        assert domains.setdefault(call["key"], bits) == bits, call
-    return domains
+def _domains() -> dict[str, set[int]]:
+    """Domain of `H` -> what its callers in kern/ keep of the hash, in bits:
+    the 384 of a hash, or the first bytes of it, `H(...)[:n]`."""
+    kept: dict[str, set[int]] = {}
+    for path in _sources("kern"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        numbers = {target.id: node.value.value for node in tree.body if isinstance(node, ast.Assign)
+                   and isinstance(node.value, ast.Constant) and isinstance(node.value.value, int)
+                   for target in node.targets if isinstance(target, ast.Name)}
+        cut = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Call) and _named(node.value.func) == "H":
+                assert not isinstance(node.slice, ast.Slice) or node.slice.lower is None, _rel(path)
+                upper = getattr(node.slice, "upper", None)
+                cut[node.value] = numbers[upper.id] if isinstance(upper, ast.Name) else getattr(upper, "value", None)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and _named(node.func) == "H":
+                assert node.args and isinstance(node.args[0], ast.Constant), (_rel(path), node.lineno)
+                kept.setdefault(str(node.args[0].value), set()).add(8 * cut.get(node, keys.HASH_BYTES))
+    return kept
 
 
 def _imports(path: Path) -> set[str]:
@@ -185,48 +177,46 @@ DOMAIN_ROW = re.compile(r"^\| `(kern\.[a-z0-9_.]+)` \| (\d+) bits \|", re.M)
 
 def test_inventory_lists_every_hash_domain_with_its_size():
     """Both ways: a domain added to the code must be added to the table,
-    and a row that no longer matches any code must go."""
-    documented = {key: int(bits) for key, bits in DOMAIN_ROW.findall(_inventory())}
-    assert documented == _keyed_domains()
+    and a row that no longer matches any code must go. The domains of the
+    calls are those of the profile, and each is kept at one size."""
+    rows = DOMAIN_ROW.findall(_inventory())
+    documented = {domain: {int(bits)} for domain, bits in rows}
+    assert len(rows) == len(documented) == len(keys.DOMAINS) == 27
+    assert documented == _domains() and set(documented) == keys.DOMAINS
+    assert "There are 27 domains." in _inventory()
 
 
-def test_api_stability_names_only_hash_domains_that_exist():
-    """It used to list kern.tx.hash, kern.block.hash and kern.trie.node,
-    which the code has never used: an alternative client built from that
-    table would compute different hashes."""
-    section = _section(STABILITY.read_text(encoding="utf-8"), "### 2.6 Hash function")
-    documented = {key: int(bits) for key, bits in DOMAIN_ROW.findall(section)}
-    code = _keyed_domains()
-    assert documented, "the table of section 2.6 is gone"
-    assert documented == {key: code.get(key) for key in documented}
-    # The identities every client must reproduce are in the frozen table.
-    assert {"kern.tx", "kern.block", "kern.merkle", "kern.state", "kern.addr"} <= set(documented)
-    assert "cryptographic-inventory.md" in section
+def test_every_function_the_table_of_domains_names_is_in_its_file():
+    table = [line for line in _section(_inventory(), "### 1.2 Hash functions").splitlines()
+             if line.startswith("| `kern.")]
+    for row in table:
+        places = row.rstrip(" |").split(" | ")[-1]
+        for place in places.split("; "):
+            function, file = re.fullmatch(r"`(\w+)`, `(kern/\w+\.py)`", place).groups()
+            source = (ROOT / file).read_text(encoding="utf-8")
+            assert re.search(rf"^def {function}\(", source, re.M), place
 
 
-def test_hash_algorithms_and_unkeyed_uses_are_the_documented_ones():
+def test_hash_algorithms_are_the_documented_ones():
     calls = _hash_calls()
     assert {c["algo"] for c in calls} == {"blake2b", "sha256", "sha3_256", "ripemd160", "sha512", "sha3_384",
                                           "shake_256"}
-    # SHA-512 and SHA3-384 are the functions of the release in preparation. Each is called in one
-    # place, in two of the modules that the node does not use (section 1.7 of the inventory).
-    # SHAKE256 is called in one place too, in the sixth module of that section: every hash of
-    # kern/slhdsa.py is that call.
-    assert [(c["file"], c["function"]) for c in calls if c["algo"] == "shake_256"] == [("kern/slhdsa.py", "_shake")]
+    # Every hash of the protocol is one call, in H. The explorer computes the checksum of an address on its own.
+    assert {(c["file"], c["function"]) for c in calls if c["algo"] == "sha3_384"} == {
+        ("kern/keys.py", "H"), ("kern_explorer/client.py", "is_address_of")}
     assert {(c["file"], c["function"]) for c in calls if c["algo"] == "sha512"} == {
         ("kern/composite.py", "message_representative")}
-    assert {(c["file"], c["function"]) for c in calls if c["algo"] == "sha3_384"} == {("kern/keys.py", "H")}
-    unkeyed = {(c["file"], c["function"], c["bytes"])
-               for c in calls if c["algo"] == "blake2b" and c["key"] is None}
-    assert unkeyed == {
-        ("kern/crypto.py", "b58check_encode", 32),       # checksum, first 4 bytes
-        ("kern/crypto.py", "b58check_decode", 32),
-        ("kern/consensus.py", "select_proposer", 8),     # public proposer draw
-        ("kern/evm/frames.py", "_precompile_blake2f", 64),   # placeholder at 0x09
-    }
+    assert [(c["file"], c["function"]) for c in calls if c["algo"] == "shake_256"] == [("kern/slhdsa.py", "_shake")]
+    # BLAKE2b is called once, without a key: the placeholder at 0x09.
+    assert [(c["file"], c["function"], c["bytes"], c["keyed"]) for c in calls if c["algo"] == "blake2b"] == [
+        ("kern/evm/frames.py", "_precompile_blake2f", 64, False)]
+    assert not any(c["keyed"] for c in calls)
+    # What is left is in the Mini-EVM.
+    assert {c["file"] for c in calls if c["algo"] in ("sha256", "sha3_256", "ripemd160")} == {
+        "kern/evm/frames.py", "kern/evm/vm.py"}
     inventory = _inventory()
-    for name in ("BLAKE2b", "SHA-256", "SHA3-256", "RIPEMD-160", "Keccak-256",
-                 "`select_proposer`", "checksum", "0x09", "SHA-512", "SHA3-384", "SHAKE256"):
+    for name in ("BLAKE2b is used nowhere else.", "SHA-256", "SHA3-256", "RIPEMD-160", "Keccak-256",
+                 "`proposer_draw`", "checksum", "0x09", "SHA-512", "SHA3-384", "SHAKE256"):
         assert name in inventory, name
     # Review of 12 November 2026: collision search by a quantum computer has
     # a generic bound of its own, which the inventory used to wave away.
@@ -237,18 +227,92 @@ def test_hash_algorithms_and_unkeyed_uses_are_the_documented_ones():
 # Signatures, keys and libraries
 # ---------------------------------------------------------------------------
 
-def test_signatures_are_plain_ed25519_from_a_32_byte_seed():
-    from nacl.signing import SigningKey
+def test_signatures_are_those_of_the_profile_from_a_32_byte_seed():
+    """A key of the node is a 32-byte seed, from which the profile derives
+    a hybrid key of ML-DSA-65 and of ECDSA on P-384 for one network (note,
+    sections 2 and 3.2): a signature verifies with its key, on its network,
+    for its purpose, and with nothing else."""
+    seed, network = bytes(range(32)), bytes(range(0xA0, 0xC0))
+    pair = keys.Keypair(seed, network)
+    signature = pair.sign(b"kern", "kern.tx")
+    assert len(pair.public_key) == keys.PUBLIC_KEY_BYTES == 1952 + 97
+    assert keys.SIGNATURE_MIN_BYTES <= len(signature) <= keys.SIGNATURE_MAX_BYTES
+    assert keys.verify(pair.public_key, b"kern", signature, "kern.tx", network)
+    assert not keys.verify(pair.public_key, b"kern", signature, "kern.header", network)
+    assert not keys.verify(pair.public_key, b"kern", signature, "kern.tx", bytes(32))
+    assert not keys.verify(keys.Keypair(seed, bytes(32)).public_key, b"kern", signature, "kern.tx", network)
 
-    seed = bytes(range(32))
-    kp = KernKeypair.from_seed(seed)
-    assert kp.public_key == bytes(SigningKey(seed).verify_key)     # RFC 8032 derivation
-    signature = kp.sign(b"kern")
-    assert (len(kp.public_key), len(signature)) == (32, 64)
-    assert verify(kp.public_key, b"kern", signature)
-    assert not verify(kp.public_key, b"kern", signature + b"\x00")
-    assert STATUS in _inventory()
-    assert STATUS in README.read_text(encoding="utf-8")
+
+def _calls(name: str, *packages: str) -> set[tuple[str, str]]:
+    """Where a name is called: the file, and the function around the call."""
+    found = set()
+    for path in _sources(*packages):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owner = _enclosing_functions(tree)
+        found |= {(_rel(path), owner[node]) for node in ast.walk(tree)
+                  if isinstance(node, ast.Call) and _named(node.func) == name}
+    return found
+
+
+def test_every_signature_the_node_makes_or_checks_is_the_composite_one():
+    """What the status says, read in the code. The libraries that sign and
+    verify are imported by kern/composite.py alone (the next test). What
+    that module offers but the composite is the rule for Ed25519, which one
+    function calls, in the Mini-EVM, that no file of the node imports. The
+    signature of FIPS 205 signs and verifies nothing: kern/keys.py takes
+    its key generation, for the backup key. And the five functions of the
+    table of section 1.1 ask kern/keys.py, which asks the composite."""
+    assert _calls("ed25519_verify", "kern", "kern_explorer", "scripts", "networks") == {
+        ("kern/evm/frames.py", "_precompile_ecrecover")}
+    for path in (ROOT / "kern").glob("*.py"):
+        if _rel(path) not in OUTSIDE_BLOCKS:
+            assert "evm" not in _kern_modules(path), _rel(path)
+    source = (ROOT / "kern" / "keys.py").read_text(encoding="utf-8")
+    assert set(re.findall(r"\bslhdsa\.(\w+)", source.split('"""', 2)[2])) == {"SLH_DSA_SHAKE_192S", "keygen"}
+    assert set(re.findall(r"return composite\.(\w+)\(", source)) == {"verify"}
+    table = _section(_inventory(), "### 1.1 Signatures")
+    checked = re.findall(r"\| `(\w+)`, `kern/schemas\.py` \|$", table, re.M)
+    assert checked == ["verify_transaction", "verify_rotation", "verify_header", "verify_message", "verify_batch"]
+    tree = ast.parse((ROOT / "kern" / "schemas.py").read_text(encoding="utf-8"))
+    asking = {owner for file, owner in _calls("verify", "kern") if file == "kern/schemas.py"}
+    assert asking == set(checked) == {node.name for node in tree.body if isinstance(node, ast.FunctionDef)
+                                      and node.name.startswith("verify_")}
+    assert not any(name in _imports(path) for path in _sources("kern_explorer") for name in ("nacl", "cryptography"))
+
+
+def test_the_sizes_of_section_4_are_those_of_the_code():
+    network = bytes(range(32))
+    one, two = (keys.Keypair(number.to_bytes(32, "big"), network) for number in (0, 1))
+    signature = next(made for made in (one.sign(number.to_bytes(4, "big"), "kern.tx") for number in range(200))
+                     if len(made) == keys.SIGNATURE_MAX_BYTES)
+    signed = keys.signature_text(signature)
+    transfer = {"kind": "transfer", "sender": one.address, "nonce": 1, "fee": 15_000, "gas_limit": 10_000,
+                "chain_id": "kern-devnet", "recipient": two.address, "amount": 1_000_000, "signature": signed}
+    first = {**transfer, "nonce": 0, "public_key": keys.public_key_text(one.public_key),
+             "backup_key": keys.backup_key_text(one.backup_key)}
+    shared = {"kind": "endorse", "level": 1_000, "round": 0, "block_hash": "ab" * 48}
+    vote = {**shared, "validator": one.address, "signature": signed}
+
+    def certificate(signers: int) -> dict:
+        return {**shared, "signatures": {keys.address_from_hash(network, bytes([i]) * 48): signed
+                                         for i in range(signers)}}
+
+    for schema, value in (("transaction", transfer), ("transaction", first), ("vote", vote),
+                          ("certificate", certificate(100))):
+        schemas.check(schema, value, network)
+    expected = {
+        "Public key, bytes": len(one.public_key),
+        "Signature, bytes, at its longest": len(signature),
+        "Public key, characters of its text": len(first["public_key"]),
+        "Signature, characters of its text, at its longest": len(signed),
+        "Transfer, the first of an account, with its two keys": schemas.transaction_size(first),
+        "Transfer, later ones": schemas.transaction_size(transfer),
+        "Vote": len(keys.canonical_json(vote)),
+        **{f"Certificate of {signers} signatures": len(keys.canonical_json(certificate(signers)))
+           for signers in (4, 30, 100)},
+    }
+    rows = re.findall(r"^\| ([^|]+) \| ([\d,]+) \|$", _section(_inventory(), "## 4. "), re.M)
+    assert {name: int(size.replace(",", "")) for name, size in rows} == expected
 
 
 def test_only_the_listed_libraries_do_cryptography():
@@ -259,21 +323,20 @@ def test_only_the_listed_libraries_do_cryptography():
     for path in _sources("kern", "kern_explorer"):
         for module in _imports(path) & watched:
             users.setdefault(module, set()).add(_rel(path))
-    assert set(users) == {"hashlib", "hmac", "nacl", "py_ecc", "random", "cryptography"}
-    assert users["nacl"] == {"kern/crypto.py", "kern/evm/frames.py", "kern/composite.py"}
+    assert set(users) == {"hashlib", "hmac", "nacl", "py_ecc", "cryptography"}
+    assert users["nacl"] == {"kern/composite.py"}                 # Ed25519, for precompile 0x01
     assert users["py_ecc"] == {"kern/evm/bn254.py", "kern/zk_claims.py"}
-    assert users["random"] == {"kern/fuzzing.py"}                  # seeded test generators
-    assert users["cryptography"] == {"kern/composite.py"}          # ML-DSA
+    assert users["cryptography"] == {"kern/composite.py"}         # ML-DSA and ECDSA
     assert users["hmac"] == {"kern/keys.py", "kern/slhdsa.py"}     # key derivation; a comparison of byte strings
-    assert {"kern/composite.py", "kern/keys.py", "kern/slhdsa.py"} <= users["hashlib"]
+    assert users["hashlib"] == {"kern/composite.py", "kern/keys.py", "kern/slhdsa.py", "kern/evm/frames.py",
+                                "kern/evm/vm.py", "kern_explorer/client.py"}
     assert _imports(ROOT / "kern" / "slhdsa.py") == {"__future__", "hashlib", "hmac"}      # and nothing else
     inventory = _inventory()
     libraries = _section(inventory, "### 1.5 Libraries")
-    for module in ("nacl", "py_ecc", "random", "cryptography", "hmac"):
+    for module in users:
         for name in users[module]:
             assert f"`{name}`" in libraries, name
     assert "| `cryptography` (OpenSSL) | ML-DSA-65" in libraries and "| `hmac` (Python standard library) |" in libraries
-    assert "SHA-512, SHA3-384 and SHAKE256 in three modules of section 1.7" in libraries
 
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     declared = {re.split(r"[<>=!~\[ ]", d, maxsplit=1)[0].lower().replace("_", "-")
@@ -296,57 +359,129 @@ def test_only_the_listed_libraries_do_cryptography():
     assert "from version 48" in inventory and "from version 1.6.2" in inventory and "CVE-2025-69277" in inventory
 
 
-def test_the_node_does_not_use_the_modules_of_the_release_in_preparation():
+# The files of the node that use the modules of the release in preparation, and what each one imports: one entry
+# for each file.
+SWITCHED = {
+    "kern/ledger.py": {"keys", "schemas", "state", "transition"},               # the chain of a node
+    "kern/node.py": {"keys", "schemas", "state", "transition"},                 # the node
+    "kern/bft.py": {"keys", "schemas", "state", "transition"},                  # the engine of the consensus
+    "kern/rpc.py": {"schemas", "state"},                                        # the door of a client
+    "kern/storage.py": {"keys"},                                                # the database of a node
+    "kern/network.py": {"keys", "schemas"},                                     # the door of a peer
+    "kern/keyfile.py": {"keys"},                                                # the key file of an identity
+    "scripts/genesis_v1.py": {"keys", "state"},                                 # the tool of a genesis
+    "scripts/kern_wallet.py": {"keys", "schemas", "state"},                     # the wallet
+    "scripts/generate_keys.py": {"keys"},                                       # a key file for a network
+    "networks/devnet_bootstrap.py": {"keys"},                                   # the devnet
+}
+
+
+# The modules of the devnet that the node of structure version 1 replaces, and the fuzzer that read four of them.
+RETIRED = ("crypto", "transaction", "block", "chain", "governance", "issuance", "attestation", "trie", "fuzzing")
+
+
+def test_the_node_uses_the_modules_of_the_release_in_preparation():
     """kern/composite.py, kern/keys.py, kern/schemas.py, kern/state.py and
-    kern/transition.py are in the repository and the chain still signs
-    with Ed25519 and hashes with BLAKE2b: nothing imports them, apart from
-    each one using those before it. The day this fails is the day the
-    formats change, and the inventory with them. kern/slhdsa.py is in the
-    repository the same way: it imports nothing of Kern, and one module
-    imports it, kern/keys.py, which builds the backup key of an identity
-    with it (seventh version of the profile). kern/transition.py asks the
-    interpreter of the node what the language says of a contract: it
-    imports kern/skald, and nothing imports it."""
+    kern/transition.py are in the repository, each one using those before
+    it. kern/slhdsa.py is in the repository the same way: it imports
+    nothing of Kern, and one module of them imports it, kern/keys.py,
+    which builds the backup key of an identity with it (seventh version of
+    the profile). kern/transition.py asks the interpreter of the node what
+    the language says of a contract: it imports kern/skald.
+
+    Each file of the node that imports one of them is named in SWITCHED
+    with the modules it imports, one entry for each file. The four
+    libraries of what is hashed outside blocks import kern/keys.py and
+    kern/schemas.py, and kern/evm/frames.py kern/composite.py for
+    precompile 0x01: each may name what it imports, and the next test
+    holds what they import. Nothing else imports the modules or names them
+    in a text. Section 1.7 of the inventory presents each of them, and says
+    that the node runs on them."""
     preparation = ("kern/composite.py", "kern/keys.py", "kern/schemas.py", "kern/state.py", "kern/transition.py",
                    "kern/slhdsa.py")
+    switched = SWITCHED
     users: dict[str, set[str]] = {}
     sources = _sources("kern", "kern_explorer", "scripts", "networks", "kern_site")
-    assert len(sources) > 40 and set(preparation) <= {_rel(path) for path in sources}
+    assert len(sources) > 40 and set(preparation) | set(switched) <= {_rel(path) for path in sources}
     for path in sources:
-        for module in _kern_modules(path) & {"composite", "keys", "schemas", "state", "transition", "slhdsa"}:
+        allowed = OUTSIDE_BLOCKS.get(_rel(path), set())                     # held by the next test
+        for module in _kern_modules(path) & {"composite", "keys", "schemas", "state", "transition", "slhdsa"} - allowed:
             users.setdefault(module, set()).add(_rel(path))
-        if _rel(path) not in preparation:                                # nor by a name built at run time
+        if _rel(path) not in preparation and _rel(path) not in switched:       # nor by a name built at run time
             text = path.read_text(encoding="utf-8")
-            # `kern.state` is also the key under which the chain of today hashes its state. That key is a
-            # string of bytes, written once, and no name of a module.
-            text = text.replace('b"kern.state"', "")
             for name in ("kern.composite", "kern.keys", "kern.schemas", "kern.state", "kern.transition",
                          "kern.slhdsa"):
-                assert name not in text, (_rel(path), name)
-    assert users == {"composite": {"kern/keys.py"}, "slhdsa": {"kern/keys.py"},
-                     "keys": {"kern/schemas.py", "kern/state.py", "kern/transition.py"},
-                     "schemas": {"kern/state.py", "kern/transition.py"}, "state": {"kern/transition.py"}}
-    assert "transition" not in users                                     # the last of the chain: nothing imports it
-    assert [_rel(path) for path in sources if 'b"kern.state"' in path.read_text(encoding="utf-8")] == ["kern/chain.py"]
+                assert name not in text or name[len("kern."):] in allowed, (_rel(path), name)
+    expected = {"composite": {"kern/keys.py"}, "slhdsa": {"kern/keys.py"},
+                "keys": {"kern/schemas.py", "kern/state.py", "kern/transition.py"},
+                "schemas": {"kern/state.py", "kern/transition.py"}, "state": {"kern/transition.py"}}
+    for user, modules in switched.items():
+        for module in modules:
+            expected.setdefault(module, set()).add(user)
+    assert users == expected
+    assert users["transition"] <= set(switched)                          # the last of the chain: the node alone
     # The helper sees the imports the node really makes, in each of their spellings.
-    assert {"crypto", "transaction"} <= _kern_modules(ROOT / "kern" / "block.py")           # from .crypto import
+    assert {"bft", "ledger"} <= _kern_modules(ROOT / "kern" / "consensus.py")             # from .bft import
     assert "failpoints" in _kern_modules(ROOT / "kern" / "node.py")                         # from . import
-    assert "evm" in _kern_modules(ROOT / "kern" / "fuzzing.py")                             # from kern.evm import
+    assert "node" in _kern_modules(ROOT / "scripts" / "genesis_v1.py")                      # from kern.node import
     assert _kern_modules(ROOT / "kern" / "keys.py") == {"composite", "nesting", "slhdsa"}     # and a helper of the node
     assert _kern_modules(ROOT / "kern" / "schemas.py") == {"keys", "nesting"}
     assert _kern_modules(ROOT / "kern" / "state.py") == {"keys", "nesting", "schemas"}
     assert _kern_modules(ROOT / "kern" / "transition.py") == {"keys", "schemas", "skald", "state"}
     assert _kern_modules(ROOT / "kern" / "slhdsa.py") == set()
     section = _section(_inventory(), "### 1.7 ")
-    assert all(name in section for name in preparation)
-    assert "Five modules of the release in preparation are in the repository." in section
-    link = "- [`kern/transition.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/transition.py)"
-    assert link in section
-    assert ("A sixth module is written as well, and the node does not use it either: `kern/keys.py` alone imports "
-            "it, to build the backup key of an identity.") in section
-    assert "Nothing in the node, the wallet, the explorer or the scripts imports them" in section
-    assert "Nothing of the plan is in the node." in _inventory().split("\n## ", 1)[0]
-    assert STATUS in _inventory()
+    assert "The node runs on them, and the explorer verifies no signature." in section
+    assert re.findall(r"^- \[`(kern/\w+\.py)`\]", section, re.M) == list(preparation)
+
+
+def test_nothing_imports_the_modules_of_the_devnet():
+    """The modules of the devnet that the node of structure version 1
+    replaces, kern/crypto.py, kern/transaction.py, kern/block.py,
+    kern/chain.py and its engines, and kern/fuzzing.py, which read four of
+    them, are gone: no source of the node, the explorer, the scripts, the
+    networks, the site or the tests imports them."""
+    assert [name for name in RETIRED if (ROOT / "kern" / f"{name}.py").exists()] == []
+    sources = _sources("kern", "kern_explorer", "scripts", "networks", "kern_site", "tests")
+    importers = sorted(f"{_rel(path)}: kern.{module}"
+                       for path in sources for module in _kern_modules(path) & set(RETIRED))
+    assert importers == []
+
+
+# The files of the four libraries of what is hashed outside blocks (docs/api-stability.md, sections 9.19 to 9.23),
+# each with the modules of Kern it imports: they hash, sign and derive through kern/keys.py and kern/schemas.py, and
+# import nothing else of Kern but one another and kern/composite.py, whose rule for Ed25519 precompile 0x01 applies.
+OUTSIDE_BLOCKS = {
+    "kern/rollup.py": {"evm", "keys", "schemas"},
+    "kern/forced_inclusion.py": {"schemas"},
+    "kern/zk_claims.py": {"evm", "keys", "schemas"},
+    "kern/evm/__init__.py": set(),
+    "kern/evm/bisection.py": set(),
+    "kern/evm/bn254.py": set(),
+    "kern/evm/dynamic_gas.py": set(),
+    "kern/evm/frames.py": {"composite", "schemas"},
+    "kern/evm/opcodes.py": set(),
+    "kern/evm/vm.py": {"keys", "schemas"},
+}
+
+
+def test_the_libraries_outside_blocks_use_the_modules_of_the_release_in_preparation():
+    """kern/rollup.py, kern/forced_inclusion.py, kern/zk_claims.py and
+    kern/evm build what is hashed outside blocks: a rollup batch, a forced
+    inclusion request, a state of the Mini-EVM and a verifier key. They
+    hash, sign and derive with the functions of kern/keys.py and
+    kern/schemas.py, precompile 0x01 verifies with the rule for Ed25519 of
+    kern/composite.py, and nothing else of Kern that hashes or signs. They
+    are no part of the node, and none of them imports a module of it. The
+    test before this one reads the rest, and lets each of these files name
+    what the table says it imports. So the table itself is held: of the
+    modules of the release in preparation, it names kern/keys.py and
+    kern/schemas.py alone, and kern/composite.py for kern/evm/frames.py."""
+    found = {_rel(path): _kern_modules(path) for path in _sources("kern")
+             if _rel(path) in OUTSIDE_BLOCKS or _rel(path).startswith("kern/evm/")}
+    assert found == OUTSIDE_BLOCKS
+    others = {"composite", "state", "transition", "slhdsa"}
+    assert {name: modules & others for name, modules in OUTSIDE_BLOCKS.items() if modules & others} == {
+        "kern/evm/frames.py": {"composite"}}
 
 
 # The three functions of kern/transition.py through which a block is read with a verifier its caller gives:
@@ -478,7 +613,9 @@ def test_nothing_in_the_node_reads_a_block_without_its_signatures():
     the call, not for the word. The module holds no other way in: the
     verifier of a block that is built is its own, given once, and every
     function of the module that takes a verifier is private and reached
-    only from the functions named for that."""
+    only from the functions named for that. `begin` also takes the hash of
+    the parent of the block, which a block that takes the snapshot of an
+    epoch writes as the seed of the draws: it verifies nothing."""
     import inspect
 
     from kern import transition
@@ -487,9 +624,10 @@ def test_nothing_in_the_node_reads_a_block_without_its_signatures():
             "network_id", "state", "block", "language"), name
         assert tuple(inspect.signature(getattr(transition, name + "_verified_by")).parameters) == (
             "verifier", "network_id", "state", "block", "language"), name
-    assert tuple(inspect.signature(transition.begin).parameters) == ("network_id", "state", "proposer", "language")
+    assert tuple(inspect.signature(transition.begin).parameters) == (
+        "network_id", "state", "proposer", "language", "parent_hash")
     assert tuple(inspect.signature(transition.begin_verified_by).parameters) == (
-        "verifier", "network_id", "state", "proposer", "language")
+        "verifier", "network_id", "state", "proposer", "language", "parent_hash")
     # The functions that take a verifier: the three readings, and private ones that only they and a block that
     # is built reach. No attribute of a block that is built is a verifier a caller would set.
     tree = ast.parse((ROOT / "kern" / "transition.py").read_text(encoding="utf-8"))
@@ -565,104 +703,6 @@ def test_nothing_in_the_node_reads_a_block_without_its_signatures():
                                      "kern/transition.py")
 
 
-def test_api_stability_gives_the_real_prefixes_and_lengths():
-    """It gave 0x0142, 0x0d0f and 0x097f, and signatures of 100+ characters."""
-    section = _section(STABILITY.read_text(encoding="utf-8"), "### 2.5 Address format")
-    assert set(re.findall(r"0x[0-9a-f]+", section)) == {
-        "0x" + PREFIX_ADDRESS.hex(), "0x" + PREFIX_PUBKEY.hex(), "0x" + PREFIX_SIGNATURE.hex()}
-    assert 'digest_size=20, key="kern.addr"' in section
-    for seed in (bytes(32), bytes(range(32)), b"\xff" * 32):
-        kp = KernKeypair.from_seed(seed)
-        signature = kp.sign_b58(b"kern")
-        assert kp.address.startswith("kn1")
-        assert kp.public_key_b58.startswith("9XY") and signature.startswith("9XZL")
-        for value, what in ((kp.address, "Addresses"), (kp.public_key_b58, "Public keys"),
-                            (signature, "Signatures")):
-            assert re.search(rf"^{what} are [^.]*\b{len(value)} characters", section, re.M), what
-
-
-# ---------------------------------------------------------------------------
-# What hybrid signatures would cost
-# ---------------------------------------------------------------------------
-
-# FIPS 204, table 2: public key and signature sizes in bytes.
-ML_DSA = {"ML-DSA-44": (1312, 2420), "ML-DSA-65": (1952, 3309)}
-ED25519 = (32, 64)
-# The classical component of the profile: a point of P-384 uncompressed, and the longest DER signature.
-P384 = (97, 103)
-
-
-def _encoded_length(prefix: bytes, payload_bytes: int) -> int:
-    lengths = {len(b58check_encode(prefix, bytes([fill]) * payload_bytes)) for fill in (0, 0x5A, 0xFF)}
-    assert len(lengths) == 1, lengths                     # does not depend on the content
-    return lengths.pop()
-
-
-def _reference_transfer():
-    sender = KernKeypair.from_seed(bytes(range(32)))
-    recipient = KernKeypair.from_seed(bytes(range(1, 33)))
-    tx = make_transfer(sender, recipient.address, amount=1_000_000, nonce=1)
-    tx.chain_id = "kern-devnet-placeholder"               # as the wallet does, then signs again
-    tx.sign(sender)
-    assert tx.verify_signature()
-    return tx
-
-
-def _measured_sizes() -> dict[str, list[int | None]]:
-    """Rows of the cost table: today, hybrid with ML-DSA-44, hybrid with
-    ML-DSA-65. A hybrid key or signature is the one of P-384, the key
-    uncompressed and the signature at its longest, followed by the ML-DSA
-    one, encoded as today."""
-    tx = _reference_transfer()
-    full = len(json.dumps(tx.to_dict(), sort_keys=True, separators=(",", ":")).encode())
-    key_now, sig_now = len(tx.sender_pubkey), len(tx.signature or "")
-    rows: dict[str, list[int | None]] = {
-        "Public key, bytes": [ED25519[0]],
-        "Signature, bytes": [ED25519[1]],
-        "Public key, encoded characters": [key_now],
-        "Signature, encoded characters": [sig_now],
-        "Transfer, signed payload": [tx.encoded_size()],
-        "Transfer, complete": [full],
-        "Transfer, complete, key kept in the account": [None],
-        "Certificate of 4 signatures": [4 * sig_now],
-        "Certificate of 30 signatures": [30 * sig_now],
-        "Certificate of 100 signatures": [100 * sig_now],
-    }
-    for pk, sig in ML_DSA.values():
-        key_chars = _encoded_length(PREFIX_PUBKEY, P384[0] + pk)
-        sig_chars = _encoded_length(PREFIX_SIGNATURE, P384[1] + sig)
-        rows["Public key, bytes"].append(P384[0] + pk)
-        rows["Signature, bytes"].append(P384[1] + sig)
-        rows["Public key, encoded characters"].append(key_chars)
-        rows["Signature, encoded characters"].append(sig_chars)
-        rows["Transfer, signed payload"].append(tx.encoded_size() - key_now + key_chars)
-        rows["Transfer, complete"].append(full - key_now + key_chars - sig_now + sig_chars)
-        rows["Transfer, complete, key kept in the account"].append(full - key_now - sig_now + sig_chars)
-        for n in (4, 30, 100):
-            rows[f"Certificate of {n} signatures"].append(n * sig_chars)
-    return rows
-
-
-def test_the_cost_table_is_recomputed_from_the_code():
-    section = _section(_inventory(), "## 4. ")
-    assert list(ML_DSA) == re.findall(r"ML-DSA-\d+", section.split("\n|---", 1)[0].rsplit("\n", 1)[-1])
-    for label, expected in _measured_sizes().items():
-        row = re.search(rf"^\| {re.escape(label)} \|(.*)\|$", section, re.M)
-        assert row, f"no row {label!r} in the cost table"
-        cells = [c.strip().replace(",", "") for c in row.group(1).split("|")]
-        assert [int(c) if c.isdigit() else None for c in cells] == expected, label
-
-
-def test_size_accounting_leaves_the_signature_out_as_the_inventory_says():
-    """The fee floor and the block size cap use encoded_size(). The inventory
-    lists this as a point to settle before signatures weigh kilobytes: when
-    the accounting changes, this test and that paragraph change with it."""
-    tx = _reference_transfer()
-    assert tx.encoded_size() == len(tx._signed_payload())
-    assert (tx.signature or "").encode() not in tx._signed_payload()
-    assert "`encoded_size()`" in _section(_inventory(), "## 4. ")
-
-
 # ---------------------------------------------------------------------------
 # Public texts
 # ---------------------------------------------------------------------------
@@ -670,32 +710,63 @@ def test_size_accounting_leaves_the_signature_out_as_the_inventory_says():
 def _public_texts() -> list[Path]:
     return ([README]
             + sorted((ROOT / "docs").rglob("*.md"))
-            + sorted((ROOT / "kern_site").glob("*.html"))
-            + sorted((ROOT / "scripts" / "brief").glob("*.html")))
+            + sorted((ROOT / "kern_site").glob("*.html")))
+
+
+def test_the_inventory_and_the_readme_say_what_the_node_signs_with_in_the_same_words():
+    assert _inventory().count("> **Status.** " + STATUS) == 1
+    assert (README.read_text(encoding="utf-8")).count(STATUS) == 1
+    # What the status leaves out is said next to it.
+    status = next(line for line in _inventory().splitlines() if line.startswith("> **Status.**"))
+    for left in ("the backup key of an account is recorded by the chain and signs nothing in this version",
+                 "the connections between peers are neither encrypted nor authenticated",
+                 "precompile `0x01` of the Mini-EVM verifies Ed25519, outside the rules of a block",
+                 "proofs are verified over the curve BN254, on which no block relies"):
+        assert left in status, left
+
+
+# What no public text says of Kern, outside the inventory and the design note, which say why.
+REFUSED = ("quantum-resistant", "quantum resistant", "quantum-safe", "quantum safe", "quantum-proof", "quantum proof",
+           "kern is post-quantum", "kern is post quantum")
+
+
+def _loose_mentions(text: str) -> list[int]:
+    """The lines of a public text that mention quantum computers and do not
+    link to the inventory, or that hold one of the refused words."""
+    found = []
+    for number, line in enumerate(text.splitlines(), 1):
+        said = line.lower().replace("quantum-cortex", "")          # the sibling repository
+        if "quantum" in said and ("cryptographic-inventory" not in said or any(word in said for word in REFUSED)):
+            found.append(number)
+    return found
 
 
 def test_every_mention_of_quantum_computers_links_to_the_inventory():
     """A sentence about quantum resistance, anywhere in the public texts,
-    must send the reader to the page that states the current status. The
-    design note is exempt because its first lines do exactly that: the
-    seventh version of its profile is frozen and replaces the sixth, and
-    neither is an implementation."""
+    must send the reader to the page that states the current status, and
+    claims nothing itself. The design note is exempt because its first
+    lines send the reader there: the seventh version of its profile is
+    frozen and replaces the sixth, and a profile is no review of the
+    implementation."""
     design = DESIGN.read_text(encoding="utf-8")
     opening = design.split("\n## ", 1)[0]
     assert "Seventh version of the profile, frozen on 25 December 2026 after its reviews" in opening
     assert "the sixth, frozen on 12 November 2026" in opening
-    assert "Nothing in this note is implemented." in opening
+    assert "The node follows this seventh version." in opening
     assert "cryptographic-inventory.md" in opening
-    assert "no part of Kern is post-quantum" in opening
+    assert "Kern claims no resistance to quantum computers" in opening
     loose = []
     for path in _public_texts():
         if path in (INVENTORY, DESIGN):
             continue
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            text = line.lower().replace("quantum-cortex", "")      # the sibling repository
-            if "quantum" in text and "cryptographic-inventory" not in text:
-                loose.append(f"{_rel(path)}:{number}")
+        loose += [f"{_rel(path)}:{number}" for number in _loose_mentions(path.read_text(encoding="utf-8"))]
     assert not loose, loose
+    # The reading refuses a word that claims, on a line that links to the inventory too.
+    link = "([inventory](cryptographic-inventory.md))"
+    for claim in ("Kern is quantum-resistant", "a quantum-safe chain", "Quantum-proof signatures", "Kern is post-quantum"):
+        assert _loose_mentions(f"{claim} {link}") == [1], claim
+    assert _loose_mentions(f"what a quantum computer would break {link}") == []
+    assert _loose_mentions("what a quantum computer would break") == [1]
 
 
 def test_the_inventory_can_be_found():
@@ -708,6 +779,7 @@ def test_the_inventory_can_be_found():
     inventory = _inventory()
     assert "tests/test_crypto_inventory.py" in inventory
     assert "## 5. What Kern does not claim" in inventory
+    assert "Kern will never be called quantum proof." in inventory
     # The plan of the inventory and the design that details it point at each other,
     # and agree on what the reviews of 12 November 2026 decided.
     plan = _section(inventory, "## 3. ")

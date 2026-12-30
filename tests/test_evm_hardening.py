@@ -60,6 +60,10 @@ from kern.evm import (
 )
 from kern.evm import frames, vm
 
+import identities_v1  # noqa: E402
+
+NETWORK = identities_v1.NETWORK                 # the network identifier of the vectors
+
 ROOT = Path(__file__).resolve().parent.parent
 STABILITY = ROOT / "docs" / "api-stability.md"
 CALLS_PAGE = ROOT / "docs" / "multi-frame-evm.md"
@@ -116,13 +120,13 @@ KEEPS_ITS_CALLDATA = push(0) + bytes([Op.CALLDATALOAD]) + push(1) + bytes([Op.SS
 
 def a_trace():
     given = ExecContext(**CONTEXT)
-    return given, execute(KEEPS_ITS_CALLDATA, gas=GAS, context=given)
+    return given, execute(NETWORK, KEEPS_ITS_CALLDATA, gas=GAS, context=given)
 
 
 def is_whole(trace) -> bool:
     """Every state read again hashes to its commitment, and the last one
     kept what the calldata of the execution said."""
-    return ([state.commitment() for state in trace.states] == trace.commitments
+    return ([state.commitment(NETWORK) for state in trace.states] == trace.commitments
             and trace.states[-1].storage == {1: int.from_bytes(CONTEXT["calldata"], "big")}
             and all(state.context == ExecContext(**CONTEXT) for state in trace.states))
 
@@ -234,9 +238,9 @@ def built_by_hand():
 
 
 def reads_like(built, trace) -> bool:
-    return ([state.commitment() for state in built] == trace.commitments
-            and [built[position].commitment() for position in range(len(built))] == trace.commitments
-            and built[-1].commitment() == trace.commitments[-1] and len(built) == trace.n_steps + 1)
+    return ([state.commitment(NETWORK) for state in built] == trace.commitments
+            and [built[position].commitment(NETWORK) for position in range(len(built))] == trace.commitments
+            and built[-1].commitment(NETWORK) == trace.commitments[-1] and len(built) == trace.n_steps + 1)
 
 
 def test_control_a_trace_built_by_hand_from_the_states_of_an_execution_reads_like_it():
@@ -295,7 +299,7 @@ def test_the_trace_of_an_execution_is_not_checked_and_copied_a_second_time(monke
         pytest.fail("the trace of an execution was built as a trace is built by hand")
 
     monkeypatch.setattr(vm.TraceStates, "__init__", by_hand)
-    trace = execute(KEEPS_ITS_CALLDATA, gas=GAS, context=ExecContext(**CONTEXT))
+    trace = execute(NETWORK, KEEPS_ITS_CALLDATA, gas=GAS, context=ExecContext(**CONTEXT))
     assert is_whole(trace)
 
 
@@ -327,7 +331,7 @@ def world(code=RETURNS_7, storage=None, others: int = 0) -> WorldState:
 
 def call(w: WorldState, **how):
     how = {**dict(kind=FrameKind.CALL, caller=CALLER, address=CONTRACT, value=0, calldata=b"", gas=GAS), **how}
-    result = call_contract(w, **how)
+    result = call_contract(NETWORK, w, **how)
     return result.success, result.return_data, result.gas_remaining
 
 
@@ -449,7 +453,8 @@ def test_control_a_call_to_a_precompile_reads_no_code_at_its_address():
     an account that sits there: the call does not read it."""
     w = world()
     w.accounts[0x04] = Account(code=None, storage={1: 2**256})
-    result = call_contract(w, kind=FrameKind.CALL, caller=CALLER, address=0x04, value=0, calldata=b"kern", gas=GAS)
+    result = call_contract(NETWORK, w, kind=FrameKind.CALL, caller=CALLER, address=0x04, value=0, calldata=b"kern",
+                           gas=GAS)
     assert result.success and result.return_data == b"kern"
 
 

@@ -59,14 +59,14 @@
   <text x="140.0" y="322" font-size="14" font-weight="bold" fill="#1f2933" text-anchor="middle">KRN token</text>
   <text x="140.0" y="342" font-size="12" font-weight="normal" fill="#52606d" text-anchor="middle">fees, staking collateral,</text>
   <text x="140.0" y="358" font-size="12" font-weight="normal" fill="#52606d" text-anchor="middle">governance weight,</text>
-  <text x="140.0" y="374" font-size="12" font-weight="normal" fill="#52606d" text-anchor="middle">storage rent, treasury share</text>
+  <text x="140.0" y="374" font-size="12" font-weight="normal" fill="#52606d" text-anchor="middle">bonds, treasury share</text>
   <line x1="250" y1="360" x2="300" y2="360" stroke="#7b8794" stroke-width="1.4" marker-end="url(#arrow)"/>
   <rect x="30" y="460" width="900" height="120" rx="6" fill="#eef1f5" stroke="#7b8794" stroke-width="1"/>
   <text x="48" y="484" font-size="14" font-weight="bold" fill="#1f2933" text-anchor="start">Observable</text>
   <rect x="48" y="496" width="204" height="72" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1"/>
   <text x="150.0" y="518" font-size="13" font-weight="bold" fill="#1f2933" text-anchor="middle">Heimdall explorer</text>
-  <text x="150.0" y="537" font-size="11" font-weight="normal" fill="#52606d" text-anchor="middle">blocks, accounts, contracts,</text>
-  <text x="150.0" y="552" font-size="11" font-weight="normal" fill="#52606d" text-anchor="middle">attestations, governance</text>
+  <text x="150.0" y="537" font-size="11" font-weight="normal" fill="#52606d" text-anchor="middle">blocks, transactions, accounts,</text>
+  <text x="150.0" y="552" font-size="11" font-weight="normal" fill="#52606d" text-anchor="middle">validators, governance</text>
   <rect x="268" y="496" width="204" height="72" rx="6" fill="#ffffff" stroke="#7b8794" stroke-width="1"/>
   <text x="370.0" y="518" font-size="13" font-weight="bold" fill="#1f2933" text-anchor="middle">Prometheus and Grafana</text>
   <text x="370.0" y="537" font-size="11" font-weight="normal" fill="#52606d" text-anchor="middle">round, timeouts, peers,</text>

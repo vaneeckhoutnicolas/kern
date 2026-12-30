@@ -295,7 +295,9 @@ PARAMETERS_OF_TODAY = {
     "treasury_share_ppm": 50_000, "fee_floor_enabled": False, "fee_floor_base": 100,
     "fee_floor_per_byte": 2, "max_block_bytes": 1_048_576,
 }
-# Short periods, so that the vectors can hold what is due and what is not.
+# Short periods, so that the vectors can hold what is due and what is not; bounds of the creations and the calls of a
+# block, and of what they add to the contracts, that no block of the vectors reaches, but those written for them
+# (`state_few_executions`, `state_narrow_blocks`, `state_small_growth`).
 CONSTANTS_OF_THE_VECTORS = {
     "epoch_blocks": 120, "delegation_unbonding_blocks": 300, "attestation_unbonding_blocks": 150,
     "protocol_proposal_blocks": 100, "protocol_exploration_blocks": 100, "protocol_cooldown_blocks": 100,
@@ -303,6 +305,8 @@ CONSTANTS_OF_THE_VECTORS = {
     "guardian_delay_blocks": 50, "treasury_release_blocks": 150,
     "protocol_bond": 100_000_000, "treasury_bond": 10_000_000,
     "backup_key_delay_blocks": 400, "min_block_seconds": 1,
+    "behind_seconds": 30, "declaration_blocks": 400, "emergency_round_ms": 5_000,
+    "creations_per_block": 1_024, "calls_per_block": 1_024, "contract_bytes_per_block": 1_073_741_824,
 }
 
 
@@ -462,7 +466,9 @@ DESCRIPTION = (
     "gives the constant, and `header` is that of a block of level 1. `rule` names what makes the block invalid, by "
     "a key of `cadence_rules`; a record without it keeps the rule. `clocks` holds blocks as a node sees them when "
     "its clock says `clock`, in seconds since 1 January 1970: `ahead` says whether the block is dated more than 10 "
-    "seconds ahead of that clock, in which case the node does not apply it and a validator does not vote for it. "
+    "seconds ahead of that clock, in which case the node does not apply it and a validator does not vote for it; "
+    "`constants` gives `behind_seconds`, and `behind` says whether the block is dated more than that behind the "
+    "clock, in which case a validator does not vote for it as the block of a first proposal. "
     "`exchanges` holds what happens on a connection as the node that asks for blocks "
     "sees it: a step is a request it would send (`ask`: the first and the last level), a `blocks` frame it receives "
     "(`blocks`: the levels of its blocks) or four bytes it reads before a frame (`prefix`); `verdicts` gives "
@@ -713,7 +719,8 @@ class Builder(Vectors):
                          self.address(9): 14_000_000_000_000},
             "nonces": {}, "contracts": {},
             "keys": {self.account(100 + i): [self.key_entry(0, 100 + i)] for i in range(validators)},
-            "validators": listed, "consensus_set": copy(listed),
+            "validators": listed, "consensus_set": copy(listed), "draw_hash": "00" * 48,
+            "draw_weights": copy(listed),
             "delegations": {}, "delegation_unbonding": [], "attestations": {}, "consensus_slashes": [],
             "governance": {"protocol": [], "treasury": []},
             "parameters": dict(PARAMETERS_OF_TODAY), "constants": dict(CONSTANTS_OF_THE_VECTORS),
@@ -750,6 +757,9 @@ class Builder(Vectors):
                 g: [self.key_entry(95, 135)],
             },
             "validators": listed, "consensus_set": snapshot,
+            "draw_hash": "5e" * 48,                       # the hash of the block of level 959, by its snapshot
+            # What stood when the block of level 960 opened: the delegation that this block ended was one of them.
+            "draw_weights": [{"address": a, "stake": 400_000_740}, *copy(listed[1:])],
             "delegations": {e: {"validator": a, "amount": 700,
                                 "tranches": [{"level": 60, "amount": 300}, {"level": 90, "amount": 400}]}},
             "delegation_unbonding": [
@@ -933,6 +943,7 @@ class Builder(Vectors):
         bound["validators"] = {"$list": [LIMITS["validators"], {"address": {"$account": {"$index": 1000}},
                                                                 "stake": 1_000_000}]}
         bound["consensus_set"] = copy(bound["validators"])
+        bound["draw_weights"] = copy(bound["validators"])
         bound["keys"] = {"$map": [LIMITS["validators"], {"$account": {"$index": 1000}},
                                   [self.key_entry(0, {"$index": 1000})]]}
         self.yes("state_1024_validators", "state", "as many validators as a network can have, each with its key",
@@ -940,7 +951,8 @@ class Builder(Vectors):
 
         lowest = self.first_state(validators=1)
         lowest.update({"chain_id": "k", "balances": {}})
-        lowest["validators"] = lowest["consensus_set"] = [{"address": self.account(100), "stake": 1}]
+        lowest["validators"] = lowest["consensus_set"] = lowest["draw_weights"] = [
+            {"address": self.account(100), "stake": 1}]
         lowest["parameters"] = {name: (type_.low if isinstance(type_, sch.Int) else False)
                                 for name, type_, _ in sch.STATE_PARAMETERS.fields}
         lowest["constants"] = {name: (type_.inner.low if isinstance(type_, sch.Named) else type_.low)
@@ -959,6 +971,7 @@ class Builder(Vectors):
                      x: [self.key_entry(top, 140)]},
             "validators": [{"address": self.account(100), "stake": 1}],
             "consensus_set": [{"address": self.account(100), "stake": 6}],
+            "draw_weights": [{"address": self.account(100), "stake": top}],
             "delegations": {x: {"validator": self.account(100), "amount": 5,
                                 "tranches": [{"level": top, "amount": 5}]}},
             "attestations": {h("ff"): {"issuer": x, "schema_id": "s", "subject": "~", "claim": {}, "bond": 7,
@@ -968,16 +981,23 @@ class Builder(Vectors):
         })
         highest["parameters"] = {name: (type_.high if isinstance(type_, sch.Int) else True)
                                  for name, type_, _ in sch.STATE_PARAMETERS.fields}
+        # The two values of the fee floor cannot both be at the top of their ranges: the floor of the largest
+        # transaction is at its cap, the part per byte at the most the cap lets.
+        most = sch.FEE_FLOOR_CAP // sch.LIMITS["transaction_bytes"]
+        highest["parameters"].update(fee_floor_per_byte=most,
+                                     fee_floor_base=sch.FEE_FLOOR_CAP - most * sch.LIMITS["transaction_bytes"])
         highest["constants"] = {name: (type_.inner.high if isinstance(type_, sch.Named) else type_.high)
                                 for name, type_, _ in sch.CONSTANTS.fields}
         assert self.with_supply(highest)["total_supply"] == top
         self.yes("state_highest", "state", "the highest values a state can hold together: the last level there is, a "
                  "supply of 2^63 - 1 held almost whole by one account, whose nonce is the last one, a weight that is "
-                 "the stake and the delegation of its validator, the longest periods, the largest bonds, both rates "
-                 "of issuance at 1,000,000", highest)
+                 "the stake and the delegation of its validator, a weight of the draw that nothing of the state backs "
+                 "any more, the longest periods, the largest bonds, both rates "
+                 "of issuance at 1,000,000, and a fee floor of 100 KRN for the largest transaction", highest)
         staked = self.first_state(validators=1)
         staked["balances"] = {}
-        staked["validators"] = staked["consensus_set"] = [{"address": self.account(100), "stake": top}]
+        staked["validators"] = staked["consensus_set"] = staked["draw_weights"] = [
+            {"address": self.account(100), "stake": top}]
         assert self.with_supply(staked)["total_supply"] == top
         self.yes("state_highest_stake", "state", "everything that exists is the stake of one validator: the largest "
                  "stake and the largest weight there are", staked)
@@ -988,7 +1008,8 @@ class Builder(Vectors):
            set={f"balances.{two}": 0})
         no("out_of_range", "a nonce of 0 written out", set={f"nonces.{c}": 0})
         no("out_of_range", "a validator with a stake of 0", set={"validators.3.stake": 0})
-        no("out_of_range", "no validator", set={"validators": [], "consensus_set": []})
+        no("out_of_range", "no validator", set={"validators": [], "consensus_set": [], "draw_weights": []})
+        no("missing_field", "a state without the weights that the draw reads", remove=["draw_weights"])
         no("out_of_range", "a tranche of 0", set={f"delegations.{e}.tranches.0.amount": 0})
         no("out_of_range", "1,025 votes on a proposal",
            set={"governance.treasury.1.votes": {"$map": [1025, {"$address": {"$index": 3000}}, "yes"]}})
@@ -1046,11 +1067,16 @@ class Builder(Vectors):
         supply = full["total_supply"]
         rule = lambda breaks, why, **how: self.no("state_full", "inconsistent", why, breaks=breaks, **how)  # noqa: E731
         rule("`validators` holds an address once", "a validator listed twice",
-             set={"validators.2.address": a, "consensus_set.2.address": a})
+             set={"validators.2.address": a, "consensus_set.2.address": a, "draw_weights.2.address": a})
         rule("`validators` holds an address once", "the snapshot in another order",
              set={"consensus_set.0": {"address": b, "stake": 299_999_999},
                   "consensus_set.1": {"address": a, "stake": 400_000_300}})
         rule("`validators` holds an address once", "a snapshot that leaves a validator out", remove=["consensus_set.3"])
+        rule("`validators` holds an address once", "the weights of the draw in another order",
+             set={"draw_weights.0": {"address": b, "stake": 300_000_000},
+                  "draw_weights.1": {"address": a, "stake": 400_000_740}})
+        rule("`validators` holds an address once", "weights of the draw that leave a validator out",
+             remove=["draw_weights.3"])
         rule("is not above its stake", "a weight one above the stake of a validator and what is delegated to it",
              set={"consensus_set.0.stake": 400_000_701})
         rule("is not above its stake", "a weight that counts a delegation that is unbonding",
@@ -1215,13 +1241,23 @@ class Builder(Vectors):
              set={"governance.protocol.2.double_votes.0.phase": "adoption"})
         rule("`i_min_ppm` is not above", "the lowest rate of issuance above the highest",
              set={"parameters.i_min_ppm": 60_001})
+        most = sch.FEE_FLOOR_CAP // sch.LIMITS["transaction_bytes"]
+        rest = sch.FEE_FLOOR_CAP - most * sch.LIMITS["transaction_bytes"]
+        rule("the floor of the largest transaction", "a fee floor of one mukrn more than 100 KRN for the largest "
+             "transaction", set={"parameters.fee_floor_base": rest + 1, "parameters.fee_floor_per_byte": most,
+                                 "parameters.fee_floor_enabled": True})
+        rule("the floor of the largest transaction", "a fee floor that is off, and would be above 100 KRN for the "
+             "largest transaction if it were on", set={"parameters.fee_floor_per_byte": most + 1})
+        rule("the floor of the largest transaction", "a base of the fee floor above 100 KRN",
+             set={"parameters.fee_floor_base": sch.FEE_FLOOR_CAP + 1, "parameters.fee_floor_per_byte": 0})
         rule("is not lower than `epoch_blocks`", "an unbonding shorter than an epoch",
              set={"constants.epoch_blocks": 301})
         rule("is not above `treasury_release_blocks`", "a delay for the other guardians that ends after the wait "
              "does: they could release nothing", set={"constants.guardian_delay_blocks": 151})
         self.no("state_1024_validators", "out_of_range", "1,025 validators",
                 set={"validators.1024": {"address": {"$account": 99}, "stake": 1},
-                     "consensus_set.1024": {"address": {"$account": 99}, "stake": 1}})
+                     "consensus_set.1024": {"address": {"$account": 99}, "stake": 1},
+                     "draw_weights.1024": {"address": {"$account": 99}, "stake": 1}})
 
     def accounts_and_genesis(self) -> None:
         top = INT_MAX
@@ -1258,6 +1294,10 @@ class Builder(Vectors):
                  {**first, "timestamp": 0, "state": {"$ref": "state_lowest"}})
         self.yes("genesis_1024_validators", "genesis", "a genesis with as many validators as a network can have",
                  {**first, "timestamp": top, "state": {"$ref": "state_1024_validators"}})
+        self.yes("genesis_holds_value", "genesis", "the same genesis, which says that its network holds value: the "
+                 "same block of level 0, which does not hold the member. No schema reads more of it, and a node "
+                 "refuses to start from this one, whose fee floor is off and whose backup keys wait 400 levels",
+                 {**first, "holds_value": True})
 
         a = self.account(100)
         no = lambda rule, why, **how: self.no("genesis", rule, why, **how)                  # noqa: E731
@@ -1273,6 +1313,9 @@ class Builder(Vectors):
         no("unknown_field", "a genesis with the name of its chain beside its state", set={"chain_id": "kern-devnet"})
         no("unknown_field", "a note for the reader", set={"_notice": "DEVNET GENESIS"})
         no("unknown_field", "a mark of the tools of today", set={"placeholder_keys": True})
+        no("out_of_range", "a genesis that says `false` of its network: a network that holds no value leaves the "
+           "member out, so that one meaning has one sequence of bytes", set={"holds_value": False})
+        no("wrong_type", "a genesis that says that its network holds value in a text", set={"holds_value": "true"})
         rule("The `level` of `state` is 0", "a first state of level 1", set={"state.level": 1})
         rule("are empty", "a first state in which a validator has already sent a transaction",
              set={f"state.nonces.{a}": 1})
@@ -1307,10 +1350,17 @@ class Builder(Vectors):
         rule("one key, current from level 0", "a validator with a second key, due at level 1",
              set={f"state.keys.{a}.1": self.key_entry(1, 190)})
         rule("`consensus_set` is `validators`", "a snapshot that gives a validator another weight",
-             set={"state.consensus_set.0.stake": 2})
+             set={"state.consensus_set.0.stake": 2, "state.draw_weights.0.stake": 2})
+        rule("`draw_weights` is `consensus_set`", "weights of the draw that are not those of the snapshot",
+             set={"state.draw_weights.0.stake": 2})
+        rule("`draw_hash` of `state` is 48 bytes of zeros", "a first state that gives the first epoch another seed",
+             set={"state.draw_hash": "00" * 47 + "01"})
         # The rules of a state are rules of a genesis.
         rule("`i_min_ppm` is not above", "a genesis whose rates of issuance are crossed",
              set={"state.parameters.i_min_ppm": 60_001})
+        rule("the floor of the largest transaction", "a genesis whose fee floor is above 100 KRN for the largest "
+             "transaction", set={"state.parameters.fee_floor_per_byte": sch.FEE_FLOOR_CAP // 131_072 + 1})
+        assert sch.LIMITS["transaction_bytes"] == 131_072
         rule("`total_supply` is the sum", "a genesis whose supply is not the sum of what it gives",
              set={"state.total_supply": self.objects["state_first"]["total_supply"] + 1})
         rule("Every validator has a key", "a genesis with a validator that has no key",
@@ -1319,7 +1369,8 @@ class Builder(Vectors):
              set={"state.treasury_address": a})
         self.no("genesis_1024_validators", "out_of_range", "a genesis with 1,025 validators",
                 set={"state.validators.1024": {"address": {"$account": 99}, "stake": 1},
-                     "state.consensus_set.1024": {"address": {"$account": 99}, "stake": 1}})
+                     "state.consensus_set.1024": {"address": {"$account": 99}, "stake": 1},
+                     "state.draw_weights.1024": {"address": {"$account": 99}, "stake": 1}})
 
         # A genesis is read as a text is received, without a bound on its length.
         written, depth = {"$canonical": {"$ref": "genesis"}}, LIMITS["json_nesting"]
@@ -1481,6 +1532,25 @@ class Builder(Vectors):
                parameters={"i_min_ppm": 50_000, "i_max_ppm": 60_000})
         decide("the two rates set equal", [passes(params={"i_min_ppm": 60_000})], [],
                {"protocol": ["activated"], "parameters": {"i_min_ppm": 60_000}})
+        most = sch.FEE_FLOOR_CAP // sch.LIMITS["transaction_bytes"]
+        rest = sch.FEE_FLOOR_CAP - most * sch.LIMITS["transaction_bytes"]
+        per_byte, base = passes(params={"fee_floor_per_byte": most}), passes(params={"fee_floor_base": rest + 1})
+        lost = {"treasury_holds": 1050, "burned": 50}
+        decide("a part per byte of the fee floor that, with the base of the state, puts the floor of the largest "
+               "transaction at 100 KRN: it is activated", [per_byte], [],
+               {"protocol": ["activated"], "parameters": {"fee_floor_per_byte": most}},
+               parameters={"fee_floor_base": rest})
+        decide("the same with a base one mukrn higher: the floor would be above its cap, and the proposal is "
+               "rejected", [per_byte], [], {"protocol": ["rejected"], **lost}, parameters={"fee_floor_base": rest + 1})
+        decide("two proposals raise the two values of the floor, each one within the cap alone: the second is "
+               "rejected", [base, per_byte], [],
+               {"protocol": ["activated", "rejected"], "parameters": {"fee_floor_base": rest + 1}, **lost})
+        decide("the same two in the other order: the other one is rejected", [per_byte, base], [],
+               {"protocol": ["activated", "rejected"], "parameters": {"fee_floor_per_byte": most}, **lost})
+        decide("a fee floor that is off is held to its cap all the same, and so is a proposal that turns it on",
+               [passes(params={"fee_floor_per_byte": most + 1}),
+                passes(params={"fee_floor_enabled": True, "fee_floor_per_byte": most + 1})], [],
+               {"protocol": ["rejected", "rejected"], "treasury_holds": 1100, "burned": 100})
         decide("two proposals change the function of the state root: the later one has the last word",
                [passes(swap="state_root_function", to="trie"), passes(swap="state_root_function", to="json")], [],
                {"protocol": ["activated", "activated"], "state_root_function": "json"}, state_root_function="trie")
@@ -2079,6 +2149,9 @@ class Builder(Vectors):
                            {"address": c, "stake": 200_000_000}, {"address": q, "stake": 1}],
             "consensus_set": [{"address": a, "stake": 500_000_000}, {"address": b, "stake": 300_000_000},
                               {"address": c, "stake": 200_000_000}, {"address": q, "stake": 1}],
+            "draw_hash": "c3" * 48,                       # the hash of the block of level 1,079
+            "draw_weights": [{"address": a, "stake": 500_000_040}, {"address": b, "stake": 300_000_500},
+                             {"address": c, "stake": 200_000_000}, {"address": q, "stake": 1}],
             "delegations": {
                 e: {"validator": a, "amount": 100_000_000,
                     "tranches": [{"level": 60, "amount": 40_000_000}, {"level": 90, "amount": 60_000_000}]},
@@ -2239,6 +2312,7 @@ class Builder(Vectors):
         assert after["parameters"] == {**PARAMETERS_OF_TODAY, "i_max_ppm": 70_000, "treasury_share_ppm": 100_000}
         assert after["consensus_slashes"] == [{"validator": b, "kind": "preendorse", "level": 990, "round": 0}]
         assert [entry["stake"] for entry in after["consensus_set"]] == [500_000_000, 300_000_000, 1_200_000_000, 1]
+        assert after["draw_weights"] == after["consensus_set"] != due["draw_weights"]
         assert len(after["delegation_unbonding"]) == 1 and after["attestations"][hex_of("a2")]["bond"] == 0
         minted = 159_710
         assert after["total_supply"] == due["total_supply"] + minted - 110_000_000
@@ -2300,6 +2374,7 @@ class Builder(Vectors):
                       "state_full", c, offences, failed=(1,))
         assert [entry["stake"] for entry in after["validators"]] == [400_000_000, 210_000_000, 140_000_000, 1]
         assert [entry["stake"] for entry in after["consensus_set"]] == [400_000_300, 210_000_000, 140_000_000, 1]
+        assert after["draw_weights"] == full["draw_weights"]
         assert after["governance"]["protocol"][2]["double_votes"][0]["punished"] is True
         assert after["consensus_slashes"][-1] == {"validator": c, "kind": "endorse", "level": 995, "round": 0}
         assert after["delegation_unbonding"] == full["delegation_unbonding"]
@@ -2354,7 +2429,7 @@ class Builder(Vectors):
 
         # -- the end of the range ---------------------------------------------
         bound = self.first_state(validators=1)
-        bound["validators"] = bound["consensus_set"] = [{"address": a, "stake": 4 * 10**18}]
+        bound["validators"] = bound["consensus_set"] = bound["draw_weights"] = [{"address": a, "stake": 4 * 10**18}]
         bound["balances"] = {one: top - 100 - 4 * 10**18}
         bound = self.yes("state_top", "state", "a first state whose supply is 100 mukrn under 2^63 - 1",
                          self.with_supply(bound))
@@ -2399,6 +2474,33 @@ class Builder(Vectors):
         whole("27 transfers fit in the smallest block: each takes the next nonce of its sender",
               "state_small_blocks", a, many(27))
         whole("one transfer more: the block is too large", "state_small_blocks", a, many(28), rule="block_too_large")
+        few = copy(full)
+        few["constants"].update(creations_per_block=1, calls_per_block=2)
+        self.yes("state_few_executions", "state", "`state_full` whose blocks hold one creation and two calls at most",
+                 few)
+        nowhere = self.address(77)
+        called = lambda nonce, sig: self.tx("call", nonce=nonce, sig=sig, sender=d, recipient=nowhere,  # noqa: E731
+                                            amount=0, entry="pay", params={})
+        created = lambda nonce, sig: self.tx("originate", nonce=nonce, sig=sig, sender=d, code=COUNTER,  # noqa: E731
+                                             initial_storage={})
+        whole("two calls on that state: as many as its constants allow, and the block is valid. No contract is at "
+              "the address they call: each fails, and has paid", "state_few_executions", a,
+              [called(3, 700), called(4, 701)], failed=(0, 1))
+        whole("three calls: one more than the constants allow, and the block is invalid before any of them runs",
+              "state_few_executions", a, [called(3, 700), called(4, 701), called(5, 702)], rule="too_many_executions")
+        whole("two creations: one more than the constants allow, and the block is invalid before either runs",
+              "state_few_executions", a, [created(3, 703), created(4, 704)], rule="too_many_executions")
+        narrow = copy(small)
+        narrow["constants"].update(creations_per_block=1, calls_per_block=2)
+        self.yes("state_narrow_blocks", "state", "`state_small_blocks` whose blocks hold one creation and two calls at "
+                 "most", narrow)
+        whole("28 calls: the block is too large and holds more calls than the constants allow. Its size is looked at "
+              "first", "state_narrow_blocks", a, {"$list": [28, called({"$index": 3}, {"$index": 720})]},
+              rule="block_too_large")
+        whole("28 transfers whose nonces start one above the next one of their sender: the block is too large, and no "
+              "transaction of it is looked at", "state_small_blocks", a,
+              {"$list": [28, transfer(d, {"$index": 4}, two, 0, {"$index": 750}, fee=0)]}, rule="block_too_large")
+        self.growth_in_blocks(whole)
 
         # -- the kinds whose operation section 9.16 states, and the first transactions of accounts
         self.operations_in_blocks(whole)
@@ -2406,6 +2508,57 @@ class Builder(Vectors):
         self.rotations_in_blocks(whole)
         # -- the lowest constants: what is due a period later is due in the same block, or in the next one
         self.shortest_in_blocks(whole)
+
+    def growth_in_blocks(self, whole: Callable[..., dict]) -> None:
+        """What the creations and the calls of a block add to the contracts
+        of a state: the sum at the bound of its constants and past it, and
+        an operation that goes past it by itself."""
+        a, d = self.account(100), self.account(110)
+        held = ("contract Held { storage { count: int, label: string, } entry set(by: int) { count = by; } "
+                "entry name(to: string) { label = to; } }")
+        small = "contract Small { storage { count: int } }"
+        weight = len(ref.canonical_json({"code": small, "storage": {"count": 0}}))
+        state = copy(self.objects["state_full"])
+        [k] = state["contracts"]
+        first = {"count": 1000, "label": ""}
+        state["contracts"][k] = {"code": held, "storage": first}
+        state["constants"]["contract_bytes_per_block"] = weight
+        self.yes("state_small_growth", "state",
+                 f"`state_full` whose blocks add {weight} bytes to its contracts at most, with a "
+                 "contract that keeps the number and the text it is given", state)
+        says = {"declares": {"count": "int"}, "holds": True}
+
+        def created(nonce: int, sig: int, code: str) -> dict:
+            return self.tx("originate", nonce=nonce, sig=sig, sender=d, code=code, initial_storage={})
+
+        def called(nonce: int, sig: int, entry: str, given: Any, amount: int = 0) -> dict:
+            return self.tx("call", nonce=nonce, sig=sig, sender=d, recipient=k, amount=amount, entry=entry,
+                           params={"by" if entry == "set" else "to": given})
+
+        def left(by: int) -> dict:
+            return {"takes": {"by": "int"}, "leaves": {**first, "count": by}}
+
+        whole(f"a creation that adds {weight} bytes to the contracts of that state, the canonical JSON of the entry it "
+              "makes: as many as its constants allow", "state_small_growth", a, [created(3, 705, small)],
+              answers={0: says})
+        whole("a creation with a code one byte longer: it adds one byte more than the constants allow by itself, so it "
+              "fails and has paid, and the block is valid", "state_small_growth", a, [created(3, 706, small + " ")],
+              answers={0: says}, failed=(0,))
+        long = "x" * (weight + 1)
+        after = whole("a call that adds more than the constants allow by itself, and moves 5 mukrn: it fails, and "
+                      "nothing of it stays but its fee and its nonce. The creation after it finds the whole bound free",
+                      "state_small_growth", a, [called(3, 707, "name", long, 5), created(4, 708, small)],
+                      answers={0: {"takes": {"to": "string"}, "leaves": {**first, "label": long}}, 1: says},
+                      failed=(0,))
+        assert after["contracts"][k] == state["contracts"][k] and after["nonces"][d] == 5
+        whole("that creation, and a call that adds a byte to the storage of the other contract: each fits by itself, "
+              "and the two add one byte more than the constants allow", "state_small_growth", a,
+              [created(3, 709, small), called(4, 710, "set", 10_000)], answers={0: says, 1: left(10_000)},
+              rule="contracts_grow_too_much")
+        whole("the same two, then a call that takes two bytes out: what the block adds is counted once all its "
+              "transactions are applied, and not on the way", "state_small_growth", a,
+              [created(3, 711, small), called(4, 712, "set", 10_000), called(5, 713, "set", 999)],
+              answers={0: says, 1: left(10_000), 2: left(999)})
 
     def quick_state(self) -> dict:
         """A first state whose periods are a few blocks long, so that a
@@ -2419,7 +2572,7 @@ class Builder(Vectors):
         listed = [{"address": a, "stake": 300_000_000}, {"address": b, "stake": 100_000_000},
                   {"address": c, "stake": 200_000_000}]
         state.update({
-            "guardians": guardians, "validators": listed, "consensus_set": copy(listed),
+            "guardians": guardians, "validators": listed, "consensus_set": copy(listed), "draw_weights": copy(listed),
             "balances": {a: 500_000_000, b: 1_000_000, c: 1_000_000, d: 50_000_000, e: 50_000_000, f: 20_000_000,
                          guardians[0]: 1_000_000, state["treasury_address"]: 14_000_000_000_000},
             "constants": {**CONSTANTS_OF_THE_VECTORS, "epoch_blocks": 4, "delegation_unbonding_blocks": 8,
@@ -2543,7 +2696,8 @@ class Builder(Vectors):
             "four fifths being reached with it and not without it. The vote is counted by the weights of the "
             "snapshot of level 0. An account delegates to another validator in this block, and a validator votes "
             "on the treasury proposal. The bond of the attestation revoked two levels earlier returns. The "
-            "snapshot is then taken again: both delegations weigh from now on",
+            "snapshot is then taken again: both delegations weigh from now on in `consensus_set`, and in "
+            "`draw_weights` the first one alone, which stood before the block",
             "after_quick_3", a,
             [ballot(102, 0, 13, "yes", pid),
              sent("delegate_stake", 338, 3, 14, amount=20 * million, params={"validator": b}),
@@ -2554,6 +2708,8 @@ class Builder(Vectors):
         assert not sch.tally(three["consensus_set"], ours(three)["exploration_votes"], "protocol")["passes"]
         assert four["attestations"][aid]["bond"] == 0 and held(four, d) - held(three, d) > 1_000
         assert [entry["stake"] for entry in four["consensus_set"]] == [330 * million, 120 * million, 200 * million]
+        assert [entry["stake"] for entry in four["draw_weights"]] == [330 * million, 100 * million, 200 * million]
+        assert three["draw_weights"] == start["draw_weights"]
         assert theirs(four)["votes"] == {a: "yes"} and theirs(four)["phase"] == "voting"
 
         # -- level 5: the end of a delegation, a vote, the report of the double vote, a reward that is not shared
@@ -2577,6 +2733,7 @@ class Builder(Vectors):
                                                  "unbonding_from": 5, "release_at": 13}]
         assert [entry["stake"] for entry in five["validators"]] == [300 * million, 70 * million, 200 * million]
         assert [entry["stake"] for entry in five["consensus_set"]] == [300 * million, 90 * million, 200 * million]
+        assert five["draw_weights"] == four["draw_weights"]
         assert ours(five)["double_votes"][0]["punished"] is True and ours(five)["phase"] == "adoption"
         assert held(five, d) == held(four, d) - 2_000 + 3 * million                        # no share of the reward
         minted = five["total_supply"] - four["total_supply"] + 27 * million
@@ -2610,6 +2767,7 @@ class Builder(Vectors):
         assert (ours(seven)["phase"], ours(seven)["ended_at"], "bond" in ours(seven)) == ("rejected", 7, False)
         assert ours(seven)["adoption_votes"] == {b: "yes"} and seven["delegations"] == {}
         assert [entry["stake"] for entry in seven["consensus_set"]] == [300 * million, 70 * million, 200 * million]
+        assert [entry["stake"] for entry in seven["draw_weights"]] == [330 * million, 100 * million, 200 * million]
         assert [leaving["release_at"] for leaving in seven["delegation_unbonding"]] == [13, 15]
         minted = seven["total_supply"] - six["total_supply"] + 50 * million
         assert held(seven, treasury) - held(six, treasury) == 50 * million + minted * 50_000 // million
@@ -2618,7 +2776,7 @@ class Builder(Vectors):
         # -- level 8: the snapshot of the next epoch
         eight = whole("the block of level 8, the second snapshot: no delegation is left, and the weights are the "
                       "stakes, one of which the slash lowered", "after_quick_7", a, [])
-        assert eight["consensus_set"] == eight["validators"]
+        assert eight["consensus_set"] == eight["draw_weights"] == eight["validators"]
 
         # -- blocks that a key makes invalid
         transfer = lambda account, nonce, sig, key=None, fee=1000: {                        # noqa: E731
@@ -2726,6 +2884,7 @@ class Builder(Vectors):
         ours = lambda state: state["governance"]["protocol"][0]                              # noqa: E731
         theirs = lambda state: state["governance"]["treasury"][0]                            # noqa: E731
         weights = lambda state: [entry["stake"] for entry in state["consensus_set"]]         # noqa: E731
+        drawn = lambda state: [entry["stake"] for entry in state["draw_weights"]]            # noqa: E731
 
         def sent(kind: str, account: int, nonce: int, sig: int, key: bool = False, fee: int = 1000,
                  **fields: Any) -> dict:
@@ -2765,7 +2924,8 @@ class Builder(Vectors):
             "the block of level 1 on that state. An account attests with a bond and revokes its attestation in the "
             "same block: `attestation_unbonding_blocks` is 0, and step 4 of this very block returns the bond. "
             "Another account delegates: the epoch is one block long, the snapshot is taken again at this level, "
-            "and the delegation weighs at once. A validator submits a protocol proposal and an account a treasury "
+            "and the delegation weighs at once in `consensus_set`, and not in `draw_weights`, since it did not stand "
+            "before the block. A validator submits a protocol proposal and an account a treasury "
             "proposal: the bond of each is 0, and nothing leaves their balances but their fees",
             "state_shortest", a,
             [statement, sent("revoke_attestation", 300, 1, 51, params={"attestation_id": aid}),
@@ -2776,7 +2936,7 @@ class Builder(Vectors):
                                             "slashed": False}
         assert held(one, d) == held(start, d) - 2_000
         assert weights(start) == [300 * million, 100 * million, 200 * million]
-        assert weights(one) == [300 * million, 120 * million, 200 * million]
+        assert weights(one) == [300 * million, 120 * million, 200 * million] and drawn(one) == weights(start)
         assert (ours(one)["phase"], ours(one)["bond"], theirs(one)["phase"], theirs(one)["bond"]) == \
             ("submitted", 0, "submitted", 0)
         assert held(one, f) == held(start, f) - 1_000
@@ -2792,7 +2952,8 @@ class Builder(Vectors):
         assert two["delegations"] == {} and two["delegation_unbonding"] == [
             {"delegator": e, "validator": b, "amount": 20 * million, "tranches": [{"level": 1, "amount": 20 * million}],
              "unbonding_from": 2, "release_at": 3}]
-        assert weights(two) == weights(start) and held(two, a) == held(one, a) - 1_000
+        assert weights(two) == weights(start) and drawn(two) == weights(one)
+        assert held(two, a) == held(one, a) - 1_000
         assert (ours(two)["phase"], ours(two)["exploration_votes"]) == ("exploration", {})
         assert theirs(two)["phase"] == "voting"
 
@@ -2836,6 +2997,7 @@ class Builder(Vectors):
         assert [entry["from"] for address in (second, third) for entry in four["keys"][address]] == [4, 4]
         assert [entry["stake"] for entry in four["validators"]] == [300 * million, 70 * million, 200 * million]
         assert weights(four) == [300 * million, 70 * million, 200 * million] and four["consensus_slashes"] == []
+        assert drawn(three) == drawn(four) == weights(start)
         assert held(four, d) == held(three, d) - 2_000 + 3 * million and ours(four)["phase"] == "adoption"
         minted = four["total_supply"] - three["total_supply"] + 27 * million
         assert 0 < minted < 30_000 and held(four, treasury) - held(three, treasury) == \
@@ -3115,26 +3277,45 @@ class Builder(Vectors):
         first("a genesis at the last second there is: no block of level 1 can be dated after it",
               "genesis_1024_validators", top, "too_soon")
 
-        def clock(why: str, name: str, at: int, is_ahead: bool) -> None:
-            dated = self.objects[name]["timestamp"]
-            assert sch.ahead(self.objects[name], at) is is_ahead is (dated - at > sch.CLOCK_SECONDS), why
-            self.clocked.append({"why": why, "header": {"$ref": name}, "clock": at, "ahead": is_ahead})
+        lateness = CONSTANTS_OF_THE_VECTORS["behind_seconds"]
 
-        assert self.objects["header"]["timestamp"] == moment
-        clock("a block dated at the second the clock of the node says", "header", moment, False)
-        clock("a block dated 10 seconds ahead of the clock: the node applies it", "header", moment - 10, False)
+        def clock(why: str, name: str, at: int, is_ahead: bool, is_behind: bool,
+                  behind_seconds: int = lateness) -> None:
+            dated, constants = self.objects[name]["timestamp"], {"behind_seconds": behind_seconds}
+            assert sch.ahead(self.objects[name], at) is is_ahead is (dated - at > sch.CLOCK_SECONDS), why
+            assert sch.behind(constants, self.objects[name], at) is is_behind is (at - dated > behind_seconds), why
+            self.clocked.append({"why": why, "header": {"$ref": name}, "clock": at, "constants": constants,
+                                 "ahead": is_ahead, "behind": is_behind})
+
+        assert self.objects["header"]["timestamp"] == moment and lateness == 30
+        clock("a block dated at the second the clock of the node says", "header", moment, False, False)
+        clock("a block dated 10 seconds ahead of the clock: the node applies it", "header", moment - 10, False, False)
         clock("a block dated 11 seconds ahead of the clock: the node does not apply it, and a validator does not "
-              "vote for it", "header", moment - 11, True)
-        clock("a block dated an hour ahead of the clock", "header", moment - 3600, True)
-        clock("a block dated one second behind the clock", "header", moment + 1, False)
-        clock("a block of an hour ago, as a node that catches up sees it", "header", moment + 3600, False)
-        clock("a clock that was never set, and says the first second there is", "header", 0, True)
-        clock("a block dated at the first second there is, on a clock that says the same", "header_lowest", 0, False)
+              "vote for it", "header", moment - 11, True, False)
+        clock("a block dated an hour ahead of the clock", "header", moment - 3600, True, False)
+        clock("a block dated one second behind the clock", "header", moment + 1, False, False)
+        clock("a block dated 30 seconds behind the clock: a validator votes for it as the block of a first proposal",
+              "header", moment + 30, False, False)
+        clock("a block dated 31 seconds behind the clock: the node applies it, and a validator does not vote for it "
+              "as the block of a first proposal", "header", moment + 31, False, True)
+        clock("a block of an hour ago, as a node that catches up sees it: it applies it", "header", moment + 3600,
+              False, True)
+        clock("a clock that was never set, and says the first second there is", "header", 0, True, False)
+        clock("a block dated at the first second there is, on a clock that says the same", "header_lowest", 0, False,
+              False)
         clock("the same block on a clock that says the last second there is: that second plus 10 is beyond 64 bits "
-              "with a sign, and the block is far behind", "header_lowest", top, False)
-        clock("a block dated at the last second there is, on a clock that says the same", "header_highest", top, False)
-        clock("the same block, 10 seconds ahead of the clock", "header_highest", top - 10, False)
-        clock("the same block, 11 seconds ahead of the clock", "header_highest", top - 11, True)
+              "with a sign, and the block is far behind", "header_lowest", top, False, True)
+        clock("a block dated at the last second there is, on a clock that says the same", "header_highest", top, False,
+              False)
+        clock("the same block, 10 seconds ahead of the clock", "header_highest", top - 10, False, False)
+        clock("the same block, 11 seconds ahead of the clock", "header_highest", top - 11, True, False)
+        clock("a network whose `behind_seconds` is 1: a block dated one second behind the clock is voted for",
+              "header", moment + 1, False, False, 1)
+        clock("the same network, a block dated two seconds behind the clock", "header", moment + 2, False, True, 1)
+        clock("a network whose `behind_seconds` is the highest there is: a block of a year ago is voted for", "header",
+              moment + 31_536_000, False, False, sch.ROUND_MAX)
+        clock("the same network, a block dated at the first second there is, on a clock that says the last one",
+              "header_lowest", top, False, True, sch.ROUND_MAX)
 
     def delegations(self) -> None:
         """Delegations and their ends in one block. Addresses are short
@@ -3350,6 +3531,26 @@ class Builder(Vectors):
                [equal, alone], ["submitted", "submitted"],
                {"balances": {"v": 50, "w": 100, "x": 10, "y": 9},
                 "governance": both([first, submitted(equal), submitted(alone)])})
+        most = sch.FEE_FLOOR_CAP // sch.LIMITS["transaction_bytes"]
+        rest = sch.FEE_FLOOR_CAP - most * sch.LIMITS["transaction_bytes"]
+        govern("`params` whose part per byte of the fee floor alone puts the floor of the largest transaction above "
+               "100 KRN, and `params` whose base alone does", [propose("v", params={"fee_floor_per_byte": most + 1}),
+                                                               propose("v", params={"fee_floor_base": 10**8 + 1})],
+               ["floor_above_its_cap", "floor_above_its_cap"])
+        govern("`params` that hold both values of the floor, one mukrn above the cap for the largest transaction",
+               [propose("v", params={"fee_floor_base": rest + 1, "fee_floor_per_byte": most})],
+               ["floor_above_its_cap"])
+        exact = propose("v", params={"fee_floor_base": rest, "fee_floor_per_byte": most})
+        per_byte = propose("v", params={"fee_floor_per_byte": most})
+        govern("`params` that hold both values of the floor, at the cap for the largest transaction, and a part per "
+               "byte alone, at the most the cap lets: both are submitted. What the second one would leave with the "
+               "base of the state is judged when its vote ends",
+               [exact, per_byte], ["submitted", "submitted"],
+               {"balances": {"v": 50, "w": 100, "x": 10, "y": 9},
+                "governance": both([first, submitted(exact), submitted(per_byte)])})
+        govern("crossed rates and a floor above its cap in one proposal: the rates come first",
+               [propose("v", params={"i_min_ppm": 60_001, "i_max_ppm": 60_000, "fee_floor_per_byte": most + 1})],
+               ["crossed_rates"])
         govern("a sender that holds one mukrn less than the bond of its track",
                [propose("y", "treasury")], ["bond_not_held"])
         swap = propose("w", swap="state_root_function", to="trie")
@@ -3525,14 +3726,15 @@ class Builder(Vectors):
             return ref.contract_address(self.network_id, sch.transaction_id(self.network_id, self.expand(tx)))
 
         def run(why: str, transactions: list, answers: dict, did: list, balances: dict | None = None,
-                contracts: dict | None = None, then: dict | None = None) -> dict:
-            before = {"balances": copy(held if balances is None else balances), "contracts": copy(contracts or {})}
+                contracts: dict | None = None, then: dict | None = None, bound: int = 1_073_741_824) -> dict:
+            tables = {"balances": copy(held if balances is None else balances), "contracts": copy(contracts or {})}
+            before = {**tables, "contract_bytes_per_block": bound}
             sent = self.expand(transactions)
             for tx in sent:
                 sch.check("transaction", tx, self.network_id)
             dictated = Dictated(answers)
             result = sch.contract(self.network_id, before, sent, dictated)
-            expected = {"did": did, **before, **copy(then or {})}
+            expected = {"did": did, **tables, **copy(then or {})}
             assert result == expected, (why, result)
             assert all(outcome in sch.CONTRACT_RULES for outcome in did) <= (then is None), why
             assert sch.contract(self.network_id, before, sent, sch.Said(dictated.language)) == result, why
@@ -3686,6 +3888,20 @@ class Builder(Vectors):
             "contract that is closed: the parameters come first, and nothing is executed",
             [call(120, 0, a, "add", 51, by=5), call(120, 1, k, "nothing", 51), call(120, 2, k, "add", by=True)],
             {2: add}, ["not_a_contract", "payment_not_held", "wrong_parameters"], **closed)
+        # -- what an operation adds by itself, at the bound and one byte past it
+        weight = len(ref.canonical_json({"code": COUNTER, "storage": full}))
+        longer = originate(110, 4, COUNTER, count=7, owner={"$account": 110}, label="first!", open=True)
+        run(f"an origination that adds {weight} bytes, as many as a block may, then one that would add one more by "
+            "itself: the second fails", [first, longer], {0: accepted, 1: accepted}, ["originated", "adds_too_much"],
+            then={"contracts": {at(first): {"code": COUNTER, "storage": full}}}, bound=weight)
+        labelled = {**closed["contracts"][k]["storage"], "owner": a}
+        run("a call that adds 3 bytes to the storage of its contract, as many as a block may, then one that would add "
+            "4 more and moves 9 mukrn: the second fails and its amount does not move",
+            [call(110, 4, k, "rename", to="first+++", who={"$account": 110}),
+             call(110, 5, k, "rename", 9, to="first+++++++", who={"$account": 110})],
+            {0: {**rename, "leaves": {**labelled, "label": "first+++"}},
+             1: {**rename, "leaves": {**labelled, "label": "first+++++++"}}}, ["called", "adds_too_much"], **closed,
+            then={"contracts": {k: {"code": COUNTER, "storage": {**labelled, "label": "first+++"}}}}, bound=3)
 
     def exchanges(self) -> None:
         """A connection, as the node that asks for blocks sees it."""

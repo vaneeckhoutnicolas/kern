@@ -5,13 +5,14 @@
 Section 9.22 of docs/api-stability.md gives a state of the Mini-EVM its
 types and its bounds, and says that its sizes are the ones the machine
 applies today (section 2.9). This file holds that sentence, and what the
-table of differences (section 9.9) says of the form the devnet writes.
+table of differences (section 9.9) says of the form a state is written
+in: its storage as an object, and a hash of 96 characters.
 
-The schema is not implemented: the machine hashes its states with the
-function of the devnet, and writes its storage as a list of pairs. What is
-compared here is what a state holds. Each state the machine reaches is
-written in the form of structure version 1, and the reference of the
-schemas (tests/schema_reference.py) is asked whether it accepts it.
+The machine writes each state it reaches in the form of structure version
+1 (`VmState.to_dict`) and commits to it with the hash of that section. The
+form is compared here with the one this file writes from what a state
+holds, and the reference of the schemas (tests/schema_reference.py) is
+asked whether it accepts it, and what its hash is.
 
 Nothing here reads a state from outside: the machine takes objects of
 Python, and no text.
@@ -121,7 +122,7 @@ def test_the_machine_applies_the_sizes_of_the_schema():
 @pytest.mark.parametrize("name", PROGRAMS)
 def test_every_state_of_an_execution_is_a_state_of_the_schema(name):
     code, gas = PROGRAMS[name]
-    trace = execute(code, gas=gas, context=CALL, initial_storage={5: 6})
+    trace = execute(NETWORK, code, gas=gas, context=CALL, initial_storage={5: 6})
     assert trace.states[-1].halted
     for position, state in enumerate(trace.states):
         assert verdict(state) == "accepted", (name, position)
@@ -131,7 +132,7 @@ def test_the_executions_above_end_in_every_way_a_state_ends():
     """So that the test before them says something of each sentence of the
     schema: a state that returned, one that failed with an output, one that
     failed without, and a storage that lost a slot."""
-    finals = {name: execute(code, gas=gas, context=CALL, initial_storage={5: 6}).states[-1]
+    finals = {name: execute(NETWORK, code, gas=gas, context=CALL, initial_storage={5: 6}).states[-1]
               for name, (code, gas) in PROGRAMS.items()}
     assert {(final.reverted, bool(final.output)) for final in finals.values()} == \
         {(False, True), (False, False), (True, True), (True, False)}
@@ -142,7 +143,7 @@ def test_the_executions_above_end_in_every_way_a_state_ends():
     assert len(finals["fills the memory to its limit"].output) == MAX_MEMORY_BYTES
     # The machine never leaves a state that reverted and has not halted, nor an output before it halts.
     for name, (code, gas) in PROGRAMS.items():
-        for state in execute(code, gas=gas, context=CALL, initial_storage={5: 6}).states:
+        for state in execute(NETWORK, code, gas=gas, context=CALL, initial_storage={5: 6}).states:
             assert state.halted or not (state.reverted or state.output), name
 
 
@@ -181,19 +182,18 @@ def test_what_is_too_large_for_the_machine_is_too_large_for_the_schema(part, mor
         step(state, bytes([Op.STOP]))
 
 
-def test_the_devnet_commits_to_the_same_nine_fields_in_another_form():
+def test_the_machine_commits_to_the_nine_fields_in_the_form_of_structure_version_1():
     """What section 9.9 says of a state: the same fields, a storage written
-    as a list of pairs, a hash of 64 characters."""
-    state = execute(PROGRAMS["writes two slots and clears one"][0], gas=100_000, context=CALL,
+    as an object, a hash of 96 characters, the one of the reference."""
+    state = execute(NETWORK, PROGRAMS["writes two slots and clears one"][0], gas=100_000, context=CALL,
                     initial_storage={5: 6}).states[-1]
-    today, version_1 = json.loads(state.canonical()), written(state)
+    committed, version_1 = json.loads(state.canonical()), written(state)
     assert list(version_1) == [name for name, _, _ in sch.EVM_STATE.fields]
-    assert sorted(today) == sorted(version_1) and len(today) == 9
-    assert sorted(today["context"]) == sorted(name for name, _, _ in sch.EVM_CONTEXT.fields)
-    for name in ("pc", "stack", "memory", "gas", "halted", "output", "reverted"):
-        assert today[name] == version_1[name], name
-    assert today["storage"] == [["2", "9"], ["5", "6"]] and version_1["storage"] == {"2": "9", "5": "6"}
-    assert len(state.commitment_hex()) == 64 and len(sch.evm_state_hash(NETWORK, version_1).hex()) == 96
+    assert committed == version_1 == state.to_dict() and len(committed) == 9
+    assert sorted(committed["context"]) == sorted(name for name, _, _ in sch.EVM_CONTEXT.fields)
+    assert committed["storage"] == {"2": "9", "5": "6"}
+    assert state.commitment_hex(NETWORK) == sch.evm_state_hash(NETWORK, version_1).hex()
+    assert len(state.commitment_hex(NETWORK)) == 96
 
 
 # ---------------------------------------------------------------------------
@@ -203,7 +203,7 @@ def test_the_devnet_commits_to_the_same_nine_fields_in_another_form():
 @pytest.mark.parametrize("name", PROGRAMS)
 def test_every_state_of_an_execution_is_a_state_for_the_check_of_the_machine(name):
     code, gas = PROGRAMS[name]
-    for position, state in enumerate(execute(code, gas=gas, context=CALL, initial_storage={5: 6}).states):
+    for position, state in enumerate(execute(NETWORK, code, gas=gas, context=CALL, initial_storage={5: 6}).states):
         assert kern.evm.not_a_state(state) is None, (name, position)
 
 

@@ -4,19 +4,27 @@
 {% block title %}Validators — Heimdall{% endblock %}
 {% block content %}
 <h1 class="text-2xl font-bold mb-4">Validators</h1>
-<p class="text-sm text-gray-600 dark:text-gray-400 mb-4">Active bakers (bonded Proof-of-Stake: delegated KRN are held by the protocol in a bond, never by the baker).</p>
+<p class="text-sm text-gray-600 dark:text-gray-400 mb-4">The validators of the next level, as the node gives them,
+  ranked by their weight, the highest first
+  (bonded Proof-of-Stake: delegated KRN are held by the protocol in a bond, never by the validator).
+  Beside each, the last block of the index that names it.</p>
 <div class="bg-white dark:bg-kern-800 rounded-lg border border-gray-200 dark:border-kern-700 overflow-hidden">
   <table class="w-full text-sm">
-    <thead class="bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500"><tr><th class="text-left p-2">Address</th><th class="text-right p-2">Balance</th><th class="text-right p-2">Last seen at level</th></tr></thead>
+    <thead class="bg-gray-50 dark:bg-kern-700 text-xs uppercase text-gray-500">
+      <tr><th class="text-left p-2">Address</th><th class="text-right p-2">Weight</th>
+        <th class="text-right p-2">Last named at level</th></tr></thead>
     <tbody>
     {% for v in validators %}
       <tr class="border-t border-gray-100 dark:border-kern-700">
-        <td class="p-2"><a href="/account/{{ v.address }}" class="hash truncate-hash" title="{{ v.address }}">{{ v.address }}</a></td>
-        <td class="p-2 text-right font-mono">{{ v.balance_krn }} KRN</td>
-        <td class="p-2 text-right">{{ v.last_seen_level or '—' }}</td>
+        <td class="p-2"><a href="/account/{{ v.address }}" class="hash truncate-hash"
+          title="{{ v.address }}">{{ v.address }}</a></td>
+        <td class="p-2 text-right font-mono">{{ v.stake_krn }} KRN</td>
+        <td class="p-2 text-right">{% if v.last_named_level is not none %}{{ v.last_named_level }}{% else %}&mdash;
+          {%- endif %}</td>
       </tr>
     {% else %}
-      <tr><td colspan="3" class="p-4 text-center text-gray-500">No validators seen yet.</td></tr>
+      <tr><td colspan="3" class="p-4 text-center text-gray-500">
+        {%- if why %}Nothing came from the node: {{ why }}.{% else %}The node gives no validator.{% endif %}</td></tr>
     {% endfor %}
     </tbody>
   </table>

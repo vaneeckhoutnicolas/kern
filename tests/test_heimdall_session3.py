@@ -3,11 +3,11 @@
 """Tests for Heimdall Session 3 — monitoring stack.
 
 Covers:
-- All 6 Grafana dashboard JSON files: parse, structure, datasource template var,
+- All Grafana dashboard JSON files on the metrics of Heimdall: parse, structure, datasource template var,
   presence of required panel types, valid PromQL refs against our metrics.py
 - The Prometheus alerting rules YAML: parse, validate groups and rule structure,
   each metric referenced exists in our metrics.py, runbook URLs point at the
-  ops-runbook anchors that actually exist.
+  sections of the ops runbook, in the repository.
 - The Docker-compose monitoring stack YAML: parse, validate services declared,
   volumes consistent.
 - The Prometheus + Grafana provisioning YAMLs: parse and check minimal sanity.
@@ -76,10 +76,6 @@ class TestGrafanaDashboards:
 
     EXPECTED_FILES = [
         "network-health.json",
-        "attestations.json",
-        "oracles.json",
-        "sto-compliance.json",
-        "public-goods.json",
         "governance.json",
         "heimdall-internals.json",
     ]
@@ -157,7 +153,7 @@ class TestAlertingRules:
         assert isinstance(rules, dict)
         assert "groups" in rules
         assert isinstance(rules["groups"], list)
-        assert len(rules["groups"]) >= 4   # l1, attestations, oracles, sto
+        assert [g["name"] for g in rules["groups"]] == ["kern_l1_baseline"]
 
     def test_each_group_has_required_fields(self, rules):
         for g in rules["groups"]:
@@ -199,33 +195,23 @@ class TestAlertingRules:
                         f"not emitted by kern_explorer.metrics"
                     )
 
-    def test_runbook_anchors_exist(self, rules):
-        """Every runbook_url that points to docs/heimdall-ops-runbook.md
-        must reference an anchor that actually exists in that file.
-
-        We accept both `#anchor-name` and full URLs containing `runbook#anchor`.
-        """
-        runbook_text = RUNBOOK_FILE.read_text(encoding="utf-8")
-        # Markdown auto-anchors are H2/H3 lowercase with hyphens; we also use
-        # explicit `{#name}` syntax in places. Collect both.
-        explicit_anchors = set(re.findall(r'\{#([a-z0-9-]+)\}', runbook_text))
-        # Also accept H2/H3 headings (lowercased, spaces → hyphens)
-        for line in runbook_text.splitlines():
-            m = re.match(r'^#{1,4}\s+(.+?)(?:\s*\{#[^}]+\})?$', line)
-            if m:
-                title = m.group(1).strip().lower()
-                slug = re.sub(r'[^a-z0-9-]+', '-', title).strip('-')
-                explicit_anchors.add(slug)
-
-        for g in rules["groups"]:
-            for r in g["rules"]:
-                url = r.get("annotations", {}).get("runbook_url", "")
-                if "runbook#" in url:
-                    anchor = url.split("#", 1)[1]
-                    assert anchor in explicit_anchors, (
-                        f"alert {r['alert']} runbook_url anchor {anchor!r} "
-                        f"not found in docs/heimdall-ops-runbook.md"
-                    )
+    def test_every_alert_links_to_its_section_of_the_page_in_the_repository(self, rules):
+        """No site of the documentation is published: the address of an
+        alert is the page in the public repository, and the anchor GitHub
+        makes from the title of the section, in lower case, less what is
+        not a letter, a digit, a dash or a space, with a dash for a space."""
+        root = Path(__file__).resolve().parent.parent
+        repository = re.search(r"^repo_url: (\S+)$", (root / "mkdocs.yml").read_text(encoding="utf-8"), re.M).group(1)
+        text = RUNBOOK_FILE.read_text(encoding="utf-8")
+        assert "{#" not in text
+        anchors = [re.sub(r"[^\w\- ]", "", title).strip().lower().replace(" ", "-")
+                   for title in re.findall(r"^#{1,6} +(.+)$", text, re.M)]
+        assert len(set(anchors)) == len(anchors)
+        for group in rules["groups"]:
+            for rule in group["rules"]:
+                page, anchor = rule["annotations"]["runbook_url"].split("#")
+                assert page == f"{repository}/blob/main/docs/{RUNBOOK_FILE.name}" and anchor in anchors, rule["alert"]
+                assert anchor == rule["alert"].lower()
 
 
 # ===========================================================================
@@ -300,3 +286,88 @@ class TestGrafanaProvisioning:
             data = yaml.safe_load(f)
         assert "providers" in data
         assert len(data["providers"]) >= 1
+
+
+# ===========================================================================
+# What the alerts, the panels and the guide say
+# ===========================================================================
+
+GUIDE = Path(__file__).resolve().parent.parent / "docs" / "setup-heimdall-operator.md"
+
+
+def _said(text: str) -> str:
+    return " ".join(text.split())
+
+
+class TestWhatIsSaidIsWhatIsCounted:
+    """`kern_validators_count` counts the proposers of the blocks of the
+    index, and the panels of governance count transactions: nothing that
+    shows them calls them active validators or offences, and no alert is
+    drawn from a count that never goes down."""
+
+    def _panel(self, filename: str, expr: str) -> dict:
+        panels = json.loads((GRAFANA_DIR / filename).read_text(encoding="utf-8"))["panels"]
+        [panel] = [panel for panel in panels if [t["expr"] for t in panel["targets"]] == [expr]]
+        return panel
+
+    def test_no_alert_is_drawn_from_the_count_of_the_proposers(self):
+        rules = [rule for group in yaml.safe_load(ALERTS_FILE.read_text(encoding="utf-8"))["groups"]
+                 for rule in group["rules"]]
+        assert [rule["alert"] for rule in rules if "kern_validators_count" in rule["expr"]] == []
+
+    def test_the_runbook_has_one_section_for_each_alert_and_no_other(self):
+        alerts = re.findall(r"- alert: (\w+)", ALERTS_FILE.read_text(encoding="utf-8"))
+        runbook = RUNBOOK_FILE.read_text(encoding="utf-8")
+        assert re.findall(r"^### `(\w+)`", runbook, re.M) == alerts
+        assert set(re.findall(r"`((?:Kern|Heimdall)[A-Z]\w+)`", runbook)) == set(alerts)
+
+    def test_the_panel_on_validators_says_that_it_counts_proposers(self):
+        panel = self._panel("network-health.json", "kern_validators_count")
+        assert panel["title"] == "Validators that proposed a block of the index"
+        assert "says nothing of who is active" in panel["description"]
+
+    @pytest.mark.parametrize("kind", ["governance_propose", "governance_vote", "slash_equivocation"])
+    def test_a_panel_of_governance_says_in_its_title_that_it_counts_transactions(self, kind):
+        panel = self._panel("governance.json", 'kern_indexed_transactions_by_kind_total{kind="%s"}' % kind)
+        assert panel["title"].endswith(" (transactions)")
+
+    def test_the_panel_on_reports_says_that_it_counts_transactions(self):
+        panel = self._panel("governance.json", 'kern_indexed_transactions_by_kind_total{kind="slash_equivocation"}')
+        assert panel["title"] == "Reports of a double governance vote (transactions)"
+        assert "whose operation failed is counted too" in panel["description"]
+
+    def test_the_guide_names_the_metrics_and_the_dashboards_there_are(self):
+        guide = GUIDE.read_text(encoding="utf-8")
+        exposed = guide.split("\nMetrics exposed :\n")[1].split("\n## ")[0].replace("kern_explorer", "")
+        assert extract_metric_refs(exposed) == metric_names_emitted_by_heimdall()
+        assert set(re.findall(r"── ([\w-]+\.json)", guide)) == {path.name for path in GRAFANA_DIR.glob("*.json")}
+        alerts = re.findall(r"- alert: (\w+)", ALERTS_FILE.read_text(encoding="utf-8"))
+        assert set(re.findall(r"`((?:Kern|Heimdall)[A-Z]\w+)`", guide)) == set(alerts)
+
+    def test_the_guide_bounds_each_visitor_in_front_of_what_reads_the_node(self):
+        """An account, its route and a search read the node for one address,
+        within a part all the visitors share: the example of the guide
+        bounds each visitor there under that part."""
+        from kern_explorer import reads
+        guide = GUIDE.read_text(encoding="utf-8")
+        assert (f"two reads for each address, and all its visitors together have {reads.PAGE_READS_MAX} of these reads "
+                f"every {reads.NODE_WINDOW_S:.0f} seconds") in _said(guide)
+        nginx = guide.split("```nginx\n")[1].split("```")[0]
+        rate = int(re.search(r"zone=heimdall_node:10m rate=(\d+)r/s;", nginx).group(1))
+        where, burst = re.search(r"location ~ (\S+) \{\n\s+limit_req zone=heimdall_node burst=(\d+)", nginx).groups()
+        assert 2 * (rate * reads.NODE_WINDOW_S + int(burst)) < reads.PAGE_READS_MAX / 2
+        for path in ("/account/kn1abc", "/api/account/kn1abc", "/search?q=kn1abc"):
+            assert re.match(where, path), path
+        assert not re.match(where, "/blocks") and not re.match(where, "/api/blocks")
+        assert nginx.index("limit_req_zone") < nginx.index("server {")
+
+    def test_the_guide_names_the_pages_and_the_routes_there_are(self):
+        from kern_explorer import app as explorer
+        guide = GUIDE.read_text(encoding="utf-8").split("## What you can do once it's running")[1].split("\n## ")[0]
+        served = {re.sub(r"\{.*", "", route.path) for route in explorer.app.routes if hasattr(route, "methods")}
+        named = {re.sub(r"(kn1|HASH|/A$|/N$|\{).*", lambda cut: "/" if cut[0] in ("/A", "/N") else "", path)
+                 for path in re.findall(r"`(/[a-zA-Z0-9/{_]*)", guide)}
+        assert named <= served, named - served
+        left = {path for path in served - named if not re.match(r"/(openapi|docs|redoc|static)", path)}
+        assert left <= {"/", "/search"} | {path for path in left if re.match(
+            r"/(contract|attestation|schema|sto|public|oracle)", path)}, left

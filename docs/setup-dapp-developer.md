@@ -4,18 +4,21 @@
 
 **Maintainer**: Nicolas Van Eeckhout (founder).
 
+**Status**: no public network is in operation. The steps below run on a local network ([running-a-node.md](running-a-node.md), or step 9).
+
 **Prerequisites**:
 - Familiarity with smart contract concepts (state, entry points, gas)
 - Python 3.11+ for the tooling
+- A Unix shell for the commands below: PowerShell does not read them as they are
 - A Kern RPC endpoint (your own node, or a public one)
-- A Kern keypair with some KRN for contract origination fees
+- A key file for that network, whose account holds some KRN for the fees ([setup-delegator.md](setup-delegator.md), steps 1 and 2)
 - Reading: [skald-language.md](skald-language.md) for the language reference
 
 **What this guide covers**: Write a Skald contract, type-check it, test it locally, originate it on a Kern network, call it, and integrate it with a frontend.
 
 **Estimated time**: 2-3 hours for the first contract end-to-end; subsequent contracts are faster.
 
-**Cost**: ~10 000 mukrn (= 0.01 KRN) per contract origination on Yggdrasil; varies by storage size on Midgard.
+**Cost**: the fee of each transaction, which the [fee floor](fee-floor.md) of the network sets by its size when it is on.
 
 ---
 
@@ -32,8 +35,8 @@ source .venv/bin/activate
 pip install --upgrade pip
 pip install -e ".[dev]"
 
-pytest tests/test_skald.py tests/test_typecheck.py -v
-# Expected: 34 tests passing
+pytest tests/test_skald.py tests/test_typecheck.py
+# Expected: every test passes
 ```
 
 **Verification**:
@@ -111,7 +114,7 @@ contract Counter {
 
 ## Step 3 — Type-check the contract
 
-Before you originate (deploying spends real KRN), confirm it compiles:
+A contract whose types are wrong is refused at its origination, and the fee is paid. Check it first:
 
 ```bash
 python <<PYEOF
@@ -131,11 +134,11 @@ PYEOF
 
 **Expected output**: `Type check passed.`
 
-If there are errors, fix them. The type checker covers:
+If there are errors, fix them. The type checker covers, among others:
 - Storage field types match assignments
-- `require` conditions are boolean
-- Entry-point parameters typed
-- View return types match expressions
+- The conditions of `if`, `require` and invariants are booleans
+- Every name is declared, and a parameter is used by its type
+- A function returns the type it declares
 
 See [typecheck.md](typecheck.md) for the full type-system reference.
 
@@ -194,7 +197,7 @@ Initial storage: {'owner': 'kn1ownerAddress', 'value': 0, 'max_value': 100}
 After increment: {..., 'value': 1, ...}
 After 2 increments: {..., 'value': 2, ...}
 Invariant violation caught: ...
-Access control enforced: only owner can reset
+Access control enforced: require: only owner can reset
 ```
 
 ---
@@ -202,123 +205,85 @@ Access control enforced: only owner can reset
 ## Step 5 — Set environment for the target network
 
 ```bash
-# Yggdrasil testnet:
-export KERN_RPC=https://rpc.yggdrasil.kern.protocol
+# Your node, or a public one once a network publishes it:
+export KERN_RPC=http://127.0.0.1:8732
 
-# Or local node:
-# export KERN_RPC=http://localhost:8732
+# Your key file, which names the network it is for:
+export MY_KEY=/path/to/mykey.json
+```
 
-# Your keypair:
-export MY_KEY=/path/to/your-key.json
-# (Same JSON format as setup-delegator.md: contains address, public_key, seed_hex)
+The wallet of the repository has no command for contracts: the two steps below build their transactions in Python, with the modules the node itself uses. These modules are not a frozen interface ([api-stability.md](api-stability.md), section 3.2). Save what they share as `kern_client.py`:
+
+```python
+import json, os, urllib.request
+from kern import keyfile, keys, schemas
+
+RPC = os.environ["KERN_RPC"]
+held = keyfile.load(os.environ["MY_KEY"])
+me, address = keyfile.identity(os.environ["MY_KEY"], held.network_id)
+
+def get(path):
+    return json.loads(urllib.request.urlopen(RPC + path).read())
+
+def send(kind, fee, **fields):
+    """Signs a transaction, gives it to the node, and returns its identifier."""
+    health, nonce = get("/chain/health"), get(f"/chain/nonce/{address}")
+    assert health["network_id"] == held.network_id.hex(), "this node is on another network"
+    tx = {"kind": kind, "sender": address, "nonce": nonce["nonce"], "fee": fee,
+          "gas_limit": 10_000, "chain_id": health["chain_id"], **fields}
+    if not nonce["has_key"]:                    # the first transaction of an account
+        tx["public_key"] = keys.public_key_text(me.public_key)
+        tx["backup_key"] = keys.backup_key_text(me.backup_key)
+    tx["signature"] = schemas.sign_transaction(me, tx)
+    urllib.request.urlopen(urllib.request.Request(
+        RPC + "/chain/inject_transaction", data=keys.canonical_json(tx))).read()
+    return schemas.transaction_id(held.network_id, tx)
 ```
 
 ---
 
 ## Step 6 — Originate the contract on-chain
 
-```bash
-python <<PYEOF
-import json, os, urllib.request
-from kern.crypto import KernKeypair
-from kern.transaction import make_origination
-
-with open(os.environ["MY_KEY"]) as f:
-    keydata = json.load(f)
-kp = KernKeypair.from_seed(bytes.fromhex(keydata["seed_hex"]))
+```python
+from kern import keys
+from kern_client import address, held, send
 
 with open("mycontract.skald") as f:
     source = f.read()
 
-# Initial storage
-initial_storage = {
-    "owner": kp.address,         # you are the owner
-    "value": 0,
-    "max_value": 100,
-}
-
-# Get nonce
-rpc = os.environ["KERN_RPC"]
-nonce = json.loads(urllib.request.urlopen(f"{rpc}/chain/nonce/{kp.address}").read())["nonce"]
-
-# Build the origination tx
-tx = make_origination(
-    sender_kp=kp,
-    code=source,
-    initial_storage=initial_storage,
-    amount=0,
-    nonce=nonce,
-    fee=10_000,
-    gas_limit=200_000,
-)
-
-# Inject
-body = json.dumps(tx.to_dict()).encode()
-resp = urllib.request.urlopen(urllib.request.Request(
-    f"{rpc}/chain/inject_transaction",
-    data=body, headers={"Content-Type": "application/json"},
-))
-result = json.loads(resp.read())
-print(f"Tx injected: {result['hash']}")
-print(f"Contract address will be visible at next block (typically ~1-3 seconds)")
-PYEOF
+identifier = send("originate", fee=30_000, code=source,
+                  initial_storage={"owner": address, "value": 0, "max_value": 100})
+print("Contract:", keys.contract_address(held.network_id, identifier))
 ```
 
-After ~3 seconds, the contract is on-chain. Its address is deterministically derived from your address and nonce (visible in the block where the transaction was included).
+The address of a contract is computed from the identifier of the transaction that creates it. The fee is in mukrn, and the floor of a devnet asks 100 mukrn and 2 more for each byte of the transaction, its signature and its code included.
 
-**Verification**:
+A block takes few originations and few calls: `creations_per_block` and `calls_per_block`, in the genesis of the network, 1 each on a devnet. The others wait for the next blocks.
+
+**Verification**, after the next block:
 
 ```bash
-# Query the latest block to find your contract address
-curl -s $KERN_RPC/chain/head | jq
-
-# Inspect the contract state
-# (substitute the actual contract address — visible in the block's tx receipts)
 curl -s $KERN_RPC/chain/contract/<contract-address> | python -m json.tool
-# Expected: {"code": "...", "storage": {"owner": "...", "value": 0, "max_value": 100}}
+# Expected: {"address": "...", "code": "...", "storage": {"max_value": 100, "owner": "...", "value": 0}}
 ```
+
+A `404` after your nonce has gone up means that the origination failed: its transaction is in a block, its fee is paid, and nothing was created. The node does not say why: run step 4 again with the same initial storage.
 
 ---
 
 ## Step 7 — Call the contract
 
-```bash
-export CONTRACT_ADDR="kn1<your-contract-address>"
+```python
+from kern_client import send
 
-python <<PYEOF
-import json, os, urllib.request
-from kern.crypto import KernKeypair
-from kern.transaction import make_call
-
-with open(os.environ["MY_KEY"]) as f:
-    keydata = json.load(f)
-kp = KernKeypair.from_seed(bytes.fromhex(keydata["seed_hex"]))
-
-rpc = os.environ["KERN_RPC"]
-contract = os.environ["CONTRACT_ADDR"]
-nonce = json.loads(urllib.request.urlopen(f"{rpc}/chain/nonce/{kp.address}").read())["nonce"]
-
-# Call increment()
-tx = make_call(
-    sender_kp=kp,
-    contract=contract,
-    entry="increment",
-    params={},
-    nonce=nonce,
-    fee=5_000,
-    gas_limit=50_000,
-)
-
-body = json.dumps(tx.to_dict()).encode()
-resp = urllib.request.urlopen(urllib.request.Request(
-    f"{rpc}/chain/inject_transaction",
-    data=body, headers={"Content-Type": "application/json"},
-))
-print(f"Increment tx: {json.loads(resp.read())['hash']}")
-PYEOF
+send("call", fee=20_000, recipient="<contract-address>", amount=0, entry="increment", params={})
 ```
 
-**Verification**: query the contract state again — `value` should be 1 (then 2 after another call, etc.).
+**Verification**: ask for the contract again. `value` is 1, then 2 after another call.
+
+A call whose `require` refuses, or that breaks an invariant, changes nothing and pays its fee. Its `amount`, the KRN sent with the call, does not move.
+
+When the call succeeds, its `amount` goes to the address of the contract and stays there: an execution pays nobody, and no transaction takes it out. Call with an `amount` of 0.
 
 ---
 
@@ -326,20 +291,20 @@ PYEOF
 
 For a web frontend, your application typically:
 
-1. Has a wallet integration (browser extension or hardware) that signs transactions
-2. Connects to a Kern RPC endpoint
-3. Builds transactions client-side, signs them, injects them
+1. Has a wallet that holds the key of the user and signs
+2. Connects to the interface of a Kern node
+3. Builds a transaction, has it signed, and sends it
 
-Reference: until a JS SDK is published, you can call the Python builders server-side from a backend (Node.js can subprocess Python, or you can write a small JSON-RPC proxy). A full JS SDK is on the roadmap; until then, see the [api.md](api.md) reference for the canonical JSON wire format and implement the signing in your stack.
+There is no wallet for a browser and no library in JavaScript in this repository. A frontend can leave the signing to a backend in Python, as in step 5, or implement it: [api-stability.md](api-stability.md), sections 9.2 to 9.5, gives the form of a transaction and what is signed, with test vectors, and [hybrid-signatures.md](hybrid-signatures.md) the keys and the signature.
 
 The key endpoints for a DApp frontend:
 
 | Endpoint | Use |
 |---|---|
-| `GET /chain/head` | Current block level (for displaying "1 confirmation", "10 confirmations") |
+| `GET /chain/head` | The last final block. A transaction in a final block is final: there are no confirmations to count |
 | `GET /chain/contract/{addr}` | Read contract storage to display in UI |
 | `GET /chain/balance/{addr}` | Display user's balance |
-| `GET /chain/nonce/{addr}` | Required to build the next transaction |
+| `GET /chain/nonce/{addr}` | The nonce of the next transaction, and whether it carries the keys of the account |
 | `POST /chain/inject_transaction` | Submit a signed transaction |
 
 ---
@@ -355,7 +320,7 @@ cd mydevnet
 docker compose up -d
 ```
 
-Each validator exposes an RPC port (18732, 18733, 18734). Set `KERN_RPC=http://localhost:18732` and develop against this local network. Block times are fast and there's no economic cost to mistakes.
+Each validator exposes an RPC port (18732, 18733, 18734). Set `KERN_RPC=http://localhost:18732` and develop against this local network. Its keys are public and its KRN are worth nothing.
 
 When done:
 ```bash
@@ -368,14 +333,14 @@ docker compose down
 
 | Practice | Why |
 |---|---|
-| Declare every invariant you can | Runtime-checked; catches bugs at execution time, not after |
-| Use `require ... with "msg"` for all access control | Clear error messages on failure; user-friendly |
-| Minimize state size | Storage costs scale with size; smaller = cheaper for users |
-| Use view functions for reads | Free for callers (no transaction needed) |
-| Type-check before originating | Origination is irreversible; type errors caught now save real KRN |
-| Test invariant violations explicitly | Confirms your safety properties hold |
-| Avoid loops over unbounded data | Skald doesn't have a gas budget for arbitrary computation; design for bounded work |
-| One concern per contract | Composition via call (`call_contract`) is cheap; separate logic into multiple contracts when natural |
+| Declare every invariant you can | The node checks them after every call, and a call that breaks one changes nothing |
+| Use `require ... with "msg"` for all access control | Whoever runs the contract locally reads the message |
+| Keep the storage small | What a contract adds to the state is bounded in each block, and each byte of a transaction is paid |
+| Write views for what others read | They are run by the interpreter outside a transaction. The interface of the node has no path for a view: it gives the storage |
+| Type-check before originating | A contract is never removed nor changed once it is created |
+| Test invariant violations explicitly | It shows that your safety properties hold |
+| Count your steps | An execution has 10,000 steps, invariants included ([skald-language.md](skald-language.md), "Bounds"), and the language has no loop |
+| One concern per contract | A contract cannot call another one |
 
 ---
 
@@ -384,11 +349,11 @@ docker compose down
 | Symptom | Cause | Fix |
 |---|---|---|
 | Type-check errors before origination | Code uses undeclared field or wrong type | Re-read [skald-language.md](skald-language.md) for grammar |
-| `invariant ... violated` on origination | Initial storage doesn't satisfy invariants | Fix the initial values to satisfy all invariants |
-| `entry point not found` on call | Wrong entry name (case sensitive) | Match the entry name exactly |
-| Out-of-gas error | Default gas limit too low | Pass `gas_limit=...` parameter explicitly |
-| Origination succeeded but contract not callable | Contract address mismatch; you stored the wrong one | Re-query the block where the origination tx was included |
-| Storage shape doesn't match expectations | Caller passing wrong params type | Check the entry signature in your `.skald` file |
+| `invariant ... violated` in step 4 | The initial storage doesn't satisfy the invariants | Fix the initial values |
+| The node answers `400` | The reason is in the answer: the nonce, the fee, the balance, a field | Correct what it says |
+| The node answers `429` | Too many originations or calls wait already | Send it again after a few blocks |
+| The nonce went up and nothing changed | The operation failed: a wrong entry name, a parameter missing or of the wrong type, a `require` | Run the same call in step 4 |
+| `404` on the contract | The origination is not in a block yet, or failed | Look at your nonce, then at step 6 |
 
 ---
 
@@ -396,7 +361,6 @@ docker compose down
 
 - [skald-language.md](skald-language.md) — full Skald reference: grammar, semantics, examples
 - [typecheck.md](typecheck.md) — static type system details
-- [governance.md](governance.md) — if your contract integrates with treasury governance
 - [api.md](api.md) — RPC endpoint reference
-- [setup-heimdall-operator.md](setup-heimdall-operator.md) — run Heimdall during development; the `/contract/<address>` page shows your live storage, the `/contracts?template=<your-template>` page classifies your contract automatically once the indexer detects its Skald template signature
-- Example contracts in `kern/skald/examples/` (counter.skald, vault.skald, plus the 8 v1.1-rc templates: 3 STO, 2 PGF, 3 oracle/marketplace)
+- [setup-heimdall-operator.md](setup-heimdall-operator.md) — run Heimdall during development; its pages show your transactions. The storage of your contract is at `/chain/contract/<address>`, on the interface of the node
+- Example contracts in `kern/skald/examples/` (counter.skald, vault.skald, plus eight templates: three for securities, two for public goods, two for oracles and a marketplace of schemas)

@@ -8,18 +8,24 @@ activated replaces values of `parameters`. Nothing replaces a value of
 `constants`: the genesis fixes them. The delays a network leans on are
 constants: the number of levels a delegation that has ended stays held, a
 payment waits for a guardian, a vote lasts and the backup key of a
-rotation waits, and the least number of seconds between the date of a
-block and the date of its parent (section 9.7).
+rotation waits, the least number of seconds between the date of a block
+and the date of its parent, and the most a validator lets the block of a
+first proposal be dated behind its clock (section 9.7). So are the two
+numbers of the emergency, which no rule reads yet, and the most creations
+and calls of a contract a block holds (section 9.18), which bound what a
+block costs every node.
 
 These tests fail when that stops being true:
 
 - a name of the constants enters what a protocol proposal can change: in
-  the schema of a proposal, in the reference, in the Go program, in the
-  tables of the document, or in the lists of the node of today;
+  the schema of a proposal, in the reference, in the Go program, or in the
+  tables of the document;
 - a proposal that names a constant is no longer refused;
 - a block changes a constant;
 - the rule on the moment of a block reads anything else than the
-  constants: a parameter, another field of a header, a clock.
+  constants: a parameter, another field of a header, a clock; and what a
+  validator does with the block of a first proposal reads anything else
+  than one constant, the moment of the block and its clock.
 
 They are written over the list of the constants, whatever it holds, so a
 constant that is added later is covered on the day it is added. The list
@@ -44,7 +50,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import schema_reference as sch
 import schema_vectors as sv
-from kern import chain, governance, schemas, state, transition
+from kern import schemas, state, transition
 
 ROOT = Path(__file__).resolve().parent.parent
 FILE = json.loads(sv.FILE.read_text(encoding="utf-8"))
@@ -62,7 +68,8 @@ PROTECTED = ("epoch_blocks", "delegation_unbonding_blocks", "attestation_unbondi
              "protocol_proposal_blocks", "protocol_exploration_blocks", "protocol_cooldown_blocks",
              "protocol_adoption_blocks", "treasury_proposal_blocks", "treasury_vote_blocks", "guardian_delay_blocks",
              "treasury_release_blocks", "protocol_bond", "treasury_bond", "backup_key_delay_blocks",
-             "min_block_seconds")
+             "min_block_seconds", "behind_seconds", "declaration_blocks", "emergency_round_ms", "creations_per_block",
+             "calls_per_block", "contract_bytes_per_block")
 CONSTANTS = tuple(name for name, _, _ in state.CONSTANTS.fields)
 
 
@@ -141,13 +148,16 @@ def test_no_constant_is_a_name_a_proposal_can_change(objects):
     """The test of the protected parameters. It reads the list of the
     constants wherever it is written, and looks for each name wherever a
     proposal is given a name it can change."""
-    assert len(CONSTANTS) == len(set(CONSTANTS)) >= 15
+    assert len(CONSTANTS) == len(set(CONSTANTS)) >= 21
     assert _names(sch.CONSTANTS) == _table("Constants") == list(CONSTANTS)
     assert sorted(_go_table("theConstants")) == sorted(CONSTANTS)
-    # A constant never leaves the list: these fifteen are there, the wait of a backup key and the least time
-    # between two blocks among them.
-    assert set(PROTECTED) <= set(CONSTANTS) and len(PROTECTED) == 15
-    assert {"backup_key_delay_blocks", "min_block_seconds"} <= set(CONSTANTS)
+    # A constant never leaves the list: these twenty one are there, the wait of a backup key, the least time between
+    # two blocks, how far behind its clock a first proposal may be dated, the two numbers of the emergency and the
+    # bounds of the creations and the calls of a block and of what they add to the contracts among them.
+    assert set(PROTECTED) <= set(CONSTANTS) and len(PROTECTED) == 21
+    assert {"backup_key_delay_blocks", "min_block_seconds", "behind_seconds", "declaration_blocks",
+            "emergency_round_ms", "creations_per_block", "calls_per_block",
+            "contract_bytes_per_block"} <= set(CONSTANTS)
     changeable = {
         "the parameters of a proposal, in kern.schemas": _names(schemas.PARAMETERS),
         "the parameters of a state, in kern.state": _names(state.STATE_PARAMETERS),
@@ -158,10 +168,6 @@ def test_no_constant_is_a_name_a_proposal_can_change(objects):
         "the parameters of the Go program": _go_table("someParameters") + _go_table("theParameters"),
         "the protocol payload of the Go program": _go_table("aProtocolPayload"),
         "the tables of the document": _table("Parameters") + _table("State parameters") + _table("Protocol payload"),
-        # The node of today has none of these constants in its lists either, under any of the names it accepts.
-        "the names the node of today lets a proposal change": sorted(governance.ALLOWED_PARAMS),
-        "what the node of today lets a proposal swap": sorted(governance.ALLOWED_SWAPS),
-        "the fee parameters of the node of today": sorted(chain.FEE_PARAM_KEYS),
     }
     for where, names in changeable.items():
         assert names and not set(names) & set(CONSTANTS), where
@@ -299,7 +305,7 @@ def test_no_block_changes_a_constant(objects):
         applied += 1
     # The same blocks do change what a vote changes, when a proposal is activated: parameters in two of them,
     # the function of the root in a third. The two tables of a state are not treated alike.
-    assert (applied, changed_parameters, swapped) == (31, 2, 1)
+    assert (applied, changed_parameters, swapped) == (36, 2, 1)
     # Deciding proposals gives parameters and a function, and no constant: an activated proposal has nowhere
     # to write one. Were a state to hold a proposal that names a constant, past every schema, its value would
     # land among the parameters, where the schema of a state refuses it, and the constants would not move.
@@ -377,21 +383,22 @@ MUTATORS = frozenset({"append", "extend", "insert", "remove", "pop", "popitem", 
 # The names under which the module holds a whole state that it writes, with the members it writes there. A
 # function that is given `tables` is given a state, or the few tables of one that it reads and writes.
 WHOLE = {"state": {"total_supply", "parameters", "state_root_function"},
-         "new": {"level", "total_supply", "consensus_set", "consensus_slashes", "delegation_unbonding", "governance"},
+         "new": {"level", "total_supply", "consensus_set", "draw_hash", "draw_weights", "consensus_slashes",
+                 "delegation_unbonding", "governance"},
          "tables": {"delegations", "delegation_unbonding", "consensus_slashes"}}
 # The other tables the module writes, under the names its functions give them. A write to a table of any
 # other name fails the test below: the name is to be added here, once what it holds has been looked at.
 TABLES = frozenset({
     "table", "nonces", "registry", "mine",                                      # amounts, nonces, the key registry
-    "attestations", "attestation", "named", "contracts", "called",              # attestations and contracts
+    "attestations", "attestation", "named",                                     # attestations and contracts
     "proposals", "proposal", "votes", "payments", "payment", "waiting", "doubles",          # proposals, payments
-    "validator", "weight", "holding", "tranche",                                # stakes, weights, delegations
+    "validator", "weight", "delegated", "holding", "tranche",                   # stakes, weights, delegations
     "failed", "did", "staying", "decided", "protocol_phases", "treasury_phases",            # what a function gives
     "said", "self",                                                             # what the language said
 })
 # The functions that are handed the table of constants: they read it. `cadence` reads one member of it, which
-# the test of the moment of a block holds below.
-READERS = frozenset({"kern_state.phase_ends", "kern_state.phase_window", "_govern", "cadence"})
+# the test of the moment of a block holds below, and `_too_many` the two bounds of the creations and the calls.
+READERS = frozenset({"kern_state.phase_ends", "kern_state.phase_window", "_govern", "cadence", "_too_many"})
 # What changes a table without a write that can be read in the text.
 HIDDEN = frozenset({"setattr", "delattr", "getattr", "exec", "eval", "compile", "vars", "globals", "locals",
                     "__import__"})
@@ -562,12 +569,13 @@ def test_the_module_writes_only_the_tables_it_is_known_to_write():
     assert "constants" not in TABLES | set(WHOLE) and not {"constants", "bonds", "fixed"} & TABLES
     assert all("constants" not in members for members in WHOLE.values())
     assert ("state", ("parameters",)) in {(start, path) for _, start, path in written}  # a vote does replace parameters
-    # The table of constants is taken from a state in five places, each time under its own name. The fifth
-    # is the judging of a final block, which hands it to `cadence`.
+    # The table of constants is taken from a state in eight places, each time under its own name. One is the
+    # opening of a block, one the judging of a final block, which hands it to `cadence`, and two read the bounds
+    # of the creations and the calls of a block, in `transition` and in a building.
     tree, parent = _tree(source)
     taken = [node for node in ast.walk(tree) if isinstance(node, ast.Subscript)
              and isinstance(node.slice, ast.Constant) and node.slice.value == "constants"]
-    assert len(taken) == 5 and {_bound_to(node, parent) for node in taken} == {"constants"}
+    assert len(taken) == 8 and {_bound_to(node, parent) for node in taken} == {"constants"}
     # Each way of reaching the table of constants is seen, the two a reviewer tried first; a read is not.
     for reach in REACHES:
         assert _faults(reach), reach
@@ -689,13 +697,31 @@ def test_the_moment_of_a_block_reads_the_constants_and_nothing_else(objects):
     read = Read(objects.expand(paired[0]["header"]))
     transition.ahead(read, 0)
     assert read.read == ["timestamp"]
+    # What a validator does with the block of a first proposal reads one constant, the moment of the block and
+    # the clock it is given: no state, no parameter, and no other constant.
+    assert _reads(_function(source, "behind")) == (
+        {"constants", "header", "clock"}, {("header", "timestamp"), ("constants", "behind_seconds")}, set())
+    for engine in (transition.behind, sch.behind):
+        assert tuple(inspect.signature(engine).parameters) == ("constants", "header", "clock")
+        table, read = Read(constants), Read(objects.expand(paired[0]["header"]))
+        engine(table, read, 0)
+        assert (table.read, read.read) == (["behind_seconds"], ["timestamp"])
+        with pytest.raises(KeyError, match="behind_seconds"):
+            engine(parameters, {"timestamp": 0}, 1)
+        for most in (1, 30, 86_400, 2**32 - 1):
+            for dated in (0, 1_794_000_000, 2**63 - 1 - most):
+                table = {**constants, "behind_seconds": most}
+                assert engine(table, {"timestamp": dated}, dated + most) is False
+                assert engine(table, {"timestamp": dated}, dated + most + 1) is True
     assert not [name for name in VOTED + CONSTANTS + tuple(SWAPPED) if "clock" in name or "ahead" in name]
     # In the Go program: the same three members, and the constant by its name.
     rule = _go_function("cadenceRule")
     assert sorted(re.findall(r'(\w+)\["(\w+)"\]', rule)) == [
         ("constants", "min_block_seconds"), ("header", "timestamp"), ("parent", "timestamp")]
     assert sorted(re.findall(r'(\w+)\["(\w+)"\]', _go_function("aheadOf"))) == [("header", "timestamp")]
-    for function in (rule, _go_function("aheadOf")):
+    assert sorted(re.findall(r'(\w+)\["(\w+)"\]', _go_function("behindOf"))) == [
+        ("constants", "behind_seconds"), ("header", "timestamp")]
+    for function in (rule, _go_function("aheadOf"), _go_function("behindOf")):
         assert "parameters" not in function and "time." not in function
     assert '"time"' not in GO[:GO.index("\nfunc ")]             # the Go program reads no clock at all
 

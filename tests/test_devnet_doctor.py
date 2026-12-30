@@ -20,6 +20,9 @@ sys.path.insert(0, str(ROOT / "networks"))
 sys.path.insert(0, str(ROOT))
 
 import devnet  # noqa: E402
+# `up` loads the node, and the libraries of the node read the platform they run on when they are loaded: they are
+# loaded here, before a test says that the platform is another one.
+import kern.node  # noqa: E402,F401
 
 
 def _docker(monkeypatch, *, installed=True, compose=True, running=True):

@@ -1,5 +1,5 @@
 /*
- * kern.brussels privacy notice
+ * Kern privacy notice
  * --------------------------------------------------------------------------
  * A small, self-contained transparency notice. The site is fully static and
  * sets no cookies and runs no trackers or analytics, so this is NOT a consent
@@ -80,7 +80,7 @@
     text.className = "kp-text";
     text.innerHTML =
       '<span class="kp-tag">Privacy</span>' +
-      "kern.brussels is a static site. It sets no cookies and runs no trackers " +
+      "This is a static site. It sets no cookies and runs no trackers " +
       "or analytics, and it collects no personal data.";
 
     var btn = document.createElement("button");

@@ -1,5 +1,7 @@
 # Internal Security Review — v1.1-rc
 
+> This page keeps its text as it was written, with the names and the formats of its date: some of the files it names are not in the repository today. [api-stability.md](api-stability.md), section 9, gives the formats and the rules of a node today.
+
 This document is the report of the **internal security review** of Kern v1.1-rc, conducted by the founder ahead of submitting the codebase to professional audit (cycle 1). It documents:
 
 - The scope reviewed
@@ -28,7 +30,7 @@ This review IS:
 - Documentation of the security posture as of v1.1-rc
 - A baseline for the audit firm to start from
 
-**Kern v1.1-rc MUST undergo audit cycle 1 by a recognized firm (Trail of Bits, OtterSec, Hashlock, Runtime Verification, ChainSec, or equivalent) before any Midgard mainnet launch.** This requirement is in [`pre-mainnet-checklist.md`](pre-mainnet-checklist.md) §D and is non-negotiable.
+**Kern v1.1-rc MUST undergo audit cycle 1 by a recognized firm before any Midgard mainnet launch.** This requirement is in [`pre-mainnet-checklist.md`](pre-mainnet-checklist.md) §D and is non-negotiable.
 
 ---
 
@@ -293,7 +295,7 @@ All findings closed. **Audit cycle 1 is still required before mainnet.**
 
 1. ✅ This security review documented and fixes applied
 2. 🟡 Founder commits and pushes the fixes
-3. 🔵 Engage professional audit firm (target: Trail of Bits, OtterSec, Hashlock, RV, ChainSec)
+3. 🔵 Engage professional audit firm
 4. 🔵 Provide this document to the audit firm as input
 5. 🔵 Audit cycle 1 — 6-12 weeks
 6. 🔵 Apply audit findings, re-test, audit cycle 2
@@ -319,6 +321,6 @@ The fact that an internal review surfaced two CRITICAL vulnerabilities reinforce
 ## 9. Reference
 
 - Fix commits: see git history for files `kern/transaction.py`, `kern/chain.py`, `kern/attestation.py`, `kern/zk_claims.py`
-- Regression tests: [`tests/test_security_v11rc.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/tests/test_security_v11rc.py)
+- Regression tests: [`tests/test_security_v11rc.py`](https://github.com/vaneeckhoutnicolas/kern/blob/82dc740d57979581cf8589f741d126d50f766ef6/tests/test_security_v11rc.py)
 - Audit checklist: [`pre-mainnet-checklist.md`](pre-mainnet-checklist.md)
 - Audit setup guide: [`setup-auditor.md`](setup-auditor.md)

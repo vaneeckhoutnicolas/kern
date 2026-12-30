@@ -24,6 +24,7 @@ test suite does not.
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import json
@@ -40,7 +41,10 @@ FROZEN = ("profile.json", "ed25519_edge_cases.json", "composite_signatures.json"
 # signatures are real (docs/api-stability.md, section 9.11). Their program draws the signatures it makes, so the
 # test suite does not build them again; tests/test_signed_vectors.py sees that the file is what tests/signed_vectors.py
 # writes from the signatures it holds. A file built again, for another fee floor, takes changing its digest here.
-KEPT = {"signed.json": "ae64eadd92eff41a270a33ba2e5e9f132b0b453b1e3d24cbc314577dd562e694"}
+# And what precompile 0x01 answers (docs/hybrid-signatures.md, sections 2.5 and 8), whose program draws nothing:
+# tests/test_precompile_0x01.py builds that file again.
+KEPT = {"signed.json": "6f533221473611ee678c47c34fe8dc49059eddf967b206edd07f30cba6e21474",
+        "precompile_0x01.json": "181142315ba1aea072e1312e00eb06a86c858f166e0be64fe734f1b51d446872"}
 
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -59,6 +63,19 @@ ORIGINS = [{"path": entry["path"], **entry["extract_of"]} for entry in EXTRACTS]
 # ---------------------------------------------------------------------------
 # Every file has a stated origin
 # ---------------------------------------------------------------------------
+
+def test_a_program_that_writes_a_file_of_the_vectors_writes_the_same_bytes_on_every_system():
+    """The programs of this directory say the encoding and the end of the
+    lines of each text they write: without them a file made again on
+    Windows would hold a carriage return at the end of each line."""
+    written = [(path.name, node.lineno, {word.arg: ast.literal_eval(word.value) for word in node.keywords})
+               for path in sorted((ROOT / "tests").glob("*.py")) if not path.name.startswith("test_")
+               for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+               if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "write_text"]
+    assert {name for name, _, _ in written} == {"ed25519_reference.py", "p384_reference.py", "profile_reference.py",
+                                                "schema_vectors.py", "signed_vectors.py"}
+    assert [entry for entry in written if entry[2] != {"encoding": "utf-8", "newline": "\n"}] == []
+
 
 def test_every_file_of_the_vectors_is_listed_with_its_origin():
     on_disk = {path.relative_to(VECTORS).as_posix() for path in VECTORS.rglob("*")
@@ -253,6 +270,7 @@ def test_the_vectors_built_here_name_the_program_that_builds_them():
     assert built["kern/profile.json"] == "tests/profile_reference.py"
     assert built["kern/ed25519_edge_cases.json"] == "tests/ed25519_reference.py"
     assert built["kern/p384_edge_cases.json"] == "tests/p384_reference.py"
+    assert built["kern/precompile_0x01.json"] == "tests/ed25519_reference.py"
     assert built["kern/schemas.json"] == "tests/schema_vectors.py, with tests/schema_reference.py"
     assert built["kern/signed.json"] == ("tests/signed_vectors.py, and tests/vectors/kern/profile_check.go for the "
                                          "signatures made in Go")

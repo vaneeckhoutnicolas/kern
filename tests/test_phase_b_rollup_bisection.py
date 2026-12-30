@@ -13,10 +13,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from kern.crypto import KernKeypair
 from kern.evm import execute
 from kern.evm.opcodes import Op
 from kern.rollup import Batch, BatchStatus, FraudProof, Rollup, RollupState, program_hash
+
+import chain_v1  # noqa: E402
+import identities_v1  # noqa: E402
+
+NETWORK = identities_v1.NETWORK                 # the network identifier of the vectors
+SEQUENCER = 30                                  # the numbered identity of the sequencer of the rollup
 
 CODE = bytes([
     Op.PUSH1, 1, Op.PUSH1, 2, Op.ADD,
@@ -24,38 +29,37 @@ CODE = bytes([
     Op.PUSH1, 4, Op.ADD,
     Op.STOP,
 ])
-HONEST = execute(CODE)
+HONEST = execute(NETWORK, CODE)
 N = HONEST.n_steps
 DIVERGE_AT = 5
 
 
 def _setup(final_root: str):
-    sequencer = KernKeypair.from_seed(bytes([0x71]) * 32)
+    sequencer = identities_v1.identity(SEQUENCER)
     rollup = Rollup(
         rollup_id="kern-evm-test",
-        bridge_address=KernKeypair.from_seed(bytes([0x72]) * 32).address,
+        bridge_address=chain_v1.address("the bridge"),
         sequencer_address=sequencer.address,
-        sequencer_pubkey=sequencer.public_key_b58,
         sequencer_bond=1,
         challenge_window_seconds=600,
         genesis_state_root=HONEST.commitments[0].hex(),
     )
-    state = RollupState(rollup=rollup)
+    state = RollupState(rollup=rollup, network_id=NETWORK)
     batch = Batch(
         rollup_id=rollup.rollup_id, batch_index=0,
         parent_state_root=HONEST.commitments[0].hex(), state_root=final_root,
-        tx_hashes=[], tx_data_hash=program_hash(CODE), timestamp=int(time.time()),
-        sequencer=sequencer.address, sequencer_pubkey=sequencer.public_key_b58,
+        tx_hashes=[], tx_data_hash=program_hash(NETWORK, CODE), timestamp=int(time.time()),
+        sequencer=sequencer.address,
     )
     batch.sign(sequencer)
-    assert state.post_batch(batch, 1, int(time.time()))[0]
+    assert state.post_batch(batch, 1, int(time.time()), sequencer.public_key)[0]
     return state
 
 
 def _seq_commitments_fraud():
     out = [c.hex() for c in HONEST.commitments]
     for i in range(DIVERGE_AT, len(out)):
-        out[i] = "ee" * 32
+        out[i] = "ee" * 48
     return out
 
 
@@ -84,7 +88,7 @@ def test_frivolous_challenge_against_honest_batch_fails():
     seq = [c.hex() for c in HONEST.commitments]
     chal = list(seq)
     for i in range(DIVERGE_AT, len(chal)):
-        chal[i] = "dd" * 32          # the challenger lies from step 5
+        chal[i] = "dd" * 48          # the challenger lies from step 5
     state = _setup(seq[-1])
     proof = FraudProof("kern-evm-test", 0, "kn1challenger", chal[-1], seq[-1], {"n_steps": N})
     assert state.open_challenge(proof, int(time.time()))[0]
@@ -118,7 +122,7 @@ def test_resolution_requires_the_agreed_pre_state():
 
 
 def test_proof_without_trace_length_is_not_admitted():
-    state = _setup("ee" * 32)
-    proof = FraudProof("kern-evm-test", 0, "kn1c", "aa" * 32, "ee" * 32, {"step_proof": "x"})
+    state = _setup("ee" * 48)
+    proof = FraudProof("kern-evm-test", 0, "kn1c", "aa" * 48, "ee" * 48, {"step_proof": "x"})
     ok, reason = state.open_challenge(proof, int(time.time()))
     assert not ok and "n_steps" in reason

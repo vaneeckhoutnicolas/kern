@@ -2,14 +2,12 @@
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
 """The reference vectors of the signature profile are what the note says.
 
-docs/hybrid-signatures.md specifies the release in preparation byte for
-byte: canonical JSON, the hash function, Merkle trees, key derivation,
+docs/hybrid-signatures.md specifies structure version 1 byte for byte: canonical JSON, the hash function, Merkle trees, key derivation,
 signing contexts, text forms, addresses, the leaves of the second root of
 a block, the state trie and the state root, the data hashed under every
 domain, the rule for the verification of ECDSA on P-384, and the one for
-Ed25519, which precompile 0x01 verifies. Before any of it is implemented
-in the node, the specification is held by vectors that two independent
-implementations reproduce: tests/profile_reference.py,
+Ed25519, which precompile 0x01 verifies. The specification is held by
+vectors that two implementations beside the node reproduce: tests/profile_reference.py,
 tests/p384_reference.py and tests/ed25519_reference.py (Python standard
 library, checked here), and tests/vectors/kern/profile_check.go (Go
 standard library, run by the continuous integration on every pull
@@ -21,8 +19,8 @@ whole, and so does tests/test_composite.py with kern.composite. What is
 checked here needs no ML-DSA: the message both components sign and the
 ECDSA half, with the references alone.
 
-Nothing below touches the node: it still hashes with BLAKE2b and signs
-with Ed25519.
+Nothing below touches the node, whose own code tests/test_keys.py and
+tests/test_composite.py compare with the same vectors.
 """
 
 from __future__ import annotations

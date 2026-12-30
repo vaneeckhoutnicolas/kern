@@ -14,7 +14,7 @@ This document is the canonical checklist for everything that must be complete be
 - 🟡 In progress
 - 🔵 Planned (not started)
 - ⛔ Blocked
-- N/A Not applicable to v1.0
+- N/A Not applicable
 
 ---
 
@@ -22,20 +22,22 @@ This document is the canonical checklist for everything that must be complete be
 
 | Item | Owner | Status |
 |---|---|---|
-| All v1.0-rc features implemented per [v10rc-changes.md](v10rc-changes.md) | Founder | ✅ |
-| 4642 tests passing, none skipped (v1.1-rc) | Founder | ✅ |
+| The node runs on structure version 1 ([api-stability.md](api-stability.md), section 9) | Founder | ✅ |
+| Review of the implementation by a cryptographer | Foundation | 🔵 |
+| 5178 tests passing, none skipped | Founder | ✅ |
 | Real BN254 pairing via py_ecc functional | Founder | ✅ |
-| All 55 Python files carry SPDX-License-Identifier: Apache-2.0 | Founder | ✅ |
-| All 55 Python files credit Nicolas Van Eeckhout (founder) | Founder | ✅ |
+| Every Python file carries SPDX-License-Identifier: Apache-2.0 | Founder | ✅ |
+| Every Python file credits Nicolas Van Eeckhout (founder) | Founder | ✅ |
 | Originality audit passed (no copied code) | Founder | ✅ |
 | AUTHORS file at repo root naming Nicolas as founder | Founder | ✅ |
-| API stability spec frozen: [api-stability.md](api-stability.md) | Founder | ✅ |
+| API stability spec written: [api-stability.md](api-stability.md) | Founder | ✅ |
+| API stability spec frozen, at the first stable release | Founder | 🔵 |
 | Sample wallet CLI (`scripts/kern_wallet.py`) operational | Founder | ✅ |
-| Reference genesis builder reproducible: `scripts/build_v1_genesis.py` | Founder | ✅ |
+| Genesis program: `scripts/genesis_v1.py` | Founder | ✅ |
 | Devnet bootstrap script: `networks/devnet_bootstrap.py` | Founder | ✅ |
 | All markdown internal links resolve | Founder | ✅ |
 | mkdocs site builds without errors | Founder | ✅ |
-| v1.0.0rc1 git tag created and signed | Founder | 🟡 (do at end of this step) |
+| Release candidates tagged and signed ([release-tagging.md](release-tagging.md)) | Founder | ✅ |
 
 ---
 
@@ -43,17 +45,17 @@ This document is the canonical checklist for everything that must be complete be
 
 | Item | Owner | Status |
 |---|---|---|
-| Whitepaper updated for v1.0: [whitepaper.md](whitepaper.md) | Founder | ✅ |
+| Whitepaper: [whitepaper.md](whitepaper.md) | Founder | ✅ |
 | Executive summary published: [executive-summary.md](executive-summary.md) | Founder | ✅ |
 | Tokenomics finalized: [tokenomics.md](tokenomics.md) | Founder | ✅ |
 | Staking + delegation spec: [staking.md](staking.md) | Founder | ✅ |
 | Contributors program spec: [contributors-program.md](contributors-program.md) | Founder | ✅ |
-| All 9 setup guides published: [setup-guides.md](setup-guides.md) | Founder | ✅ |
+| Setup guides published: [setup-guides.md](setup-guides.md) | Founder | ✅ |
 | Originality and attribution doc: [originality-and-attribution.md](originality-and-attribution.md) | Founder | ✅ |
 | API reference complete: [api.md](api.md) | Founder | ✅ |
 | Roadmap actualized: [roadmap.md](roadmap.md) | Founder | ✅ |
 | Governance spec complete: [governance.md](governance.md) | Founder | ✅ |
-| Documentation site deployed to docs.kern.protocol | Foundation | 🔵 |
+| Documentation site published | Foundation | 🔵 |
 | Documentation site has search, dark mode, mobile responsive | Foundation | ✅ (mkdocs ready) |
 | Translations to French (Nicolas's native language) | Community | 🔵 |
 
@@ -67,8 +69,8 @@ Per [setup-foundation.md](setup-foundation.md):
 |---|---|---|
 | Jurisdiction decided (recommended: Estonian Foundation (Sihtasutus)) | Founder | 🔵 |
 | Initial board members identified and recruited (5 people, 2 from different EU countries) | Founder | 🔵 |
-| Legal counsel engaged (Belgian non-profit specialist) | Founder | 🔵 |
-| Auditor engaged (Big 4 or mid-tier mid for AISBL) | Foundation | 🔵 |
+| Legal counsel engaged (Estonian foundation law) | Founder | 🔵 |
+| Statutory auditor engaged (a member of the Estonian Auditors Association) | Foundation | 🔵 |
 | Foundation statutes drafted and notarized | Foundation + counsel | 🔵 |
 | Foundation registered with Estonian Business Register (or alternative jurisdiction registry) | Counsel | 🔵 |
 | Foundation registry code obtained | Counsel | 🔵 |
@@ -78,10 +80,10 @@ Per [setup-foundation.md](setup-foundation.md):
 | Conflict-of-interest policy adopted | Foundation board | 🔵 |
 | Whistleblower policy adopted | Foundation board | 🔵 |
 | Initial capital deposited (≥ 50 000 EUR equivalent) | Founder | 🔵 |
-| Founder allocation multisig (2-of-3) generated and tested | Founder | 🔵 |
-| Foundation pool multisig (3-of-5) generated and tested | Foundation board | 🔵 |
-| Contributors pool multisig (3-of-5) generated and tested | Foundation board | 🔵 |
-| Validator bootstrap pool multisig (2-of-3) generated and tested | Foundation board | 🔵 |
+| Custody of the founder allocation written and rehearsed (2-of-3) | Founder | 🔵 |
+| Custody of the Foundation pool written and rehearsed (3-of-5) | Foundation board | 🔵 |
+| Custody of the contributors pool written and rehearsed (3-of-5) | Foundation board | 🔵 |
+| Custody of the validator bootstrap pool written and rehearsed (2-of-3) | Foundation board | 🔵 |
 
 ---
 
@@ -89,7 +91,7 @@ Per [setup-foundation.md](setup-foundation.md):
 
 | Item | Owner | Status |
 |---|---|---|
-| Audit cycle 1 firm engaged (Trail of Bits / OtterSec / Hashlock / RV / ChainSec) | Foundation | 🔵 |
+| Audit cycle 1 firm engaged | Foundation | 🔵 |
 | Audit cycle 1 engagement letter signed | Foundation + auditor | 🔵 |
 | Audit cycle 1 kickoff meeting completed | Foundation + auditor | 🔵 |
 | Audit cycle 1 report received | Auditor | 🔵 |
@@ -99,9 +101,9 @@ Per [setup-foundation.md](setup-foundation.md):
 | Audit cycle 2 firm engaged (re-audit of fixes) | Foundation | 🔵 |
 | Audit cycle 2 report received | Auditor | 🔵 |
 | Audit cycle 2 findings: any remaining Critical/High fixed | Founder | 🔵 |
-| Public audit reports published on docs.kern.protocol/audits | Foundation | 🔵 |
+| Public audit reports published on the documentation site, once there is one, and in the repository until then | Foundation | 🔵 |
 | Originality attestation included in each audit report | Auditor | 🔵 |
-| Code-version tags: v1.0.0 (post-audit) | Founder | 🔵 |
+| First stable release tagged (post-audit) | Founder | 🔵 |
 
 ---
 
@@ -119,10 +121,10 @@ Per [setup-foundation.md](setup-foundation.md):
 | Yggdrasil testnet launched | Foundation | 🔵 |
 | Yggdrasil testnet faucet operational | Community / Foundation | 🔵 |
 | Yggdrasil testnet stability validated (60 days uptime) | Foundation | 🔵 |
-| Yggdrasil testnet block explorer deployed (**Heimdall** ships in v1.1-rc; needs deployment) | Foundation | 🟡 |
-| Yggdrasil testnet wallet integration (Ledger app OR Metamask Snap OR Kern Wallet) | Community / Foundation | 🔵 |
+| Yggdrasil testnet block explorer deployed (**Heimdall** ships with the repository; needs deployment) | Foundation | 🟡 |
+| Yggdrasil testnet wallet integration (beyond the reference script) | Community / Foundation | 🔵 |
 | Public testnet stress test: 1M tx without consensus issues | Community + Foundation | 🔵 |
-| Public testnet rollup demo deployed | Founder / Community | 🔵 |
+| Rollup demo (needs transactions that settle a rollup, which do not exist) | Founder / Community | 🔵 |
 
 ---
 
@@ -130,19 +132,20 @@ Per [setup-foundation.md](setup-foundation.md):
 
 | Item | Owner | Status |
 |---|---|---|
-| Genesis distribution finalized (100M KRN, 70/10/14/3/2 + 1% bootstrap baker; matches `genesis.json` as source of truth) | Founder + Foundation board | ✅ |
+| Genesis distribution finalized (100M KRN, 70/10/14/3/2 + 1% bootstrap baker; the table is `genesis.json`) | Founder + Foundation board | ✅ |
 | Founder vesting schedule documented (4y, 1y cliff) | Founder + Foundation | ✅ |
 | Contributors pool allocation policy: [contributors-program.md](contributors-program.md) | Founder + Foundation | ✅ |
-| **Foundation pool and on-chain treasury separated into distinct addresses** (currently share one address in `genesis.json` — must be split for clean accounting and audit) | Founder + Foundation | 🟡 |
-| **Bootstrap baker single-point-of-control mitigated** (the 1M genesis validator stake is the only baker at launch; bring independent validators in as early as possible per [setup-validator.md](setup-validator.md)) | Founder + Foundation | 🟡 |
+| Foundation pool and on-chain treasury at distinct addresses | Founder + Foundation | ✅ |
+| **Several independent validators in the genesis** (the plan has one, with 1M KRN of stake, and no transaction adds a validator: those of the genesis are those of the network, [setup-validator.md](setup-validator.md)) | Founder + Foundation | 🟡 |
 | Initial contributor grants identified | Foundation | 🔵 |
-| Public sale mechanism decided (ICO / Dutch auction / LBP / staged) | Foundation board | 🔵 |
-| Public sale legal review complete (securities classification under MiFID II / Prospectus Regulation per jurisdiction; MiCA only for genuinely non-financial-instrument ancillary tokens) | Securities counsel | 🔵 |
-| Public sale jurisdictional restrictions documented (KYC + IP geofence) | Foundation | 🔵 |
-| Public sale platform selected | Foundation | 🔵 |
-| Public sale runbook published | Foundation | 🔵 |
+| Decision on the public allocation, sold or not, with securities counsel first | Foundation board | 🔵 |
+| If it is sold: mechanism decided (ICO / Dutch auction / LBP / staged) | Foundation board | 🔵 |
+| If it is sold: legal review complete (securities classification under MiFID II / Prospectus Regulation per jurisdiction; MiCA only for genuinely non-financial-instrument ancillary tokens) | Securities counsel | 🔵 |
+| If it is sold: jurisdictional restrictions documented (KYC + IP geofence) | Foundation | 🔵 |
+| If it is sold: platform selected | Foundation | 🔵 |
+| If it is sold: runbook published | Foundation | 🔵 |
 | Validator bootstrap pool distribution rules finalized | Foundation | 🔵 |
-| KRN ticker reserved on relevant exchanges (CoinGecko, CMC) | Foundation | 🔵 |
+| KRN ticker reserved on the lists of tickers | Foundation | 🔵 |
 
 ---
 
@@ -155,7 +158,7 @@ Per [setup-foundation.md](setup-foundation.md):
 | Incident response playbook (consensus halt, exploit, slashing event) | Foundation + Founder | 🔵 |
 | Bug bounty program designed | Foundation | 🔵 |
 | Bug bounty program funded (target: 5-10% of Foundation pool reserved) | Foundation | 🔵 |
-| Bug bounty platform selected (Immunefi / Cantina / self-hosted) | Foundation | 🔵 |
+| Bug bounty platform selected, or self-hosted | Foundation | 🔵 |
 | Security disclosure policy published | Foundation | 🔵 |
 | Security GPG keys published on Foundation site | Foundation | 🔵 |
 | Public communication channels established (forum, Twitter, Discord/Matrix) | Foundation | 🔵 |
@@ -169,13 +172,13 @@ Per [setup-foundation.md](setup-foundation.md) Step 8:
 
 | Item | Owner | Status |
 |---|---|---|
-| Final pool addresses confirmed (replacing placeholder seeds) | Foundation | 🔵 |
-| Final genesis.json generated and reviewed | Foundation + Founder | 🔵 |
+| Final addresses of the pools, the validators and the guardians confirmed, for the network of the genesis | Foundation | 🔵 |
+| Final genesis generated and reviewed | Foundation + Founder | 🔵 |
 | Final genesis_vesting.json generated and reviewed | Foundation | 🔵 |
 | Foundation board members convene (in-person or secure video) | Foundation board | 🔵 |
-| SHA-256 of genesis.json computed | Founder | 🔵 |
+| Hash of the block of level 0 and SHA-256 of its file recorded | Founder | 🔵 |
 | Each board member signs hash with personal GPG key | Foundation board | 🔵 |
-| Foundation GPG key signs genesis.json | Foundation | 🔵 |
+| Foundation GPG key signs the file of the genesis | Foundation | 🔵 |
 | Genesis pinned to IPFS (CID recorded) | Founder | 🔵 |
 | Genesis published to GitHub release tag `midgard-genesis` | Founder | 🔵 |
 | Genesis published to Foundation website with SHA-256 + IPFS CID + signature | Foundation | 🔵 |
@@ -195,9 +198,9 @@ Per [setup-foundation.md](setup-foundation.md) Step 8:
 | Foundation board on standby for incident response | Foundation board | 🔵 |
 | First block produced from agreed genesis (level 1) | Validators | 🔵 |
 | Mainnet announcement (Twitter, blog, press) | Foundation | 🔵 |
-| Public RPC endpoint live (rpc.midgard.kern.protocol) | Community / Foundation | 🔵 |
+| Public RPC endpoint live | Community / Foundation | 🔵 |
 | Block explorer live (**Heimdall** at canonical Foundation-operated URL) | Foundation | 🔵 |
-| KRN distribution to public sale participants (post-genesis) | Foundation | 🔵 |
+| Public allocation distributed, as it is decided (post-genesis) | Foundation | 🔵 |
 | Foundation vesting starts (founder + contributors clocks running) | Foundation | 🔵 |
 
 ---
@@ -211,39 +214,43 @@ Per [setup-foundation.md](setup-foundation.md) Step 8:
 | First treasury proposal submitted and processed | Community | 🔵 |
 | Bug bounty program live and accepting reports | Foundation | 🔵 |
 | First quarterly financial report (Foundation pool spending) | Foundation | 🔵 |
-| Validator set grows from initial 5-10 to 15+ via permissionless registration | Network | 🔵 |
-| First rollup deployed on Midgard | Community | 🔵 |
+| Validator set grows (needs a transaction that registers a validator, which does not exist) | Network | ⛔ |
+| First rollup settled on Midgard (the same) | Community | ⛔ |
 | Public retrospective published (what went well, what didn't) | Foundation | 🔵 |
 
 ---
 
 ## Critical path summary
 
-The shortest realistic critical path from v1.0-rc to Midgard live:
+The critical path from today to Midgard live:
 
 ```
-v1.0-rc (today)
+Today, a release candidate
   │
   ├─→ Foundation incorporation             [3 months]
   │   ├─→ Audit cycle 1 engagement
-  │   └─→ Public sale planning
+  │   └─→ Decision on the public allocation
+  │
+  ├─→ Review by a cryptographer
   │
   ├─→ Audit cycle 1 conducted              [2 months]
   │
   ├─→ Audit findings remediation            [1 month]
   │
+  ├─→ Yggdrasil testnet stability validation [2 months]
+  │
+  ├─→ Testnet fixes                         [2-4 weeks]
+  │
   ├─→ Audit cycle 2                         [1 month]
   │
-  ├─→ Yggdrasil testnet stability validation [2 months in parallel]
-  │
-  ├─→ Public sale conducted                 [1 month, can parallel with audit cycle 2]
+  ├─→ If the public allocation is sold: the sale [1 month, can parallel with audit cycle 2]
   │
   ├─→ Genesis ceremony preparation          [2 weeks]
   │
   └─→ Midgard launch                        Day 0
 ```
 
-Total: **9-12 months** of focused execution. Realistic for a small team; longer for a solo founder.
+The durations are estimates. No date is set.
 
 ---
 

@@ -9,18 +9,20 @@
 #   mkdocs build              # static site → site/
 #   mkdocs gh-deploy          # publish to gh-pages branch
 #
-# The intention is for docs.kern.protocol (or similar) to render this
-# site. All source content stays in this repo under docs/ — mkdocs only
-# adds rendering, navigation, search.
+# No documentation site is published: the pages are read in the
+# repository, and this file builds them on the machine of whoever wants
+# them so. All source content stays in this repo under docs/ — mkdocs only
+# adds rendering, navigation, search. The day a site is published,
+# `site_url` below is its address.
 
 site_name: Kern Protocol Documentation
 site_description: >
-  Reference documentation for Kern — a Layer-1 blockchain combining
-  Ethereum's developer ecosystem with Tezos-style governance,
-  formal verifiability, and bonded Proof-of-Stake delegation.
-site_url: https://docs.kern.protocol/
+  Reference documentation for Kern — a Layer-1 blockchain with native
+  on-chain governance, contracts whose declared invariants the chain
+  checks, and bonded Proof-of-Stake delegation.
+site_url: ""
 repo_url: https://github.com/vaneeckhoutnicolas/kern
-repo_name: kern-protocol/kern
+repo_name: vaneeckhoutnicolas/kern
 edit_uri: edit/main/docs/
 
 # Use docs/ as the source. mkdocs-material is the recommended theme.
@@ -121,7 +123,7 @@ nav:
   - Smart contracts (Skald):
       - Skald language: skald-language.md
       - Static typing: typecheck.md
-      - STO securities compliance: sto-mica.md
+      - Tokenized securities: sto-mica.md
       - Oracle network: oracle-network.md
   - Rollups & EVM:
       - EVM rollups: rollups.md

@@ -46,6 +46,8 @@ from typing import Callable, Dict, List, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = ROOT / "networks" / "devnet"
+# The most validators a devnet has (networks/devnet_bootstrap.py, which is imported once its packages are looked for).
+MOST_VALIDATORS = 100
 
 sys.path.insert(0, str(ROOT / "networks"))
 sys.path.insert(0, str(ROOT))
@@ -54,6 +56,15 @@ sys.path.insert(0, str(ROOT))
 def _bootstrap():
     import devnet_bootstrap
     return devnet_bootstrap
+
+
+def _command(out: Path) -> str:
+    """The command of this program for the devnet of a directory, as the
+    generator gives it (devnet_bootstrap.launcher)."""
+    try:
+        return _bootstrap().launcher(out)
+    except ImportError:                         # a package is missing: `up` and `doctor` say which
+        return "python scripts/devnet.py"
 
 
 # The devnet RPC listens on this machine's loopback only; never send these
@@ -188,7 +199,7 @@ def diagnose(ports: List[int]) -> List[Check]:
     v = sys.version_info
     checks.append(Check("python", v >= (3, 11), f"{v.major}.{v.minor}",
                         "Kern needs Python 3.11 or later: https://www.python.org/downloads/"))
-    missing = [m for m in ("nacl", "aiohttp", "py_ecc") if importlib.util.find_spec(m) is None]
+    missing = [m for m in ("nacl", "aiohttp", "cryptography") if importlib.util.find_spec(m) is None]
     checks.append(Check("python packages", not missing, ", ".join(missing) or "ok",
                         "Install the requirements: python -m pip install -r requirements.txt",
                         [sys.executable, "-m", "pip", "install", "-r",
@@ -280,7 +291,7 @@ def cmd_doctor(args) -> int:
         ports = [b.BASE_RPC_PORT + i for i in range(4)] + [b.EXPLORER_PORT]
     checks = diagnose(ports)
     if report(checks):
-        print("\nready: python scripts/devnet.py up")
+        print(f"\nready: {_command(args.out)} up")
         return 0
     offer_fixes(checks)
     return 1
@@ -318,7 +329,7 @@ def cmd_up(args) -> int:
         time.sleep(2)
     else:
         print("error: the validators did not all reach level 3 in time; "
-              "see `python scripts/devnet.py logs`.", file=sys.stderr)
+              f"see `{_command(out)} logs`.", file=sys.stderr)
         print_status(ports)
         return 1
     print_status(ports)
@@ -446,10 +457,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.validators_given = args.validators is not None
         if args.validators is None:
             args.validators = 4
-        if args.validators < 1:
-            sys.exit("error: --validators must be at least 1")
+        if not 1 <= args.validators <= MOST_VALIDATORS:
+            sys.exit(f"error: --validators must be from 1 to {MOST_VALIDATORS}")
     elif not compose_file(args.out).exists() and args.cmd not in ("down", "doctor"):
-        sys.exit(f"error: no devnet in {args.out}; run `python scripts/devnet.py up` first.")
+        sys.exit(f"error: no devnet in {args.out}; run `{_command(args.out)} up` first.")
     try:
         return args.func(args)
     except subprocess.CalledProcessError as e:

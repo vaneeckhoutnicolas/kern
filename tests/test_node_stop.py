@@ -3,33 +3,20 @@
 """A node that stops takes nothing more and signs nothing more, and it
 stops once, to the end.
 
-Three things were missing.
+From the moment a node stops, because it is asked to or by itself, it
+takes nothing more from its peers, it proposes nothing, it sends nothing
+it had signed, and its engine signs nothing: a proposal for the level
+above a block it could not store is not validated, and nothing is signed
+for it.
 
-A node that could no longer store a block stopped, and went on for a
-moment: only the gossiped block and the finalisation looked at the
-failure. A proposal for the level above the block it had not stored was
-still validated, and the validator signed for it. From the moment a node
-stops, because it is asked to or by itself, it takes nothing more from
-its peers, it proposes nothing, it sends nothing it had signed, and its
-engine signs nothing.
+A signal stops the node there, and `start` returns once the node has
+closed what it opened, whoever stops it: with a peer connected to it,
+where a server waits for its connections to close, and when `start` is
+cancelled, as it is where the system gives no signal to handle.
 
-A node that was asked to stop did not always get to the end. The handler
-of a signal started the stop as a task that nothing awaited, and `start`
-returned as soon as the stop was asked: what ran the node then cancelled
-the stop where it was. With a peer connected to it, where a server waits
-for its connections to close, as it does since Python 3.12, the node
-ended without its last snapshot and without closing its database, and
-an error of the stop stayed in its task. And a `start` that was
-cancelled, as it is where the system gives no signal to handle, closed
-nothing. A signal now stops the node there, and `start` returns once the
-node has closed what it opened, whoever stops it.
-
-A second stop, a second signal for instance, went through the whole stop
-again: two stops at work together ended on an error, and a later one
-wrote a snapshot in a database already closed. A stop that failed on its
-way left the database open, and so did a last snapshot that SQLite
-refused, at the end of a trace. A node stops once, and closes its
-database whatever its stop does.
+A node stops once: a second stop waits for the first and does nothing
+more, and the node closes its database whatever its stop does, a last
+snapshot that SQLite refuses included.
 """
 from __future__ import annotations
 
@@ -44,20 +31,20 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import chain_v1
 import kern.node
+from kern import schemas
 from kern.bft import ConsensusMessage, MsgKind
-from kern.chain import Chain
-from kern.consensus import propose_block
 from kern.node import Node
 from kern.signing_journal import BLOCKS_FILE, JOURNAL_FILE
 from kern.storage import Storage
 
 from test_data_directory import READ_ONLY, STOPS, STOPS_END, _run, _stored, _until, _validator
-from test_phase_e_locking import _endorse_all, _genesis, _keys, _node, _selected, _vote, _vs
+from test_phase_e_locking import LATER, _block, _chain, _keys, _node, _selected, _vote
 from test_start_refusals import _initialised, _one_line, _start
 
 ROOT = Path(__file__).resolve().parent.parent
-BLOCK = "ab" * 32
+BLOCK = "ab" * 48
 HOW = ["asked", "failure"]
 FAILURE = "the node can no longer store its chain"
 FULL = "database or disk is full"
@@ -134,6 +121,11 @@ def _journal(directory):
             for name in (JOURNAL_FILE, BLOCKS_FILE)]
 
 
+def _pair(node):
+    """The identity the validator of `node` signs the next level with."""
+    return node.baker.keyring.at(node.chain.state, node.chain.height + 1)
+
+
 def _closed(node):
     """True when the node has closed its database."""
     try:
@@ -202,13 +194,11 @@ def _command(monkeypatch, directory, key, then):
 def test_an_engine_that_is_stopped_signs_nothing_and_records_nothing(tmp_path):
     directory, node = _alone(tmp_path)
     try:
-        engine, pair = node.bft, node.baker.keypair
-        commit = _vote(pair, MsgKind.ENDORSE, BLOCK, level=2)
+        engine = node.bft
         before = _journal(directory)
         engine.signing_stopped = True
         assert engine.make_proposal(1, 0, BLOCK, -1) is None
         assert engine.on_proposal(1, 0, BLOCK) == []
-        assert engine.adopt_self_commit(commit) is False
         assert _journal(directory) == before and node.journal.records == []
         assert engine.level_state(1).locked_round == engine.level_state(2).locked_round == -1
     finally:
@@ -218,67 +208,51 @@ def test_an_engine_that_is_stopped_signs_nothing_and_records_nothing(tmp_path):
 def test_control_an_engine_that_runs_signs_and_records_as_before(tmp_path):
     directory, node = _alone(tmp_path)
     try:
-        engine, pair = node.bft, node.baker.keypair
-        commit = _vote(pair, MsgKind.ENDORSE, BLOCK, level=2)
+        engine = node.bft
         proposal = engine.make_proposal(1, 0, BLOCK, -1)
-        assert proposal is not None and proposal.verify_signature()
+        assert proposal is not None and proposal.signed_by(node.network_id, node.chain.state)
         assert [vote.kind for vote in engine.on_proposal(1, 0, BLOCK)] == [MsgKind.PREENDORSE, MsgKind.ENDORSE]
-        assert engine.adopt_self_commit(commit) is True
-        assert [record["kind"] for record in node.journal.records] == ["propose", "preendorse", "endorse", "endorse"]
+        assert [record["kind"] for record in node.journal.records] == ["propose", "preendorse", "endorse"]
     finally:
         node.storage.close()
 
 
 def _four(tmp_path):
     """Four validators with equal stakes. Returns the node of one of them,
-    its storage, the first block of their chain with the endorsements of
-    the three others, and the proposal of the second block, which another
-    validator signs."""
+    its storage, the first block of their chain made final by the three
+    others, and the proposal of the second block, which another validator
+    signs."""
     keys = _keys(4)
-    source = _genesis(keys, [100] * 4)
-    genesis = source.blocks[0]
-    first = _proposed(source, _selected(source, 0, keys))
-    second_proposer = _next_proposer(source, first, keys)
+    source = _chain(keys)
+    first = _block(source, keys)
+    above = _chain(keys)
+    above.append({"block": first, "certificate": chain_v1.certificate(first, keys)}, LATER)
+    second_proposer = _selected(above, 0, keys)
     me = next(index for index, pair in enumerate(keys) if pair.address != second_proposer.address)
-    first.endorsements = _endorse_all(keys, first, 0, who=[index for index in range(4) if index != me])
-    first.cert_round = 0
-    source.append(first, require_quorum=True)
-    second = _proposed(source, second_proposer)
-    signed = ConsensusMessage(kind=MsgKind.PROPOSE, level=2, round=0, block_hash=second.hash_hex(),
-                              validator=second_proposer.address, validator_pubkey=second_proposer.public_key_b58,
-                              valid_round=-1)
+    final = {"block": first, "certificate": chain_v1.certificate(first, [pair for index, pair in enumerate(keys)
+                                                                         if index != me])}
+    second = chain_v1.block(above.state, above.head, second_proposer, [])
+    signed = ConsensusMessage(kind=MsgKind.PROPOSE, level=2, round=0,
+                              block_hash=schemas.block_hash(source.network_id, second["header"]).hex(),
+                              validator=second_proposer.address)
     signed.sign(second_proposer)
-    chain = Chain(genesis, _vs(keys), initial_state=_genesis(keys, [100] * 4).state)
-    node, storage = _node(tmp_path, keys, me=me, chain=chain)
-    return node, storage, first, Node._envelope(second, signed, None)
-
-
-def _proposed(chain, pair):
-    return propose_block(parent=chain.head, mempool=[], proposer_keypair=pair, proposer_pubkey_b58=pair.public_key_b58,
-                         state_before=chain.state, round_=0)
-
-
-def _next_proposer(chain, block, keys):
-    """Who proposes at round 0 above `block`, the next block of `chain`."""
-    above = Chain(chain.blocks[0], chain.validators, initial_state=_genesis(keys, [100] * 4).state)
-    above.append(block)
-    return _selected(above, 0, keys)
+    node, storage = _node(tmp_path, keys, me=me, chain=source)
+    return node, storage, final, Node._envelope(second, signed, None)
 
 
 def test_a_validator_that_could_not_store_a_block_signs_nothing_for_the_level_above(tmp_path):
     """The block is finalised by the three other validators and comes by
     gossip, and SQLite refuses to store it: the node stops. The proposal
-    of the next level, built on that block, comes next from the same peer.
-    The node validated it on the chain it held, pre-endorsed it, and sent
-    its vote: a signature from a chain that a restart does not find. It
-    relayed the block it had not stored, too."""
+    of the next level, built on that block, comes next from the same peer:
+    the node does not validate it, signs nothing for it, and relays
+    nothing, not even the block it could not store."""
     node, storage, first, proposal = _four(tmp_path)
     net = _Network()
     node.network = net
     storage.conn.execute("PRAGMA query_only = ON")
 
     async def go():
-        await node._on_block_msg(first.to_dict())
+        await node._on_block_msg(first)
         assert node.failure == f"{STOPS}1 ({READ_ONLY}{STOPS_END}" and node.chain.height == 1
         before = _journal(tmp_path)
         await node._on_proposal_msg(proposal)
@@ -301,7 +275,7 @@ def test_control_a_validator_that_runs_pre_endorses_the_proposal_of_the_level_ab
     node.network = net
 
     async def go():
-        await node._on_block_msg(first.to_dict())
+        await node._on_block_msg(first)
         await asyncio.sleep(0)
         assert node.failure is None and node.chain.height == 1 and [kind for kind, _ in net.sent] == ["block"]
         del net.sent[:]
@@ -326,7 +300,7 @@ def test_a_node_that_stops_proposes_nothing(tmp_path, how):
     before = _journal(directory)
 
     async def during():
-        await node._propose(node.chain.head)
+        await node._propose()
 
     net = _while_it_stops(node, how, during)
     assert net.sent == [] and _journal(directory) == before
@@ -350,8 +324,8 @@ def test_the_engine_of_a_node_that_stops_signs_nothing(tmp_path, how):
 
 @pytest.mark.parametrize("how", HOW)
 def test_the_consensus_loop_of_a_node_that_stops_goes_through_no_round_more(tmp_path, how):
-    """The loop slept when the node stopped. It woke, and went through one
-    more round before it looked: it proposed, and signed."""
+    """The loop sleeps when the node stops. It wakes, and looks before it
+    goes through a round: it proposes nothing, and signs nothing."""
     directory, node = _alone(tmp_path)
     rounds, running = [], []
     refresh = node._refresh_engine
@@ -379,10 +353,10 @@ VOTES = ["from a peer", "its own"]
 @pytest.mark.parametrize("how", HOW)
 @pytest.mark.parametrize("vote_of", VOTES)
 def test_a_node_that_stops_takes_no_vote_and_sends_none(tmp_path, how, vote_of):
-    """A vote from a peer was counted and relayed. A vote the node had
-    signed before it stopped, and not sent yet, was sent."""
+    """A vote from a peer is neither counted nor relayed, and a vote the
+    node signed before it stopped, and has not sent yet, is not sent."""
     _, node = _alone(tmp_path)
-    vote = _vote(node.baker.keypair, MsgKind.PREENDORSE, BLOCK)
+    vote = _vote(_pair(node), MsgKind.PREENDORSE, BLOCK)
 
     async def during():
         if vote_of == "from a peer":
@@ -398,7 +372,7 @@ def test_a_node_that_stops_takes_no_vote_and_sends_none(tmp_path, how, vote_of):
 @pytest.mark.parametrize("vote_of", VOTES)
 def test_control_a_node_that_runs_takes_a_vote_and_sends_it(tmp_path, vote_of):
     _, node = _alone(tmp_path)
-    vote = _vote(node.baker.keypair, MsgKind.PREENDORSE, BLOCK)
+    vote = _vote(_pair(node), MsgKind.PREENDORSE, BLOCK)
     net = _Network()
     node.network = net
 
@@ -466,11 +440,10 @@ def test_a_node_that_is_asked_to_stop_finalises_nothing_more(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_start_returns_once_the_node_is_closed_when_a_signal_stops_it_with_a_peer_connected(tmp_path):
-    """The handler of a signal starts the stop as a task, and nothing
-    awaits that task. With a peer connected, closing the network takes a
-    moment, since Python 3.12: `start` had returned by then, what ran the
-    node ended, and the stop was cancelled where it was, before the last
-    snapshot. The node ended with the code 0, and nothing said it."""
+    """A stop started as a task that nothing awaits, as the handler of a
+    signal could start it, with a peer connected: closing the network takes
+    a moment, since Python 3.12, and `start` returns only once the node has
+    closed what it opened, its last snapshot written."""
     directory, _, key = _initialised(tmp_path)
     node = _validator(directory, key)
     kept = []
@@ -495,7 +468,7 @@ def test_start_returns_once_the_node_is_closed_when_a_signal_stops_it_with_a_pee
 
 def test_a_start_that_is_cancelled_closes_the_node(tmp_path):
     """Where the system gives no signal to handle, an interruption cancels
-    `start`: it ended there, and the node closed nothing."""
+    `start`: the node closes what it opened all the same."""
     directory, _, key = _initialised(tmp_path)
     node = _validator(directory, key)
 
@@ -515,9 +488,8 @@ def test_a_start_that_is_cancelled_closes_the_node(tmp_path):
 
 
 def test_a_second_stop_waits_for_the_first_and_does_nothing_more(tmp_path, caplog):
-    """Two signals, then a third once the node is stopped: each went
-    through the whole stop. Two stops at work together ended on an error,
-    and a later one wrote a snapshot in a closed database."""
+    """Two signals, then a third once the node is stopped: the second waits
+    for the first, and the third does nothing."""
     directory, _, key = _initialised(tmp_path)
     node = _validator(directory, key)
 
@@ -563,7 +535,7 @@ def test_a_signal_while_the_node_stops_for_a_failure_does_nothing_more(tmp_path,
 
 def test_a_stop_that_fails_on_the_way_closes_the_database_all_the_same(tmp_path):
     """An error that is not a refusal keeps its trace: the stop ends on
-    it. The database stayed open behind it."""
+    it, and the database is closed behind it."""
     _, node = _alone(tmp_path)
 
     class Broken(_Network):
@@ -589,8 +561,8 @@ def _no_last_snapshot(monkeypatch):
 
 
 def test_a_last_snapshot_that_sqlite_refuses_closes_the_database_and_is_said_once(tmp_path, monkeypatch, caplog):
-    """The stop ended there, by the error of SQLite: the database stayed
-    open, and nothing was said but a trace."""
+    """The node closes its database all the same, and says once why it
+    has no last snapshot."""
     directory, _, key = _initialised(tmp_path)
     node = _validator(directory, key)
 
@@ -619,7 +591,7 @@ def test_a_last_snapshot_that_sqlite_refuses_closes_the_database_and_is_said_onc
 
 def test_start_says_a_last_snapshot_that_was_refused_on_one_line_and_ends_with_the_code_1(tmp_path, capsys,
                                                                                           monkeypatch):
-    """`start` ended with the code 0."""
+    """And `start` ends with the code 1."""
     directory, _, key = _initialised(tmp_path)
 
     async def a_signal(node, handlers):
@@ -643,10 +615,8 @@ def test_start_says_a_last_snapshot_that_was_refused_on_one_line_and_ends_with_t
 
 def test_start_stops_the_node_once_and_to_the_end_when_two_signals_come_with_a_peer_connected(tmp_path, capsys, caplog,
                                                                                               monkeypatch):
-    """Through the handlers that `start` sets for the signals. Each signal
-    started a stop of its own, as a task that nothing awaited: `start`
-    ended with the code 0 without the last snapshot, or with two stops at
-    work together and the error of one of them."""
+    """Through the handlers that `start` sets for the signals: one stop,
+    to the end, with the last snapshot."""
     directory, _, key = _initialised(tmp_path)
     kept = []
 
@@ -673,8 +643,7 @@ def test_start_stops_the_node_once_and_to_the_end_when_two_signals_come_with_a_p
 
 
 def test_an_error_that_is_not_a_refusal_ends_start_on_it_when_a_signal_stops_the_node(tmp_path, monkeypatch):
-    """The stop was a task that nothing awaited: its error stayed in it,
-    and `start` ended with the code 0."""
+    """The error of the stop is what `start` ends on."""
     directory, _, key = _initialised(tmp_path)
 
     class Broken:

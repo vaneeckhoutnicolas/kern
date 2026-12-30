@@ -6,7 +6,7 @@ kern.zk_claims
 
 Privacy-preserving attestations using zk-SNARKs (v1.1-rc primitive).
 
-The slashable attestation registry (kern.attestation) handles ANY claim
+The slashable attestations of a chain (docs/attestations.md) handle ANY claim
 shape — but most attestations carry sensitive information that the
 issuer should not publicly reveal:
 
@@ -26,9 +26,9 @@ data:
     revealing balance or custodian identity)
 
 zk-SNARKs let the issuer prove these properties without revealing the
-underlying data. Kern already has BN254 (alt_bn128) precompiles (since
-v0.7) which can verify Groth16 proofs on-chain — the same construction
-used by Tornado Cash, zkSync v1, Aztec, and Zcash Sapling.
+underlying data. This module verifies Groth16 proofs over BN254
+(alt_bn128), outside the blocks: the chain records such a claim and does not
+check its proof. Whoever relies on the claim verifies it.
 
 This module provides:
 
@@ -72,25 +72,37 @@ A ZK-claim attestation has the following `claim` field structure:
 
     {
         "proof_system": "groth16-bn254",
-        "verifier_key_hash": "<32-byte hex>",
-        "public_inputs": [<list of int>],
+        "verifier_key_hash": "<48-byte hex: the identifier of the key>",
+        "public_inputs": [<list of texts of digits>],
         "proof": {
-            "a": [<2 x int>],   # G1 point
-            "b": [[<2 x int>], [<2 x int>]],   # G2 point
-            "c": [<2 x int>],   # G1 point
+            "a": [<2 x text of digits>],   # G1 point
+            "b": [[<2 x text of digits>], [<2 x text of digits>]],   # G2 point
+            "c": [<2 x text of digits>],   # G1 point
         },
         "predicate_summary": "human-readable description of what is proved",
     }
 
+The coordinates of a proof pass 64 bits, and its public inputs can, which
+no integer of canonical JSON does: each is written as a text of decimal
+digits without a zero in front, below the prime p of BN254, as a
+coordinate of a verifier key is (docs/api-stability.md, sections 9.2 and
+9.23). Such a claim is an object an attestation of structure version 1
+can carry (section 9.5).
+
 The `predicate_summary` is for human auditors; the cryptographic check
 uses `proof_system`, `verifier_key_hash`, `public_inputs`, and `proof`.
+
+A verifier key is an object of section 9.23, and its identifier is
+H("kern.zk_claims.vk", ...) of its canonical JSON on the network it is
+registered on, as kern.schemas computes it: whoever asks for an
+identifier, or verifies a claim, gives the network identifier.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
 from typing import Any, Dict, List, Optional
+
+from . import keys, schemas
 
 
 # ---------------------------------------------------------------------------
@@ -109,8 +121,9 @@ def build_zk_claim(
     """Build a canonical ZK-claim payload.
 
     Parameters:
-        verifier_key_hash: 32-byte hex string identifying the circuit's
-            verifier key (registered in the schema marketplace).
+        verifier_key_hash: the text of the identifier of the circuit's
+            verifier key (registered in the schema marketplace),
+            `derive_verifier_key_hash`.
         public_inputs: integers that are public inputs to the circuit.
             The proof shows the prover knows witness values such that
             the circuit evaluates to true under these public inputs.
@@ -121,7 +134,11 @@ def build_zk_claim(
         proof_system: defaults to "groth16-bn254"; other systems can be
             referenced as they're standardized (e.g., "plonk-bn254").
 
-    Returns the claim dict ready for inclusion in a make_attest() call.
+    Every number is given as a whole number, and written in the claim as a
+    text of decimal digits. Raises ValueError on a point of another shape,
+    or on a number that is not a whole number.
+
+    Returns the claim dict ready to be the claim of an attestation.
     """
     if len(proof_a) != 2:
         raise ValueError("proof_a must be a 2-element G1 point")
@@ -132,14 +149,22 @@ def build_zk_claim(
     return {
         "proof_system": proof_system,
         "verifier_key_hash": verifier_key_hash,
-        "public_inputs": public_inputs,
+        "public_inputs": [_written(x) for x in public_inputs],
         "proof": {
-            "a": proof_a,
-            "b": proof_b,
-            "c": proof_c,
+            "a": [_written(x) for x in proof_a],
+            "b": [[_written(x) for x in row] for row in proof_b],
+            "c": [_written(x) for x in proof_c],
         },
         "predicate_summary": predicate_summary,
     }
+
+
+def _written(number: Any) -> str:
+    """A whole number as a text of decimal digits, the form of a number
+    beyond 64 bits in canonical JSON (note, section 4.3)."""
+    if type(number) is not int or number < 0:
+        raise ValueError("a coordinate or a public input is a whole number")
+    return str(number)
 
 
 def is_zk_claim(claim: Any) -> bool:
@@ -160,76 +185,92 @@ def is_zk_claim(claim: Any) -> bool:
 # Verifier-key registry
 # ---------------------------------------------------------------------------
 
-def derive_verifier_key_hash(verifier_key_bytes: bytes) -> str:
-    """Compute the canonical hash of a Groth16 verifier key.
+def derive_verifier_key_hash(network_id: bytes, verifier_key: Dict[str, Any]) -> str:
+    """The identifier of a Groth16 verifier key on the network
+    `network_id`: the text of H("kern.zk_claims.vk", ...) of its canonical
+    JSON, 96 characters (docs/api-stability.md, section 9.23).
 
     The verifier key is the public output of the trusted-setup ceremony
-    for a specific circuit. Hashing it gives a stable identifier that
-    can be registered in the schema marketplace and referenced by
-    individual attestations.
+    for a specific circuit: an object of section 9.23, whose coordinates
+    are texts of digits. Its identifier can be registered in the schema
+    marketplace and referenced by individual attestations. Raises
+    kern.schemas.Refused, a ValueError, on what is not a verifier key.
     """
-    return hashlib.blake2b(
-        verifier_key_bytes,
-        digest_size=16,
-        key=b"kern.zk_claims.vk",
-    ).hexdigest()
+    schemas.check("verifier key", verifier_key, network_id)
+    return schemas.verifier_key_id(network_id, verifier_key).hex()
 
 
 # ---------------------------------------------------------------------------
 # Verification: Groth16 over BN254
 # ---------------------------------------------------------------------------
 
-def check_zk_claim_shape(claim: Any) -> bool:
-    """Structural validation only: canonical fields present, proof points
-    are integer pairs, G2 `b` is a 2x2 integer matrix, public inputs are
-    integers. This is what `verify_zk_claim` used to return as its final
-    answer in v1.1-rc; it proves nothing cryptographically.
+def _field_element(value: Any) -> bool:
+    """A number of BN254 as structure version 1 writes it: a `field
+    element` (docs/api-stability.md, section 9.2), a text of decimal digits
+    without a zero in front, below the prime p. The type reads no network."""
+    try:
+        schemas.FIELD_ELEMENT(value, b"")
+    except schemas.Refused:
+        return False
+    return True
 
-    Closes S-MED-2 from the v1.1-rc internal review (non-integer members
-    used to pass)."""
+
+def check_zk_claim_shape(claim: Any) -> bool:
+    """Structural validation only: canonical fields present, the identifier
+    of the verifier key is a text, proof points are pairs of texts of
+    digits, G2 `b` is a 2x2 matrix of them, public inputs are texts of
+    digits, each number below p. It proves nothing cryptographically.
+
+    This is the check of S-MED-2 of the v1.1-rc internal review: a number
+    of a proof or a public input that is anything else is refused, an
+    integer, a boolean or another text among them."""
     if not is_zk_claim(claim):
+        return False
+    if not isinstance(claim["verifier_key_hash"], str):
         return False
     proof = claim["proof"]
 
-    def _ints(v: Any, n: int) -> bool:
-        return (isinstance(v, list) and len(v) == n
-                and all(isinstance(x, int) and not isinstance(x, bool) for x in v))
+    def _numbers(v: Any, n: int) -> bool:
+        return isinstance(v, list) and len(v) == n and all(_field_element(x) for x in v)
 
-    if not _ints(proof.get("a"), 2) or not _ints(proof.get("c"), 2):
+    if not _numbers(proof.get("a"), 2) or not _numbers(proof.get("c"), 2):
         return False
     b = proof.get("b")
-    if not isinstance(b, list) or len(b) != 2 or not all(_ints(row, 2) for row in b):
+    if not isinstance(b, list) or len(b) != 2 or not all(_numbers(row, 2) for row in b):
         return False
     public_inputs = claim.get("public_inputs")
-    if not isinstance(public_inputs, list) or not all(
-        isinstance(x, int) and not isinstance(x, bool) for x in public_inputs
-    ):
+    if not isinstance(public_inputs, list) or not all(_field_element(x) for x in public_inputs):
         return False
     return True
 
 
 def verifier_key_bytes(vk: dict) -> bytes:
-    """Canonical encoding of a Groth16 verifier key, used for its hash.
+    """Canonical encoding of a Groth16 verifier key, used for its
+    identifier: the canonical JSON of an object of section 9.23.
 
     vk = {"alpha1": [x, y], "beta2": [[x_r, x_i], [y_r, y_i]],
           "gamma2": G2, "delta2": G2, "ic": [[x, y], ...]}
-    where len(ic) == number of public inputs + 1."""
-    return json.dumps(vk, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    where every coordinate is a text of digits and len(ic) == number of
+    public inputs + 1."""
+    return keys.canonical_json(vk)
 
 
 def verify_zk_claim(
+    network_id: bytes,
     claim: dict,
     verifier_key_registry: Optional[dict] = None,
 ) -> bool:
-    """Verify a ZK-claim payload cryptographically.
+    """Verify a ZK-claim payload cryptographically, on the network
+    `network_id`.
 
     Steps:
       1. Structural validation (`check_zk_claim_shape`).
       2. proof_system must be "groth16-bn254".
       3. The verifier key is looked up in `verifier_key_registry` by the
-         claim's `verifier_key_hash`, and must hash to that value
-         (`derive_verifier_key_hash(verifier_key_bytes(vk))`), so a
-         registry entry cannot be swapped for another circuit's key.
+         claim's `verifier_key_hash`, must be an object of section 9.23,
+         and must have that identifier on this network
+         (`derive_verifier_key_hash(network_id, vk)`), so a registry entry
+         cannot be swapped for another circuit's key.
       4. Groth16 check on BN254:
              e(A, B) == e(alpha1, beta2) * e(vk_x, gamma2) * e(C, delta2)
          with vk_x = ic[0] + sum(public_inputs[i] * ic[i + 1]),
@@ -253,11 +294,25 @@ def verify_zk_claim(
     if not isinstance(vk, dict):
         return False
     try:
-        if derive_verifier_key_hash(verifier_key_bytes(vk)) != vk_hash:
+        if derive_verifier_key_hash(network_id, vk) != vk_hash:
             return False
     except (TypeError, ValueError):
         return False
-    return _groth16_verify(vk, claim["public_inputs"], claim["proof"])
+    proof = {name: _as_numbers(claim["proof"][name]) for name in ("a", "b", "c")}
+    return _groth16_verify(_as_numbers(vk), _as_numbers(claim["public_inputs"]), proof)
+
+
+def _as_numbers(value: Any) -> Any:
+    """The same lists and objects, each text of digits read as the number
+    it writes. Called only on what the schema of a key or the shape of a
+    claim has checked: texts of digits, in lists and objects."""
+    if isinstance(value, str):
+        return int(value)
+    if isinstance(value, list):
+        return [_as_numbers(item) for item in value]
+    if isinstance(value, dict):
+        return {name: _as_numbers(item) for name, item in value.items()}
+    return value
 
 
 def _groth16_verify(vk: dict, public_inputs: List[int], proof: dict) -> bool:

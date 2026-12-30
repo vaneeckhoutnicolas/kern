@@ -1,5 +1,7 @@
 # Legal audit report
 
+> This page keeps its text as it was written, with the names and the formats of its date: some of the files it names are not in the repository today. [api-stability.md](api-stability.md), section 9, gives the formats and the rules of a node today.
+
 *Internal audit of the Kern reference implementation, documentation, whitepaper, manifesto, and public website conducted to identify and mitigate plagiarism, attribution, trademark, defamation, regulatory misrepresentation, and overclaim risks. This document is published as part of the public repository so that any party considering the project — counsel, regulators, auditors, contributors, journalists — can see the diligence applied. Last audited: May 2026.*
 
 ---
@@ -276,7 +278,7 @@ The legal classification of KRN under MiCA (utility token, asset-referenced toke
 
 Every founder-bio mention has been audited and simplified to the **minimum factual**:
 
-- *founder of [Cogarius]* — verifiable
+- *co-founder of [Cogarius]* — verifiable
 - *contributor to the Tezos ecosystem ([Checker UI])* — link to actual contribution
 - *co-founder of the [Brussels Meetup Blockchain-Ethereum group]* — verifiable
 - *over a decade across technical and business roles in technology and regulated industries* — generic, no employer named (per founder's explicit request to remove employer references)
@@ -291,7 +293,7 @@ No bio asserts:
 
 Final wording:
 
-> *Kern's block-production and finality mechanism is adapted from the Tenderbake family of BFT consensus algorithms. The author (Nicolas Van Eeckhout) is founder of [Cogarius], [contributor to the Tezos ecosystem], and co-founder of the [Meetup Blockchain-Ethereum group in Brussels].*
+> *Kern's block-production and finality mechanism is adapted from the Tenderbake family of BFT consensus algorithms. The author (Nicolas Van Eeckhout) is co-founder of [Cogarius], [contributor to the Tezos ecosystem], and co-founder of the [Meetup Blockchain-Ethereum group in Brussels].*
 
 Credit is given to **technical objects** (the Tenderbake family of algorithms), not to named persons. The founder's affiliations are listed as verifiable facts, not as causal sources of Kern's design.
 

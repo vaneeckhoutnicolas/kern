@@ -1,6 +1,6 @@
 # Disclaimer
 
-*This document is a standing notice from the author of the Kern reference implementation. It is referenced from the README, the whitepaper, the site footer, and the setup guides. By using, deploying, contracting on, or otherwise interacting with the Kern reference implementation or its derived artifacts, you acknowledge that you have read and understood the terms below.*
+*This document is a standing notice from the author of the Kern reference implementation. It is referenced from the README, the whitepaper, and the site footer. By using, deploying, contracting on, or otherwise interacting with the Kern reference implementation or its derived artifacts, you acknowledge that you have read and understood the terms below.*
 
 ---
 
@@ -62,7 +62,7 @@ The KRN token, the mukrn unit, the planned token distribution (documented in [to
 
 ## 6. No security guarantee
 
-The reference implementation, while internally tested (4642 tests passing as of this writing, including property-based fuzzing) and internally reviewed, **has not yet undergone an independent professional security audit**. Two independent audits are a gating item before the Yggdrasil public testnet, and the audit cycle is documented in [post-code-roadmap.md](post-code-roadmap.md) Phase 3 and [setup-auditor.md](setup-auditor.md). Until those audits are complete and their findings remediated, the reference implementation **must be treated as pre-audit software** unsuitable for production deployment with material value at stake.
+The reference implementation, while internally tested (5178 tests passing as of this writing, including property-based fuzzing) and internally reviewed, **has not yet undergone an independent professional security audit**. One independent audit is a gating item before the Yggdrasil public testnet, and a second one before the Midgard mainnet. The audits are described in [post-code-roadmap.md](post-code-roadmap.md), Phases 2 and 4, and in [setup-auditor.md](setup-auditor.md). Until those audits are complete and their findings remediated, the reference implementation **must be treated as pre-audit software** unsuitable for production deployment with material value at stake.
 
 Even after the planned audits, the Software is published under Apache-2.0's "as is" terms; no audit removes that. Bugs may exist; consensus may stall; contracts may fail; data may be lost. Run the Software at your own risk.
 
@@ -97,7 +97,7 @@ A standing legal audit covering plagiarism, attribution, trademark, defamation, 
 
 ## 10. Effect of this notice
 
-This disclaimer is part of the Software's documentation. It is incorporated by reference into every page of the public website (`kern_site/`), into the README of the repository, into the whitepaper, into every setup guide, and (via SPDX-License-Identifier headers) into every source file. **By using, copying, modifying, distributing, deploying, or otherwise interacting with the Software, you accept this disclaimer.** If you do not accept it, do not use the Software.
+This disclaimer is part of the Software's documentation. It is incorporated by reference into every page of the public website (`kern_site/`), into the README of the repository, into the whitepaper, and (via SPDX-License-Identifier headers) into every source file. **By using, copying, modifying, distributing, deploying, or otherwise interacting with the Software, you accept this disclaimer.** If you do not accept it, do not use the Software.
 
 This notice may be amended by the author or, after incorporation, by the Kern Foundation. The version in effect at the time of any given use is the version in the `main` branch of the repository.
 

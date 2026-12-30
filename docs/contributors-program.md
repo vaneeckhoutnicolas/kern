@@ -7,8 +7,8 @@ The big picture: there are **three distinct channels** that pay contributors, ea
 | Channel | Source | Volume (Year 1) | Decision-maker | For what kind of work |
 |---|---|---|---|---|
 | **Genesis contributor pool** | Genesis 3% allocation (3M KRN) | Up to 3M KRN total | Foundation | Pre-mainnet contributions |
-| **Foundation grants** | Foundation 15% pool (15M KRN) | ~1-2M KRN/year typical | Foundation board | Strategic / operational |
-| **Treasury grants** | On-chain treasury (5% of block rewards) | Grows from 0 toward ~50K KRN/year | On-chain vote (50%+1) | Ecosystem / public goods |
+| **Foundation grants** | Foundation 14% pool (14M KRN) | ~1-2M KRN/year typical | Foundation board | Strategic / operational |
+| **Treasury grants** | On-chain treasury (a share of block rewards, 5% on a devnet) | Grows from 0, by 12 500 to 156 250 KRN in a year by calculation (section 3) | Vote of the validators, then a guardian | Ecosystem / public goods |
 
 There is also a future fourth channel — **Retroactive Public Goods Funding (RPGF)** — planned for Year 2 onward, drawing from the on-chain treasury via a quarterly vote with weighted ballots.
 
@@ -27,7 +27,7 @@ Anyone who, **before mainnet launch**, contributed work that materially advanced
 - Documentation work (specification, whitepaper, formal models)
 - Skald applications that bootstrap the ecosystem
 - Validator software (alternative client implementations, in other languages)
-- Wallets, explorers, and tooling that bridge users to the protocol (including extensions to **Heimdall** — Sessions 2-4 of the Heimdall delivery plan are open contribution areas; see [setup-heimdall-operator.md](setup-heimdall-operator.md))
+- Wallets, explorers, and tooling that bridge users to the protocol (including extensions to **Heimdall**; see [setup-heimdall-operator.md](setup-heimdall-operator.md))
 
 ### Allocation process
 
@@ -36,7 +36,7 @@ Allocations are decided by the **Foundation** in consultation with the founder a
 1. **Contribution log**: a public on-chain registry (or, until that's built, a public GitHub doc) of recognized contributions and their attribution.
 2. **Allocation proposals**: the Foundation publishes individual proposals: "X mukrn to address Y for contribution Z, vesting 3 years with 6-month cliff."
 3. **Public comment period**: 14 days for community feedback on each proposal.
-4. **Foundation signoff and execution**: the Foundation multisig releases the KRN from the contributor pool address to the recipient (cliff-and-vest enforced off-chain by holding the locked KRN in the Foundation multisig).
+4. **Foundation signoff and execution**: the Foundation releases the KRN from the contributor pool address to the recipient (cliff-and-vest enforced off-chain by holding the locked KRN).
 
 ### Vesting
 
@@ -50,13 +50,13 @@ Each individual grant from the pool vests **linearly over 3 years with a 6-month
 
 ---
 
-## 2. Foundation grants (15M KRN pool)
+## 2. Foundation grants (14M KRN pool)
 
-The 15% Foundation pool is meant primarily for **operational** spending: paying auditors, infrastructure providers, the legal entity itself, and any future core-team employees. But it can also disburse grants to contributors when the work is strategic enough to warrant Foundation-level prioritization.
+The 14% Foundation pool is meant primarily for **operational** spending: paying auditors, infrastructure providers, the legal entity itself, and any future core-team employees. But it can also disburse grants to contributors when the work is strategic enough to warrant Foundation-level prioritization.
 
 ### What Foundation grants typically pay for
 
-- **Audits.** Trail of Bits, OtterSec, Hashlock, Runtime Verification — these firms cost $50-300K per engagement. The Foundation contracts and pays.
+- **Audits.** The Foundation contracts and pays; [post-code-roadmap.md](post-code-roadmap.md) gives the estimates.
 - **Core development hires.** If/when the Foundation hires a full-time developer, security engineer, or product lead.
 - **Strategic partnerships.** L1 integrations (e.g., a wallet partnership), bridges to other chains, exchange listings.
 - **Bug bounties.** Critical vulnerability rewards. Tier 1 (consensus-level) bounties can reach 5-10% of the total Foundation pool for severe findings.
@@ -64,30 +64,30 @@ The 15% Foundation pool is meant primarily for **operational** spending: paying 
 
 ### Process
 
-The Foundation operates per its bylaws (set up as part of the v1.0-rc Foundation incorporation milestone). Standard practice:
+The Foundation operates per its bylaws (set up with the Foundation). Standard practice:
 
 - **Board approval** for expenditures > 100 000 KRN.
-- **Multisig execution** (e.g., 3-of-5 multisig of Foundation board members).
+- **Custody of the pool** by a rule of the Foundation, for instance the agreement of three of five board members ([setup-foundation.md](setup-foundation.md), Step 3).
 - **Quarterly public reporting** of expenditures.
 - **Annual external audit** of Foundation finances.
 
 ### Why this is separate from on-chain treasury
 
-The on-chain treasury (next section) is voted by stake-holders. That's great for community-aligned decisions, but inappropriate for hiring decisions, audit contracts, or anything requiring legal accountability or confidentiality. The Foundation handles those — same model as Ethereum Foundation, Tezos Foundation, Cosmos Stiftung.
+The payments of the on-chain treasury (next section) are voted by the validators. That's great for community-aligned decisions, but inappropriate for hiring decisions, audit contracts, or anything requiring legal accountability or confidentiality. The Foundation handles those — same model as Ethereum Foundation, Tezos Foundation, Cosmos Stiftung.
 
 ---
 
 ## 3. On-chain treasury grants
 
-The on-chain treasury grows continuously from issuance: 5% of every block reward flows in, in mukrn. It funds **community-governed** projects that should be visible and accountable.
+The on-chain treasury grows continuously from issuance: a share of every block reward flows in, 5% on a devnet. It funds **community-governed** projects that should be visible and accountable.
 
 ### Mechanics
 
-The on-chain treasury is implemented as a Skald contract (see [`governance.md`](governance.md) §"Treasury cycle"). Proposals follow a 2-phase cycle:
+The on-chain treasury is an address that has no key, and its cycle is a set of rules of the protocol (see [`governance.md`](governance.md) §"Treasury cycle"). The bond of a proposal and the length of each phase, in blocks, are constants that the genesis of a network fixes: the bond is 10 KRN on a devnet.
 
-1. **Submission** (14 days): anyone can submit a proposal; submitter posts a 10 KRN bond.
-2. **Vote** (7 days): stake-weighted vote with 50% majority + 25% quorum.
-3. **Execution**: on success, the treasury contract releases funds to the proposed recipients.
+1. **Submission**: whoever holds the bond submits a proposal, with its recipients and its amounts.
+2. **Vote**: the validators vote, each with the square root of its weight. The `yes` are more than half, and the `yes` and the `no` add up to a quarter of all the weights at least.
+3. **Execution**: the vote pays nothing. The first guardian of the treasury releases the payment or cancels it, or two others release it together after a delay. One that nobody releases before the end of its wait is rejected.
 
 ### What treasury grants typically pay for
 
@@ -99,7 +99,7 @@ The on-chain treasury is implemented as a Skald contract (see [`governance.md`](
 
 ### Year 1 expectations
 
-The treasury starts at 0 KRN at mainnet launch and grows from issuance. Rough math: with 100M total supply and ~3% annual issuance giving ~3M new KRN/year, of which 5% goes to treasury = 150 000 KRN/year of inflow. By year 1's end, the treasury has accumulated ~150K KRN — enough to fund 5-15 modest grants.
+The treasury starts at 0 KRN at mainnet launch and grows from issuance, which falls as the share of the supply that is staked rises to its target. By calculation, on 100 000 000 KRN with the parameters of a devnet: with a quarter of the supply staked, 3 125 000 KRN are minted in a year and 156 250 of them go to the treasury; with half of it staked, 250 000 and 12 500.
 
 This is intentionally modest in Year 1. Larger ecosystem investments come from Foundation grants until the treasury matures.
 
@@ -133,7 +133,7 @@ For a contributor who is *also* a validator (running infrastructure as part of t
 - Commission from delegators (default 10% of delegator rewards)
 - Transaction fees from included txs
 
-For a small validator with ~1% of total stake, this works out to roughly 0.25-2.7% annual yield on their stake plus some delegator commission — modest, but it scales with network use and with their growing delegator base.
+Kern promises no return: what a validator receives depends on how much of the supply is staked, on what the treasury takes, on its delegators, and on its being there ([tokenomics.md](tokenomics.md), section 8).
 
 ---
 
@@ -142,11 +142,11 @@ For a small validator with ~1% of total stake, this works out to roughly 0.25-2.
 The deliberate design:
 
 - **Pre-mainnet contributors are paid from genesis** (3% pool) — they bear the highest risk (no network exists yet), they get the most concentrated allocation.
-- **Operational and strategic work is paid by Foundation** — accountable, multisig-controlled, off-chain, with legal continuity.
+- **Operational and strategic work is paid by Foundation** — accountable, off-chain, with legal continuity.
 - **Ecosystem and public-goods work is paid by on-chain treasury** — community-governed, transparent, on-chain auditable.
 - **Validators are paid by network use** — the more activity, the more they earn; aligns infrastructure quality with network success.
 
-This is the same multi-channel structure most successful L1s have converged on. Kern's contribution is to wire it cleanly with on-chain primitives (the treasury cycle is a Skald contract, the slashing-for-equivocation is a transaction kind, the delegation is permissionless) rather than to reinvent the financial logic.
+This is the same multi-channel structure most successful L1s have converged on. Kern's contribution is to wire it cleanly with on-chain primitives (the votes and the payments of the treasury are transactions, so is the report of an equivocation, and anyone who holds KRN can delegate) rather than to reinvent the financial logic.
 
 ---
 
@@ -155,4 +155,4 @@ This is the same multi-channel structure most successful L1s have converged on. 
 - Genesis distribution: [`tokenomics.md`](tokenomics.md) §4
 - Treasury cycle implementation: [`governance.md`](governance.md)
 - Staking and delegation: [`staking.md`](staking.md)
-- Code: [`kern/governance.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/governance.py) (treasury state machine)
+- Code: [`kern/transition.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/transition.py) (the votes of a treasury proposal, the release and the refusal of a payment)

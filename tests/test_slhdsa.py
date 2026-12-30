@@ -560,16 +560,16 @@ def test_the_module_reads_no_clock_no_randomness_and_no_file_and_keeps_no_state(
 # What the pages say
 # ---------------------------------------------------------------------------
 
-def test_the_pages_say_that_the_module_is_written_and_that_the_node_does_not_use_it():
+def test_the_pages_say_what_the_module_is_and_what_the_node_takes_of_it():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     lines = readme.splitlines()
     position = next(i for i, line in enumerate(lines) if " slhdsa.py " in line)
-    assert lines[position].endswith("# SLH-DSA signatures (FIPS 205), two parameter sets; not used by the node yet")
+    assert lines[position].endswith("# SLH-DSA signatures (FIPS 205), two parameter sets, for the backup key")
     assert " composite.py " in lines[position - 1] and " keys.py " in lines[position + 1]
     inventory = (ROOT / "docs" / "cryptographic-inventory.md").read_text(encoding="utf-8")
     section = inventory[inventory.index("\n### 1.7 "):inventory.index("\n## 2. ")]
-    assert ("A sixth module is written as well, and the node does not use it either: `kern/keys.py` alone imports "
-            "it, to build the backup key of an identity.") in section
+    assert ("`kern/keys.py` alone imports it, to build the backup key of an identity, and nothing in the node calls "
+            "its `sign` or its `verify`.") in section
     assert "[`kern/slhdsa.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/slhdsa.py)" in section
     for said in ("SLH-DSA-SHAKE-192s and SLH-DSA-SHAKE-192f", "not the pre-hash mode", "SHAKE256",
                  "It draws no randomness and derives no key", "it is not constant time",
@@ -579,14 +579,14 @@ def test_the_pages_say_that_the_module_is_written_and_that_the_node_does_not_use
     # What the inventory says of the sizes is what the module answers.
     assert "16,224 bytes" in section and "35,664 bytes" in section
     assert (slhdsa.sizes(S)[2], slhdsa.sizes(F)[2]) == (16224, 35664)
-    # The status of the page does not move: the chain signs with Ed25519, and the page says so.
-    assert "No part of Kern is post-quantum today." in inventory
+    # The status of the page says that a backup key signs nothing.
+    assert "the backup key of an account is recorded by the chain and signs nothing in this version" in inventory
     vectors = (ROOT / "tests" / "vectors" / "README.md").read_text(encoding="utf-8")
     assert "`tests/test_slhdsa.py`" in vectors and "`kern.slhdsa`" in vectors and "`kern/slhdsa.py`" in vectors
     assert "The Go program runs their twenty keys" in vectors and "does not sign or verify with it" in vectors
     # The module says it of itself.
     text = slhdsa.__doc__ or ""
-    assert "Nothing in the node uses this module yet" in text
+    assert "The node uses this module" in text
     assert "it is not constant time" in text and "the module draws nothing" in text
 
 

@@ -14,8 +14,8 @@ signs faster.
 This module is the standard and nothing else. It knows nothing of Kern: no
 network, no purpose, no key derivation, no text form, no address.
 
-Nothing in the node uses this module yet: every signature the chain checks
-is still Ed25519 (docs/cryptographic-inventory.md).
+The node uses this module through kern.keys: the backup key of each
+identity it holds is one of its trees.
 
 What it has, under the names of the standard: slh_keygen_internal,
 slh_sign_internal and slh_verify_internal, and over them slh_sign and

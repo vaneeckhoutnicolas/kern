@@ -8,8 +8,11 @@ principles, the signatures on which implementations of Ed25519 disagree
 nonce point equal to the identity), and to give two verdicts on each: the
 one of the rule Kern fixes (docs/hybrid-signatures.md, section 2.5),
 computed here as plain mathematics, and the one of a lenient verifier.
-The cases are kept in tests/vectors/kern/ed25519_edge_cases.json; running
-this file rebuilds them.
+The cases are kept in tests/vectors/kern/ed25519_edge_cases.json. Each case
+that precompile 0x01 can be given has a twin with a message of 32 bytes
+(`build_twins`): the twins are kept in
+tests/vectors/kern/precompile_0x01.json, with what the precompile answers
+to each. Running this file rebuilds both.
 
 Slow and not constant time: this is tooling, never to be used to sign.
 """
@@ -19,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 P = 2**255 - 19
@@ -339,6 +343,170 @@ def build_cases() -> list[dict]:
     return cases
 
 
+def build_twins(message_of: Callable[[bytes], bytes] | None = None) -> list[dict]:
+    """The twins of the cases that precompile 0x01 can be given.
+
+    The input of the precompile is a message of 32 bytes, a public key of
+    32 and a signature of 64 (docs/hybrid-signatures.md, section 3.3). The
+    messages of the cases above are shorter, and four cases are about
+    lengths that input cannot hold. The twin of each of the 27 others is
+    built by the construction of `build_cases`, step for step, with every
+    message it takes replaced by `message_of(message)`, by default the
+    SHA-256 of that message, 32 bytes: a message that `build_cases`
+    searches for is searched for among those. A twin whose key is of small
+    order keeps the R its case finds, whose order the name of the case
+    gives, and its message is the first of those for which R + [k]A = O
+    still holds. A twin has the name, the public key and the comment of its
+    case, and must keep its two verdicts, the one of the rule and the one
+    of a lenient verifier: tests/test_precompile_0x01.py checks that it
+    does. With `message_of` the identity, the list is those 27 cases as
+    `build_cases` gives them. Deterministic."""
+    msg = message_of if message_of is not None else (lambda message: hashlib.sha256(message).digest())
+    seed = hashlib.sha512(b"kern ed25519 edge cases").digest()[:32]
+    a_scalar, _ = secret_scalar(seed)
+    a_point = mul(a_scalar, B)
+    a_enc = encode(a_point)
+    torsion = torsion_points()
+    t8 = next(t for t in torsion if order(t) == 8)
+    zero = bytes(32)
+    cases: list[dict] = []
+
+    def s_bytes(s: int) -> bytes:
+        return s.to_bytes(32, "little")
+
+    def case(name: str, pk: bytes, message: bytes, sig: bytes, comment: str) -> None:
+        cases.append({"name": name, "public_key": pk.hex(), "message": message.hex(),
+                      "signature": sig.hex(), "comment": comment})
+
+    def first_message(predicate, tag: bytes) -> bytes:
+        for i in range(100000):
+            m = msg(tag + b" " + str(i).encode())
+            if predicate(m):
+                return m
+        raise AssertionError(tag)
+
+    # Controls.
+    honest = sign(seed, msg(b"kern"))
+    case("honest", a_enc, msg(b"kern"), honest, "An ordinary signature.")
+    case("honest, another message", a_enc, msg(b"kern!"), honest,
+         "An ordinary signature, checked against another message.")
+
+    # S that is not canonical.
+    s = int.from_bytes(honest[32:], "little")
+    case("S plus the group order", a_enc, msg(b"kern"), honest[:32] + s_bytes(s + L),
+         "The scalar S of a valid signature replaced by S + L: the same value "
+         "modulo the group order, another encoding.")
+    case("S with the top bits set", a_enc, msg(b"kern"), honest[:32] + s_bytes(s | (0xE0 << 248)),
+         "The scalar S of a valid signature with its three top bits set.")
+
+    # A public key of small order, with S = 0. The twin keeps the R its case finds, whose order the name of the case
+    # gives: its message is the first for which R + [k]A = O still holds.
+    for a_pt in torsion:
+        same_order = [t for t in torsion if order(t) == order(a_pt)]
+        which = f", point {same_order.index(a_pt) + 1}" if len(same_order) > 1 else ""
+        encodings = [("canonical", encode(a_pt))]
+        if a_pt[0] == 0:
+            encodings.append(("sign bit set although x is 0", encode(a_pt, flip_sign=True)))
+        if a_pt[1] < 19:
+            encodings.append(("y written as y + p", encode(a_pt, noncanonical_y=True)))
+        for label, pk in encodings:
+            found = None
+            for i in range(4000):
+                m = b"kern small order " + str(i).encode()                   # the message of the case
+                for r_pt in torsion:
+                    r_enc = encode(r_pt)
+                    if add(r_pt, mul(challenge(r_enc, pk, m), a_pt)) == IDENTITY:
+                        found = (r_pt, r_enc)
+                        break
+                if found:
+                    break
+            assert found is not None
+            r_pt, r_enc = found
+            m = first_message(lambda message: add(r_pt, mul(challenge(r_enc, pk, message), a_pt)) == IDENTITY,
+                              b"kern small order")
+            case(f"public key of order {order(a_pt)}{which} ({label}), R of order {order(r_pt)}, S zero",
+                 pk, m, r_enc + zero,
+                 "Nobody holds a secret for this key. [S]B = R + [k]A holds because "
+                 "everything lies in the small subgroup.")
+
+    # An honest key and a nonce point that is the identity: S = k a.
+    m = msg(b"kern identity R")
+    for label, r_enc, comment in (
+            ("", encode(IDENTITY), "Made by the key holder with the nonce 0. [S]B = R + [k]A holds exactly, "
+                                   "and S / k is the secret scalar: such a signature gives the key away."),
+            (" written as p + 1", encode(IDENTITY, noncanonical_y=True),
+             "The same with the identity encoded as y = p + 1."),
+            (" with the sign bit set", encode(IDENTITY, flip_sign=True),
+             "The same with the sign bit set although x is 0.")):
+        k = challenge(r_enc, a_enc, m)
+        case("honest key, R is the identity" + label, a_enc, m, r_enc + s_bytes(k * a_scalar % L), comment)
+
+    # An honest key and R of order 8: holds only once multiplied by the cofactor.
+    r_enc = encode(t8)
+    k = challenge(r_enc, a_enc, m)
+    case("honest key, R of order 8", a_enc, m, r_enc + s_bytes(k * a_scalar % L),
+         "8[S]B = 8R + 8[k]A holds, [S]B = R + [k]A does not.")
+
+    # A public key of mixed order: an ordinary key plus a point of order 8.
+    mixed = encode(add(a_point, t8))
+    r = 0x1234567890ABCDEF1234567890ABCDEF % L
+    r_enc = encode(mul(r, B))
+    m0 = first_message(lambda message: challenge(r_enc, mixed, message) % 8 == 0, b"kern mixed key")
+    case("public key of mixed order, challenge multiple of 8", mixed, m0,
+         r_enc + s_bytes((r + challenge(r_enc, mixed, m0) * a_scalar) % L),
+         "The key is an ordinary key plus a point of order 8. [S]B = R + [k]A holds "
+         "because [k] cancels the small part, but the key is not in the subgroup of "
+         "prime order.")
+    m1 = first_message(lambda message: challenge(r_enc, mixed, message) % 8 == 1, b"kern mixed key")
+    case("public key of mixed order, challenge not multiple of 8", mixed, m1,
+         r_enc + s_bytes((r + challenge(r_enc, mixed, m1) * a_scalar) % L),
+         "8[S]B = 8R + 8[k]A holds, [S]B = R + [k]A does not.")
+
+    # An honest key and R of mixed order.
+    r_mixed = encode(add(mul(r, B), t8))
+    m = msg(b"kern mixed R")
+    case("honest key, R of mixed order", a_enc, m,
+         r_mixed + s_bytes((r + challenge(r_mixed, a_enc, m) * a_scalar) % L),
+         "8[S]B = 8R + 8[k]A holds, [S]B = R + [k]A does not.")
+
+    # Both of mixed order, with small parts that cancel.
+    found = None
+    for i in range(4000):
+        m = msg(b"kern mixed both " + str(i).encode())
+        for t in torsion[1:]:
+            r_enc = encode(add(mul(r, B), t))
+            k = challenge(r_enc, mixed, m)
+            if add(t, mul(k, t8)) == IDENTITY:
+                found = (m, r_enc, k)
+                break
+        if found:
+            break
+    assert found is not None
+    m, r_enc, k = found
+    case("public key and R of mixed order, small parts cancel", mixed, m,
+         r_enc + s_bytes((r + k * a_scalar) % L),
+         "[S]B = R + [k]A holds exactly, with a key and a nonce point that both "
+         "carry a point of small order: neither is in the subgroup of prime order.")
+
+    # A public key written with y >= p, not of small order: nobody can sign for it.
+    y = 2
+    while True:
+        x = recover_x(y, 0)
+        if x is not None and order((x, y)) > 8:
+            break
+        y += 1
+    assert x is not None
+    case(f"public key written as y + p (y = {y}), ordinary signature bytes",
+         encode((x, y), noncanonical_y=True), msg(b"kern"), honest,
+         "An encoding that is not canonical, of a point nobody holds a secret for.")
+
+    # A value that is not a point. The four cases of lengths have no twin: the input holds none of them.
+    assert recover_x(2, 0) is None
+    case("public key that is not a point", (2).to_bytes(32, "little"), msg(b"kern"), honest,
+         "No point of the curve has y = 2.")
+    return cases
+
+
 def is_a_key(pk: bytes) -> bool:
     """Rule 2 of the rule of Kern, alone: `pk` is the canonical encoding of
     a point of the subgroup of prime order, other than the identity. It is
@@ -375,7 +543,61 @@ def build_key_cases() -> list[dict]:
     return keys
 
 
+# ---------------------------------------------------------------- precompile 0x01
+
+PRECOMPILE_INPUT_BYTES = 128            # the message, the public key and the signature
+
+
+def signer_address(network_id: bytes, public_key: bytes) -> bytes:
+    """The address of a key inside the Mini-EVM: the first 20 bytes of the
+    SHA3-384 of the domain, its length in front, the network and the key
+    (docs/hybrid-signatures.md, sections 4.1 and 8)."""
+    domain = b"kern.evm.signer"
+    return hashlib.sha3_384(bytes([len(domain)]) + domain + network_id + public_key).digest()[:20]
+
+
+def precompile_answer(network_id: bytes, data: bytes) -> bytes:
+    """What precompile 0x01 returns for an input: 12 zero bytes and the
+    address of the key when the input has 128 bytes and its signature is
+    valid under the rule, 32 zero bytes otherwise."""
+    if len(data) != PRECOMPILE_INPUT_BYTES or not strict_verify(data[32:64], data[:32], data[64:]):
+        return bytes(32)
+    return bytes(12) + signer_address(network_id, data[32:64])
+
+
+def build_precompile_document(network_id: bytes) -> dict:
+    """The content of precompile_0x01.json: the twins with their two
+    verdicts, and two inputs of another length, both made of the one of the
+    honest twin, each with what the precompile answers on a network.
+    Deterministic."""
+    twins, inputs = build_twins(), {}
+    for twin in twins:
+        pk, m, sig = (bytes.fromhex(twin[k]) for k in ("public_key", "message", "signature"))
+        inputs[twin["name"]] = m + pk + sig
+        twin["valid"], twin["lenient"] = strict_verify(pk, m, sig), lenient_verify(pk, m, sig)
+        twin["answer"] = precompile_answer(network_id, m + pk + sig).hex()
+    honest = inputs["honest"]
+    lengths = [{"name": f"input of {len(data)} bytes", "input": data.hex(), "comment": comment,
+                "answer": precompile_answer(network_id, data).hex()}
+               for data, comment in ((honest[:-1], "The input of the honest twin without its last byte."),
+                                     (honest + bytes(1), "The input of the honest twin, then one byte more."))]
+    return {
+        "description": "What precompile 0x01 answers, on the network `network_id`. `twins`: for each of the 27 cases "
+                       "of ed25519_edge_cases.json whose key has 32 bytes and signature 64, the same construction "
+                       "with a message of 32 bytes; `valid` and `lenient` are its two verdicts, those of its case "
+                       "(docs/hybrid-signatures.md, section 2.5), and the input is the message, the key and the "
+                       "signature. `lengths`: inputs of another length than 128 bytes, refused on their length "
+                       "alone. `answer`: 12 zero bytes and the address of the key inside the Mini-EVM for a valid "
+                       "signature (section 8), 32 zero bytes otherwise.",
+        "generator": "tests/ed25519_reference.py",
+        "network_id": network_id.hex(),
+        "twins": twins,
+        "lengths": lengths,
+    }
+
+
 CASES = Path(__file__).resolve().parent / "vectors" / "kern" / "ed25519_edge_cases.json"
+PRECOMPILE = CASES.with_name("precompile_0x01.json")
 
 
 if __name__ == "__main__":
@@ -405,4 +627,9 @@ if __name__ == "__main__":
     print(f"wrote {out}: {len(built)} cases, {sum(c['valid'] for c in built)} valid, "
           f"{sum(c['lenient'] and not c['valid'] for c in built)} accepted only by a lenient verifier; "
           f"{len(keys)} public keys, {sum(c['valid'] for c in keys)} valid",
+          file=sys.stderr)
+    network = bytes.fromhex(json.loads(CASES.with_name("profile.json").read_text(encoding="utf-8"))["network_id"])
+    kept = build_precompile_document(network)
+    PRECOMPILE.write_text(json.dumps(kept, indent=1) + "\n", encoding="utf-8", newline="\n")
+    print(f"wrote {PRECOMPILE}: {len(kept['twins'])} twins, {len(kept['lengths'])} inputs of another length",
           file=sys.stderr)

@@ -9,7 +9,7 @@ This document is the technical companion to [AUTHORS](https://github.com/vaneeck
 
 ## 1. The originality claim
 
-The Kern reference implementation at v1.0-rc is **original Python source code** authored under the direction and design specification of **Nicolas Van Eeckhout** — founder of [Cogarius](https://www.cogarius.com), [contributor to the Tezos ecosystem](https://github.com/tezos-checker/checker-ui), and co-founder of the [Brussels Meetup Blockchain-Ethereum group](https://www.meetup.com/meetup-blockchain-ethereum-bruxelles/). It is not a fork, port, or copy of any other blockchain codebase.
+The Kern reference implementation is **original Python source code** authored under the direction and design specification of **Nicolas Van Eeckhout** — co-founder of [Cogarius](https://www.cogarius.com), [contributor to the Tezos ecosystem](https://github.com/tezos-checker/checker-ui), and co-founder of the [Brussels Meetup Blockchain-Ethereum group](https://www.meetup.com/meetup-blockchain-ethereum-bruxelles/). It is not a fork, port, or copy of any other blockchain codebase.
 
 ### What "original" means here
 
@@ -17,7 +17,7 @@ Specifically:
 
 - **No source code is copied from any external project.** Every line of Python in `kern/` was written for Kern.
 - **External public specifications are implemented from spec.** The Mini-EVM takes the numbers of its instructions and its gas constants from the Ethereum Yellow Paper (a public specification), for the subset it executes, and `docs/api-stability.md` (sections 2.8 and 2.9) says where its rules are its own; the BN254 curve uses the public BN128 parameters, and the pairing precompile reads the input layout of EIP-197. Implementing a public specification is not copying — it is what every implementor does.
-- **Design influences are noted in code where relevant.** Where Kern's design implements a pattern that is already part of the public state-of-the-art in blockchain design (e.g., delegated Proof-of-Stake, dual-track on-chain governance), the relevant code includes a brief comment noting the pattern (e.g., `# stake delegation (bonded since v1.1-rc Phase D)`), but the implementation itself is fresh Python.
+- **Design influences are noted in code where relevant.** Where Kern's design implements a pattern that is already part of the public state-of-the-art in blockchain design (e.g., delegated Proof-of-Stake, dual-track on-chain governance), the relevant code includes a brief comment noting the pattern (e.g., the lock and the valid round, in `kern/bft.py`), but the implementation itself is fresh Python.
 - **External libraries are imported, never copied:** `py_ecc` (Ethereum Foundation's reference Python BN128 library), `pynacl`, `aiohttp` and `cryptography`. They are imported via Python's standard import mechanism and declared in `requirements.txt` and `pyproject.toml`. No library's source code is vendored into this repo.
 - **Official test vectors are kept as unchanged copies, and say so.** `tests/vectors` holds test vectors published by the IETF (RFC 10073), NIST and Project Wycheproof. They are data for the tests, not code of Kern: each directory carries its notice or its licence, and `tests/vectors/SOURCES.json` records the repository, the commit and the SHA-256 of every file.
 
@@ -27,7 +27,7 @@ If you want to verify this independently:
 
 ```bash
 # 1. Search for any disclaimer-style references to external code:
-grep -rni "copied from\|adapted from\|fork of\|borrowed from\|taken from" \
+grep -rni "copied from\|adapted from\|forked from\|borrowed from" \
     --include="*.py" .
 # Expected: zero matches.
 
@@ -64,8 +64,8 @@ Beyond the source code itself, the **identity** of Kern is original to Nicolas V
 | The Norse cosmology naming for networks (**Yggdrasil** testnet, **Midgard** mainnet) | Original conception |
 | The Kern address format (`kn1...` base58check prefix) | Original encoding choice |
 | The dual-track governance with proposal bonds + delegated voting + quadratic treasury + equivocation slashing | Original synthesis — no other protocol has all four together |
-| The split between Foundation pool (15M, off-chain) and on-chain treasury (grows from issuance) | Original design choice |
-| The 100M genesis with 70/10/15/3/2 split | Original parameterization (modeled on Ethereum 2014 template but Nicolas's specific numbers) |
+| The split between Foundation pool (14M, off-chain) and on-chain treasury (grows from issuance) | Original design choice |
+| The 100M genesis with 70/10/14/3/2/1 split | Original parameterization (modeled on Ethereum 2014 template but Nicolas's specific numbers) |
 | The integration of the Mini-EVM and its fraud proofs with native Skald and BFT consensus | Original system design |
 
 ---
@@ -130,14 +130,14 @@ This means: even if Nicolas were to transfer all economic rights in Kern to a fo
 
 ## 5. Public claim of authorship
 
-This repository, the v1.0-rc tagged release, and every git commit in the history through v1.0-rc are the canonical public record of Nicolas Van Eeckhout's authorship of Kern.
+This repository, its tagged releases, and every git commit in its history are the canonical public record of Nicolas Van Eeckhout's authorship of Kern.
 
 To establish the public claim further:
 
 - The whitepaper ([docs/whitepaper.md](whitepaper.md)) is published in this repository with Nicolas's attribution.
 - The executive summary ([docs/executive-summary.md](executive-summary.md)) is published with Nicolas's attribution.
 - The AUTHORS file at the repository root is the canonical authorship record.
-- The git tag `v1.0.0rc1` is signed (recommended: `git tag -s`) by Nicolas's GPG key, creating a cryptographic attestation of authorship at a specific date.
+- The release tags are signed ([release-tagging.md](release-tagging.md)), which ties the author of the signature to the content of the tag.
 
 When the repository is published to GitHub at `github.com/vaneeckhoutnicolas/kern`, the GitHub commit history provides a third-party timestamp service for every commit, further establishing the authorship timeline.
 
@@ -145,7 +145,7 @@ When the repository is published to GitHub at `github.com/vaneeckhoutnicolas/ker
 
 For the author going forward:
 
-1. **Sign every release tag** with `git tag -s vX.Y.Z` (requires GPG key configured).
+1. **Sign every release tag** with `git tag -s vX.Y.Z` (the signature is set up in [release-tagging.md](release-tagging.md), Step 1).
 2. **Use a stable identity** in git commits: `git config user.name "Nicolas Van Eeckhout"` and `user.email` pointing to a long-term professional email.
 3. **Mention authorship in talks and publications** — Kern conferences, papers, presentations.
 4. **Reserve the brand** — register trademark for "Kern" in the relevant jurisdictions when Foundation is set up. Trademark protects the *name* even after the source code is widely forked.
@@ -194,7 +194,7 @@ Including in your report:
 
 ## Summary
 
-The Kern reference implementation at v1.0-rc is:
+The Kern reference implementation is:
 
 - ✅ **Original** Python source written for Kern
 - ✅ **Properly attributed** to Nicolas Van Eeckhout in every file's SPDX header

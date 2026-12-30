@@ -5,10 +5,13 @@
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
 
+import chain_v1
+import identities_v1
 from kern.forced_inclusion import (
     DEFAULT_INCLUSION_DEADLINE_BLOCKS,
     MAILBOX_SKALD,
@@ -18,8 +21,10 @@ from kern.forced_inclusion import (
     get_mailbox_skald_source,
 )
 
+NETWORK = identities_v1.NETWORK                 # the network identifier of the vectors
 
-def _entry(rollup_id="kern-evm-1", sender="kn1aaa", posted_at=100, deadline=10):
+
+def _entry(rollup_id="kern-evm-1", sender=chain_v1.address("a sender"), posted_at=100, deadline=10):
     return MailboxEntry(
         rollup_id=rollup_id,
         sender=sender,
@@ -31,7 +36,7 @@ def _entry(rollup_id="kern-evm-1", sender="kn1aaa", posted_at=100, deadline=10):
 
 
 def test_post_entry_to_mailbox():
-    mb = Mailbox(rollup_id="kern-evm-1")
+    mb = Mailbox(rollup_id="kern-evm-1", network_id=NETWORK)
     e = _entry()
     ok, _ = mb.post(e)
     assert ok
@@ -39,7 +44,7 @@ def test_post_entry_to_mailbox():
 
 
 def test_post_duplicate_rejected():
-    mb = Mailbox(rollup_id="kern-evm-1")
+    mb = Mailbox(rollup_id="kern-evm-1", network_id=NETWORK)
     e = _entry()
     mb.post(e)
     ok, reason = mb.post(e)
@@ -48,7 +53,7 @@ def test_post_duplicate_rejected():
 
 
 def test_post_wrong_rollup_rejected():
-    mb = Mailbox(rollup_id="kern-evm-1")
+    mb = Mailbox(rollup_id="kern-evm-1", network_id=NETWORK)
     e = _entry(rollup_id="kern-evm-2")
     ok, reason = mb.post(e)
     assert not ok
@@ -56,20 +61,20 @@ def test_post_wrong_rollup_rejected():
 
 
 def test_sequencer_includes_before_deadline():
-    mb = Mailbox(rollup_id="kern-evm-1")
+    mb = Mailbox(rollup_id="kern-evm-1", network_id=NETWORK)
     e = _entry()
     mb.post(e)
-    h = e.hash_hex()
+    h = e.hash_hex(NETWORK)
     ok, _ = mb.mark_included(h, batch_index=5)
     assert ok
-    assert e.status == MailboxStatus.INCLUDED
-    assert e.included_in_batch == 5
+    assert mb.entries[h].status == MailboxStatus.INCLUDED
+    assert mb.entries[h].included_in_batch == 5
     assert len(mb.included()) == 1
     assert len(mb.pending()) == 0
 
 
 def test_overdue_detection():
-    mb = Mailbox(rollup_id="kern-evm-1")
+    mb = Mailbox(rollup_id="kern-evm-1", network_id=NETWORK)
     e = _entry(posted_at=100, deadline=10)  # deadline at level 110
     mb.post(e)
     # Not overdue yet at level 105
@@ -80,42 +85,42 @@ def test_overdue_detection():
 
 
 def test_prove_omission_slashes_sequencer():
-    mb = Mailbox(rollup_id="kern-evm-1")
+    mb = Mailbox(rollup_id="kern-evm-1", network_id=NETWORK)
     e = _entry(posted_at=100, deadline=10)
     mb.post(e)
     ok, reason, slashed = mb.prove_omission(
-        entry_hash=e.hash_hex(),
+        entry_hash=e.hash_hex(NETWORK),
         current_l1_level=200,           # well past deadline
         sequencer_bond=1_000_000_000,
         slash_pct=10,
     )
     assert ok, reason
     assert slashed == 100_000_000  # 10% of bond
-    assert e.status == MailboxStatus.OMITTED
+    assert mb.entries[e.hash_hex(NETWORK)].status == MailboxStatus.OMITTED
     assert mb.total_slashed == slashed
 
 
 def test_cannot_prove_omission_before_deadline():
-    mb = Mailbox(rollup_id="kern-evm-1")
+    mb = Mailbox(rollup_id="kern-evm-1", network_id=NETWORK)
     e = _entry(posted_at=100, deadline=10)
     mb.post(e)
     ok, reason, _ = mb.prove_omission(
-        entry_hash=e.hash_hex(),
+        entry_hash=e.hash_hex(NETWORK),
         current_l1_level=105,           # still within deadline
         sequencer_bond=1_000_000_000,
     )
     assert not ok
     assert "deadline not yet reached" in reason
-    assert e.status == MailboxStatus.PENDING
+    assert mb.entries[e.hash_hex(NETWORK)].status == MailboxStatus.PENDING
 
 
 def test_cannot_prove_omission_of_included_entry():
-    mb = Mailbox(rollup_id="kern-evm-1")
+    mb = Mailbox(rollup_id="kern-evm-1", network_id=NETWORK)
     e = _entry(posted_at=100, deadline=10)
     mb.post(e)
-    mb.mark_included(e.hash_hex(), batch_index=1)
+    mb.mark_included(e.hash_hex(NETWORK), batch_index=1)
     ok, reason, _ = mb.prove_omission(
-        entry_hash=e.hash_hex(),
+        entry_hash=e.hash_hex(NETWORK),
         current_l1_level=200,
         sequencer_bond=1_000_000_000,
     )
@@ -124,28 +129,28 @@ def test_cannot_prove_omission_of_included_entry():
 
 
 def test_force_include_overdue_entries():
-    mb = Mailbox(rollup_id="kern-evm-1")
-    e1 = _entry(posted_at=100, deadline=10, sender="kn1aaa")
-    e2 = _entry(posted_at=101, deadline=10, sender="kn1bbb")
+    mb = Mailbox(rollup_id="kern-evm-1", network_id=NETWORK)
+    e1 = _entry(posted_at=100, deadline=10, sender=chain_v1.address("a sender"))
+    e2 = _entry(posted_at=101, deadline=10, sender=chain_v1.address("another sender"))
     mb.post(e1)
     mb.post(e2)
 
     ok, reason, accepted = mb.force_include(
-        entry_hashes=[e1.hash_hex(), e2.hash_hex()],
+        entry_hashes=[e1.hash_hex(NETWORK), e2.hash_hex(NETWORK)],
         current_l1_level=200,
     )
     assert ok, reason
     assert len(accepted) == 2
-    assert e1.status == MailboxStatus.FORCE_INCLUDED
-    assert e2.status == MailboxStatus.FORCE_INCLUDED
+    assert mb.entries[e1.hash_hex(NETWORK)].status == MailboxStatus.FORCE_INCLUDED
+    assert mb.entries[e2.hash_hex(NETWORK)].status == MailboxStatus.FORCE_INCLUDED
 
 
 def test_force_include_rejects_not_yet_overdue():
-    mb = Mailbox(rollup_id="kern-evm-1")
+    mb = Mailbox(rollup_id="kern-evm-1", network_id=NETWORK)
     e = _entry(posted_at=100, deadline=10)
     mb.post(e)
     ok, reason, _ = mb.force_include(
-        entry_hashes=[e.hash_hex()],
+        entry_hashes=[e.hash_hex(NETWORK)],
         current_l1_level=105,           # not overdue
     )
     assert not ok
@@ -153,9 +158,9 @@ def test_force_include_rejects_not_yet_overdue():
 
 
 def test_force_include_rejects_unknown_hash():
-    mb = Mailbox(rollup_id="kern-evm-1")
+    mb = Mailbox(rollup_id="kern-evm-1", network_id=NETWORK)
     ok, reason, _ = mb.force_include(
-        entry_hashes=["00" * 32],
+        entry_hashes=["00" * 48],
         current_l1_level=200,
     )
     assert not ok

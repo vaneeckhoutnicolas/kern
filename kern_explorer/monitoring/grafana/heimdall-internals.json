@@ -7,7 +7,7 @@
   "panels": [
     {
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
-      "gridPos": {"h": 4, "w": 6, "x": 0, "y": 0},
+      "gridPos": {"h": 4, "w": 8, "x": 0, "y": 0},
       "id": 1,
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "textMode": "auto"},
       "targets": [{"expr": "heimdall_indexed_blocks_total", "refId": "A"}],
@@ -17,7 +17,7 @@
     {
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "thresholds": {"steps": [{"color": "green", "value": null}, {"color": "orange", "value": 60}, {"color": "red", "value": 300}]}, "unit": "s"}},
-      "gridPos": {"h": 4, "w": 6, "x": 6, "y": 0},
+      "gridPos": {"h": 4, "w": 8, "x": 8, "y": 0},
       "id": 2,
       "options": {"colorMode": "background", "reduceOptions": {"calcs": ["lastNotNull"]}, "textMode": "auto"},
       "targets": [{"expr": "kern_chain_head_age_seconds", "refId": "A"}],
@@ -26,20 +26,11 @@
     },
     {
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
-      "gridPos": {"h": 4, "w": 6, "x": 12, "y": 0},
+      "gridPos": {"h": 4, "w": 8, "x": 16, "y": 0},
       "id": 3,
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "textMode": "auto"},
       "targets": [{"expr": "kern_indexed_accounts_total", "refId": "A"}],
       "title": "Distinct accounts seen",
-      "type": "stat"
-    },
-    {
-      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
-      "gridPos": {"h": 4, "w": 6, "x": 18, "y": 0},
-      "id": 4,
-      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "textMode": "auto"},
-      "targets": [{"expr": "kern_originated_contracts_total", "refId": "A"}],
-      "title": "Originated contracts",
       "type": "stat"
     },
     {

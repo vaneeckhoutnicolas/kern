@@ -22,7 +22,7 @@ here:
   their level;
 - the pages.
 
-Nothing in the node uses the module (tests/test_crypto_inventory.py).
+The node uses the module (tests/test_crypto_inventory.py).
 """
 
 from __future__ import annotations
@@ -154,7 +154,7 @@ def test_the_module_reads_neither_the_reference_nor_a_file():
     for name in ("time", "datetime", "random", "os", "sys", "secrets", "hashlib"):
         assert name not in imported, name
     assert source.isascii() and "\r" not in source
-    assert "Nothing in the node uses this module yet" in (transition.__doc__ or "")
+    assert "The node uses this module" in (transition.__doc__ or "")
     # Every function is at the top of the module, and none keeps anything between two calls: no global is
     # written after the module is loaded.
     tree = ast.parse(source)
@@ -234,7 +234,7 @@ def test_proposals_are_decided_as_the_vectors_say():
         assert (record["before"], record["protocol"], record["treasury"]) == given, record["why"]
     phases = Counter(phase for record in FILE["decisions"] for track in ("protocol", "treasury")
                      for phase in record["then"][track])
-    assert set(phases) == {"activated", "rejected", "passed"} and len(FILE["decisions"]) == 19
+    assert set(phases) == {"activated", "rejected", "passed"} and len(FILE["decisions"]) == 24
 
 
 def _family(name: str, engine, rules: tuple, done: tuple, network: bool = False) -> Counter:
@@ -321,13 +321,29 @@ def test_a_delegation_that_breaks_several_rules_is_named_for_the_first(read):
 
 def test_proposals_and_votes_are_what_the_vectors_say():
     seen = _family("proposals", transition.govern, transition.PROPOSING_RULES, ("submitted", "voted"), network=True)
-    assert len(FILE["proposals"]) == 24 and seen["submitted"] >= 5 and seen["voted"] >= 5
+    assert len(FILE["proposals"]) == 28 and seen["submitted"] >= 5 and seen["voted"] >= 5
 
 
 def test_what_an_attestation_does_is_what_the_vectors_say():
     seen = _family("attestations", transition.attest, transition.ATTESTING_RULES, ("attested", "revoked"),
                    network=True)
     assert len(FILE["attestations"]) == 11 and seen["attested"] >= 3 and seen["revoked"] >= 2
+
+
+def test_an_attestation_whose_identifier_the_state_holds_is_refused_loudly_as_the_reference_refuses_it():
+    """The identifier of an attestation holds the nonce of its transaction
+    (section 9.5): an `attest` whose identifier the state holds already
+    would be a second transaction of its sender under one nonce, which no
+    block holds. The module raises, as the reference does, and the same
+    operation on the state without it is the one the vector says."""
+    record = FILE["attestations"][0]
+    before, operations = record["before"], record["operations"]
+    identifier = schemas.attestation_id(NETWORK, operations[0]).hex()
+    held = {**before, "attestations": {**before["attestations"], identifier: dict(before["attestations"]["a1"])}}
+    for engine in (transition.attest, sch.attest):
+        with pytest.raises(ValueError, match="two attestations of one sender under one nonce"):
+            engine(NETWORK, held, operations)
+    assert transition.attest(NETWORK, before, operations) == record["then"]
 
 
 def test_the_arithmetic_of_a_block_is_what_the_vectors_say():
@@ -430,8 +446,8 @@ def test_what_a_contract_does_is_what_the_vectors_say_and_the_interpreter_of_the
         seen.update(then["did"])
         for said in spoken.language.values():
             asked.update(said.keys())
-    assert set(seen) == {"originated", "called"} | set(transition.CONTRACT_RULES) and len(FILE["contracts"]) == 29
-    assert (seen["originated"], seen["called"]) == (7, 7)
+    assert set(seen) == {"originated", "called"} | set(transition.CONTRACT_RULES) and len(FILE["contracts"]) == 31
+    assert (seen["originated"], seen["called"]) == (8, 8)
     assert set(asked) == {"declares", "receives", "holds", "takes", "leaves"}
     # A table that says more than is asked, or something else than what the module built, is told so: the
     # module asks what the reference asks, and nothing more.
@@ -443,7 +459,7 @@ def test_what_a_contract_does_is_what_the_vectors_say_and_the_interpreter_of_the
     with pytest.raises(ValueError, match="not what its execution is said to receive"):
         wrong = {**said, "receives": {**said["receives"], "balance": said["receives"]["balance"] + 1}}
         transition.contract(NETWORK, record["before"], sent, sch.Said({"0": wrong}))
-    # The interpreter answers by a refusal, never by an exception: whatever it raises, the operation fails.
+    # The interpreter answers by a refusal of the language, which fails the operation.
     silent = transition.Interpreter()
     assert silent.says(0, {"asks": "declares", "code": "contract"}) is None
     assert silent.says(1, {"asks": "takes", "code": "contract", "entry": "f"}) is None
@@ -457,25 +473,30 @@ def test_what_a_contract_does_is_what_the_vectors_say_and_the_interpreter_of_the
 
 
 # What an origination, and a call to a contract that exists, do when one of the four functions the module asks
-# of the interpreter raises. Then the positions that fail in two blocks of the file: `after_quick_1`, with an
+# of the interpreter refuses. Then the positions that fail in two blocks of the file: `after_quick_1`, with an
 # origination at 3 and a call to the contract it creates at 4, and `after_quick_6`, with a call at 1.
 BROKEN = {"type_check": ("code_refused", "called", [3, 4], []),
           "parse": ("code_refused", "wrong_parameters", [3, 4], [1]),
           "interpret_origination": ("invariant_refused", "called", [3, 4], []),
           "interpret_call": ("originated", "execution_refused", [4], [1])}
-RAISED = (transition.skald.SkaldError, RuntimeError, ValueError, TypeError, KeyError, IndexError, AttributeError,
-          ZeroDivisionError, OverflowError, RecursionError, MemoryError, AssertionError, NotImplementedError,
-          UnicodeError, OSError, StopIteration)
+# What the interpreter could raise that is no refusal of the language.
+RAISED = (RuntimeError, ValueError, TypeError, KeyError, IndexError, AttributeError, ZeroDivisionError, OverflowError,
+          RecursionError, MemoryError, AssertionError, NotImplementedError, UnicodeError, OSError, StopIteration)
 
 
-def test_whatever_the_interpreter_raises_the_operation_fails_and_its_block_stays_valid(read, monkeypatch):
-    """The net of `Interpreter` is as wide as the one of the node
-    (kern/chain.py): an origination or a call whose interpretation raises
-    anything, and not only the refusal of the language, fails. It stays in
-    its block and has paid, and the block stays valid. No code that a
-    transaction can hold is known to make the interpreter of the node
-    raise anything but its refusal: here it is made to."""
-    vectors, objects = read["vectors"], read["objects"]
+def _raising(error: type[BaseException]):
+    def raises(*given, **named):
+        raise error("raised by the interpreter")
+    return raises
+
+
+def _broken(patch, name: str, error: type[BaseException]) -> None:
+    """One of the four functions the module asks of the interpreter, made to raise."""
+    patch.setattr(transition if name == "type_check" else transition.skald, name, _raising(error))
+
+
+def _contracts(vectors) -> tuple:
+    """The vectors of contracts that create one, that call one, and that do both; and the two blocks of BROKEN."""
     creates, calls, both = (next(record for record in FILE["contracts"] if record["then"]["did"] == did)
                             for did in (["originated"], ["called"], ["originated", "called", "called"]))
     blocks = [next(record for record in FILE["transitions"] if record.get("name") == name)
@@ -483,11 +504,15 @@ def test_whatever_the_interpreter_raises_the_operation_fails_and_its_block_stays
     assert [[tx["kind"] for tx in record["block"]["transactions"]][-2:] for record in blocks] == \
         [["originate", "call"], ["release_payment", "call"]]
     assert [record["then"]["failed"] for record in blocks] == [[], []]
+    return creates, calls, both, blocks
 
-    def raising(error: type[BaseException]):
-        def raises(*given, **named):
-            raise error("raised by the interpreter")
-        return raises
+
+def test_a_refusal_of_the_language_fails_the_operation_and_its_block_stays_valid(read, monkeypatch):
+    """An origination or a call whose interpretation the language refuses,
+    whichever of the four functions refuses it, fails. It stays in its
+    block and has paid, and the block stays valid."""
+    vectors, objects = read["vectors"], read["objects"]
+    creates, calls, both, blocks = _contracts(vectors)
 
     def did(record: dict) -> list:
         """What the contracts of a vector do, by the module and by the reference: nothing moves when all fail."""
@@ -501,48 +526,77 @@ def test_whatever_the_interpreter_raises_the_operation_fails_and_its_block_stays
     assert (did(creates), did(calls), did(both)) == (["originated"], ["called"], ["originated", "called", "called"])
     for name, (origination, call, *failing) in BROKEN.items():
         assert {origination, call} - {"originated", "called"} <= set(transition.CONTRACT_RULES)
-        for error in RAISED:
-            assert issubclass(error, Exception)
-            with monkeypatch.context() as patch:
-                patch.setattr(transition if name == "type_check" else transition.skald, name, raising(error))
-                assert (did(creates), did(calls)) == ([origination], [call]), (name, error)
-                # A call to a contract whose origination failed finds no contract.
-                assert did(both) == ([origination] + ["not_a_contract"] * 2 if origination != "originated"
-                                     else ["originated"] + [call] * 2), (name, error)
-                # The interpreter says nothing where it raised, and keeps no answer.
-                silent = transition.Interpreter()
-                transition.contract(NETWORK, creates["before"], vectors.expand(creates["transactions"]), silent)
-                assert ("declares" in silent.language["0"]) == (origination != "code_refused")
-                assert silent.language["0"].get("holds", False) == (origination == "originated")
-                if error not in RAISED[:4]:
-                    continue
-                # In a whole block: the operation fails, its sender has paid and taken its nonce, the block is
-                # valid, and it leads the module and the reference to the same state.
-                for record, failed in zip(blocks, failing):
-                    before, block = objects[record["from"]], vectors.expand(record["block"])
-                    steps = transition.transition_verified_by(sv.FILLERS, NETWORK, before, block)
-                    assert steps["valid"] and steps["failed"] == failed, (name, error, record["name"])
-                    after = steps["state"]
-                    block["header"]["state_root"] = state.state_root(NETWORK, after).hex()
-                    answer = transition.apply_verified_by(sv.FILLERS, NETWORK, before, block)
-                    assert answer == {"valid": True, "state": after, "failed": failed}
-                    assert answer == sch.apply(NETWORK, before, block, transition.Interpreter())
-                    state.check("state", after, NETWORK)
-                    sent = Counter(tx["sender"] for tx in block["transactions"])
-                    assert all(after["nonces"][sender] == before["nonces"].get(sender, 0) + count
-                               for sender, count in sent.items())
-                    then = record["then"]
-                    intact = vectors.edited(before, then["remove"], then["set"])
-                    assert (after == intact) == (failed == []), (name, error, record["name"])
-                    if failed == [3, 4] or failed == [1]:
-                        assert after["contracts"] == before["contracts"]
-    # What stops a program is no answer of the interpreter: it is not taken for a refusal.
-    with monkeypatch.context() as patch:
-        patch.setattr(transition.skald, "parse", raising(KeyboardInterrupt))
-        with pytest.raises(KeyboardInterrupt):
-            transition.contract(NETWORK, calls["before"], vectors.expand(calls["transactions"]))
+        with monkeypatch.context() as patch:
+            _broken(patch, name, transition.skald.SkaldError)
+            assert (did(creates), did(calls)) == ([origination], [call]), name
+            # A call to a contract whose origination failed finds no contract.
+            assert did(both) == ([origination] + ["not_a_contract"] * 2 if origination != "originated"
+                                 else ["originated"] + [call] * 2), name
+            # The interpreter says nothing where it refused, and keeps no answer.
+            silent = transition.Interpreter()
+            transition.contract(NETWORK, creates["before"], vectors.expand(creates["transactions"]), silent)
+            assert ("declares" in silent.language["0"]) == (origination != "code_refused")
+            assert silent.language["0"].get("holds", False) == (origination == "originated")
+            # In a whole block: the operation fails, its sender has paid and taken its nonce, the block is
+            # valid, and it leads the module and the reference to the same state.
+            for record, failed in zip(blocks, failing):
+                before, block = objects[record["from"]], vectors.expand(record["block"])
+                steps = transition.transition_verified_by(sv.FILLERS, NETWORK, before, block)
+                assert steps["valid"] and steps["failed"] == failed, (name, record["name"])
+                after = steps["state"]
+                block["header"]["state_root"] = state.state_root(NETWORK, after).hex()
+                answer = transition.apply_verified_by(sv.FILLERS, NETWORK, before, block)
+                assert answer == {"valid": True, "state": after, "failed": failed}
+                assert answer == sch.apply(NETWORK, before, block, transition.Interpreter())
+                state.check("state", after, NETWORK)
+                sent = Counter(tx["sender"] for tx in block["transactions"])
+                assert all(after["nonces"][sender] == before["nonces"].get(sender, 0) + count
+                           for sender, count in sent.items())
+                then = record["then"]
+                intact = vectors.edited(before, then["remove"], then["set"])
+                assert (after == intact) == (failed == []), (name, record["name"])
+                if failed == [3, 4] or failed == [1]:
+                    assert after["contracts"] == before["contracts"]
     # And once nothing is broken any more, the contracts of the file do what the file says.
     assert (did(creates), did(calls), did(both)) == (["originated"], ["called"], ["originated", "called", "called"])
+
+
+def test_what_the_interpreter_raises_that_is_no_refusal_fails_no_operation_and_judges_no_block(read, monkeypatch):
+    """Anything else that the interpreter raises is no answer of the
+    language: a lack of memory, a recursion deeper than the stack of the
+    process, a defect. It fails no operation and it judges no block: it
+    goes up through `contract`, `transition` and `apply`, to whoever
+    applies the block. No code that a transaction can hold is known to make
+    the interpreter of the node raise anything but its refusal: here it is
+    made to."""
+    vectors, objects = read["vectors"], read["objects"]
+    creates, calls, both, blocks = _contracts(vectors)
+    for name, (origination, call, *failing) in BROKEN.items():
+        for error in RAISED:
+            assert issubclass(error, Exception) and not issubclass(error, transition.skald.SkaldError)
+            with monkeypatch.context() as patch:
+                _broken(patch, name, error)
+                for record, asked in ((creates, origination != "originated"), (calls, call != "called"),
+                                      (both, True)):
+                    sent = vectors.expand(record["transactions"])
+                    if asked:
+                        with pytest.raises(error, match="raised by the interpreter"):
+                            transition.contract(NETWORK, record["before"], sent)
+                    else:
+                        assert transition.contract(NETWORK, record["before"], sent)["did"] == record["then"]["did"]
+                for record, failed in zip(blocks, failing):
+                    before, block = objects[record["from"]], vectors.expand(record["block"])
+                    if not failed:
+                        assert transition.transition_verified_by(sv.FILLERS, NETWORK, before, block)["valid"]
+                        continue
+                    for judged in (transition.transition_verified_by, transition.apply_verified_by):
+                        with pytest.raises(error, match="raised by the interpreter"):
+                            judged(sv.FILLERS, NETWORK, before, block)
+    # What stops a program is no answer of the interpreter either.
+    with monkeypatch.context() as patch:
+        patch.setattr(transition.skald, "parse", _raising(KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            transition.contract(NETWORK, calls["before"], vectors.expand(calls["transactions"]))
 
 
 # ---------------------------------------------------------------------------
@@ -583,9 +637,11 @@ def test_a_whole_block_leads_to_the_state_and_to_the_root_the_vectors_give(read)
         assert spoken.language == language, record["why"]
         spoken_of += bool(language)
         kinds |= {tx["kind"] for tx in block["transactions"]}
-    assert len(FILE["transitions"]) == 43 and kinds == set(schemas.KINDS) and spoken_of == 3
-    assert invalid == {"wrong_level": 2, "wrong_state_root": 2, "wrong_nonce": 1, "block_too_large": 1,
-                       "key_missing": 1, "key_carried_again": 1, "key_of_another": 1, "not_a_key": 1, "key_known": 2}
+    assert len(FILE["transitions"]) == 53 and kinds == set(schemas.KINDS) and spoken_of == 7
+    assert invalid == {"wrong_level": 2, "wrong_state_root": 2, "wrong_nonce": 1, "block_too_large": 3,
+                       "too_many_executions": 2, "contracts_grow_too_much": 1, "key_missing": 1,
+                       "key_carried_again": 1, "key_of_another": 1,
+                       "not_a_key": 1, "key_known": 2}
 
 
 def test_the_signatures_of_a_block_are_verified_unless_a_caller_gives_another_verifier(read):
@@ -600,7 +656,7 @@ def test_the_signatures_of_a_block_are_verified_unless_a_caller_gives_another_ve
         before, block = objects[record["from"]], vectors.expand(record["block"])
         language = sch.Said(record.get("language", {}))
         answer = transition.apply(NETWORK, before, block, language)
-        if not block["transactions"] or record.get("rule") in ("wrong_level", "block_too_large"):
+        if not block["transactions"] or record.get("rule") in ("wrong_level", "block_too_large", "too_many_executions"):
             assert answer == transition.apply_verified_by(sv.FILLERS, NETWORK, before, block,
                                                           sch.Said(record.get("language", {}))), record["why"]
             answers["no signature to look at"] += 1
@@ -611,7 +667,7 @@ def test_the_signatures_of_a_block_are_verified_unless_a_caller_gives_another_ve
         else:
             assert answer == {"valid": False, "rule": "wrong_signature", "at": 0}, record["why"]
             answers["wrong_signature"] += 1
-    assert answers == {"no signature to look at": 14, "an earlier rule": 4, "wrong_signature": 25}
+    assert answers == {"no signature to look at": 18, "an earlier rule": 4, "wrong_signature": 31}
 
 
 # The order in which the rules that make a block invalid are looked at, for one transaction.
@@ -740,7 +796,13 @@ def test_the_moment_of_a_block_is_judged_as_the_vectors_say(read):
         header = vectors.expand(record["header"])
         answer = transition.ahead(header, record["clock"])
         assert answer is record["ahead"] is sch.ahead(header, record["clock"]), record["why"]
-    assert Counter(record["ahead"] for record in FILE["clocks"]) == {False: 8, True: 4}
+        # What a validator does with the block of a first proposal: the constant of the record, read alone.
+        given = _same((record["constants"], header))
+        late = transition.behind(record["constants"], header, record["clock"])
+        assert late is record["behind"] is sch.behind(record["constants"], header, record["clock"]), record["why"]
+        assert (record["constants"], header) == given
+    assert Counter(record["ahead"] for record in FILE["clocks"]) == {False: 14, True: 4}
+    assert Counter(record["behind"] for record in FILE["clocks"]) == {False: 13, True: 5}
     # A clock that has parts of a second: a node reads it in whole seconds, rounded down, and that changes
     # nothing to what it does with a block, whose `timestamp` is a whole number of seconds.
     header = vectors.expand(FILE["clocks"][0]["header"])
@@ -832,12 +894,24 @@ DRAWN = tuple(schemas.KINDS) + ("governance_vote",) * 4 + ("governance_propose",
 RESERVE = 40_000                        # what a sender keeps for its fees in a state whose fee floor is enabled
 
 
+# The bounds of the creations and the calls of a block, and of what they add to the contracts, on the states the
+# blocks are drawn on: past what a drawn block holds, so that a drawn block breaks none of them.
+# The lowest constants of `state_shortest` allow one creation, one call and one byte. The vectors hold the rules, with
+# tests/test_block_budget.py and tests/test_contract_growth.py.
+UNREACHED = {"creations_per_block": 1_024, "calls_per_block": 1_024, "contract_bytes_per_block": 1_073_741_824}
+
+
 def _starts(objects: dict) -> dict:
-    """The states the blocks are drawn on: those of the file, and two of them with the fee floor enabled."""
+    """The states the blocks are drawn on: those of the file, and two of them with the fee floor enabled, each with
+    the bounds of UNREACHED."""
     states = dict(objects)
     for name, start in (("quick_with_a_floor", "state_quick"), ("full_with_a_floor", "state_full")):
         states[name] = _same(objects[start])
         states[name]["parameters"]["fee_floor_enabled"] = True
+    for name in set(STARTS):
+        if any(states[name]["constants"][bound] != value for bound, value in UNREACHED.items()):
+            states[name] = _same(states[name])
+            states[name]["constants"].update(UNREACHED)
     return states
 
 
@@ -1220,8 +1294,12 @@ class Drawing:
             left[sender] = max(0, left.get(sender, 0) - tx["fee"] - tx.get("amount", 0) - bond)
             nonces[sender] = tx["nonce"] + 1
             transactions.append(tx)
+        # The two roots are those of the transactions: they are part of the form of a block, which the module
+        # checks before any rule of what a block does.
         header = {"version": 1, "level": level, "payload_round": 0, "timestamp": 1_794_000_000 + level,
-                  "parent_hash": "ab" * 48, "state_root": "00" * 48, "txs_root": "00" * 48, "witness_root": "00" * 48,
+                  "parent_hash": "ab" * 48, "state_root": "00" * 48,
+                  "txs_root": schemas.txs_root(NETWORK, transactions).hex(),
+                  "witness_root": schemas.witness_root(NETWORK, transactions).hex(),
                   "proposer": proposer, "signature": self.signature}
         return {"header": header, "transactions": transactions}
 
@@ -1272,8 +1350,14 @@ FAMILIES = {"rotate": ("rotated",), "guard": ("paid", "recorded", "cancelled"), 
 RULES_OF = {"rotate": "ROTATING_RULES", "guard": "GUARDIAN_RULES", "delegate": "DELEGATING_RULES",
             "govern": "PROPOSING_RULES", "attest": "ATTESTING_RULES", "contract": "CONTRACT_RULES",
             "slash": "SLASH_RULES"}
-# Two rules need a level next to 2^63 - 1, which no chain of these blocks reaches: their vectors hold them.
-OUT_OF_REACH = {"level_out_of_range", "release_out_of_range"}
+# Two rules need a level next to 2^63 - 1, which no chain of these blocks reaches: their vectors hold them. The
+# floor above its cap is not drawn: one more payload in the draw moves every block after it, and rules of other
+# families that are rare fall under their least count. Its vectors
+# hold it, and tests/test_fee_floor_cap.py in whole blocks; every proposal drawn here is judged by it all the same.
+# So are the bounds of the creations and the calls of a block and of what they add to the contracts, past every drawn
+# block (UNREACHED).
+OUT_OF_REACH = {"level_out_of_range", "release_out_of_range", "floor_above_its_cap", "too_many_executions",
+                "contracts_grow_too_much", "adds_too_much"}
 
 
 def _parts(value: dict, block: dict) -> dict[str, tuple]:
@@ -1312,7 +1396,9 @@ def _parts(value: dict, block: dict) -> dict[str, tuple]:
                                    treasury_bond=constants["treasury_bond"]),
                    of("governance_propose", "governance_vote")),
         "attest": (NETWORK, tables("balances", "attestations"), of("attest", "revoke_attestation")),
-        "contract": (NETWORK, tables("balances", "contracts"), of("originate", "call")),
+        "contract": (NETWORK, tables("balances", "contracts",
+                                      contract_bytes_per_block=constants["contract_bytes_per_block"]),
+                     of("originate", "call")),
         "slash": (tables("validators", "consensus_set", "delegations", "delegation_unbonding", "attestations",
                          "consensus_slashes", delegation_unbonding_blocks=period,
                          protocol=value["governance"]["protocol"]),
@@ -1390,7 +1476,8 @@ def test_blocks_drawn_at_random_lead_the_module_and_the_reference_to_the_same_st
     # What was drawn is worth the comparison. Most blocks are valid, every rule that makes a block invalid is
     # met, and every kind of transaction both succeeds and fails many times.
     assert outcomes["valid"] >= 2800, outcomes
-    rules = transition.WHOLE_BLOCK_RULES + transition.BLOCK_RULES + transition.KEY_RULES
+    rules = tuple(rule for rule in transition.WHOLE_BLOCK_RULES + transition.BLOCK_RULES + transition.KEY_RULES
+                  if rule not in OUT_OF_REACH)
     assert set(outcomes) == {"valid", "refused loudly"} | set(rules), sorted(set(rules) - set(outcomes))
     assert min(outcomes[rule] for rule in rules) >= 8 and outcomes["refused loudly"] >= 20, outcomes
     assert set(done) == set(failed) == set(schemas.KINDS), (sorted(set(schemas.KINDS) - set(done)),
@@ -1477,7 +1564,8 @@ def real(read, identities):
     was = start["validators"][0]["address"]
     del start["keys"][was]
     start["balances"][validator.address] = start["balances"].pop(was)
-    start["validators"][0]["address"] = start["consensus_set"][0]["address"] = validator.address
+    for listed in ("validators", "consensus_set", "draw_weights"):
+        start[listed][0]["address"] = validator.address
     start["keys"][validator.address] = [{"from": 0, "public_key": keys.public_key_text(validator.public_key),
                                          "backup_key": keys.backup_key_text(validator.backup_key)}]
     start["balances"][account.address] = 1_000_000
@@ -1628,11 +1716,15 @@ def test_a_signature_made_for_another_network_is_no_signature_in_a_block(real, i
     assert reported(True, True) == [0]                  # signed for another one: no evidence, the report fails
     assert reported(False, True) == reported(True, False) == [0]
     # A block of this network, given as a block of another one: the signature of its one transaction, which a
-    # key of the registry made for this network, does not verify. Nothing else makes that block invalid.
+    # key of the registry made for this network, does not verify there. Its addresses carry their network as
+    # well, and the form of the block, which the module checks first, refuses them on the other one.
     lone = _block(start, proposer, [following])
     assert transition.apply(NETWORK, start, lone)["valid"] is True
-    assert transition.apply(OTHER, start, lone) == {"valid": False, "rule": "wrong_signature", "at": 0}
-    assert transition.transition_verified_by(sv.FILLERS, OTHER, start, lone)["valid"] is True
+    for engine in (transition.apply, functools.partial(transition.transition_verified_by, sv.FILLERS)):
+        assert engine(OTHER, start, lone) == {"valid": False, "rule": "bad_address"}
+    key = state.current_key(start, following["sender"], start["level"] + 1)
+    assert transition.Verifier().transaction(NETWORK, key, following) is True
+    assert transition.Verifier().transaction(OTHER, key, following) is False
 
 
 def test_a_rotation_is_signed_by_the_key_it_replaces_and_by_the_key_it_brings(real, identities):
@@ -1696,7 +1788,8 @@ def test_a_rotation_is_signed_by_the_key_it_replaces_and_by_the_key_it_brings(re
     off_curve = keys.public_key_text(newer.public_key[:-1] + bytes([newer.public_key[-1] ^ 1]))
     assert not keys.public_key_is_valid(keys.public_key_from_text(off_curve))
     unusable = rotation(new_public_key=off_curve)
-    lone = {"header": dict(block["header"]), "transactions": [unusable]}
+    lone = {"header": {**block["header"], "txs_root": schemas.txs_root(NETWORK, [unusable]).hex(),
+                       "witness_root": schemas.witness_root(NETWORK, [unusable]).hex()}, "transactions": [unusable]}
     assert transition.apply(NETWORK, one, lone) == {"valid": False, "rule": "wrong_signature", "at": 0}
     for engine in (functools.partial(transition.apply_verified_by, sv.FILLERS), sch.apply):
         with pytest.raises(ValueError, match="passes no check"):
@@ -1906,7 +1999,11 @@ def test_what_no_block_holds_is_refused_loudly(read):
     the reference alike."""
     full = read["objects"]["state_full"]
     stranger = next(address for address in full["balances"] if address not in full["keys"])
-    block = {"header": {"level": full["level"] + 1, "proposer": stranger, "state_root": "00" * 48}, "transactions": []}
+    nothing = schemas.txs_root(NETWORK, []).hex()
+    block = {"header": {"version": 1, "level": full["level"] + 1, "payload_round": 0, "timestamp": 1_794_000_001,
+                        "parent_hash": "ab" * 48, "state_root": "00" * 48, "txs_root": nothing,
+                        "witness_root": nothing, "proposer": stranger,
+                        "signature": read["vectors"].expand({"$sig": 7})}, "transactions": []}
     for engine in (functools.partial(transition.transition_verified_by, sv.FILLERS), transition.apply, sch.apply):
         with pytest.raises(ValueError, match="is a validator"):
             engine(NETWORK, full, block)
@@ -1920,17 +2017,17 @@ def test_what_no_block_holds_is_refused_loudly(read):
 # What the pages say
 # ---------------------------------------------------------------------------
 
-def test_the_pages_say_that_the_module_is_written_and_that_the_node_does_not_use_it():
+def test_the_pages_say_what_the_module_holds_and_that_the_node_uses_it():
     lines = (ROOT / "README.md").read_text(encoding="utf-8").splitlines()
     position = next(i for i, line in enumerate(lines) if " transition.py " in line)
-    assert lines[position].endswith("not used by the node yet") and "structure version 1" in lines[position]
-    assert " state.py " in lines[position - 1] and " transaction.py " in lines[position + 1]
+    assert "structure version 1" in lines[position]
+    assert " state.py " in lines[position - 1] and " ledger.py " in lines[position + 1]
     inventory = (ROOT / "docs" / "cryptographic-inventory.md").read_text(encoding="utf-8")
     section = inventory[inventory.index("\n### 1.7 "):inventory.index("\n## 2. ")]
-    assert "Five modules of the release in preparation are in the repository." in section
+    assert "The node runs on them" in section
     link = "- [`kern/transition.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/transition.py)"
     assert link in section
-    for said in ("sections 9.16 to 9.18", "the rule on the moment of a block",
+    for said in ("sections 9.16 to 9.18", "the rules on the moment of a block",
                  "gives the state the block leads to, or the rule that makes the block invalid",
                  "It does no cryptography of its own",
                  "For a contract it asks the interpreter of the node, `kern/skald`, what the language says.",
@@ -1939,15 +2036,17 @@ def test_the_pages_say_that_the_module_is_written_and_that_the_node_does_not_use
     document = (ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8")
     status = next(line for line in document.splitlines() if line.startswith("> **Status.** Draft for review, in three"))
     assert "`kern/transition.py`" in status and "sections 9.16 to 9.18" in status
-    assert "three modules that nothing in the node imports" in status
-    assert "Nothing in this section is used by the node" in status
+    assert "The node runs on this structure version" in status
     # The module says it of itself, and names the sections it holds.
     text = transition.__doc__ or ""
-    assert "Nothing in the node uses this module yet" in text
+    assert "The node uses this module" in text
     assert "sections 9.16 to 9.18" in " ".join(text.split()) and "section 9.7" in " ".join(text.split())
-    # No file of the node imports it: the test of the inventory reads every import.
+    # No file imports it but the files of the node that the test of the inventory names, which reads every
+    # import (tests/test_crypto_inventory.py, SWITCHED).
+    from test_crypto_inventory import SWITCHED
+    named = {path for path, modules in SWITCHED.items() if "transition" in modules}
     for path in sorted((ROOT / "kern").rglob("*.py")) + sorted((ROOT / "scripts").rglob("*.py")):
-        if path.name != "transition.py":
+        if path.name != "transition.py" and path.relative_to(ROOT).as_posix() not in named:
             imports = [node for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
                        if isinstance(node, (ast.Import, ast.ImportFrom))]
             assert "transition" not in {alias.name.split(".")[-1] for node in imports for alias in node.names}, path

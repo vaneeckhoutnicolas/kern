@@ -1,31 +1,25 @@
 # Slashable Attestations
 
-> **Structure version 1.** What a block of structure version 1 computes, the reward of a block and who receives it, whether a vote passes and what a slash takes, is written in section 9.17 of [`api-stability.md`](api-stability.md), with its vectors. This page is about the node of today, and is not a reference for structure version 1.
+> The rules of this page are in sections 9.5, 9.12 and 9.16 of [`api-stability.md`](api-stability.md), and what a slash takes in section 9.17 of [`api-stability.md`](api-stability.md), with their vectors. This page says them in words; where they differ, those sections hold.
 
-This document specifies Kern's **slashable attestation primitive** introduced in v1.1-rc.
+This document specifies Kern's **slashable attestation primitive**.
 
-The primitive generalizes the equivocation-detection-and-punishment pattern (already used for governance equivocation in v1.0-rc) to any signed claim about the world. An *attestation* is a signed claim by an issuer about a subject under a schema. If the issuer later signs a CONTRADICTORY claim about the same (schema_id, subject) pair, anyone can submit slashing evidence to punish the issuer and earn a whistleblower reward.
+An *attestation* is a signed claim by an issuer about a subject under a schema. If the issuer later signs a CONTRADICTORY claim about the same (schema_id, subject) pair, anyone can report it: a part of the bond of the issuer is taken, and whoever reports receives a tenth of what is taken.
 
-This is the foundation for Kern's oracle network (see [`oracle-network.md`](oracle-network.md)) and for the on-chain compliance attestations used in STO contracts (see [`sto-mica.md`](sto-mica.md)).
+Models of an oracle network ([`oracle-network.md`](oracle-network.md)) and of the accounts of a securities offer ([`sto-mica.md`](sto-mica.md)) are written beside it. No contract reads an attestation today (section 9).
 
 ---
 
 ## 1. Why this exists
 
-Most oracle and attestation systems today (Chainlink, EAS, UMA's optimistic oracles) rely on cryptoeconomic *reputation* off-chain: nodes that lie lose business over time. This works at the limit but is:
-
-- **Slow** — reputation takes months to update
-- **Expensive** — operators must be paid handsomely to maintain reputation
-- **Coordinative-failure-prone** — a coalition can attack short-term
-
-Kern's primitive moves the punishment **on-chain and immediate**:
+An issuer that says two contradictory things about one subject can be shown to have done so, by the two things it signed. The primitive makes that cost something:
 
 1. Issuer posts a bond when attesting
 2. Issuer signs a claim (price, KYC status, identity, energy measurement, telco subscriber count — anything)
-3. If the issuer later contradicts itself for the same (schema, subject) pair, the contradiction is mathematically proven on-chain
-4. Anyone can submit the proof; the issuer's bond is slashed; the prover earns 10% of the slashed amount
+3. If the issuer contradicts itself for the same (schema, subject) pair, the two attestations are in the state, side by side
+4. Anyone can report them; a part of the bond is taken, and whoever reports receives a tenth of it
 
-This makes equivocation **automatically expensive** in a way that doesn't depend on social consensus or reputation systems.
+It punishes a contradiction, not an error: an issuer that says one false thing, and never the contrary, is not slashed. Two issuers that say different things are not slashed either: whoever reads them decides whom to trust.
 
 ---
 
@@ -33,103 +27,73 @@ This makes equivocation **automatically expensive** in a way that doesn't depend
 
 An attestation is **(issuer, schema_id, subject, claim, bond)**:
 
-- **issuer**: the kn1 address making the claim. Must sign the attestation transaction.
+- **issuer**: the kn1 address making the claim, which signs the transaction.
 - **schema_id**: an open string identifying the schema, dotted-namespace convention (e.g., `price.btc-usd`, `kyc.aml-screening`, `energy.grid-frequency-hz`).
 - **subject**: what the claim is about (e.g., `BTC`, `kn1userAddress`, `EU-grid-region-CWE`).
-- **claim**: the actual data (any JSON object).
-- **bond**: KRN locked alongside the attestation. The bond is the issuer's stake. Optional but recommended for high-trust use cases.
+- **claim**: the actual data, a JSON object without fractions: a number is a whole number of 64 bits at most, and what does not fit is written as a text ([`api-stability.md`](api-stability.md), section 9.5).
+- **bond**: the KRN held with the attestation, the `amount` of its transaction. It can be 0.
 
 **Equivocation** means: same `(issuer, schema_id, subject)` with two attestations whose claims differ, whose validity windows overlap (neither was revoked before the other was issued).
 
-Two claims differ when their JSON differs: the JSON the attestation identifier is computed from, in which the keys of an object are sorted. `{"passed": true}` and `{"passed": 1}` differ, and so do `1` and `1.0`; the order in which the keys were written does not count. Two attestations of one issuer about one subject either have equal claims, or are evidence against that issuer.
+Two claims differ when their canonical JSON differs, in which the keys of an object are sorted. `{"passed": true}` and `{"passed": 1}` differ; the order in which the keys were written does not count. Two attestations of one issuer about one subject that stand together either have equal claims, or are evidence against that issuer.
 
-If equivocation is proven via the `SLASH_ATTESTATION_EQUIVOCATION` transaction, the issuer loses 30% of the higher bond, the prover earns 10% of the slashed amount, the rest is burned.
+So what changes with time goes in the subject. An issuer that gives a price every hour under the subject `BTC` contradicts itself at the second one, unless it revokes the first before it issues the second. Under the subjects `BTC@493200` and `BTC@493201`, it does not.
+
+A `slash_attestation_equivocation` takes 30% of the larger bond; whoever sends it receives a tenth of that, and the rest is burned.
 
 ---
 
 ## 3. Transactions
 
-### `ATTEST`
+The three kinds are built like any transaction ([`api-stability.md`](api-stability.md), section 9.5). The wallet of the repository has no command for them: in Python, `send` is the function that step 5 of [`setup-dapp-developer.md`](setup-dapp-developer.md) gives.
 
-Issue an attestation.
+### `attest`
 
-```python
-from kern.transaction import make_attest
-
-tx = make_attest(
-    sender_kp=issuer_keypair,
-    schema_id="price.btc-usd",
-    subject="BTC",
-    claim={"price_usd": 70000, "timestamp": 1730000000},
-    nonce=42,
-    bond=1_000_000,    # 1 KRN locked
-)
-```
-
-The bond is debited from the issuer's balance and held with the attestation record. The attestation_id is **deterministic** — computed from the attestation contents:
+Records an attestation.
 
 ```python
-from kern.attestation import derive_attestation_id
-
-att_id = derive_attestation_id(
-    issuer="kn1xxx",
-    schema_id="price.btc-usd",
-    subject="BTC",
-    claim={"price_usd": 70000, "timestamp": 1730000000},
-    attest_nonce=42,
-)
-# att_id is a 32-character hex string
+issued = send("attest", fee=20_000, amount=1_000_000, params={          # 1 KRN of bond
+    "schema_id": "price.btc-usd", "subject": "BTC@493200",
+    "claim": {"price_usd": 70000, "timestamp": 1775520000}})
 ```
 
-This means: anyone can compute the ID without trusting the chain; two distinct attestations always have distinct IDs (the issuer's nonce ensures uniqueness); the ID is content-addressed and acts as the canonical key.
+The bond leaves the balance of the issuer and is held with the attestation. The identifier of an attestation is `H("kern.attestation.id", ...)` of the canonical JSON of its issuer, its schema, its subject, its claim and the nonce of its transaction: whoever has them can compute it, and an issuer that states one thing twice has two attestations. `schemas.attestation_id(network_id, tx)` gives it.
 
-### `REVOKE_ATTESTATION`
+### `revoke_attestation`
 
-Mark a previously issued attestation as revoked. Returns the bond to the issuer.
+Says that an attestation no longer stands. Only its issuer can, once.
 
 ```python
-from kern.transaction import make_revoke_attestation
-
-tx = make_revoke_attestation(
-    sender_kp=issuer_keypair,
-    attestation_id=att_id,
-    nonce=43,
-)
+send("revoke_attestation", fee=20_000, params={"attestation_id": "<identifier>"})
 ```
 
-**Important**: revocation does NOT prevent slashing for past equivocation. If you contradicted yourself before revoking, the evidence remains submittable. Revocation only stops the attestation from being considered "currently valid" for forward-looking purposes.
+**The bond does not return at once.** It stays held for `attestation_unbonding_blocks`, a constant of the network (86,400 blocks on a devnet), and returns by itself after that.
 
-If the attestation was already consumed for slashing, revocation fails (the bond is gone).
+**A revocation does not erase a contradiction.** If the two attestations stood together, they can still be reported after one of them is revoked, as long as one of their bonds is held. An attestation that was slashed cannot be revoked: it holds no bond.
 
-### `SLASH_ATTESTATION_EQUIVOCATION`
+### `slash_attestation_equivocation`
 
-Submit slashing evidence.
+Reports a contradiction. Anyone can.
 
 ```python
-from kern.transaction import make_slash_attestation_equivocation
-
-tx = make_slash_attestation_equivocation(
-    sender_kp=whistleblower_keypair,
-    attestation_id_1=earlier_attestation_id,
-    attestation_id_2=contradicting_attestation_id,
-    nonce=0,
-)
+send("slash_attestation_equivocation", fee=20_000, params={
+    "attestation_id_1": "<identifier>", "attestation_id_2": "<identifier>"})
 ```
 
-Anyone can submit. The runtime verifies that:
+It succeeds when:
 
-1. Both attestation_ids exist on-chain
-2. Both have the same issuer
-3. Both have the same `schema_id` and `subject`
-4. The claims differ
-5. The validity windows overlap (neither was revoked before the other was issued)
-6. Neither has been consumed for slashing already
+1. Both attestations are in the state, and are not the same
+2. They are of one issuer, under one `schema_id` and about one `subject`
+3. Their claims differ
+4. Neither was revoked before the other was issued
+5. Neither is slashed already
+6. There is something to take: a larger bond of 4 mukrn at least
 
-On success:
-- Issuer's remaining bond on the higher-bonded attestation is slashed 30%
-- Whistleblower receives 10% of the slashed amount
-- The rest is burned (reduces total supply)
-- Both attestations are marked `consumed_for_slashing` (no double-slashing)
+Then:
+
+- 30% of the larger bond is taken: a tenth of it goes to whoever reports, and the rest is burned
+- What is left of the two bonds returns to the issuer
+- Both attestations stay in the state, `slashed`: a contradiction is punished once
 
 ---
 
@@ -137,84 +101,59 @@ On success:
 
 ```python
 state["attestations"] = {
-    attestation_id: {
-        "issuer":               kn1_address,
-        "schema_id":            "price.btc-usd",
-        "subject":              "BTC",
-        "claim":                {"price_usd": 70000, ...},
-        "bond":                 1_000_000,
-        "issued_at_level":      12345,
-        "revoked_at_level":     None,    # or int
-        "consumed_for_slashing": False,
+    "<identifier>": {
+        "issuer":     "kn1...",
+        "schema_id":  "price.btc-usd",
+        "subject":    "BTC@493200",
+        "claim":      {"price_usd": 70000, "timestamp": 1775520000},
+        "bond":       1000000,
+        "issued_at":  12345,            # the level of the block that records it
+        "slashed":    False,
+        # "revoked_at": 12900           # once it is revoked
     },
-    ...
-}
-
-state["attestations_by_subject"] = {
-    "{issuer}|{schema_id}|{subject}": [attestation_id, ...],
     ...
 }
 ```
 
-The reverse index lets the slashing handler find equivocating attestations in O(1) on `(issuer, schema_id, subject)`, rather than scanning the entire attestation list.
+The state keeps every attestation. An attestation stands from the block that records it to the one that revokes it.
 
 ---
 
 ## 5. Slashing math
 
-The numbers match the existing governance slashing (consistency with the rest of the protocol):
+| | |
+|---|---|
+| What is taken | `bond * 30 / 100` of the larger of the two bonds, rounded down |
+| Whoever reports | A tenth of it, rounded down |
+| Burned | The rest |
 
-| Parameter | Value | Source |
-|---|---:|---|
-| Slashing percentage | 30% | `kern.attestation.ATTESTATION_SLASHING_PERCENTAGE` |
-| Whistleblower reward | 10% of slash | `kern.attestation.ATTESTATION_WHISTLEBLOWER_REWARD_PCT` |
-| Burn | rest of slash | (slash − reward) |
+Example: a bond of 1 000 000 mukrn (1 KRN) → 300 000 taken → 30 000 to whoever reports → 270 000 burned, and 700 000 returns to the issuer.
 
-Example: bond of 1 000 000 mukrn (1 KRN) → slash = 300 000 → reward = 30 000 → burn = 270 000.
+These rates are rules of the structure version: no vote changes them.
 
 ---
 
 ## 6. Reading attestations
 
-To query the latest valid attestation by an issuer for a given subject:
-
-```python
-from kern.attestation import latest_attestation
-
-latest = latest_attestation(state, issuer, schema_id, subject)
-if latest is not None:
-    print(f"Current claim: {latest['claim']}")
-    print(f"Bond backing it: {latest['bond']} mukrn")
-```
-
-To enumerate all attestations by an issuer for a subject (for audit / dispute discovery):
-
-```python
-from kern.attestation import attestations_for
-
-all_ids = attestations_for(state, issuer, schema_id, subject)
-for att_id in all_ids:
-    record = state["attestations"][att_id]
-    print(record)
-```
+The interface of a node has no path for the attestations ([`api.md`](api.md)). What a client can read is the blocks, `/chain/block/{level}`: each `attest` is there as it was signed, with the revocations and the reports. A block does not say whether the operation of a transaction succeeded: a client that wants to know which attestations stand applies the blocks as a node does, with `kern/transition.py`, or reads the state of its own node.
 
 ---
 
 ## 7. Common schemas
 
-These are conventional but not enforced. Anyone can use any string.
+These are examples, and nothing enforces them. A `schema_id` is 1 to 128 letters, digits, full stops, hyphens and underscores. No claim holds a fraction.
 
 | Schema ID | Subject | Claim shape | Use case |
 |---|---|---|---|
-| `price.fiat-usd` | symbol (e.g., `"BTC"`) | `{"price": int, "timestamp": int}` | DeFi price oracles |
-| `price.fiat-eur` | symbol | `{"price": int, "timestamp": int}` | DeFi price oracles |
+| `price.fiat-usd` | symbol and hour (e.g., `"BTC@493200"`) | `{"price": int, "timestamp": int}` | Price feeds |
+| `price.fiat-eur` | symbol and hour | `{"price": int, "timestamp": int}` | Price feeds |
 | `kyc.aml-screening` | user kn1 address | `{"status": "passed"\|"failed", "level": "individual"\|"corporate"}` | STO compliance |
 | `kyc.accredited-investor` | user kn1 address | `{"is_accredited": bool, "jurisdiction": str}` | STO investor qualification |
 | `identity.proof-of-personhood` | user kn1 address | `{"is_human": bool, "method": "biometric"\|"vouching"}` | Quadratic funding Sybil resistance |
-| `energy.grid-frequency-hz` | grid region | `{"frequency_hz": float, "timestamp": int}` | Energy market settlement |
-| `energy.consumption-kwh` | meter id | `{"kwh": int, "interval_start": int, "interval_end": int}` | Smart-grid billing |
-| `telco.subscriber-count` | operator id | `{"count": int, "as_of": int}` | Inter-operator settlement |
-| `weather.temperature-c` | location id | `{"temp_c": float, "timestamp": int}` | Parametric insurance |
+| `energy.grid-frequency-mhz` | grid region and minute | `{"frequency_mhz": int, "timestamp": int}` | Energy market settlement |
+| `energy.consumption-kwh` | meter id and interval | `{"kwh": int, "interval_start": int, "interval_end": int}` | Smart-grid billing |
+| `telco.subscriber-count` | operator id and date | `{"count": int, "as_of": int}` | Inter-operator settlement |
+| `weather.temperature-mc` | location id and hour | `{"temp_millidegrees_c": int, "timestamp": int}` | Parametric insurance |
 | `reputation.contributor-score` | user kn1 address | `{"score": int}` | Web-of-trust |
 
 For schemas that should evolve (versioned), append a version: `price.fiat-usd.v2`.
@@ -233,30 +172,24 @@ The protocol allows ANY address to attest under ANY schema. This is deliberate:
 
 ### Why content-addressed IDs instead of monotonic indices?
 
-Deterministic IDs let off-chain systems precompute the ID before submission. Useful for: receipt management, mempool deduplication, light-client proofs.
+Deterministic IDs let off-chain systems compute the ID before submission.
 
 ### Why bond is optional?
 
 Different schemas have different stakes:
 - Price oracle: high bond essential
-- Public reputation: low bond OK (reputation IS the stake)
+- Public reputation: low bond OK
 - One-off audit attestation: bond may be unnecessary
 
 The protocol allows zero-bond attestations but consumers of attestations should weight low-bond claims accordingly.
 
 ### Why does revocation NOT prevent past-equivocation slashing?
 
-If revocation cleared slashing risk, an issuer could:
-1. Attest claim A
-2. Realize they want to flip to claim B
-3. Revoke A and immediately attest B
-4. Avoid slashing despite having committed to both
+If a revocation erased a contradiction, an issuer could attest A, attest B while A stands, then revoke one of the two before anyone reports them. A revocation says "no longer current", and leaves what stood before it. An issuer that changes its mind revokes A first, and issues B in a later block.
 
-Revocation marks "no longer current" but keeps the historical evidence preserved for accountability.
+### Why keep a slashed record instead of deleting it?
 
-### Why `consumed_for_slashing` instead of deleting the record?
-
-Light clients and historical queries need the data. Marking-as-consumed is sufficient to prevent double-slashing without losing the audit trail.
+It says that the contradiction was punished, so that it is not punished twice, and it stays readable.
 
 ---
 
@@ -290,38 +223,19 @@ contract PriceConsumer {
 
 ## 10. Limitations and future work
 
-### v1.1-rc scope (this release)
+- Two claims are equal only if their canonical JSON is the same: there is no tolerance, for a price for instance.
+- The chain does not look inside a claim: no schema is checked on chain.
+- A contract cannot read an attestation (section 9), and the interface of a node does not give them (section 6).
+- The state keeps every attestation: nothing removes one.
 
-- Single-issuer registry, per-attestation bond
-- Strict equality for contradiction detection: two claims are equal only if their JSON is the same
-- No on-chain schema validation (claims are opaque dicts to the protocol)
-
-### Planned for v1.2 (schema marketplace)
-
-A separate Skald contract layer where:
-- Anyone can publish a *schema definition* (JSON schema or similar)
-- Schemas can mandate a minimum bond
-- Schemas can mandate a tolerance band (e.g., for prices, claims within 0.1% are "consistent")
-- Schemas can mandate verification rules (e.g., "must be one of these N approved issuers")
-
-This is built ON TOP of the v1.1-rc primitive — the protocol stays simple, the marketplace is application-level.
-
-### Planned for v1.3 (verifiable claims with ZK)
-
-For attestations about sensitive subjects (e.g., individual KYC), the claim itself might be private but the attestation must still be verifiable.
-
-Pattern: the claim field contains a zk-SNARK that proves a property (e.g., "this user is over 18") without revealing the underlying data. The schema specifies the verifying key, and the Kern BN254 precompile validates the proof on submission.
-
-This is a v1.3 milestone; for v1.1-rc the claim is plain JSON.
+A later version may add what is above: schemas published with a least bond and a tolerance, and a way to read attestations. Claims that a zero-knowledge proof backs have a form and a verifier in [`kern/zk_claims.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/zk_claims.py), outside the blocks: the chain records such a claim like any other, and does not check its proof ([`oracle-network.md`](oracle-network.md), §5).
 
 ---
 
 ## 11. Reference
 
-- **Implementation**: [`kern/attestation.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/attestation.py) (primitives), [`kern/chain.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/chain.py) (handlers `_apply_attest`, `_apply_revoke_attestation`, `_apply_slash_attestation_equivocation`)
-- **Transactions**: [`kern/transaction.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/transaction.py) (builders `make_attest`, `make_revoke_attestation`, `make_slash_attestation_equivocation`)
-- **Tests**: [`tests/test_attestations.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/tests/test_attestations.py) (25 tests covering math, state, slashing edge cases)
-- **API stability**: [`api-stability.md`](api-stability.md) §2.1 — three new Frozen OpKinds
+- **Implementation**: `attest` and `slash` in [`kern/transition.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/transition.py), and the forms in [`kern/schemas.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/schemas.py) and [`kern/state.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/state.py)
+- **Vectors**: `tests/vectors/kern/schemas.json`, which `tests/test_transition.py` compares with the code
 - **Oracle use case**: [`oracle-network.md`](oracle-network.md)
-- **STO compliance use case**: [`sto-mica.md`](sto-mica.md)
+- **Tokenized securities**: [`sto-mica.md`](sto-mica.md)
 - **Public goods funding use case**: [`public-goods-funding.md`](public-goods-funding.md)

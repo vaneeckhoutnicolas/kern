@@ -1,4 +1,4 @@
-# Tokenized Securities on Kern — Compliance-by-Construction for the EU Securities Regime
+# Tokenized Securities on Kern — Three Templates and the Questions of the EU Securities Regime
 
 > ## ⚠ Regulatory scope correction (read first)
 >
@@ -15,11 +15,15 @@
 >
 > Concretely, in the article mapping below: the "market abuse / blackout" logic is grounded in **MAR**, not MiCA Art. 88; the "custody / asset-segregation" logic tracks **MiFID II Art. 16(8)–(9) and the depositary duties under AIFMD Art. 21**, not MiCA Art. 50 (which addresses *crypto-asset service providers*). MiCA becomes relevant only for an *ancillary* utility/payment token that is genuinely **not** a financial instrument — for example KRN-as-gas, or a non-security loyalty point — and even then a case-by-case ESMA-guidelines classification is required.
 >
-> The compliance-by-construction *thesis* (encode obligations as runtime-enforced invariants a supervisor can read directly) is unchanged and, if anything, fits the securities regime *better* than MiCA. Only the named statute changes. **This remains a design discussion, not legal advice or a compliance assurance — see [`disclaimer.md`](disclaimer.md). Engage licensed counsel and your competent authority (FSMA, AMF, CSSF, BaFin, CONSOB…) before any deployment.**
+> The *idea* (write in a contract the rules it holds, where a supervisor can read them) is unchanged and, if anything, fits the securities regime *better* than MiCA. Only the named statute changes. **This remains a design discussion, not legal advice or a compliance assurance — see [`disclaimer.md`](disclaimer.md). Engage licensed counsel and your competent authority (FSMA, AMF, CSSF, BaFin, CONSOB…) before any deployment.**
 
-This document describes how Kern's Skald language and slashable attestation primitive combine to make **regulatory compliance machine-enforced** for Security Token Offerings (STOs) in the European Union.
+This document describes how Kern's Skald language and slashable attestation primitive could make **a part of regulatory compliance machine-enforced** for Security Token Offerings (STOs) in the European Union.
 
-The thesis: **the regulator (FSMA, AMF, CSSF, BaFin, CONSOB, etc.) can read the contract's invariants directly to verify compliance, rather than waiting for an annual audit report from a third party**. Conformance is continuous and cryptographically verifiable, not retrospective and trust-based.
+This page describes a design, and three templates that illustrate it. No supervisor has approved it, and no security is issued with it.
+
+**What runs today.** The templates are contracts in Skald that the type checker accepts, and a chain records them like any contract. Three limits hold for all of them. A contract reads neither an attestation nor another contract: whoever operates it reads them outside and calls it. An execution pays nobody: a contract counts, and the KRN sent to it with a call stay at its address, from which nothing takes them out today. And the interface of a node gives the storage of a contract, not its views nor the attestations ([`api.md`](api.md)).
+
+The thesis: **a regulator (FSMA, AMF, CSSF, BaFin, CONSOB, etc.) can read in a contract the rules that this contract holds**. That replaces neither its judgment, nor a prospectus, nor an audit. What the invariants hold is checked at every call. They hold what the contract records, not what happens outside the chain.
 
 This document is the design rationale and integration guide for the three Skald templates shipped in `kern/skald/examples/`:
 
@@ -34,7 +38,7 @@ This document is the design rationale and integration guide for the three Skald 
 In current EU practice, compliance with the EU securities regime is enforced through:
 
 1. **Pre-launch white paper review** by a competent authority (FSMA in Belgium, AMF in France, etc.)
-2. **Annual audit** by an external auditor (Big 4 typically) confirming ongoing compliance with the prospectus and applicable regulations
+2. **Annual audit** by an external auditor confirming ongoing compliance with the prospectus and applicable regulations
 3. **Periodic disclosure** of NAV, holdings, material events
 4. **Reactive enforcement** if violations are discovered (fines, license revocation)
 
@@ -85,9 +89,9 @@ entry buy_tokens(token_amount: int) {
 }
 ```
 
-The invariant guarantees that the *total state of the chain* cannot evolve such that tokens are issued without a registered whitepaper. Every state transition is checked. The regulator reads the invariant and knows it cannot be violated.
+The contract never records an issuance without a registered whitepaper: a call that would do so fails, and changes nothing. That the whitepaper exists and is the right one is what the compliance oracle says, and the contract takes its word.
 
-The pre-condition on the entry point is technically redundant given the invariant (any violation would revert the transaction), but it gives a better error message to a non-compliant caller.
+The pre-condition on the entry point is redundant given the invariant, and gives a better message to whoever runs the contract.
 
 ### MiFID II Art. 16(8)–(9) / AIFMD Art. 21 — Segregation of client assets
 
@@ -111,7 +115,7 @@ invariant mifid_art16_release_requires_authorization {
 }
 ```
 
-The issuer cannot drain investor funds. The path from `funds_raised_mukrn` to the issuer's working capital goes through a regulator-authorized release event. The custodian role is the only address that can execute the release.
+The contract never records a release beyond what was raised, nor one that was not authorized. The custodian role is the only address that can record a release. The payment itself is made outside the contract, since an execution pays nobody.
 
 ### MAR — Market abuse prevention
 
@@ -130,9 +134,9 @@ entry check_transfer_compliance(token_amount: int, current_level: int) {
 }
 ```
 
-When the issuer (or the compliance oracle that monitors them) declares a blackout window (e.g., before earnings, during pending material event), the compliance gate refuses. The template holds no token ledger in v1.1: the gate answers whether a transfer is permitted, and an external ledger must honour that answer.
+When the issuer (or the compliance oracle that monitors them) declares a blackout window (e.g., before earnings, during pending material event), the compliance gate refuses. The template holds no token ledger: the gate answers whether a transfer is permitted, and an external ledger must honour that answer.
 
-The blackout signal comes from an off-chain compliance oracle that reads attestations from the issuer's filings. See §4.
+The blackout signal comes from an off-chain compliance oracle. See §4.
 
 ### AIFMD Article 21 — Depositary independence
 
@@ -151,7 +155,7 @@ invariant aifmd_art21_depositary_independence {
 }
 ```
 
-A single-line invariant that cannot be violated. The regulator reads it once and knows the depositary structure is sound.
+One line, which says that the two addresses differ. That two legal entities stand behind them is checked outside.
 
 ### AIFMD Article 18 — Risk concentration limits
 
@@ -168,7 +172,7 @@ invariant aifmd_art18_concentration_limit {
 }
 ```
 
-The compliance oracle updates `largest_position_pct` periodically from off-chain portfolio data. If a trade would push it above the cap, the trade reverts.
+The compliance oracle records `largest_position_pct` from off-chain portfolio data. A value above the cap is not recorded: its call fails.
 
 ### AIFMD Article 22 — NAV staleness
 
@@ -188,11 +192,11 @@ entry request_redemption(token_amount: int, current_level: int) {
 }
 ```
 
-If the AIFM fails to publish a fresh NAV within the required window, redemptions auto-pause until a new one is published. The protocol enforces the publication SLA.
+If the AIFM does not publish a fresh NAV within the window, the contract refuses redemptions until it does. The level is a parameter that the caller gives: Skald has no name for the level of the block.
 
 ### MiFID II Article 24 — Best execution
 
-For institutional fund tokenization specifically. Every trade executed by the AIFM must have a best-execution attestation.
+For institutional fund tokenization specifically: how many trades have a best-execution attestation.
 
 ```skald
 storage {
@@ -205,7 +209,7 @@ view best_execution_coverage_pct() -> int {
 }
 ```
 
-The compliance oracle reads off-chain trade execution reports, verifies the best-exec attestations posted by the execution venue (via the attestation registry), and updates the counters. A regulator query of `best_execution_coverage_pct()` gives an instant compliance metric.
+The compliance oracle reads off-chain trade execution reports, verifies the best-exec attestations posted by the execution venue (via the attestation registry), and updates the counters. The view computes the percentage from the two counters of the storage.
 
 ---
 
@@ -218,13 +222,13 @@ The compliance oracle reads off-chain trade execution reports, verifies the best
 | **Compliance frameworks** | Prospectus Reg + MiFID II + MAR | AIFMD + MiFID II + MAR | AIFMD + national real-estate law |
 | **NAV publishing** | Not required | Required, with staleness SLA | Annual valuation required |
 | **Redemption** | Lock-up + exit event | Per-NAV redemption | Secondary market or property sale |
-| **Custody** | Issuer-multisig or third-party | Independent depositary mandatory | Depositary + notary (for title) |
+| **Custody** | Issuer or third party | Independent depositary mandatory | Depositary + notary (for title) |
 | **Risk limits** | None | Concentration cap (Art. 18) | Property-specific |
 | **Rental/yield distribution** | N/A | Via redemption | Periodic distribution from rent |
 | **Lock-up** | Typical 12 months | Per redemption mechanics | Mandatory 12+ months |
 | **Terminal event** | Buyback or IPO | Indefinite (open-ended) | Property sale → wind-down |
 
-Each template is fully type-checked by the Skald static type system (see [`typecheck.md`](typecheck.md)) and is ready to deploy on the Kern devnet for testing.
+Each template passes the type checker of Skald (see [`typecheck.md`](typecheck.md)) and can be originated on a local network.
 
 ---
 
@@ -238,7 +242,7 @@ The contract IS NOT self-sufficient — by design. Compliance requires off-chain
 - NAV calculation (from the AIFM)
 - Property valuation (from a licensed appraiser)
 
-Kern integrates these via the **slashable attestation registry** introduced in v1.1-rc (see [`attestations.md`](attestations.md)).
+The design takes these from the **slashable attestation registry** (see [`attestations.md`](attestations.md)).
 
 The integration pattern:
 
@@ -260,7 +264,7 @@ The integration pattern:
 │  - bond (slashable)          │
 └──────────────┬───────────────┘
                │ off-chain compliance oracle
-               │ reads via RPC
+               │ reads the blocks
                ▼
 ┌──────────────────────────────┐
 │ Off-chain compliance oracle  │
@@ -288,7 +292,7 @@ By splitting the responsibilities:
 - The **compliance oracle** decides which off-chain attestations to trust
 - The **attestation registry** holds the cryptographic evidence with slashing-on-equivocation
 
-Each layer has the simplest possible job. The regulator can audit each layer independently.
+Each layer can be audited on its own.
 
 ---
 
@@ -304,11 +308,11 @@ Issuers can use any schema names; these are conventions for interoperability:
 | `compliance.whitepaper-registered` | contract address | `{"hash": str, "approved_by": str, "approved_at": int}` | Competent authority's oracle |
 | `compliance.blackout-event` | contract address | `{"started_at": int, "reason": str}` | Issuer or oracle |
 | `realestate.title-registered` | property_id | `{"spv": str, "notary": str, "registered_at": int}` | Notary |
-| `realestate.valuation` | property_id | `{"value_mukrn": int, "appraiser_license": str}` | Licensed appraiser |
-| `fund.nav-publication` | fund address | `{"nav_per_token": int, "as_of_level": int, "depositary_signed": bool}` | AIFM (co-signed by depositary) |
+| `realestate.valuation` | property_id and date | `{"value_mukrn": int, "appraiser_license": str}` | Licensed appraiser |
+| `fund.nav-publication` | fund address and date | `{"nav_per_token": int, "as_of_level": int, "depositary_signed": bool}` | AIFM (co-signed by depositary) |
 | `tradevenue.best-execution` | trade_id | `{"venue": str, "spread": int, "verified_at": int}` | Execution venue |
 
-Each posted with a bond proportional to the consequence of equivocation. A KYC provider attesting a fraudulent ID is exposed to slashing if the equivocation is later proved (the same provider attesting different statuses for the same investor).
+A provider that attests two different things about one subject, while both stand, can be reported, and loses a part of its bond ([`attestations.md`](attestations.md), §3). One that attests a false thing, and never the contrary, is not slashed: the bond answers for contradictions, not for errors.
 
 ---
 
@@ -316,82 +320,62 @@ Each posted with a bond proportional to the consequence of equivocation. A KYC p
 
 A regulator does NOT need to read every transaction. They have three integration points:
 
-### Point 1 — Read contract storage directly
+### Point 1 — Read the contract
 
 ```bash
-curl -s $KERN_RPC/chain/contract/$STO_CONTRACT | jq '.storage'
+curl -s $KERN_RPC/chain/contract/$STO_CONTRACT | jq
 ```
 
-The storage layout names the invariants explicitly (`prospectus_whitepaper_before_issuance`, etc.). The regulator reads the storage state once and confirms the invariants are encoded.
+The answer has the code of the contract, with its invariants (`prospectus_whitepaper_before_issuance`, etc.), and its storage.
 
-### Point 2 — Use the contract's view functions
+### Point 2 — Compute the views
 
-```bash
-# Is the STO compliant right now?
-curl -s $KERN_RPC/chain/view/$STO_CONTRACT/is_compliant
-# {"result": true}
+A view is computed outside a transaction. The interface of a node has no path for it: whoever has the code and the storage computes it with the interpreter of the repository.
 
-# How much has been raised? Distributed? Released?
-curl -s $KERN_RPC/chain/view/$STO_CONTRACT/raise_progress_percent
-# {"result": 67}
+```python
+from kern.skald import interpret_view
+
+# `contract` is the answer of Point 1
+interpret_view(contract["code"], contract["storage"], "is_compliant", {})
+interpret_view(contract["code"], contract["storage"], "raise_progress_percent", {})
 ```
 
-(The /chain/view RPC endpoint executes a pure view function against the current state and returns the result. Implementation in v1.2; for v1.1-rc, the regulator queries storage directly via /chain/contract.)
+### Point 3 — Follow the attestations
 
-### Point 3 — Subscribe to attestation registry events
-
-```bash
-# All attestations the contract relies on
-curl -s "$KERN_RPC/chain/attestations?schema=compliance.blackout-event&subject=$STO_CONTRACT" | jq
-
-# All attestations from a specific KYC provider
-curl -s "$KERN_RPC/chain/attestations?issuer=kn1kyc_provider" | jq
-```
-
-If anomalies appear (e.g., the KYC provider issued equivocating attestations), the regulator can investigate and the slashing mechanism punishes the misbehavior automatically.
+The interface has no path for the attestations either. They are in the blocks, as they were signed ([`attestations.md`](attestations.md), §6).
 
 ---
 
-## 7. Why this is defensible to a regulator
+## 7. What a regulator would be given to read
 
-A regulator (e.g., FSMA in Belgium) reviewing whether to approve an STO on Kern can be presented with:
+A regulator (e.g., FSMA in Belgium) that reviews such a contract would be presented with:
 
-1. **The Skald source file** (one PDF, 200-300 lines, human-readable)
+1. **The Skald source file** (200-300 lines)
 2. **A mapping table** (5 lines) from the applicable securities-law obligations to the contract's `invariant` declarations
 3. **A test suite** demonstrating that the type checker accepts the contract
 4. **An attestation policy** describing which oracles provide which attestations and with what bonds
-
-Total review surface: probably under 50 pages, far less than a typical prospectus (which can run to 500+ pages of legalese).
 
 The regulator's review focuses on two questions:
 
 - **Are the encoded invariants the right ones?** (Domain expertise applied to a small, focused document.)
 - **Is the off-chain attestation policy sound?** (Are the KYC providers and oracles licensed and bonded appropriately?)
 
-Compare to current practice:
-
-- 500-page prospectus
-- Multiple legal opinions
-- Annual auditor's report (after the fact)
-- Regulatory inspection if anomalies are reported
-
-The Skald model doesn't replace the regulator's judgment — but it makes that judgment scalable, repeatable, and continuously verified.
+The model does not replace the judgment of the regulator, nor a prospectus.
 
 ---
 
-## 8. Limitations of the v1.1-rc demonstrators
+## 8. Limitations of the demonstrators
 
-These templates demonstrate the pattern but have known limitations to be lifted in subsequent versions:
+| Limitation | Why |
+|---|---|
+| No per-investor token balances tracked inside the contract | Skald has no table keyed by an address |
+| A contract does not read another one | Skald contracts are isolated |
+| The compliance oracle is outside the contract | Skald does not read the attestation registry |
+| A contract pays nobody | An execution leaves a storage, and nothing else |
+| No bridge to MiFID II execution venues | Out of scope |
+| No multi-currency (EUR-denominated NAV) | All amounts are in mukrn |
 
-| Limitation | Why | Future fix |
-|---|---|---|
-| No per-investor token balances tracked inside the contract | Skald v1.1 lacks `mapping<address, int>` types | v1.2 Skald adds mapping support |
-| Cross-contract reads not implemented | Skald v1.1 contracts are isolated | v1.2 adds `call_view(contract, entry, params)` |
-| Off-chain compliance oracle is not part of the contract | Skald cannot directly read the attestation registry yet | v1.2 adds `attestation_latest(...)` builtin |
-| No bridge to MiFID II execution venues | Out of scope | v2.0 — add EIP-712-style execution attestation schema |
-| No multi-currency (EUR-denominated NAV) | All amounts in mukrn | v2.0 — denomination registry primitive |
-
-These templates are deployable today on Kern devnet and demonstrate the compliance-by-construction thesis. Production deployment requires the v1.2 features above, which are the natural next iteration.
+These templates illustrate the thesis on a local network. An offering needs what the table lacks. A later version of Skald may add tables, reads between contracts and reads of the attestations.
 
 ---
 

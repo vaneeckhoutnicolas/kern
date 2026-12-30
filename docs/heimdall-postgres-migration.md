@@ -5,6 +5,8 @@ This guide covers migrating Heimdall's indexer database from the default **SQLit
 **Maintainer**: Nicolas Van Eeckhout (founder).
 **Audience**: anyone operating Heimdall at Midgard mainnet scale or expecting > 50 GB of indexed data, > 100 concurrent web reads, or multi-instance replication.
 
+The commands below are written for a Unix shell: PowerShell does not read them as they are.
+
 ---
 
 ## When you need this migration
@@ -46,7 +48,7 @@ For Midgard production, use **Postgres 15+**. Smaller deployments are fine on 13
 **Sizing guidance** (rough):
 - 4 vCPU, 16 GB RAM, 200 GB SSD for first 6 months
 - 8 vCPU, 32 GB RAM, 500 GB SSD for year 2-3
-- Use a managed Postgres (RDS, Cloud SQL, Crunchy Data, Aiven) unless you have DBA capacity in-house
+- Use a managed Postgres unless you have DBA capacity in-house
 
 **Required Postgres settings** (`postgresql.conf` deltas vs. defaults):
 
@@ -87,7 +89,9 @@ Heimdall's schema is defined in `kern_explorer/db.py` (`SCHEMA_SQL`). For Postgr
 
 **`PRAGMA` directives**: ignored in Postgres (no equivalent). Drop them from the migration script.
 
-**`INSERT OR REPLACE INTO`**: rewrite as `INSERT … ON CONFLICT (pk) DO UPDATE SET …` (Postgres UPSERT).
+**`INSERT`**: the indexer writes each block and each transaction once, with a plain `INSERT`, and writes nothing over them; the same statement runs on Postgres.
+
+The tables `contracts`, `attestations` and `slashings` are those of the index, and are written from no block: Heimdall keeps none of these.
 
 **Concrete schema for Postgres** — save as `heimdall-schema.pg.sql`:
 
@@ -99,31 +103,37 @@ CREATE TABLE meta (
 
 CREATE TABLE blocks (
     level         BIGINT PRIMARY KEY,
-    hash          TEXT NOT NULL UNIQUE,
-    parent_hash   TEXT,
+    hash          TEXT NOT NULL UNIQUE CHECK (length(hash) = 96),
+    parent_hash   TEXT CHECK (parent_hash IS NULL OR length(parent_hash) = 96),
     timestamp     BIGINT NOT NULL,
-    baker         TEXT,
+    proposer      TEXT CHECK (proposer IS NULL OR length(proposer) = 75),
+    payload_round BIGINT,
+    state_root    TEXT CHECK (state_root IS NULL OR length(state_root) = 96),
+    certificate_round      BIGINT,
+    certificate_signatures INTEGER,
     tx_count      INTEGER NOT NULL DEFAULT 0,
     indexed_at    BIGINT NOT NULL
 );
-CREATE INDEX idx_blocks_baker ON blocks(baker);
+CREATE INDEX idx_blocks_proposer ON blocks(proposer);
 CREATE INDEX idx_blocks_ts ON blocks(timestamp DESC);
 
 CREATE TABLE txs (
-    hash          TEXT PRIMARY KEY,
+    hash          TEXT PRIMARY KEY CHECK (length(hash) = 96),
     block_level   BIGINT NOT NULL REFERENCES blocks(level),
+    position      INTEGER NOT NULL,
     block_ts      BIGINT NOT NULL,
     kind          TEXT NOT NULL,
-    sender        TEXT NOT NULL,
-    recipient     TEXT,
-    amount        BIGINT NOT NULL DEFAULT 0,
-    fee           BIGINT NOT NULL DEFAULT 0,
-    gas_used      BIGINT NOT NULL DEFAULT 0,
+    sender        TEXT NOT NULL CHECK (length(sender) = 75),
+    recipient     TEXT CHECK (recipient IS NULL OR length(recipient) = 75),
+    amount        BIGINT,
+    fee           BIGINT NOT NULL,
     nonce         BIGINT NOT NULL,
-    success       SMALLINT NOT NULL DEFAULT 1,
-    error         TEXT,
+    gas_limit     BIGINT NOT NULL,
+    entry         TEXT,
+    code          TEXT,
     params_json   JSONB,                      -- prefer JSONB over TEXT for querying
-    extra_json    JSONB
+    initial_storage_json JSONB,
+    UNIQUE (block_level, position)
 );
 CREATE INDEX idx_txs_block ON txs(block_level);
 CREATE INDEX idx_txs_sender ON txs(sender);
@@ -132,7 +142,7 @@ CREATE INDEX idx_txs_kind ON txs(kind);
 CREATE INDEX idx_txs_ts ON txs(block_ts DESC);
 
 CREATE TABLE accounts (
-    address           TEXT PRIMARY KEY,
+    address           TEXT PRIMARY KEY CHECK (length(address) = 75),
     balance           BIGINT NOT NULL DEFAULT 0,
     nonce             BIGINT NOT NULL DEFAULT 0,
     is_validator      SMALLINT NOT NULL DEFAULT 0,
@@ -273,14 +283,14 @@ Numbers should be identical. If not, the `\copy` had errors — check Postgres l
 
 ## Phase 4 — Adapt Heimdall to Postgres
 
-Heimdall's current implementation (v0.3, Session 3) uses the `sqlite3` standard library directly. A Postgres-capable build is **planned for Session 4** (and is one of the open Heimdall contribution areas — see `contributors-program.md`).
+Heimdall uses the `sqlite3` standard library directly. A Postgres-capable build does not exist yet: it is one of the open contribution areas (see `contributors-program.md`).
 
-The adaptation is small in scope (Heimdall is ~2,200 LOC):
+The adaptation:
 
 1. Add `psycopg[binary]>=3.1` to the `explorer` extra in `pyproject.toml`
 2. Replace `kern_explorer/db.py:open_db()` to return a psycopg connection when `HEIMDALL_DB_URL` starts with `postgresql://`, else the SQLite connection
 3. Rewrite the few SQLite-specific queries:
-   - `INSERT OR REPLACE INTO` → `INSERT … ON CONFLICT … DO UPDATE`
+   - The format of an index is `PRAGMA user_version` in `init_schema`, which Postgres does not have
    - Boolean comparisons stay valid (Postgres treats SMALLINT 0/1 like SQLite)
    - The `PRAGMA` calls in `open_db` are no-ops in Postgres — wrap them
 4. Connection pooling: instead of `open_db()` per request, use `psycopg_pool.ConnectionPool` initialized at app startup
@@ -308,7 +318,7 @@ pg_dump -U heimdall -d heimdall_midgard -F c -f /backups/heimdall-$(date +%F).du
 - `pg_stat_activity_count > 150` → connection saturation (warning)
 - `pg_database_size_bytes` growth rate → capacity planning
 
-**Vertical replicas**: with Postgres, you can run multiple Heimdall web instances. Run **one** with `HEIMDALL_INDEXER=1` and **N** with `HEIMDALL_INDEXER=0`, all pointing at the same Postgres URL. Put them behind any standard load balancer.
+**Vertical replicas**: with Postgres, you can run multiple Heimdall web instances. Run **one** with `HEIMDALL_INDEXER=1` and **N** with `HEIMDALL_INDEXER=0`, all pointing at the same Postgres URL. Put them behind any standard load balancer. Those that read the same node share the reads it gives one client: [setup-heimdall-operator.md](setup-heimdall-operator.md), "Several processes before one node", gives what each takes.
 
 ---
 
@@ -324,8 +334,7 @@ The downside: any blocks indexed by the Postgres-backed Heimdall between the mig
 
 - [`setup-heimdall-operator.md`](setup-heimdall-operator.md) — installation and base configuration
 - [`heimdall-ops-runbook.md`](heimdall-ops-runbook.md) — incident response procedures
-- [`post-code-roadmap.md`](post-code-roadmap.md) — phase 6 (Mainnet) mentions managed Postgres budget
 
 ---
 
-*This guide is part of the Heimdall delivery (Session 3/4). Founder: Nicolas Van Eeckhout. License: Apache-2.0.*
+*Founder: Nicolas Van Eeckhout. License: Apache-2.0.*

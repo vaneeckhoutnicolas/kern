@@ -90,15 +90,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {
         "defaults": {
-          "color": {"mode": "thresholds"},
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {"color": "red", "value": null},
-              {"color": "orange", "value": 3},
-              {"color": "green", "value": 5}
-            ]
-          }
+          "color": {"mode": "fixed", "fixedColor": "blue"}
         }
       },
       "gridPos": {"h": 5, "w": 6, "x": 12, "y": 0},
@@ -117,7 +109,8 @@
           "refId": "A"
         }
       ],
-      "title": "Active validators",
+      "description": "The validators that proposed a block the index holds. It never goes down, and says nothing of who is active: the page /validators of Heimdall gives the validators of the next level.",
+      "title": "Validators that proposed a block of the index",
       "type": "stat"
     },
     {

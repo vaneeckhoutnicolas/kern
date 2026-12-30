@@ -24,27 +24,24 @@ point or of a view, in ASCII and by its first 64 characters.
 """
 from __future__ import annotations
 
-import copy
 import json
 import random
 import re
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
 import kern.skald as skald
 import kern.skald.typecheck as typecheck
-from kern import transition
-from kern.block import Block, BlockHeader, txs_merkle_root_hex
-from kern.chain import Chain, apply_transaction, state_root_hex
-from kern.consensus import propose_block
-from kern.crypto import KernKeypair
+from kern import ledger, schemas, transition
 from kern.skald import SkaldError, interpret_call, interpret_origination, interpret_view
 from kern.skald.typecheck import type_check
-from kern.transaction import make_call, make_origination
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import skald_v1 as v1  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SOMEONE, ITSELF = "kn1" + "a" * 33, "kn1" + "c" * 33
@@ -1310,53 +1307,26 @@ def test_control_a_call_that_names_every_parameter_runs_as_before():
 # 10. In a block
 # ---------------------------------------------------------------------------
 
-KRN = 1_000_000
-BAKER, ALICE, BOB = (KernKeypair.from_seed(bytes([seed]) * 32) for seed in (1, 3, 4))
+KRN = v1.KRN
+ALICE, BOB = v1.ALICE, v1.BOB
 COUNTER = "contract Counter { storage { n: int, } entry add(by: int) { n = n + by; } }"
-HELD_BEFORE = "kn1" + "b" * 33      # the address of a contract that a state holds when a chain starts
-
-
-def new_chain(contracts=None) -> Chain:
-    state = {
-        "balances": {ALICE.address: 500 * KRN, BOB.address: 500 * KRN},
-        "nonces": {},
-        "contracts": copy.deepcopy(contracts or {}),
-        "validators": [{"address": BAKER.address, "pubkey": BAKER.public_key_b58, "stake": 1000 * KRN}],
-    }
-    header = BlockHeader(level=0, payload_round=0, timestamp=int(time.time()), parent_hash="0" * 64,
-                         state_root=state_root_hex(state), txs_root=txs_merkle_root_hex([]),
-                         proposer=BAKER.address, proposer_pubkey=BAKER.public_key_b58)
-    header.sign(BAKER)
-    return Chain(Block(header=header, transactions=[], commits=[]), state["validators"], initial_state=state)
-
-
-def next_block(chain_: Chain, transactions) -> Block:
-    block = propose_block(parent=chain_.head, mempool=list(transactions), proposer_keypair=BAKER,
-                          proposer_pubkey_b58=BAKER.public_key_b58, state_before=chain_.state, round_=1)
-    assert [tx.hash() for tx in block.transactions] == [tx.hash() for tx in transactions]
-    chain_.append(block)
-    return block
-
-
-def charged(state: dict, tx) -> dict:
-    """`state` once `tx` has paid its fee and taken its nonce, and nothing else."""
-    after = copy.deepcopy(state)
-    after["balances"][tx.sender] -= tx.fee
-    after["balances"][BAKER.address] = after["balances"].get(BAKER.address, 0) + tx.fee
-    after["nonces"][tx.sender] = tx.nonce + 1
-    return after
+HELD_BEFORE = v1.HELD_BEFORE      # the address of a contract that a state holds when a chain starts
 
 
 def test_a_creation_that_uses_a_call_that_has_no_value_fails_and_pays_its_fee():
-    made = new_chain()
-    origination = make_origination(ALICE, EXPECTS["the value assigned to a field"], None, 0)
-    state = copy.deepcopy(made.state)
-    result = apply_transaction(state, origination, baker=BAKER.address)
-    assert not result.ok and result.error == f"type errors in contract:\n  - [entry go] {NO_TYPE}"
-    assert state == charged(made.state, origination) and state["contracts"] == {}
+    made = v1.Chain()
+    origination = v1.originate(ALICE, EXPECTS["the value assigned to a field"], None, 0)
+    assert v1.rule(origination, made.state) == "code_refused"
+    with pytest.raises(SkaldError) as refusal:
+        interpret_origination(EXPECTS["the value assigned to a field"], None, sender=ALICE.address,
+                              self_addr=v1.contract_address(origination))
+    assert str(refusal.value) == f"type errors in contract:\n  - [entry go] {NO_TYPE}"
+    building = made.offered(origination)
+    assert building.failed == [0]
+    assert v1.tables(building.state) == v1.charged(made.state, origination) and building.state["contracts"] == {}
     # The proposer and the node that validates agree.
-    next_block(made, [origination, make_origination(ALICE, EXPECTS_NONE["a statement"], None, 1)])
-    assert made.height == 1 and len(made.state["contracts"]) == 1
+    made.next_block([origination, v1.originate(ALICE, EXPECTS_NONE["a statement"], None, 1)])
+    assert made.height == 1 and made.failed == [0] and len(made.state["contracts"]) == 1
 
 
 def test_a_contract_created_before_fails_where_an_operator_refuses_and_runs_where_none_does():
@@ -1366,17 +1336,22 @@ def test_a_contract_created_before_fails_where_an_operator_refuses_and_runs_wher
     operand, in a block that is valid, and a call that reaches no such
     operator does what it did."""
     assert errors(LOOSE) != []
-    made = new_chain({HELD_BEFORE: {"code": LOOSE, "storage": dict(EMPTY)}})
-    formatting = make_call(BOB, HELD_BEFORE, "format", {"x": "\U0001e030"}, amount=3 * KRN, nonce=0)
-    state = copy.deepcopy(made.state)
-    result = apply_transaction(state, formatting, baker=BAKER.address)
-    assert not result.ok and result.error == "% not defined on (text, text)"
-    assert state == charged(made.state, formatting)                  # the amount of the call has not moved
-    assert state["contracts"][HELD_BEFORE]["storage"] == EMPTY
+    made = v1.Chain({HELD_BEFORE: {"code": LOOSE, "storage": dict(EMPTY)}})
+    formatting = v1.call(BOB, HELD_BEFORE, "format", {"x": "\U0001e030"}, nonce=0, amount=3 * KRN)
+    assert v1.rule(formatting, made.state) == "execution_refused"
+    with pytest.raises(SkaldError) as refusal:
+        interpret_call(LOOSE, dict(EMPTY), "format", {"x": "\U0001e030"}, sender=BOB.address, amount=3 * KRN,
+                       self_addr=HELD_BEFORE, balance=3 * KRN)
+    assert str(refusal.value) == "% not defined on (text, text)"
+    building = made.offered(formatting)
+    assert building.failed == [0]
+    assert v1.tables(building.state) == v1.charged(made.state, formatting)   # the amount of the call has not moved
+    assert building.state["contracts"][HELD_BEFORE]["storage"] == EMPTY
 
-    next_block(made, [formatting, make_call(BOB, HELD_BEFORE, "add", {}, nonce=1),
-                      make_call(BOB, HELD_BEFORE, "pad", {}, nonce=2), make_call(ALICE, HELD_BEFORE, "add", {})])
-    assert made.height == 1 and made.state["contracts"][HELD_BEFORE]["storage"] == {"n": 6, "s": ""}
+    made.next_block([formatting, v1.call(BOB, HELD_BEFORE, "add", {}, nonce=1),
+                     v1.call(BOB, HELD_BEFORE, "pad", {}, nonce=2), v1.call(ALICE, HELD_BEFORE, "add", {})])
+    assert made.height == 1 and made.failed == [0, 2]
+    assert made.state["contracts"][HELD_BEFORE]["storage"] == {"n": 6, "s": ""}
     assert made.state["balances"].get(HELD_BEFORE, 0) == 0
 
 
@@ -1384,15 +1359,15 @@ def test_a_block_whose_state_keeps_a_contract_that_is_not_created_any_more_is_no
     """The block is made with the type checker silenced, which accepts the
     contract; a node that checks the types does not reach the state the
     block names."""
-    made = new_chain()
-    genesis, start = made.blocks[0], copy.deepcopy(made.state)
-    with monkeypatch.context() as silenced:
-        silenced.setattr(typecheck, "type_check", lambda code: [])
-        block = next_block(made, [make_origination(ALICE, EXPECTS["the value assigned to a field"], None, 0)])
-    assert made.height == 1 and len(made.state["contracts"]) == 1
-    replayed = Chain(genesis, start["validators"], initial_state=start)
-    with pytest.raises(ValueError, match="state_root mismatch"):
-        replayed.append(block)
+    made = v1.Chain()
+    with monkeypatch.context() as silencing:
+        v1.silenced(silencing)
+        final = made.next_block([v1.originate(ALICE, EXPECTS["the value assigned to a field"], None, 0)])
+    assert made.height == 1 and made.failed == [] and len(made.state["contracts"]) == 1
+    replayed = made.again()
+    with pytest.raises(ledger.Refused) as refusal:
+        v1.appended(replayed, final)
+    assert refusal.value.rule == "wrong_state_root"
     assert replayed.height == 0 and replayed.state["contracts"] == {}
 
 
@@ -1403,36 +1378,47 @@ def test_a_block_whose_state_keeps_what_a_call_that_fails_now_wrote_is_not_repla
     that holds the table of the page fails the call, and does not reach
     the state the block names."""
     held = {HELD_BEFORE: {"code": COUNTER, "storage": {"n": True}}}
-    made = new_chain(held)
-    genesis, start = made.blocks[0], copy.deepcopy(made.state)
-    adding = make_call(BOB, HELD_BEFORE, "add", {"by": 1}, nonce=0)
+    made = v1.Chain(held)
+    adding = v1.call(BOB, HELD_BEFORE, "add", {"by": 1}, nonce=0)
     with monkeypatch.context() as lifted:
         lifted.setitem(skald._OPERANDS, "+", skald._OPERANDS["+"] + ((BOOL, INT),))
-        block = next_block(made, [adding])
-    assert made.state["contracts"][HELD_BEFORE]["storage"] == {"n": 2}
-    replayed = Chain(genesis, start["validators"], initial_state=start)
-    with pytest.raises(ValueError, match="state_root mismatch"):
-        replayed.append(block)
+        final = made.next_block([adding])
+    assert made.failed == [] and made.state["contracts"][HELD_BEFORE]["storage"] == {"n": 2}
+    replayed = made.again()
+    with pytest.raises(ledger.Refused) as refusal:
+        v1.appended(replayed, final)
+    assert refusal.value.rule == "wrong_state_root"
     assert replayed.height == 0 and replayed.state["contracts"] == held
     # The node that holds the rule builds another block with the same call: the call fails in it.
-    state = copy.deepcopy(start)
-    result = apply_transaction(state, adding, baker=BAKER.address)
-    assert not result.ok and result.error == "+ not defined on (bool, int)" and state == charged(start, adding)
+    other = v1.Chain(held)
+    assert v1.rule(adding, other.state) == "execution_refused"
+    with pytest.raises(SkaldError) as refusal:
+        interpret_call(COUNTER, {"n": True}, "add", {"by": 1}, sender=BOB.address, amount=0, self_addr=HELD_BEFORE)
+    assert str(refusal.value) == "+ not defined on (bool, int)"
+    building = other.offered(adding)
+    assert building.failed == [0] and v1.tables(building.state) == v1.charged(other.state, adding)
+    other.next_block([adding])
+    assert other.failed == [0] and other.state["contracts"] == held
 
 
 def test_a_call_whose_condition_is_no_boolean_fails_in_a_block_and_pays_its_fee():
     """A state that a node from before could hold: `1` in a boolean field,
     which the conditions of this contract read."""
-    made = new_chain({HELD_BEFORE: {"code": CHOOSES, "storage": chooses(1)}})
-    branching = make_call(BOB, HELD_BEFORE, "branch", {}, amount=3 * KRN, nonce=0)
-    state = copy.deepcopy(made.state)
-    result = apply_transaction(state, branching, baker=BAKER.address)
-    assert not result.ok and result.error == "if condition must be bool, got int"
-    assert state == charged(made.state, branching)                   # the amount of the call has not moved
+    made = v1.Chain({HELD_BEFORE: {"code": CHOOSES, "storage": chooses(1)}})
+    branching = v1.call(BOB, HELD_BEFORE, "branch", {}, nonce=0, amount=3 * KRN)
+    assert v1.rule(branching, made.state) == "execution_refused"
+    with pytest.raises(SkaldError) as refusal:
+        interpret_call(CHOOSES, chooses(1), "branch", {}, sender=BOB.address, amount=3 * KRN, self_addr=HELD_BEFORE,
+                       balance=3 * KRN)
+    assert str(refusal.value) == "if condition must be bool, got int"
+    building = made.offered(branching)
+    assert building.failed == [0]
+    assert v1.tables(building.state) == v1.charged(made.state, branching)   # the amount of the call has not moved
     # The proposer and the node that validates agree.
-    next_block(made, [branching, make_call(BOB, HELD_BEFORE, "demand", {}, nonce=1),
-                      make_call(ALICE, HELD_BEFORE, "say", {})])
-    assert made.height == 1 and made.state["contracts"][HELD_BEFORE]["storage"] == chooses(1)
+    made.next_block([branching, v1.call(BOB, HELD_BEFORE, "demand", {}, nonce=1),
+                     v1.call(ALICE, HELD_BEFORE, "say", {})])
+    assert made.height == 1 and made.failed == [0, 1, 2]
+    assert made.state["contracts"][HELD_BEFORE]["storage"] == chooses(1)
     assert made.state["balances"].get(HELD_BEFORE, 0) == 0
 
 
@@ -1442,31 +1428,43 @@ def test_a_block_whose_state_keeps_what_a_condition_that_is_no_boolean_chose_is_
     call writes. A node that holds the rule fails the call, and does not
     reach the state the block names."""
     held = {HELD_BEFORE: {"code": CHOOSES, "storage": chooses(1)}}
-    made = new_chain(held)
-    genesis, start = made.blocks[0], copy.deepcopy(made.state)
-    branching = make_call(BOB, HELD_BEFORE, "branch", {}, nonce=0)
+    made = v1.Chain(held)
+    branching = v1.call(BOB, HELD_BEFORE, "branch", {}, nonce=0)
     with monkeypatch.context() as lifted:
         lifted.setattr(skald, "_condition", lambda value, what: bool(value))
-        block = next_block(made, [branching])
-    assert made.state["contracts"][HELD_BEFORE]["storage"] == {"c": 1, "m": "no", "n": 1}
-    replayed = Chain(genesis, start["validators"], initial_state=start)
-    with pytest.raises(ValueError, match="state_root mismatch"):
-        replayed.append(block)
+        final = made.next_block([branching])
+    assert made.failed == [] and made.state["contracts"][HELD_BEFORE]["storage"] == {"c": 1, "m": "no", "n": 1}
+    replayed = made.again()
+    with pytest.raises(ledger.Refused) as refusal:
+        v1.appended(replayed, final)
+    assert refusal.value.rule == "wrong_state_root"
     assert replayed.height == 0 and replayed.state["contracts"] == held
 
 
 def test_a_call_that_names_no_entry_point_of_the_contract_or_not_every_parameter_fails_and_pays_its_fee():
-    """The result of the transaction keeps the error whole: it is short,
-    whatever the call names."""
-    made = new_chain({HELD_BEFORE: {"code": COUNTER, "storage": {"n": 0}}})
+    """The error the language gives is short, whatever the call names. A
+    call that names an entry point the contract does not have, or not its
+    parameters, fails and pays its fee. One that names it by what is not
+    a name, longer than 64 characters or outside the letters, the digits
+    and `_`, is no transaction of structure version 1 (section 9.16): its
+    schema refuses it, and no block holds it."""
+    made = v1.Chain({HELD_BEFORE: {"code": COUNTER, "storage": {"n": 0}}})
     for entry, params, said in (("e" * 5000, {}, "no such entry: '" + "e" * SHOWN + "'... (5000 characters)"),
                                 ("\U0001e030", {}, "no such entry: '" + BS + "U0001e030'"),
                                 ("add", {}, "add(by): parameter not given"),
                                 ("add", {"b": 1, "BY": 2}, "add(by): parameter not given")):
-        tx, state = make_call(BOB, HELD_BEFORE, entry, params, nonce=0), copy.deepcopy(made.state)
-        result = apply_transaction(state, tx, baker=BAKER.address)
-        assert not result.ok and result.error == said
-        assert state == charged(made.state, tx)
+        with pytest.raises(SkaldError) as refusal:
+            interpret_call(COUNTER, {"n": 0}, entry, params, sender=BOB.address, amount=0, self_addr=HELD_BEFORE)
+        assert str(refusal.value) == said
+        tx = v1.call(BOB, HELD_BEFORE, entry, params, nonce=0)
+        if entry != "add":
+            with pytest.raises(schemas.Refused) as refused:
+                schemas.check("transaction", tx, v1.NETWORK)
+            assert refused.value.rule == "bad_text" and refused.value.where == "entry"
+            continue
+        assert v1.rule(tx, made.state) == "wrong_parameters"
+        building = made.offered(tx)
+        assert building.failed == [0] and v1.tables(building.state) == v1.charged(made.state, tx)
 
 
 # ---------------------------------------------------------------------------
@@ -1703,63 +1701,17 @@ def test_the_page_of_the_type_checker_says_where_a_call_that_has_no_value_stands
         assert sentence in calls, sentence
 
 
-def test_the_page_of_stability_names_the_fifth_change():
-    """After the four it names already, in the part of the language: what
-    is not accepted any more, what an execution refuses, and what becomes
-    of a contract created before. Then, once for the five changes, what
-    becomes of a block made before."""
-    stability = page("api-stability.md").split("### 3.3 Skald language")[1].split("### 3.4")[0]
-    fourth, fifth, blocks = (stability.index(start) for start in (
-        "A fourth change came to it:", "A fifth change came to it:", "A node applies a block, whenever it was made,"))
-    assert fourth < fifth < blocks
+def test_the_page_of_stability_says_the_rule_of_the_operands():
+    section = page("api-stability.md").split("### 3.3 Skald language")[1].split("### 3.4")[0]
     for sentence in (
-        "A fifth change came to it: an execution checks what it uses.",
-        "An operator takes operands of its type and nothing else, a condition is a boolean, and the call of a "
-        "function that declares no type has no value ([`skald-language.md`](skald-language.md), \"Operators\", "
-        "\"Conditions and messages\" and \"Function classes\").",
-        "What is not accepted any more: a contract that uses such a call where a code expects a value, as an "
-        "operand, as an argument, in an assignment, in a `let`, in a condition, in the message of a `require`, in "
-        "an invariant, or as what a function that declares a type returns: the expression of a `return`, or the "
-        "last expression of a view or of an internal function.",
-        "Such a contract is not created.",
-        "An execution that gives an operator an operand that is not of its type fails before the operator "
-        "computes: a text or a boolean where an integer is expected, a value of one type compared with a value of "
-        "another.",
-        "An execution whose condition is not a boolean fails where the condition stands: an integer, a text or no "
-        "value as the condition of an `if` or of a `require`, or as what an invariant gives.",
-        "A contract created before is still read.",
-        "A call to it fails when its execution reaches such an operator or such a condition, and still pays its "
-        "fee; a call that reaches none does what it did.",
-        "Each call checks the invariants: a contract whose invariant reaches such an operator, or gives no "
-        "boolean, every time it is checked fails at every call, which still pays its fee, and what its address "
-        "holds stays there.",
-        "Nothing repairs it when its code is the cause; when a field of its storage is the cause, only a call that "
-        "writes the field again without reading it does.",
-        "A storage that keeps `true` or `false` in an integer field, which a contract could be given while an "
-        "integer value still took a boolean, is the same case: no operator counts it for 1 or for 0, and each "
-        "execution that computes with the field fails.",
-        "So is a storage that keeps an integer or a text in a boolean field: no condition takes it for true or for "
-        "false, and each execution that chooses by the field, or computes with it, fails.",
-        "Some errors are said otherwise, which changes no code that is accepted and nothing that a transaction "
-        "does to the state: the words of an error are not stable (section 3.2).",
-        "Three of them change for a reason of their own.",
-        "The message of a `require` that refuses is a text: of a message of another kind, the error says what it "
-        "is and does not write it.",
-        "A call that does not name a parameter of its entry point fails with an error of the language that names "
-        "the parameter.",
-        "The reader names a word that it does not expect, and an execution a text that it is given where an "
-        "address is expected or as the name of an entry point or of a view, by its first 64 characters, in ASCII.",
+        "an operator takes operands of its type and nothing else, a condition is a boolean, and the call of a "
+        "function that declares no type has no value (\"Operators\", \"Conditions and messages\" and \"Function "
+        "classes\").",
+        "An execution that reaches what the last two refuse fails, and its transaction pays its fee.",
+        "The words of an error are not stable: a version may say an error otherwise, apart from the words that the "
+        "pages quote.",
     ):
-        assert sentence in stability[fifth:blocks], sentence
-    assert stability.count(" change came to it:") == 4 and "A sixth change" not in stability
-    results = " ".join(page("api-stability.md").split("### 3.2")[1].split("### 3.3")[0].split())
-    assert ("The words of an error are not stable: a version may say an error otherwise, apart from the words "
-            "that the pages quote.") in results
-    assert "Three more things are said otherwise" not in stability
-    assert ("A block made before is refused when one of its transactions did what the five changes above refuse: "
-            "when it created a contract that is not created any more, or when it is a call that fails now and that "
-            "changed the storage of the contract or paid it.") in stability[blocks:]
-    assert "the four changes above" not in stability
+        assert sentence in section, sentence
     # What the paragraph names is what the language does.
     for place in EXPECTS:
         assert errors(EXPECTS[place]) != [], place

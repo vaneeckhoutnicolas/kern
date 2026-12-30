@@ -18,6 +18,11 @@ window, that is the first vote of that validator there or the first one
 that conflicts with it. Only such a vote has its signature checked, and
 only such a vote is relayed. The tests fail on 785bcd1, except the six
 marked as controls.
+
+On structure version 1 a vote names its validator and carries no key: its
+signature is verified with the key the registry holds for that validator
+at the level of the vote (docs/api-stability.md, section 9.14), and a
+consensus frame carries a vote, never a propose message (section 9.8).
 """
 
 import asyncio
@@ -27,21 +32,25 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from kern.bft import ConsensusMessage, MsgKind
+import chain_v1
+import identities_v1
+from kern import schemas
+from kern.bft import ConsensusMessage, Keyring, MsgKind
 from kern.consensus import BakerConfig
-from kern.crypto import KernKeypair
 
 from test_phase_e_invalid_first_proposal import _Net, _chain, _keys, _setup
 
-OUTSIDER = KernKeypair.from_seed(bytes([0xEE]) * 32)
-HASH_A, HASH_B, HASH_C = "aa" * 32, "bb" * 32, "cc" * 32
+NETWORK = identities_v1.NETWORK
+OUTSIDER = identities_v1.identity(238)          # a key that is not a validator of these chains
+HASH_A, HASH_B, HASH_C = "aa" * 48, "bb" * 48, "cc" * 48
 
 
 def _vote(kp, kind=MsgKind.PREENDORSE, level=1, round_=0, block_hash=HASH_A):
-    message = ConsensusMessage(kind=kind, level=level, round=round_, block_hash=block_hash,
-                               validator=kp.address, validator_pubkey=kp.public_key_b58)
-    message.sign(kp)
-    return message
+    if kind == MsgKind.PROPOSE:
+        message = {"kind": "propose", "level": level, "round": round_, "block_hash": block_hash,
+                   "validator": kp.address}
+        return ConsensusMessage.from_dict({**message, "signature": schemas.sign_message(kp, message)}, NETWORK)
+    return ConsensusMessage.from_dict(chain_v1.vote(kp, kind.value, level, round_, block_hash), NETWORK)
 
 
 def _deliver(node, *votes):
@@ -70,14 +79,16 @@ def _ready(tmp_path):
 
 
 def _count_checks(monkeypatch):
+    """The signatures of messages verified from now on: the validator, the
+    level and the hash each names."""
     checks = []
-    real = ConsensusMessage.verify_signature
+    real = schemas.verify_message
 
-    def counting(self):
-        checks.append((self.validator, self.level, self.block_hash))
-        return real(self)
+    def counting(network_id, message, public_key):
+        checks.append((message["validator"], message["level"], message["block_hash"]))
+        return real(network_id, message, public_key)
 
-    monkeypatch.setattr(ConsensusMessage, "verify_signature", counting)
+    monkeypatch.setattr(schemas, "verify_message", counting)
     return checks
 
 
@@ -108,7 +119,7 @@ def test_a_vote_of_a_key_that_is_not_a_validator_is_not_relayed(tmp_path):
     node, storage, other = _ready(tmp_path)
     assert not node.bft._is_validator(OUTSIDER.address)
     forged = _vote(OUTSIDER)
-    assert forged.verify_signature()           # well formed, and signed by the key it names
+    assert schemas.verify_message(NETWORK, forged.to_dict(), OUTSIDER.public_key)   # well formed, and signed
     _deliver(node, forged)
     assert node.network.votes == []
     assert node.bft.states.get((1, 0)) is None or not node.bft.states[(1, 0)].preendorsements
@@ -179,16 +190,18 @@ def test_a_vote_that_was_outside_the_window_counts_once_it_is_inside(tmp_path):
 
 
 def test_a_bad_entry_read_in_a_proposal_does_not_hide_the_real_vote(tmp_path):
-    """The endorsements a proposal carries in `commits` are handed to the
-    engine as votes. One whose signature does not verify is refused by the
-    engine. The real vote, received from a peer afterwards, is still taken:
-    it used to be dropped as already seen."""
+    """A vote the node hands to its engine itself, not from the wire, is
+    refused by the engine when its signature does not verify with the key
+    of the registry. The real vote, received from a peer afterwards, is
+    still taken: it used to be dropped as already seen. On structure
+    version 1 a block carries no endorsements: what the node hands to its
+    engine itself are its own votes."""
     node, storage, other = _ready(tmp_path)
     real = _vote(other, kind=MsgKind.ENDORSE)
-    bad = ConsensusMessage.from_dict(real.to_dict())
+    bad = ConsensusMessage.from_dict(real.to_dict(), NETWORK)
     bad.signature = _vote(other, kind=MsgKind.ENDORSE, block_hash=HASH_B).signature
-    assert not bad.verify_signature()
-    asyncio.run(node._ingest_consensus(bad, from_wire=False))      # what _ingest_commits does
+    assert not bad.signed_by(NETWORK, node.chain.state)
+    asyncio.run(node._ingest_consensus(bad, from_wire=False))      # as the node hands its own votes
     held = node.bft.states.get((1, 0))
     assert held is None or other.address not in held.endorsements
     _deliver(node, real)
@@ -231,8 +244,8 @@ def test_control_a_forged_copy_changes_nothing(tmp_path):
     before it or after it."""
     node, storage, other = _ready(tmp_path)
     real = _vote(other)
-    forged = ConsensusMessage.from_dict({**real.to_dict(), "block_hash": HASH_B})   # signature of HASH_A
-    assert not forged.verify_signature()
+    forged = ConsensusMessage.from_dict({**real.to_dict(), "block_hash": HASH_B}, NETWORK)   # signature of HASH_A
+    assert not forged.signed_by(NETWORK, node.chain.state)
     _deliver(node, forged, real, forged)
     assert [m["block_hash"] for m in _relayed(node, other)] == [HASH_A]
     assert node.bft.states[(1, 0)].preendorsements[other.address].block_hash == HASH_A
@@ -285,7 +298,7 @@ def _network(tmp_path):
         path = tmp_path / f"node{index}"
         path.mkdir()
         stores.append(Storage(str(path)))
-        node = Node(str(path), _chain(keys), stores[-1], BakerConfig(key, key.public_key_b58, sign_from_level=1),
+        node = Node(str(path), _chain(keys), stores[-1], BakerConfig(Keyring(key.address, [key]), sign_from_level=1),
                     rpc_port=0, p2p_port=0, peers=[], block_time=1.0)
         node.network = _Wire(log)
         node._refresh_engine()
@@ -317,8 +330,8 @@ def test_a_vote_of_an_outsider_stops_at_the_first_node(tmp_path):
     """On 785bcd1 each of the four nodes relayed it to all the others."""
     keys, nodes, stores, log = _network(tmp_path)
     for index in range(20):
-        _inject(nodes[0], _vote(OUTSIDER, level=10**9 + index, block_hash=f"{index:064x}"))
-        _inject(nodes[0], _vote(OUTSIDER, block_hash=f"{index:064x}"))
+        _inject(nodes[0], _vote(OUTSIDER, level=10**9 + index, block_hash=f"{index:096x}"))
+        _inject(nodes[0], _vote(OUTSIDER, block_hash=f"{index:096x}"))
     assert log == []
     for store in stores:
         store.close()

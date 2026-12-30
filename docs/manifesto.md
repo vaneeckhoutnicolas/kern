@@ -21,7 +21,7 @@ That protocol does not yet exist. Kern is my attempt to build it.
 
 I have spent the last ten years close to this field.
 
-Co-founder of the [Meetup Blockchain-Ethereum group in Brussels](https://www.meetup.com/meetup-blockchain-ethereum-bruxelles/). [Contributor to the Tezos ecosystem](https://github.com/tezos-checker/checker-ui). Founder of [Cogarius](https://www.cogarius.com). I have watched institutions try to adopt this technology, and I have watched almost all of them either give up or wrap it in so many compliance layers that the technology becomes invisible.
+Co-founder of the [Meetup Blockchain-Ethereum group in Brussels](https://www.meetup.com/meetup-blockchain-ethereum-bruxelles/). [Contributor to the Tezos ecosystem](https://github.com/tezos-checker/checker-ui). Co-founder of [Cogarius](https://www.cogarius.com). I have watched institutions try to adopt this technology, and I have watched almost all of them either give up or wrap it in so many compliance layers that the technology becomes invisible.
 
 Here is what I have observed:
 
@@ -126,16 +126,16 @@ If this manifesto reads true to you, there are three things you can do.
 
 **If you are an engineer** — read the [whitepaper](whitepaper.md), read the [reference implementation](https://github.com/vaneeckhoutnicolas/kern), open the [setup guides](setup-guides.md). Tell me what is wrong with the design. Critical feedback at this stage is more valuable than any other contribution.
 
-**If you are an institution or organization** — a fund, an STO issuer, an oracle network operator, a foundation considering on-chain grant-making, a telco settling cross-border with EU peers, or any other organization that needs infrastructure it can actually account for — the Kern verticals exist for you. The Skald templates ship audited and ready. Reach out before you build a custom Solidity contract; reach out before you give up on this technology entirely.
+**If you are an institution or organization** — a fund, an STO issuer, an oracle network operator, a foundation considering on-chain grant-making, a telco settling cross-border with EU peers, or any other organization that needs infrastructure it can actually account for — the Kern verticals exist for you. The Skald templates are there to be read, and they are not audited. Reach out before you build a custom Solidity contract; reach out before you give up on this technology entirely.
 
-**If you are a regulator, auditor, or compliance counsel** — the [STO compliance spec](sto-mica.md) and the [Heimdall explorer](setup-heimdall-operator.md) are written for you. Read them, push back where they oversimplify, tell me what they would need to be useful in your workflow.
+**If you are a regulator, auditor, or compliance counsel** — the page on [tokenized securities](sto-mica.md) is written for you. Read it, push back where it oversimplifies, tell me what it would need to be useful in your workflow.
 
-Subscribe to the updates at [kern.protocol](https://kern.protocol). Watch the [GitHub repository](https://github.com/vaneeckhoutnicolas/kern). Join the conversation when it opens.
+Subscribe to the updates at [kern-protocol.dev](https://kern-protocol.dev). Watch the [GitHub repository](https://github.com/vaneeckhoutnicolas/kern). Join the conversation when it opens.
 
 ---
 
 *— Nicolas Van Eeckhout*
-*Founder, [Cogarius](https://www.cogarius.com) · [Tezos ecosystem contributor](https://github.com/tezos-checker/checker-ui) · Co-founder, [Brussels Meetup Blockchain-Ethereum](https://www.meetup.com/meetup-blockchain-ethereum-bruxelles/)*
+*Co-founder, [Cogarius](https://www.cogarius.com) · [Tezos ecosystem contributor](https://github.com/tezos-checker/checker-ui) · Co-founder, [Brussels Meetup Blockchain-Ethereum](https://www.meetup.com/meetup-blockchain-ethereum-bruxelles/)*
 *Brussels, May 2026*
 
 ---

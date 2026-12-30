@@ -1,7 +1,7 @@
 {# SPDX-License-Identifier: Apache-2.0 #}
 {# Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors #}
 {% extends "base.html" %}
-{% from "_macros.html" import pagination_controls %}
+{% from "_macros.html" import amounts_note, pagination_controls %}
 {% block title %}Transactions — Heimdall{% endblock %}
 {% block content %}
 <div class="flex justify-between items-center mb-4 flex-wrap gap-3">
@@ -31,7 +31,7 @@
         <th class="text-right p-2 cursor-pointer select-none" role="button" tabindex="0"
             @click="sortBy('amount')" @keydown.enter="sortBy('amount')" @keydown.space.prevent="sortBy('amount')"
             :aria-sort="sortAttr('amount')">
-          <span class="inline-flex items-center gap-1">Amount
+          <span class="inline-flex items-center gap-1">Amount asked for
             <span class="text-xs opacity-60" x-text="sortCol === 'amount' ? (sortDir === 'asc' ? '▲' : '▼') : '↕'"></span>
           </span>
         </th>
@@ -46,20 +46,24 @@
     </thead>
     <tbody>
     {% for tx in txs %}
-      <tr x-sort:kind="{{ tx.kind }}" x-sort:amount="{{ tx.amount }}" x-sort:block_level="{{ tx.block_level }}"
+      <tr x-sort:kind="{{ tx.kind }}" x-sort:amount="{{ tx.amount if tx.amount is not none else '' }}"
+          x-sort:block_level="{{ tx.block_level }}"
           class="border-t border-gray-100 dark:border-kern-700 hover:bg-gray-50 dark:hover:bg-kern-700/50">
-        <td class="p-2"><span class="text-xs px-1.5 py-0.5 rounded {{ 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300' if tx.success else 'bg-red-100 text-red-800 dark:bg-red-900/50 dark:text-red-300' }}">{{ tx.kind }}</span></td>
+        <td class="p-2"><span class="text-xs px-1.5 py-0.5 rounded bg-gray-100 text-gray-800
+          dark:bg-kern-700 dark:text-gray-200">{{ tx.kind }}</span></td>
         <td class="p-2"><a href="/tx/{{ tx.hash }}" class="hash truncate-hash" title="{{ tx.hash }}">{{ tx.hash }}</a></td>
         <td class="p-2"><a href="/account/{{ tx.sender }}" class="hash truncate-hash" title="{{ tx.sender }}">{{ tx.sender }}</a></td>
         <td class="p-2">{% if tx.recipient %}<a href="/account/{{ tx.recipient }}" class="hash truncate-hash" title="{{ tx.recipient }}">{{ tx.recipient }}</a>{% else %}—{% endif %}</td>
-        <td class="p-2 text-right font-mono text-xs">{{ tx.amount_krn }} KRN</td>
+        <td class="p-2 text-right font-mono text-xs">
+          {%- if tx.amount is not none %}{{ tx.amount_krn }} KRN{% else %}&mdash;{% endif %}</td>
         <td class="p-2 text-right"><a href="/block/{{ tx.block_level }}" class="text-kern-accent hover:underline">{{ tx.block_level }}</a></td>
       </tr>
     {% else %}
-      <tr><td colspan="6" class="p-4 text-center text-gray-500">No transactions matching this filter.</td></tr>
+      <tr><td colspan="6" class="p-4 text-center text-gray-500">{{ "No transactions on this page." if pagination.total else "No transactions of the index match." }}</td></tr>
     {% endfor %}
     </tbody>
   </table>
 </div>
+{{ amounts_note() }}
 {{ pagination_controls(pagination, "/txs") }}
 {% endblock %}

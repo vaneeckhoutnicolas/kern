@@ -17,6 +17,10 @@ have a full execution trace. They agree on the initial state commitment
 (it's a function of the input only). They disagree on the final
 commitment.
 
+A commitment is the hash of a state of the machine on the network of
+the rollup, H("kern.evm", ...), written as 96 hexadecimal characters
+(docs/api-stability.md, section 9.22).
+
 By the pigeonhole principle, there exists a smallest step `k` such that:
 - commitments[k-1] of both traces are equal (they agree up to step k-1)
 - commitments[k] of both traces differ (their disagreement first appears
@@ -149,6 +153,7 @@ class SingleStepResult:
 
 
 def single_step_verify(
+    network_id: bytes,
     code: bytes,
     pre_state: VmState,
     claimed_post_commitment_seq: str,
@@ -157,7 +162,8 @@ def single_step_verify(
 ) -> SingleStepResult:
     """The on-chain referee. Given a pre-state both parties agreed to
     (the state at step `disputed_step - 1`), execute one instruction
-    and compare the result to each party's claim.
+    and compare the commitment of the result, on the network
+    `network_id`, to each party's claim.
 
     The party whose claim matches the deterministically-computed truth
     wins. If neither claim matches (e.g., both parties lied), the
@@ -176,7 +182,7 @@ def single_step_verify(
     turns such a pre-state away before it gets here.
     """
     truth = step(pre_state, code)
-    truth_commitment = truth.commitment_hex()
+    truth_commitment = truth.commitment_hex(network_id)
 
     if truth_commitment == claimed_post_commitment_seq:
         return SingleStepResult(

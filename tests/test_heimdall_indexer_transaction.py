@@ -1,40 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
-"""Heimdall indexed a single block and then stopped.
+"""The indexer writes a block, its transactions and its cursor in one
+transaction, and reads the block as the node gives it.
 
-Found by the first real multi-node devnet in Docker (scripts/devnet.py):
-the chain was at level 35, Heimdall held one block (level 6) and logged
-"cannot commit - no transaction is active" for every later block.
+`set_meta` writes inside the transaction of its caller when there is one:
+the indexer moves its cursor in the transaction of the block, so that the
+cursor never moves without the rows of its block, and a block that fails
+half way leaves the cursor where it was.
 
-`set_meta` wrapped its write in `with conn:`, which commits the open
-transaction. The indexer calls it inside `transaction(conn)` to move its
-cursor, so the block was committed half way, the indexer's own COMMIT then
-failed, its ROLLBACK failed too, and the error stopped every later block.
-It also broke atomicity: the cursor could move without the block's
-transactions.
-
-The same run showed a second fault: the node's /chain/block/{level}
-returns {"header": {...}, "transactions": [...], ...} with no block hash,
-while the indexer read "hash", "timestamp", "parent_hash" and "baker" at
-the top level. Every block was stored with an empty hash, no parent, no
-proposer and the indexing time. The node now adds "hash" to its block
-responses, and the indexer reads the header.
-
-Every test in this file fails on 7c437aa."""
+The node answers, for a level, its final block with the hash of the block,
+`hash`, and the identifier of each of its transactions, `transaction_ids`
+(kern/rpc.py, docs/api-stability.md, section 9.7); for level 0, the
+genesis. The indexer reads the header of each block, and writes each block
+under its hash, with the hash of its parent and its proposer."""
 
 import asyncio
-import sqlite3
 import sys
+import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
 
+import identities_v1
+import node_v1
+from kern import schemas
+from kern import state as kern_state
+from kern.rpc import build_app
+from kern_explorer.client import KernRpcClient
 from kern_explorer.db import get_meta, init_schema, open_db, set_meta, transaction
 from kern_explorer.indexer import Indexer
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+NETWORK = identities_v1.NETWORK
 
 
 @pytest.fixture
@@ -47,8 +47,8 @@ def conn(tmp_path):
 
 def test_set_meta_inside_a_transaction_does_not_end_it(conn):
     with transaction(conn):
-        conn.execute("INSERT INTO blocks(level, hash, parent_hash, timestamp, baker, tx_count, "
-                     "indexed_at) VALUES(1, 'h1', 'h0', 0, NULL, 0, 0)")
+        conn.execute("INSERT INTO blocks(level, hash, timestamp, tx_count, indexed_at) VALUES(1, ?, 0, 0, 0)",
+                     ("ab" * 48,))
         set_meta(conn, "indexer.cursor", "1")
         assert conn.in_transaction
     assert get_meta(conn, "indexer.cursor") == "1"
@@ -63,76 +63,66 @@ def test_a_failed_block_rolls_back_the_cursor_too(conn):
     assert get_meta(conn, "indexer.cursor") == "0"
 
 
-class _Rpc:
-    """Three blocks, in the format of the node's /chain/block/{level}."""
-
-    def __init__(self):
-        self.blocks = {lvl: {"hash": f"{lvl:064x}",
-                             "header": {"level": lvl, "payload_round": 0,
-                                        "timestamp": 1_700_000_000 + lvl,
-                                        "parent_hash": f"{lvl - 1:064x}",
-                                        "proposer": "kn1Proposer", "proposer_pubkey": "kpk",
-                                        "state_root": "00" * 32, "txs_root": "00" * 32,
-                                        "signature": "ksig"},
-                             "transactions": [], "commits": [], "endorsements": [],
-                             "cert_round": 0}
-                       for lvl in range(1, 4)}
-
-    async def block(self, level):
-        return self.blocks[level]
+def _interface(built) -> types.SimpleNamespace:
+    """What the interface of a node reads of it, for its blocks: a stored
+    chain, its head and how far behind the clock it is dated, and its
+    network."""
+    return types.SimpleNamespace(chain=built.chain, storage=built.storage, network_id=built.network_id,
+                                 network=None, head_behind=lambda: 0)
 
 
-def test_the_indexer_indexes_consecutive_blocks(conn):
-    idx = Indexer.__new__(Indexer)
-    rpc = _Rpc()
+def test_the_indexer_indexes_consecutive_blocks(conn, tmp_path):
+    built = node_v1.stored(tmp_path / "node", 3, transactions=lambda state: [])
 
     async def go():
-        for level in (1, 2, 3):
-            await idx._index_block(conn, rpc, level)
+        server = TestServer(build_app(_interface(built)), host="127.0.0.1")
+        await server.start_server()
+        try:
+            url = str(server.make_url("/")).rstrip("/")
+            async with KernRpcClient(url) as rpc:
+                indexer = Indexer("unused", url)
+                while await indexer.step(conn, rpc):
+                    pass
+        finally:
+            await server.close()
 
-    asyncio.run(go())
-    assert [r[0] for r in conn.execute("SELECT level FROM blocks ORDER BY level")] == [1, 2, 3]
+    try:
+        asyncio.run(go())
+    finally:
+        built.storage.close()
+    assert [r[0] for r in conn.execute("SELECT level FROM blocks ORDER BY level")] == [0, 1, 2, 3]
     assert get_meta(conn, "indexer.cursor") == "3"
-    row = conn.execute("SELECT hash, parent_hash, timestamp, baker FROM blocks "
-                       "WHERE level = 2").fetchone()
-    assert tuple(row) == (f"{2:064x}", f"{1:064x}", 1_700_000_002, "kn1Proposer")
+    header = built.finals[2]["block"]["header"]
+    row = conn.execute("SELECT hash, parent_hash, timestamp, proposer FROM blocks WHERE level = 2").fetchone()
+    assert tuple(row) == (node_v1.block_hash(header), node_v1.block_hash(built.finals[1]["block"]["header"]),
+                          header["timestamp"], header["proposer"])
+    assert header["parent_hash"] == row["parent_hash"]
 
 
-def test_the_node_block_response_carries_its_hash(tmp_path):
-    """The RPC adds the header hash to a block, which Block.from_dict
-    ignores, so the response still decodes to the same block."""
-    from aiohttp.test_utils import TestClient, TestServer
-    from kern.block import Block
-    from kern.rpc import build_app
-    from test_phase_e_invalid_first_proposal import _chain, _keys
-
-    chain = _chain(_keys())
-
-    class _Storage:
-        def get_block_by_level(self, level):
-            return chain.head if level == 0 else None
-
-        def get_block_by_hash(self, h):
-            return chain.head if h == chain.head.hash_hex() else None
-
-    class _Node:
-        pass
-
-    node = _Node()
-    node.chain, node.storage = chain, _Storage()
+def test_the_node_block_response_carries_its_hash_and_the_identifiers_of_its_transactions(tmp_path):
+    built = node_v1.stored(tmp_path / "node", 2)
+    final = built.finals[2]
+    block_hash = node_v1.block_hash(final["block"]["header"])
 
     async def go():
-        client = TestClient(TestServer(build_app(node)))
+        client = TestClient(TestServer(build_app(_interface(built))))
         await client.start_server()
         try:
-            by_level = await (await client.get("/chain/block/0")).json()
-            by_hash = await (await client.get(f"/chain/block/by_hash/{chain.head.hash_hex()}")).json()
+            return [await (await client.get(path)).json() for path in (
+                "/chain/block/0", "/chain/block/2", f"/chain/block/by_hash/{block_hash}")]
         finally:
             await client.close()
-        return by_level, by_hash
 
-    by_level, by_hash = asyncio.run(go())
-    for d in (by_level, by_hash):
-        assert d["hash"] == chain.head.hash_hex()
-        assert Block.from_dict(d).hash_hex() == d["hash"]
-
+    try:
+        zero, by_level, by_hash = asyncio.run(go())
+        stored_zero = built.storage.stored_hash(0)
+    finally:
+        built.storage.close()
+    assert zero["hash"] == node_v1.block_hash(kern_state.first_header(built.genesis)) == stored_zero
+    assert "transaction_ids" not in zero and zero["network_id"] == NETWORK.hex()
+    for answer in (by_level, by_hash):
+        assert answer["hash"] == block_hash
+        assert {name: answer[name] for name in ("block", "certificate")} == final
+        assert answer["transaction_ids"] == [schemas.transaction_id(NETWORK, tx).hex()
+                                             for tx in final["block"]["transactions"]]
+        assert len(answer["transaction_ids"]) == 1

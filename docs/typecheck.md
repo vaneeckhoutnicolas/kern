@@ -111,16 +111,16 @@ An invariant is held to the same rule. The checker refuses every call of an inva
 The function `interpret_origination` in [`kern/skald/__init__.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/skald/__init__.py) calls the type-checker before it does anything with the code:
 
 ```python
-def interpret_origination(code, initial_storage):
-    errors = type_check(code)
+def interpret_origination(code, initial_storage, ...):
+    errors = type_check(code, contract)
     if errors:
         raise SkaldError("type errors in contract:\n" + "\n".join(f"  - {e}" for e in errors))
     # ... proceed with origination
 ```
 
-Concretely: an `originate` transaction carrying source code that fails to type-check will have its origination rejected at the protocol level, and the fee is charged (per the standard failure semantics — see [`tokenomics.md`](tokenomics.md)). The bad contract is not deployed.
+Concretely: an `originate` transaction carrying source code that fails to type-check fails, and its sender pays the fee ([`api-stability.md`](api-stability.md), section 9.16). No contract is created.
 
-The text of that error holds the errors the checker reports, one on each line. The result of the transaction keeps the first 1,024 characters of the text of an error at most, and says so when the text was longer (`MAX_ERROR_CHARS` in [`kern/chain.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/chain.py)). A result is not part of the state: a tool that wants every error the checker reports asks the checker, as below.
+The text of that error holds the errors the checker reports, one on each line. It is not part of the state nor of a block, and the interface of a node does not give it: whoever wants the errors of a contract asks the checker before sending it, as below.
 
 ## Using the checker independently
 
@@ -147,7 +147,7 @@ The type system is intentionally minimal. The following features are planned for
 - **Compound types** — `map<K, V>`, `list<T>`, `option<T>`, `(a, b)` tuples. Currently storage and parameters must be primitive.
 - **Generic functions** — `internal fn first<T>(xs: list<T>) -> option<T>`. Requires compound types first.
 - **Refinement types** — `int where x > 0`, allowing the type system to encode some of what currently lives in invariants and requires.
-- **Effect tracking** — distinguishing pure expressions from those that read storage from those that mutate storage, enabling more aggressive parallelization in the future KVM. The checker follows one effect today, for one rule: which functions mutate storage, so that no view and no invariant calls one.
+- **Effect tracking** — distinguishing pure expressions from those that read storage from those that mutate storage. The checker follows one effect today, for one rule: which functions mutate storage, so that no view and no invariant calls one.
 - **Custom error types** — instead of `with "..."`, declared error variants that can be pattern-matched off-chain.
 
 These are listed in roughly priority order. The first two (compound types + generics) unlock most real-world contracts; the latter three are research-grade improvements with smaller immediate impact.

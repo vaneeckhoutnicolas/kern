@@ -8,10 +8,10 @@ kern_explorer
 
 Named after the Norse god who watches the nine worlds from Bifröst and
 sounds the Gjallarhorn when something goes wrong. Heimdall watches Kern:
-the blocks, the transactions, the validators, the attestations, the
-oracles, the STO compliance state, the governance proposals.
-It surfaces what other generic explorers cannot: the
-institutional-legibility features Kern was built to support.
+the blocks and their transactions, the accounts, the validators and the
+governance proposals, as the node gives them. It says what the node does
+not give, the outcome of the operation of a transaction, and shows nothing
+that depends on it: contracts, attestations and slashings are not kept.
 """
 
 __version__ = "0.4.0"

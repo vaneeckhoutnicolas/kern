@@ -1,222 +1,295 @@
 # Consensus on the wire
 
-This document specifies how the three-phase BFT consensus (`kern/bft.py`)
-travels over the peer-to-peer network (`kern/network.py`) and how the node
-(`kern/node.py`) drives it. It is the normative reference for any second
-client implementation (see `docs/go-port-breakpoints.md`).
+This document says what a node does with the messages of its peers: how
+the three-phase BFT consensus (`kern/bft.py`) travels over the
+peer-to-peer network (`kern/network.py`), how the node (`kern/node.py`)
+drives it, and what it keeps on its disk.
 
-Status: implemented in v1.1-rc Phase A hardening, with the lock and
-valid round of Phase E (E1). Every block accepted by a live node,
-self-baked, gossiped, or synced, is validated with `require_quorum=True`:
-a cryptographically verified endorsement quorum of strictly more than 2/3
-of validator stake, at the block's `cert_round`.
+The formats and the rules are not here: section 9 of
+[api-stability.md](api-stability.md) is their reference, frames, votes,
+certificates, headers and the moment of a block. Where this page and
+that section differ, the section holds. What this page adds is conduct:
+a second client can do some of it otherwise, and the text says where two
+clients have to do the same to understand each other.
 
-> **Safety status (Phase E).** Before E1, a verified quorum was not enough: under message delay alone, with every validator honest, round 0 could finalize block B on one node while round 1 finalized block C on the others. E1 adds the Tendermint lock and valid round ([consensus-locking.md](consensus-locking.md)), described in the section "Phase E: lock, valid round, signed proposals" below. It is validated on the network simulator (`tests/test_phase_e_consensus_harness.py`: no fork in any scenario, including one quarter of the stake byzantine) and on four real node processes on one machine (`tests/test_phase_e_multiprocess.py`). It has not yet run on several machines with independent operators, and has not been audited. No public testnet should start before both.
+Every block a live node accepts, its own, gossiped or synced, is a final
+block: the block, and a certificate of endorsements signed by validators
+that hold strictly more than two thirds of the weight. No path of the
+node takes a block without it.
+
+> **Safety status (Phase E).** A verified quorum is not enough by itself: under message delay alone, with every validator honest, two rounds of one level could each gather one. The Tendermint lock and valid round ([consensus-locking.md](consensus-locking.md)), described in the section "Phase E: lock, valid round, signed proposals" below, close that. They are validated on the network simulator (`tests/test_phase_e_consensus_harness.py`: no fork in any scenario, including one quarter of the stake byzantine) and on four real node processes on one machine (`tests/test_phase_e_multiprocess.py`). They have not yet run on several machines with independent operators, and have not been audited. No public testnet should start before both.
 
 ## Message kinds
 
-Each peer connection is a length-prefixed (4-byte big-endian) JSON
-message stream. Seven kinds exist:
+Each peer connection carries frames: four bytes that give a length, most
+significant byte first, then the canonical JSON of one of seven objects
+(section 9.8 of [api-stability.md](api-stability.md)):
 
-| Kind          | Payload                          | Purpose                              |
+| Kind          | Members                          | Purpose                              |
 |---------------|----------------------------------|--------------------------------------|
-| `hello`       | `{"level": N}`                   | Sent by both sides on connect        |
-| `proposal`    | `{"block", "proposal", "proof"}` | Candidate block, its signed PROPOSE message, and for a re-proposal the certificate that justifies it |
-| `consensus`   | `{"msg": {...}}`                 | Signed PREENDORSE / ENDORSE          |
-| `block`       | `{"block": {...}}`               | Finalized block carrying its quorum  |
-| `transaction` | `{"tx": {...}}`                  | Mempool gossip                       |
-| `get_blocks`  | `{"from": A, "to": B}`           | Catch-up sync request                |
-| `blocks`      | `{"blocks": [{...}, ...]}`       | Catch-up sync response               |
+| `hello`       | `network_id`, `level`            | The first frame of both sides: the network, and the level of the head |
+| `proposal`    | `block`, `proposal`, `proof`     | Candidate block, its signed PROPOSE message, and for a block proposed again the certificate that justifies it |
+| `consensus`   | `msg`                            | Signed pre-endorsement or endorsement |
+| `block`       | `block`, `certificate`           | Final block: the block and its certificate |
+| `transaction` | `tx`                             | Mempool gossip                       |
+| `get_blocks`  | `from`, `to`                     | Request for final blocks             |
+| `blocks`      | `blocks`                         | Final blocks, the answer to a request |
 
-Hardening caps at this layer: 16 MiB per message, 128 concurrent
-connections, 512 blocks and 8 MiB per sync reply. Malformed frames close the
-connection; a handler error on one message is logged and does not kill
-the connection.
+**Before `hello`, nothing.** Two nodes of two networks part at this
+frame. A frame of another kind that comes before the `hello` of its peer
+closes the connection: `get_blocks` names no network, and a node that
+answered it first would serve its blocks to another network. `hello`
+carries no version of the protocol. A frame with one member more is
+refused by its schema, so another version cannot be announced there: it
+would have to be, under the frames, before the first `hello`.
 
-A frame is measured before it is decoded: one whose JSON nests arrays
-and objects more than 64 deep is malformed, whatever it holds
-(`kern/nesting.py`). A transaction nests 32 deep at most, itself
-included, and `Transaction` refuses a deeper one. Every frame built
-around an admitted transaction is therefore read by every node: a
-`transaction` frame adds one level, a `block` or a `proposal` three,
-a `blocks` reply four.
+**What a text is read by.** The four bytes come first: when they announce
+more than 16,777,216 bytes, the connection is closed. Then the frame is
+measured before it is decoded: one whose JSON nests arrays and objects
+more than 64 deep closes the connection, and so does one that is not
+canonical JSON. A frame that is not of its schema is refused alone, and
+the connection stays. A transaction nests 32 deep at most, itself
+included, so every frame built around an admitted transaction is read by
+every node: a `transaction` frame adds one level, a `proposal` or a
+`block` frame three, a `blocks` frame five. A frame longer than a mebibyte is read in a
+thread of its own, so that the consensus goes on meanwhile.
 
-All inner payloads are decoded by the strict typed `from_dict`
-constructors (`Transaction`, `BlockHeader`, `Block`, `ConsensusMessage`,
-`QuorumCertificate`),
-which raise field-specific `ValueError`s on any type or bounds violation.
-The network layer never interprets payloads itself.
+**A peer that costs too much is left.** These bounds are the choices of
+this node (`kern/network.py`), and another client may take others:
+
+- 128 connections in all, and 8 incoming ones from one host;
+- 16 refused frames on a connection: one more closes it. A frame counts
+  as refused when it is not of its schema, when it is an answer that
+  answers nothing, or when a signature it brings does not hold (of a
+  proposal, that of its PROPOSE message alone; a transaction is counted
+  apart, below);
+- a queue of what waits to be written to each peer, of one frame of the
+  largest size and a mebibyte more, and four times that for the whole
+  node: a connection whose queue would hold more is closed, and when the
+  node as a whole would hold more, the connection that holds the most;
+- in that queue, an answer to `get_blocks` that waits takes next to no
+  place: its blocks are read from the disk as they are written, up to
+  262,144 bytes of them at once, or one that is longer, and count then.
+  The rest is for what the node relays. The answers that wait on one
+  connection are as long together as one such queue at most;
+- 10 seconds for a peer to say `hello`, and, once a frame has begun, 10
+  seconds for each 262,144 bytes of it, or for what is left of it. A
+  connection that said `hello` may stay silent between two frames;
+- 10 seconds for a peer to take what is written to it.
+
+When one of these times ends, the node looks once more 1 second later: a
+node that judges a block reads and writes nothing meanwhile, and what it
+waited for may be there.
+
+**A peer that catches up is not left for its own queue.** From the moment a
+peer asks for blocks until its queue has been empty once, what finds no place
+there is not sent to it, and its connection is kept. The bound of the whole
+node still holds: when many such peers read slowly at once, the connection
+that holds the most is closed. Such a peer is behind:
+it reads an answer more slowly than the node relays, or reads nothing while
+it applies one, and it asks again for the blocks it lacks. The votes and
+the transactions left out do not come back by this connection. A peer that
+asked for nothing, and whose queue is full, is closed.
+
+**A transaction whose signature does not hold closes nothing.** The key
+of an account is that of a level: a node that has not applied the block of
+a rotation, and a peer that has, disagree on what the new key signs, and
+on what the old one signed. Both are honest, and a node that catches up
+meets it for every account that rotated its key above its head. So these
+transactions are counted apart. A connection that brings more than 16 of
+them within 60 seconds keeps its place, and the node looks at none of its
+transactions for 60 seconds, not even to decode them; it takes the blocks,
+the proposals and the votes of that connection meanwhile. Then the count
+starts again: a peer that sends false transactions without end has about
+17 signatures a minute verified for it on a connection.
+
+No frame a node sends waits for its peer: neither its consensus nor its
+reading of the other connections depends on how fast one peer reads. An
+address the node left for its refused frames, its queue or its slowness
+to read is not connected again for 60 seconds. One it left for a `hello`
+or for the end of a frame that did not come may connect again at once.
 
 ## Proposals travel as full blocks
 
-Proposals are broadcast on the `proposal` channel as an envelope:
+A `proposal` frame holds the whole block, the PROPOSE message its
+proposer signed, and, for a block proposed again, `proof`: the
+certificate of pre-endorsements that justifies it. A validator only
+gives a proposal to its engine, which may emit its pre-endorsement,
+after these checks, in this order (`Node._take_proposal`):
 
-```
-{"block":    {... the full block, endorsements empty ...},
- "proposal": PROPOSE {level, round, block_hash, valid_round, validator, validator_pubkey, signature},
- "proof":    null, or a PREENDORSE certificate for block_hash at valid_round}
-```
+1. The frame is of its schema, which ties the message to its block and
+   the proof to its valid round. The block is for the next level, at a
+   round inside the window of the engine, 8 rounds on each side.
+2. The PROPOSE message holds on the state before the block: its signer is
+   the validator that the draw names for its round, and its signature is
+   that of the key of its level.
+3. The first signed PROPOSE of the round occupies it (below).
+4. For a block proposed again, `proof` verifies: a certificate of
+   pre-endorsements for that block, at the valid round, on the state
+   before the block.
+5. The block itself: its header and its proposer, its moment, what it
+   does to the state, the signatures of its transactions and its state
+   root. A block already judged is not judged again.
 
-A validator only calls `BftEngine.on_proposal`, which may emit its
-pre-endorsement, after these checks, in this order (`Node._on_proposal_msg`):
+A frame that is refused by its schema occupies no round: nothing of it is
+kept. The first signed PROPOSE that passes the first two checks occupies
+its round before the third is over, whether or not it passes those that
+follow, and only that message can go further. Two PROPOSE messages are
+the same when what they sign is the same: the bytes of their signatures
+are not compared, since one statement can be signed more than once. Any
+other signed PROPOSE for the same round, for a different block or for the
+same block with another valid round, is never validated, kept or voted
+on, even when the first one was invalid. The two are recorded as evidence
+of a proposal equivocation, and both proposals are relayed once: a node
+that receives the two through the relay keeps the first one it sees, and
+behaves the same way.
 
-1. Everything decodes strictly; the block is for the next level; the
-   PROPOSE message is for the same level and the block's hash.
-2. The round is inside the engine window; the PROPOSE signature is valid
-   and its signer is `select_proposer(parent_hash, validators, round)`.
-3. `valid_round = -1` (a new payload): `header.payload_round == round`.
-   `valid_round >= 0` (a payload proposed again):
-   `header.payload_round <= valid_round < round`, and `proof` is a
-   PREENDORSE certificate for this block at `(level, valid_round)` that
-   verifies against the validator set.
-4. Full validation of the block with
-   `validate_and_apply(..., require_quorum=False)`: header signature,
-   parent linkage, header proposer equal to
-   `select_proposer(parent_hash, validators, payload_round)`, txs root,
-   fee rules and state root.
+Two parts of a frame are not signed by its proposer, and a relay may have
+damaged them: the proof, and the signature of the header, which is not
+under the hash of the block. A copy that brings a false one is refused,
+and the same proposal with the true one is judged when it comes.
 
-The first signed PROPOSE seen for a (level, round), once its signature
-and its proposer are checked (step 2), occupies that (level, round)
-before step 3, and only it can go through step 4. The node remembers it
-whether or not it passes steps 3 and 4. One exception: a proof that does
-not verify is not signed by the proposer and a relay may have damaged it,
-so the same signed PROPOSE arriving later with a valid proof still goes
-on. Two PROPOSE messages are the same when what they sign is the same;
-the bytes of the two signatures are not compared, since one statement
-can be signed more than once. Any other signed PROPOSE for the same (level, round), for a
-different block or for the same block with another valid round, is
-never validated, kept or voted on, even when the first one was invalid:
-the two signed PROPOSE messages are recorded as proposal equivocation
-evidence, and both proposals are relayed once. A node that receives the
-two through the relay keeps the first one it sees, valid or not, and
-behaves the same way. A block that
-fails step 4 is not validated again. Only a block that passed step 4
-reaches the engine as a proposal it may vote on.
+A block whose judgment ends in an error that is no rule of the chain, a
+lack of memory for instance, is neither taken nor held invalid. The node
+says so once to its operator, and judges it again when a copy comes after
+the base duration of a round.
 
-Bare PROPOSE messages on the `consensus` channel are dropped: no
-validator ever pre-endorses a hash whose block it has not executed. Valid
-proposals are re-gossiped, so a proposer that sends two different blocks
-for one round to two halves of the network is seen by everyone.
+A bare PROPOSE message has no frame: no validator ever pre-endorses a hash
+whose block it has not executed. Valid proposals are gossiped again, so
+that a proposer that sends two different blocks for one round to two
+halves of the network is seen by everyone.
 
 ![What a validator does with a proposal, in order](figures/proposal-checks.svg)
 
-*Figure 1 (`docs/figures/proposal-checks.svg`, original). Six checks before a vote is possible. The first signed PROPOSE occupies the round; any other signed PROPOSE for that round is kept as evidence and never voted on.*
+*Figure 1 (`docs/figures/proposal-checks.svg`, original). Six checks before a vote is possible. A frame that is not of its schema occupies no round. The first signed PROPOSE of the proposer occupies it; any other signed PROPOSE for that round is kept as evidence and never voted on.*
 
-## commits vs endorsements
+## The moment of a block
 
-A finalized block carries two signature lists, both made of
-`"<kn1 address>:<base58 signature>"` entries in the ENDORSE message
-schema, both verified by `bft.verify_commits` and counted together for
-the quorum:
+Section 9.7 of [api-stability.md](api-stability.md) gives three rules. The
+first makes a block invalid; the two others are read on the clock of the
+node, in whole seconds. This is what the node does around them.
 
-- `commits` — endorse-schema signatures known to the proposer **at
-  proposal time**: the proposer's own self-endorsement, signed for the
-  payload round. Phase E: the proposer signs it only when it holds more
-  than two thirds of the consensus stake on its own (single-validator
-  operation); with several validators `commits` is empty, because an
-  endorsement signed before any pre-endorsement certificate would bypass
-  the lock rules. Phase B: reward accounting does not read `commits` at
-  all (see below).
-- `endorsements` — the endorsement quorum certificate gathered **on the
-  wire after** the header was signed, for the round `cert_round` (a body
-  field, not hashed, never below `payload_round`). Excluded from the header hash and
-  from reward accounting: including them in either would be circular,
-  because endorsers sign the block hash, which covers the state root,
-  which would then depend on the endorsement set. Entries are sorted for
-  a deterministic encoding. Two honest nodes may store different (but
-  overlapping) valid quorum sets for the same block; the block identity
-  is the header hash, which is unaffected.
+**The proposer waits, then dates.** A proposer builds a new block once its
+clock has reached the earliest moment the first rule allows, the date of
+the parent plus `min_block_seconds`, and dates it with its clock. It never
+dates a block ahead of its own clock. The timer of the rounds runs
+meanwhile: after a parent dated ahead of the clocks, rounds can pass
+before any proposal.
 
-Verification (`chain.validate_and_apply` with `require_quorum=True`):
-every entry is reconstructed as an ENDORSE `ConsensusMessage` over
-`(level, round, block_hash)`, where `round` is `cert_round` for
-`endorsements` and `payload_round` for `commits`, with the validator's
-registered public key and its signature verified. Any malformed or forged
-entry is a hard rejection. Duplicate addresses count once. The verified
-stake must satisfy `stake * 3 > total_stake * 2`. The two lists are
-counted together only when `cert_round == payload_round`; otherwise
-`commits` must still verify, and `endorsements` alone must hold the
-quorum, since a certificate is made of endorsements of one round.
+**A block dated ahead waits.** A block dated more than 10 seconds ahead of
+the clock is not invalid. The node keeps one final block of the next
+level, and the first proposal of each round of its window, and judges
+each again, once, when its clock has reached its date. While a final
+block waits, the node does not go on asking for blocks: those after it
+could not be taken.
 
-Solo mode: a single validator holds 100% of stake, so its self-commit
-alone satisfies the strict quorum — one schema, one verifier. The node
-still routes that self-commit through its engine and signing journal
-before showing the block (`BftEngine.adopt_self_commit`).
+**A first proposal dated behind gets no vote.** A validator reads the date
+of a new block when it is in the round of its proposal. When it is more
+than `behind_seconds` behind its clock, the validator keeps the block,
+judges it and relays it, and does not vote for it. It takes the block all
+the same if others make it final. A block proposed again with its proof is
+not read this way.
 
-Known limitation, deliberate: the proposer is the sole rewarded endorser.
-Phase B (audit 2, point 4) made this explicit in `_apply_block_rewards`:
-it used to derive the endorser set from the addresses in `commits`
-without verifying their signatures (signatures are checked only by the
-quorum step, after the state root comparison), so a relay could add an
-entry and change the reward split. Wire endorsers are quorum evidence
-and do not earn endorsement rewards in this version. Moving endorsement rewards to
-parent-block accounting (rewarding at level N+1 the endorsers of level
-N, the standard resolution) is a consensus rule change tracked for a
-future protocol version.
+**A final block is never too old.** A node applies a final block whatever
+its date is behind the clock: a node that catches up applies blocks of an
+hour ago. When it was following the chain and the date of a block is late
+by more than its rounds explain, it says so in its log
+([running-a-node.md](running-a-node.md)).
+
+**At a start.** A node whose head is dated more than 10 seconds ahead of
+its clock does not start, and says to set the clock right.
+
+## The certificate of a block
+
+A final block is a block and one certificate, of the kind `endorse`, for
+its level and its hash, at one round (section 9.7). The certificate is
+gathered after the header is signed, and is neither in the block nor
+under its hash. Two honest nodes may store different certificates for the
+same block: the block has the same hash.
+
+The certificate is verified whole on the state before the block
+(section 9.6): every signer is a validator of the level, together they
+hold strictly more than two thirds of the weight, and every signature
+verifies with the key of its validator at that level. What the node keeps
+and serves is the smallest certificate: the signatures of the largest
+weights, until they hold the quorum.
+
+A single validator holds all the weight. Its own endorsement makes the
+certificate, through the same engine and the same signing journal, in the
+tick that proposes the block.
+
+The endorsers of a block earn nothing for it: the proposer receives the
+reward, and shares it with those who delegate to it (section 9.17). A
+block does not say who signed the block before it.
 
 ## Node flow
 
-Proposer (its turn per `select_proposer(parent_hash, validators, round)`,
-cadence `block_time`):
+Proposer, at its turn for the round, at the earliest `block_time` seconds
+after the last block was applied:
 
-0. Before signing anything over a block, write it to
-   `signing_journal.blocks.jsonl` and sync it (below, "Signing journal").
-1. If the engine has a valid round for this level (it saw a
-   pre-endorsement certificate for block X at `valid_round`) and the node
-   holds X, propose X again with that `valid_round` and the certificate
-   as `proof`. Otherwise build a new payload from the mempool
-   (`propose_block` with `payload_round = round`; the mempool read is
-   non-destructive).
-2. Sign the PROPOSE message through the engine (`make_proposal`, which
-   writes the signing journal first; a refusal skips the proposal).
-3. Store the block in the pending map, broadcast the envelope.
-4. Self-deliver to its own engine: `on_proposal` may emit its
-   PREENDORSE, which loops through `_ingest_consensus` exactly like a
-   wire message.
+1. Take the block of the valid round of the engine for this level, or else
+   the block of its lock: the first of the two that the node holds with its
+   certificate of pre-endorsements, and propose it again, with the round of
+   that certificate as `valid_round` and the certificate as `proof`.
+   Otherwise build a new block from the mempool, one transaction at a time:
+   what no block will charge is dropped, what does not fit waits.
+2. Write the block to `signing_journal.blocks.jsonl` and sync it (below,
+   "Signing journal").
+3. Sign the PROPOSE message through the engine, which writes the signing
+   journal first; a refusal skips the proposal.
+4. Broadcast the proposal, then give it to its own engine, which may emit
+   a pre-endorsement: it goes the way of a vote from the wire.
 
-Every validator, on a valid proposal or consensus message:
+Every validator, on a valid proposal or a vote:
 
 1. A vote received from a peer is taken only if the engine can use it
-   (`BftEngine.wants`): a PREENDORSE or an ENDORSE of a validator of the
-   set, for a level and a round inside the window, that is the first
-   vote of that validator for that kind, level and round, or the first
-   one that conflicts with it. Only then is its signature checked. Any
-   other vote is dropped unchecked: a copy of a vote already held, a
-   vote signed by a key that is not a validator, a vote for a level or
-   a round out of reach. For a valid proposal: keep its block on disk
-   before the engine may sign, then count the endorsements its
-   `commits` carry as ENDORSE votes of the payload round (the
-   self-commit of a proposer holding the quorum alone).
-2. Feed `BftEngine.on_message`; broadcast and self-ingest any outbound
-   messages it returns.
-3. Relay the vote taken in step 1 to every peer, once, for mesh
-   propagation. A vote the engine did not want is never relayed, so a
-   message that no validator signed goes no further than the node that
-   received it.
-4. Try to finalize: if `find_endorse_qc(level, hash)` returns an
-   endorsement certificate at any round for a pending block, set
-   `endorsements` from it and `cert_round` to its round, then
-   `chain.append(block, require_quorum=True)`, persist, purge included
-   transactions from the mempool, prune engine state, broadcast the
-   finalized block.
+   (`BftEngine.wants`): a vote of a validator of the set, for a level and
+   a round inside the window, that is the first vote of that validator
+   for that kind, level and round, or the first one that conflicts with
+   it. Only then is its signature checked. Any other vote is dropped
+   unchecked.
+2. Give the vote to the engine; broadcast the votes it returns, and give
+   them to it as well.
+3. Relay the vote taken in step 1 to every peer, once. A vote the engine
+   did not want, or whose signature does not hold, is never relayed.
+4. Try to finalize: an endorsement certificate at any round for a block
+   the node holds makes a final block, which the chain judges and
+   appends. The node stores it, removes its transactions from the
+   mempool, and broadcasts it.
 
-Followers (no validator key) skip the engine entirely and accept only
-finalized blocks, which carry their quorum with them.
+**A vote of a level the node has not reached** is verified with the key
+the node knows for its validator. If it does not verify, it is forgotten,
+and not marked as seen: another peer can bring it again. When the node
+reaches that level, what it kept is verified once more with the key of the
+level, since a rotation may have changed it.
+
+**A validator that rotates its key** is given both key files at a start,
+and signs at each level with the key that the registry names for that
+level. A node that holds only the new one signs nothing until the block of
+the rotation is final.
+
+Followers (no validator key) have no engine. They relay valid proposals,
+transactions and final blocks, and take only final blocks. They take no
+vote and relay none: votes travel between the nodes that hold a validator
+key.
 
 ## Rounds and timeouts
 
-Every level starts at round 0 (Phase E). Round `r` lasts
+Every level starts at round 0. Round `r` lasts
 `round_timeout(base, r) = base + r * base / 2`, with
 `base = max(2 s, 4 × block_time)`. The node moves to a later round when
-the round times out, when validators holding more than one third of the
-stake have already voted in a later round (`round_to_skip_to`), or when
-it accepts a valid proposal for a later round within the engine window
-(8 rounds). Rounds never move backwards inside a level. Nothing about the
-next level is derived from the round at which a block was finalized.
-Equivocation (two conflicting signed votes of the same kind at the same
-level and round) is slashable evidence (`SlashingEvidence`); two
-different PROPOSE messages from one proposer for one (level, round) are
-kept as `ProposalEquivocation` evidence, not slashable yet.
+the round times out, or when validators holding more than one third of
+the stake, each counted once with its weight, have already voted in a
+later round (`round_to_skip_to`). A valid proposal for a later round is
+kept as the first of its round and judged, and moves no validator: it is
+voted for once the validator reaches that round. A node without an engine
+follows the valid proposals it accepts within the window of 8 rounds, to
+keep relaying them. Rounds never move backwards inside a level. Nothing
+about the next level is derived from the round at which a block was
+finalized. Equivocation (two conflicting signed votes of the same kind at
+the same level and round) is slashable evidence (`SlashingEvidence`); two
+different PROPOSE messages from one proposer for one round are kept as
+`ProposalEquivocation` evidence, and no rule slashes them.
 
 ![One level of consensus, from proposal to final block](figures/consensus-level.svg)
 
@@ -224,23 +297,44 @@ kept as `ProposalEquivocation` evidence, not slashable yet.
 
 ## Catch-up sync
 
-Both sides of a new connection send `hello` with their head level. A node
-that learns of a higher peer level — from `hello`, or from a gossiped
-finalized block more than one level ahead — requests the missing range
-with `get_blocks` (rate-limited to one request per 2 s). A reply is one
-frame: it holds the blocks from the first level asked for, as many as fit
-in 8 MiB, half of the largest frame, and 512 at most (`sync_reply`). Its
-first block always travels, whatever it weighs. Blocks are applied strictly
-in order through the same `require_quorum=True` path as gossiped blocks.
-While a reply brings the node forward, it asks the same peer for what
-follows, up to the level that peer announced in its `hello`; a reply that
-brings nothing ends the exchange. Until this bound a reply was limited in
-blocks only: 512 blocks of more than 32 kB each made a frame that the node
-behind dropped, closing the connection, and it could not catch up.
-Deduplication sets are
-advisory only; correctness never depends on them (stale blocks are
-rejected by level, duplicate transactions by the mempool key, repeated
-consensus messages are idempotent in the engine).
+Both sides of a new connection send `hello` with the level of their head.
+A node that learns of a higher level, from a `hello` or from a final block
+more than one level ahead, asks for the missing range with `get_blocks`.
+Section 9.8 of [api-stability.md](api-stability.md) gives the rules of
+the exchange; this is how the node plays them:
+
+- One request waits on a connection at most, for as long as the connection
+  stands: a peer that never answers holds its connection and no other.
+- A final block from ahead makes it ask the peer that relayed it, which
+  holds what comes before, for the first block it lacks, and for the rest
+  once that peer gave it: no other peer can take its place. Of the peers that
+  relay one block, each sends the first block, and the first of them to send
+  it is asked for the rest. When that rest takes longer than a block, other
+  peers relay the next ones and are asked for it too: on a slow link, the same
+  blocks may come from several peers. It makes it ask one peer for the whole
+  range too, at most once in 2 seconds, in turn: among
+  those on whose connection no request waits, the one that was asked, or
+  that connected, the longest ago. A peer that connects again gains no turn
+  by it.
+- An answer holds the final blocks from the first level asked for, in
+  order, as many as fit in one frame.
+- While an answer brings blocks, the node asks the same peer for what
+  follows, up to the level it wanted. An empty answer ends the exchange.
+- The node applies the blocks of an answer one after the other, and between
+  two of them reads and writes for its other peers.
+- The blocks of an answer are relayed to nobody. When the exchange ends,
+  by its last level, by an empty answer or with its connection, the node
+  sends its peers the last of them, and it alone, if it is its head: a
+  peer that is behind learns so where the node stands, and asks in its
+  turn, on a chain that has stopped too.
+- A `blocks` frame that answers no request is refused, and the request
+  still waits.
+
+Blocks are applied strictly in order, and each is judged as a gossiped
+block is, with its certificate. Deduplication sets are advisory only;
+correctness never depends on them (stale blocks are rejected by level,
+duplicate transactions by the mempool key, repeated consensus messages
+are idempotent in the engine).
 
 ## Persistence
 
@@ -261,9 +355,9 @@ state root. With each block it stores, the node notes the level and
 the hash of that block as the head of its stored chain: one request
 writes the block and the note. Before either, `init` writes a format
 number in the header of the database file, outside its tables. The
-number is 1: a database of that format holds three notes, the level of
-its snapshot, the state root of its first state and the head of its
-stored chain.
+number is 2: a database of that format holds the genesis at level 0 and
+final blocks above it, and three notes, the level of its snapshot, the
+state root of its first state and the head of its stored chain.
 
 On startup `load_chain` checks what is stored before the node runs on
 it. The format number comes before anything else, and before the node
@@ -273,21 +367,23 @@ export that does not keep the number. The node reads nothing more of
 it, and leaves its database as it is. Then the stored
 blocks, as a chain of headers: every level from 0 to the head is
 there, stored under its own level and its own hash, and
-from level 1 on the header carries a signature that holds, names the
-stored block of the level before as its parent, and has the
-transactions root of the transactions stored with it. A database that
+from level 1 on it is a final block of its schema, whose two roots are
+those of the transactions stored with it, and names the
+stored block of the level before as its parent. A database that
 holds blocks and no state is refused. So is a database that lacks one
 of its three notes: it has lost that note, and the node does not take
 it for a database that an older node wrote. A note or a snapshot that
 cannot be read is refused as well: a text that is not JSON, a value of
-another type, a state whose root cannot be computed. Each row is
+another type, a snapshot that is not a state of its schema. Each row is
 measured before it is decoded, as a frame is, so a row nested without
-end is refused too: a note and a stored block nest 64 deep at most, a
-snapshot 256. Then the snapshot: the level it
-is taken for is not above the head of the stored chain, and, above
-level 0, the snapshot has the state root of the header of the block of
-that level. A node that was stopped cleanly wrote its snapshot at its
-head and has nothing to replay: this is the check its snapshot gets.
+end is refused too: a note, a stored block and a snapshot nest 64 deep
+at most. Then the snapshot: the level it
+is taken for is not above the head of the stored chain, and the
+snapshot has the state root of the header of the block of that level.
+A node that was stopped cleanly wrote its snapshot at its
+head and has nothing to replay: its head is read against the clock, and
+the signature of its header and those of its certificate are verified
+with the keys the snapshot holds.
 Then every block it replays, checked as a received block is, with the
 quorum that endorsed it: the state it leaves has the state root of its
 header. A snapshot of level 0 is the state `init` wrote: it has the
@@ -303,12 +399,11 @@ quorum that endorsed it were checked when the node took the block, and
 are not checked again. The snapshot is the state a node starts from,
 and the node trusts it: of the blocks at its level and under it, a
 restart checks the chain of headers, and nothing of what made them
-valid. These checks hold a database that was damaged, or restored in
+valid, the signatures of the head of a node stopped cleanly excepted.
+These checks hold a database that was damaged, or restored in
 part. They do not hold a data directory that was rewritten whole. The
-notes are in that directory: a state of level 0 that was rewritten
-together with the state root `init` noted starts a node that holds no
-block above level 0, and is refused by the first block replayed above
-it. A
+notes are in that directory: a genesis, its state and its notes that were
+rewritten together are a directory of another chain. A
 data directory that an earlier version of the node wrote is not
 migrated: that version runs it, or it is initialised again with `init`
 and synchronised from its peers. When the stored blocks,
@@ -359,11 +454,22 @@ block file is skipped.
 `tests/test_phase_e_consensus_harness.py` and
 `tests/test_phase_e_multiprocess.py` check safety and liveness on the
 simulator and on real node processes.
-`tests/test_consensus_wire.py` pins this contract: solo strict quorum,
-forged-commit hard rejection, non-validator rejection, 3-validator
-engine round trip to an accepted QC, 2-of-3 equal-stake insufficiency,
-duplicate-entry dedup, network consensus relay + catch-up sync over
-localhost sockets, and snapshot + replay state equality.
+`tests/test_consensus_wire.py` pins the certificate of a block and the
+exchange between nodes: the quorum of a lone validator, a forged
+signature and a signer that is no validator refused, three validators
+that reach a certificate, two of three equal weights that do not, the
+relay of votes and the catch-up over localhost sockets, and a snapshot
+with its replay that give the same state.
+`tests/test_peer_frames.py`, `tests/test_peer_costs.py` and
+`tests/test_sync_reply_bytes.py` pin what a frame is refused for, what a
+costly peer is left for, and what an answer holds;
+`tests/test_a_node_that_catches_up_keeps_its_peers.py`, what a node and
+the peers that serve it do while it catches up;
+`tests/test_waiting_room.py` and
+`tests/test_a_first_proposal_dated_behind_the_clock.py`, what a node does
+around the moment of a block; and
+`tests/test_rotation_of_a_running_validator.py`, a validator that changes
+its key.
 `tests/test_snapshot_restart.py` pins the nine rules of persistence: a
 node stopped while it writes a snapshot restarts on the state of its
 chain, a restart refuses stored blocks that are not one chain of
@@ -397,15 +503,13 @@ database, on one line with the code 1.
 
 ## Phase C: certificate binding, equivocation slashing, one validator set
 
-These rules close the three consensus findings of the November 2026
-external review. They are consensus rules; kern-go must port them
-(see [go-port-breakpoints.md](go-port-breakpoints.md) §8).
+These rules hold in every client.
 
 **Certificates are bound to the proposed block.** A validator's first
 vote per (kind, level, round) is stored with its block hash. A quorum is
 weighed only over votes whose hash equals the round's proposed block, the
 certificate contains only those votes, and it is stored only after
-`QuorumCertificate.verify` succeeds against the validator set. Until a
+`QuorumCertificate.verify` succeeds on the state before the block. Until a
 valid certificate exists, every new vote or the late arrival of the
 proposal re-evaluates the round. A vote for another block can therefore
 neither poison a certificate nor freeze a round.
@@ -415,37 +519,39 @@ of a validator reaches the engine and is relayed, once: every node then
 holds the two votes. Further votes of that validator for the same kind,
 level and round add nothing and are dropped. The engine turns the pair into
 `SlashingEvidence` once per offence; the validator's node files a
-`SLASH_CONSENSUS_EQUIVOCATION` transaction carrying both signed votes.
-The chain accepts it when both votes decode strictly, are signed with the
-offender's registered key, share kind (PREENDORSE or ENDORSE), level and
-round, differ in block hash, are not from a future level, and the
-offence (validator, kind, level, round) was not slashed before. The slash
-is the same as for governance equivocation: 30% of own stake, 10% of that
-to the reporter, the rest burned, delegators slashed proportionally. The
-offender's consensus weight drops in the same block.
+`slash_consensus_equivocation` transaction carrying both signed votes.
+Its operation slashes when both votes are of one validator, of one kind,
+of one level and of one round, for two blocks, are signed with the key
+that validator had at their level, are not from a future level nor older
+than the time an offence can be reported, and the offence was not slashed
+before (sections 9.5 and 9.17 of [api-stability.md](api-stability.md)).
+It takes 30 parts in 100 of the stake of the offender, a tenth of which
+goes to the reporter and the rest is burned, and 30 parts in 100 of what
+was delegated to it at that level, burned. The offender's consensus
+weight drops in the same block.
 
-**One validator set.** `Chain.validators` is no longer the list given at
-start-up. It is `consensus_validator_set(state)`: the snapshot
-`state["consensus_set"]` of effective stake, written at genesis and
-refreshed at the end of every block whose level is a multiple of
-`epoch_blocks` (default 120, genesis override). Proposer selection, BFT
-vote weights, quorum verification and block validation all read it from
-the parent state, so every node uses the same set for the same height.
+**One validator set.** The validators of a level and their weights are
+`consensus_set`, a table of the state: the effective stake of each,
+written at genesis, taken again at the end of every block whose level is a
+multiple of `epoch_blocks`, and lowered at once by a slash or by the end of
+a delegation. BFT vote weights, quorum verification and block validation
+all read it from the parent state. Proposer selection reads `draw_weights`
+from the same state, the weights the epoch opened with. So every node uses
+the same set for the same height.
 
 
 ## Phase E: lock, valid round, signed proposals
 
 These rules close the fork described in
-[consensus-locking.md](consensus-locking.md) section 1. They are
-consensus rules; kern-go must port them (see
-[go-port-breakpoints.md](go-port-breakpoints.md) §11).
+[consensus-locking.md](consensus-locking.md) section 1. They hold in every
+client.
 
-**Block identity.** The header field `round` is replaced by
-`payload_round`, the round at which the payload was first proposed; the
-header proposer is the proposer of that round, and the chain checks it.
-A payload proposed again in a later round keeps its hash. The round of
-the certificate that finalized it is the body field `cert_round`. Two
-honest nodes may store different `cert_round` values for the same block.
+**Block identity.** The header field `payload_round` is the round at which
+the block was first proposed; the header proposer is the proposer of that
+round, and the chain checks it. A block proposed again in a later round
+keeps its hash. The round of the certificate that finalized it is in the
+certificate. Two honest nodes may store certificates of two rounds for the
+same block.
 
 **Engine state per level.** `locked_round` and `locked_hash` (the block
 this validator last endorsed), `valid_round` and `valid_hash` (the most
@@ -464,27 +570,30 @@ round).
 3. On a pre-endorsement certificate for X in the current round, with the
    proposal for X seen, it endorses X and locks on (round, X). Once per
    round.
-4. The proposer of a round proposes the valid block again when there is
-   one; otherwise a new payload.
+4. The proposer of a round proposes again the block of its valid round,
+   or else the block of its lock: the first that it holds with its
+   certificate, of a round below that one. Otherwise it proposes a new
+   payload.
 5. An endorsement certificate for X at any round finalizes X.
 
-**Signing journal.** Before any signature (PROPOSE, PREENDORSE, ENDORSE,
-the solo self-commit), the node appends a record to
+**Signing journal.** Before any signature (PROPOSE, PREENDORSE,
+ENDORSE), the node appends a record to
 `<data-dir>/signing_journal.jsonl` and syncs it to disk. A record holds
-the format version `v` (2), `chain_id`, `kind`, `level`, `round`,
+the format version `v` (3), `network_id`, `kind`, `level`, `round`,
 `block_hash`, `signed_valid_round` (the valid_round a PROPOSE signs, -1
-for votes), the lock and valid state after the step, and `valid_qc`, the
+for votes and for a new block), the lock and valid state after the step, and `valid_qc`, the
 pre-endorsement certificate of the valid round when the engine holds it. Before the first signature over a block, the block
 itself is appended to `<data-dir>/signing_journal.blocks.jsonl` and
 synced, so that a lock never names a block the node could lose. At start,
-the node restores the lock, the valid round with its certificate (checked
-against the validator set before use), the round of the level in progress
-and the kept blocks of that level (validated again); if it is
-locked on its own block and holds the quorum alone, its self-commit is
-counted again and the block is finalized. It refuses to sign any (kind,
+the node restores the lock and the valid round, each with its certificate
+(that of the lock is in the record of the endorsement that took it; both are
+checked against the validators of the level before use), the round of the level in progress
+and the kept blocks of that level (validated again). A validator that
+is locked on its own block and holds the quorum alone proposes that block
+again with its proof, and finalizes it. It refuses to sign any (kind,
 level, round) already recorded for another block or, for PROPOSE, with
 another valid_round. A journal that
-cannot be read, is in an older format, is for another chain, or holds a
+cannot be read, is in another format, is for another network, or holds a
 malformed record is moved aside. A
 journal that holds no record does not say what
 its validator signed: it is treated as a missing one. A
@@ -498,21 +607,18 @@ nothing, and one that was moved aside because it could not be read. The
 validator then signs nothing at any level, builds no block, and follows
 the chain, until its operator says from which level it signs:
 `--sign-from-level`, at a start. That level is written in the journal,
-in a line of its own, `{"v", "chain_id", "kind": "signs_from",
+in a line of its own, `{"v", "network_id", "kind": "signs_from",
 "level"}`, synced like a record: the validator does not sign below it.
 It counts when it is above the head of the node, and it only raises what
-the journal says. Compaction keeps the line. A node of before this line
-reads a journal that holds one as unreadable. Such a validator used to
-sit out the level in progress and to sign again once others had
-finalized it. A node cannot tell, without its journal, a database that
-is where it was from one that went back, and above a database that went
-back lie levels its validator had signed at. A validator that joins a
-chain past genesis has no journal either, and is told in the same way.
+the journal says. Compaction keeps the line. A node cannot tell, without
+its journal, a database that is where it was from one that went back, and
+above a database that went back lie levels its validator had signed at. A
+validator that joins a chain past genesis has no journal either, and is
+told in the same way.
 
-That holds at genesis as well. A validator without a journal was taken
-there for a new one, and signed: a data directory made again from
-genesis, for a key that had signed, built another block at level 1. A
-new database does not say that a key is new. The validators of a new
+That holds at genesis as well. A new database does not say that a key is
+new: a data directory made again from genesis, for a key that has signed,
+could build another block at level 1. The validators of a new
 chain are told when their data directory is made:
 `init --sign-from-level 1` writes that level in the journal, in the
 same line, and `start` is then given nothing. A data directory made by
@@ -554,7 +660,7 @@ before a compaction. On Windows the two files alone are synced.
 
 *Figure 3 (`docs/figures/signing-journal.svg`, original). Every signature is recorded on disk before it exists, so a restarted validator restores its lock and refuses to sign anything that conflicts with what it already signed. A journal that cannot be trusted makes it fail closed.*
 
-**Limits.** No nil votes yet: a round that cannot gather a certificate
+**Limits.** No nil votes: a round that cannot gather a certificate
 ends by timeout, which costs time, not safety. Proposal equivocation is
 detected and kept, not slashed. A proposer that restarts after signing a
 PROPOSE but without the block body cannot propose again in that round

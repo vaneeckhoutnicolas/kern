@@ -161,7 +161,7 @@
   <div class="section">
     <p class="num">The protocol</p>
     <h2>The kernel, and what holds it together.</h2>
-    <p class="blurb">Three core names — the protocol itself, the contract language, and the explorer that surfaces what the chain enforces.</p>
+    <p class="blurb">Three core names — the protocol itself, the contract language, and the explorer that shows what the chain holds.</p>
   </div>
 
   <div class="term">
@@ -192,7 +192,7 @@
       <h3>Heimdall</h3>
       <div class="role">The official explorer + monitoring stack</div>
       <p>Heimdallr in Old Norse mythology — <strong>the god who guards Bifröst</strong> (the rainbow bridge connecting the human world to the world of the gods). His attributes are surveillance: he can see for a hundred leagues by day or night, hears the grass growing on hillsides, needs less sleep than a bird. When something dangerous approaches the bridge, he sounds the <em>Gjallarhorn</em> — the horn that warns the gods.</p>
-      <p>Heimdall is Kern's block explorer and monitoring stack. Its job is not just to display blocks. Its job is to <strong>surface what the chain enforces</strong> — live securities-compliance state of each STO, oracle feed health, the active attestation registry, the slashing economy, the alerting infrastructure that wakes someone up when something is going wrong. The mythological Heimdall watches and sounds the alarm; Kern's Heimdall watches and emits Prometheus alerts.</p>
+      <p>Heimdall is Kern's block explorer and monitoring stack. Its job is not just to display blocks. Its job is to <strong>show what the chain holds, and to say what its node does not give it</strong>, with the alerting that wakes someone up when something is going wrong. The mythological Heimdall watches and sounds the alarm; Kern's Heimdall watches and emits Prometheus alerts.</p>
     </div>
   </div>
 
@@ -209,7 +209,7 @@
       <h3>Yggdrasil</h3>
       <div class="role">The public testnet</div>
       <p>Old Norse <em>Yggdrasill</em> — <strong>the world tree</strong>, the immense ash whose roots and branches connect the nine worlds of Norse cosmology. Yggdrasil is the axis around which everything exists; the structure that makes the world possible.</p>
-      <p>The public testnet is where everything comes together for the first time at scale: validators across multiple operators, real contracts deployed by external teams, security firms running their final audits, regulators observing live. Like the world tree, Yggdrasil-the-testnet is <strong>what holds together the connections that will later become the mainnet</strong> — but it is not yet the mainnet. It is the rehearsal that proves the structure works before humans depend on it.</p>
+      <p>The public testnet is where everything comes together for the first time outside one team: validators run by several operators, and contracts originated by people who did not write the protocol. Like the world tree, Yggdrasil-the-testnet is <strong>what holds together the connections that will later become the mainnet</strong> — but it is not yet the mainnet. It is the rehearsal that proves the structure works before humans depend on it.</p>
     </div>
   </div>
 
@@ -219,7 +219,7 @@
       <h3>Midgard</h3>
       <div class="role">The mainnet</div>
       <p>Old Norse <em>Miðgarðr</em> — literally <strong>"the middle enclosure,"</strong> the world of humans, the inhabited realm. Distinct from Asgard (the world of the gods) and Jötunheim (the world of giants), Midgard is where mortals live and act, and where value changes hands.</p>
-      <p>The mainnet is where Kern stops being a simulation and starts being real. STOs hold actual value, attestations carry actual bond, regulators interact with actual deployments, public-goods funding moves actual money. <strong>Midgard is named for this distinction: it is the inhabited world, the one that matters because mortals live in it.</strong></p>
+      <p>The mainnet is where Kern stops being a simulation: a stake, a bond and a vote have consequences there. <strong>Midgard is named for this distinction: it is the inhabited world, the one that matters because mortals live in it.</strong></p>
       <div class="field"><b>Earlier networks</b> · Devnet (local development) and Previewnet (pre-public staging) keep their generic industry names — that is how developers will refer to them regardless.</div>
     </div>
   </div>
@@ -237,7 +237,7 @@
       <h3>KRN</h3>
       <div class="role">The native token ticker</div>
       <p>Simply <strong>Kern, contracted to a three-letter ticker</strong> following exchange and accounting conventions (BTC, ETH, XTZ, SOL). Short, pronounceable in any language.</p>
-      <p>Used for gas, staking, attestation bonds, governance participation, and storage rent. The full economic role is documented in <a href="whitepaper.html#11-token-economy" style="color:var(--amber-deep);border-bottom:1px solid rgba(194,136,94,.4);">whitepaper §11</a>.</p>
+      <p>Used for fees, staking, the bonds of attestations and of proposals, and governance. The full economic role is documented in <a href="whitepaper.html#11-token-economy" style="color:var(--amber-deep);border-bottom:1px solid rgba(194,136,94,.4);">whitepaper §11</a>.</p>
     </div>
   </div>
 
@@ -257,9 +257,9 @@
     <div class="body">
       <h3>Bonded Proof-of-Stake</h3>
       <div class="role">How KRN secure the chain</div>
-      <p>The staking model in which the KRN that secure the chain are <strong>locked in the protocol for as long as they do so</strong>. Validators bond their own stake; any holder can delegate by bonding KRN to one validator, without running a node. The protocol holds the bond, never the validator.</p>
+      <p>The staking model in which the KRN that secure the chain are <strong>locked in the protocol for as long as they do so</strong>. The genesis bonds the stake of each validator; any holder can delegate by bonding KRN to one validator, without running a node. The protocol holds the bond, never the validator.</p>
       <p>A bond adds to the validator's consensus weight, earns a share of its rewards, and is <strong>slashed if the validator signs conflicting votes</strong>. Undelegating removes the weight at once and starts an unbonding period, after which the KRN return to their owner. No derivative token is issued.</p>
-      <div class="field"><b>Why not "liquid"</b> · Early versions let delegated KRN stay spendable, a model often called liquid Proof-of-Stake. An external review showed that this gave consensus weight with no collateral behind it, and delegation was bonded in v1.1-rc. The lock is the point; the cost is liquidity for the holder. Full rules: <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/staking.md" style="color:var(--amber-deep);border-bottom:1px solid rgba(194,136,94,.4);">staking.md</a>.</div>
+      <div class="field"><b>Why not "liquid"</b> · Early versions let delegated KRN stay spendable, a model often called liquid Proof-of-Stake. A review showed that this gave consensus weight with no collateral behind it, and delegation was bonded in v1.1-rc. The lock is the point; the cost is liquidity for the holder. Full rules: <a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/staking.md" style="color:var(--amber-deep);border-bottom:1px solid rgba(194,136,94,.4);">staking.md</a>.</div>
     </div>
   </div>
 

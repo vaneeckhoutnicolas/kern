@@ -32,8 +32,8 @@ state it was given, which it does not change.
     reward, tally, slash                   the arithmetic of a block
     cadence(constants, parent, header)     the rule that ties the moment of a block to that of its parent
     ahead(header, clock)                   whether a block is dated too far ahead of a clock
-    proposer(network_id, state, parent_hash, round_)
-                                           the validator the draw names for a round
+    draw_entry(state), proposer(network_id, state, entry, round_)
+                                           what the draw of the next level reads, and the validator it names
     header_rule, propose_rule, vote_rule, certificate_rule
                                            what the consensus checks of each, on the state before the block
     final_block_rule(network_id, state, parent, final_block)
@@ -66,12 +66,19 @@ given to judge is verified. `smallest_certificate` judges nothing, and
 verifies no signature.
 
 Contracts. What the language says of a code is asked of the interpreter of
-the node, kern.skald, through `Interpreter`. Another answerer can be
-given, with the same two methods, as the vectors give theirs.
+the node, kern.skald, through `NodeInterpreter`, which keeps nothing of
+what it says and reads the code of a contract once a block; `Interpreter`
+keeps besides what it says, for the vectors. Another answerer can be
+given, with the same methods, as the vectors give theirs.
 
-What it does not do. It checks no form: a block is checked against its
-schema when it is received (kern.schemas), and a state is a genesis or
-what the block before left (kern.state). And `apply` does not check what
+Forms. A block is checked against its schema where a node receives it
+(kern.schemas), and checked again here: `apply` and `transition` answer
+a block that is not of its schema by the rule the schema names, and a
+block that is built evicts a transaction that is not of its schema for
+it, before any other rule is looked at. A state is a genesis or what the
+block before left (kern.state): its form is not checked here.
+
+What it does not do. `apply` does not check what
 the consensus checks of a block: its parent, the signature of its header,
 its certificate, and that its proposer is the one the draw names. The
 module gives those beside it, as it gives `cadence`: `header_rule` and
@@ -95,8 +102,8 @@ on the state before its block, and the backup key of a level. Two programs
 read that file: this module, through tests/test_signed_vectors.py, and the
 Go program kept next to it, with tables of its own.
 
-Nothing in the node uses this module yet: it still applies the blocks of
-sections 2.1 to 2.7 of that document.
+The node uses this module: every block it takes is judged here, and the
+blocks it proposes are built here (kern.ledger).
 """
 
 from __future__ import annotations
@@ -114,19 +121,20 @@ INT_MAX = schemas.INT_MAX
 # The rules, under the names the vectors give them and in the order of the
 # document. A rule of the first three lists makes a block invalid; a rule
 # of the others makes one operation fail.
-WHOLE_BLOCK_RULES = ("wrong_level", "wrong_state_root")
+WHOLE_BLOCK_RULES = ("wrong_level", "too_many_executions", "contracts_grow_too_much", "wrong_state_root")
 BLOCK_RULES = ("block_too_large", "fee_under_floor", "wrong_chain", "wrong_nonce", "unpaid_fee", "sent_by_treasury")
 KEY_RULES = ("key_missing", "key_carried_again", "key_of_another", "not_a_key", "key_known")
 ROTATING_RULES = ("key_recorded", "earlier_part", "earlier_backup_key", "rotated_already", "level_out_of_range")
 GUARDIAN_RULES = ("not_a_guardian", "not_waiting", "not_the_first", "too_early", "released_twice", "unfunded")
 DELEGATING_RULES = ("no_such_validator", "own_validator", "other_validator", "stake_not_held", "no_delegation",
                     "release_out_of_range")
-PROPOSING_RULES = ("not_by_a_validator", "known_proposal", "crossed_rates", "bond_not_held", "voter_not_a_validator",
-                   "unknown_proposal", "vote_not_open")
+PROPOSING_RULES = ("not_by_a_validator", "known_proposal", "crossed_rates", "floor_above_its_cap", "bond_not_held",
+                   "voter_not_a_validator", "unknown_proposal", "vote_not_open")
 ATTESTING_RULES = ("amount_not_held", "unknown_attestation", "not_the_issuer", "revoked_already",
                    "slashed_attestation")
 CONTRACT_RULES = ("code_refused", "fields_out_of_bounds", "undeclared_field", "wrong_value", "address_not_named",
-                  "invariant_refused", "not_a_contract", "payment_not_held", "wrong_parameters", "execution_refused")
+                  "invariant_refused", "not_a_contract", "payment_not_held", "wrong_parameters", "execution_refused",
+                  "adds_too_much")
 SLASH_RULES = ("no_double_vote", "not_an_offence", "not_a_validator", "not_yet", "too_old", "slashed_already",
                "not_two", "no_contradiction", "slashed_before", "not_at_once", "nothing_to_take")
 CADENCE_RULES = ("too_soon",)
@@ -166,9 +174,33 @@ def _backing(tables: Mapping[str, Any], validator: str) -> int:
                        if delegation["validator"] == validator)
 
 
+def _backings(state: Mapping[str, Any]) -> list[dict]:
+    """What backs each validator now, in the order of `validators`: the
+    weights that a snapshot takes."""
+    delegated: dict[str, int] = {}
+    for delegation in state["delegations"].values():
+        delegated[delegation["validator"]] = delegated.get(delegation["validator"], 0) + delegation["amount"]
+    return [{"address": validator["address"], "stake": validator["stake"] + delegated.get(validator["address"], 0)}
+            for validator in state["validators"]]
+
+
+def _opened(new: dict) -> None:
+    """Step 1 of a block, on the copy of the state before it: `level`
+    becomes the level of the block. When that level is a multiple of
+    `epoch_blocks`, the block takes the snapshot of an epoch, and the
+    weights that the draws of the epoch read, `draw_weights`, are taken
+    here: what backs each validator before any transaction of the block.
+    Nothing else writes them (section 9.16)."""
+    constants = new["constants"]
+    new["level"] += 1
+    if new["level"] % constants["epoch_blocks"] == 0:
+        new["draw_weights"] = _backings(new)
+
+
 def _backed(tables: dict, validator: str) -> None:
-    """The weight of a validator comes down to what backs it, at once.
-    Nothing raises a weight before the next snapshot."""
+    """The weight of a validator in `consensus_set` comes down to what
+    backs it, at once. Nothing raises it before the next snapshot, and
+    `draw_weights` does not move."""
     weight = next(entry for entry in tables["consensus_set"] if entry["address"] == validator)
     weight["stake"] = min(weight["stake"], _backing(tables, validator))
 
@@ -180,6 +212,69 @@ def _backed(tables: dict, validator: str) -> None:
 
 def _too_large(parameters: Mapping[str, Any], transactions: Sequence[Mapping[str, Any]]) -> bool:
     return sum(schemas.transaction_size(tx) for tx in transactions) > parameters["max_block_bytes"]
+
+
+# The kinds of transactions that run the language, each with the constant
+# that bounds how many of them a block holds (section 9.18).
+EXECUTED = {"originate": "creations_per_block", "call": "calls_per_block"}
+
+
+def _too_many(constants: Mapping[str, Any], transactions: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether a block holds more creations, or more calls, than the
+    constants of its state allow: counted by their kind, before any of
+    them runs, and whatever each does when it runs."""
+    kinds = [tx["kind"] for tx in transactions]
+    return any(kinds.count(kind) > constants[bound] for kind, bound in EXECUTED.items())
+
+
+def _touched(network_id: bytes, tx: Mapping[str, Any]) -> str:
+    """The one contract whose entry a creation or a call can change: the
+    one it creates, whose address its identifier makes, or the one it
+    calls."""
+    if tx["kind"] == "originate":
+        return keys.contract_address(network_id, schemas.transaction_id(network_id, tx))
+    return tx["recipient"]
+
+
+def _weight(entry: Mapping[str, Any]) -> int:
+    """What a contract weighs in the state (section 9.18): the bytes of the
+    canonical JSON of its entry, its code and its storage."""
+    return len(keys.canonical_json({"code": entry["code"], "storage": entry["storage"]}))
+
+
+class _Growth:
+    """How many bytes the creations and the calls of a block have added to
+    the contracts of a state so far (`added`, section 9.18): what the
+    contracts they changed weigh now, less what those weighed before the
+    block. It writes the entry of a contract, so that nothing changes one
+    without being weighed. Only that contract is weighed, and what it
+    weighs is kept from one call to the next: the rest of the state is not
+    read. A contract that shrinks gives its bytes back, so the sum is the
+    same in whatever order the block holds its calls."""
+
+    def __init__(self, contracts: dict, bound: int) -> None:
+        self.contracts, self.bound = contracts, bound
+        self.weights: dict[str, int] = {}
+        self.added = 0
+
+    def write(self, address: str, entry: dict) -> bool:
+        """The entry that an execution gives a contract, recorded; or
+        `False` and nothing changed, when it alone adds more than the bound."""
+        if address not in self.weights:
+            self.weights[address] = _weight(self.contracts[address]) if address in self.contracts else 0
+        weight = _weight(entry)
+        by = weight - self.weights[address]
+        if by > self.bound:
+            return False
+        self.contracts[address], self.weights[address] = entry, weight
+        self.added += by
+        return True
+
+    def back(self, address: str, added: int) -> None:
+        """The last execution on a contract is taken back: the block had
+        added `added` bytes before it."""
+        self.weights[address] -= self.added - added
+        self.added = added
 
 
 def _unpaid(state: Mapping[str, Any], balances: Mapping[str, int], nonces: Mapping[str, int],
@@ -287,6 +382,11 @@ class _Known:
         """A public key the block has just recorded in the registry."""
         if self.texts is not None:
             self.texts.add(text)
+
+    def forgotten(self, text: str) -> None:
+        """A public key the block had just recorded, taken back out of the registry."""
+        if self.texts is not None:
+            self.texts.discard(text)
 
 
 def _key_rule(network_id: bytes, registry: Mapping[str, Any], tx: Mapping[str, Any], known: _Known) -> Optional[str]:
@@ -443,7 +543,8 @@ def decide(before: Mapping[str, Any], protocol: Sequence[Mapping[str, Any]],
     protocol_phases, treasury_phases = [], []
     for proposal in protocol:
         changed = {**parameters, **proposal["payload"].get("params", {})}
-        if proposal["passes"] and changed["i_min_ppm"] <= changed["i_max_ppm"]:
+        if proposal["passes"] and changed["i_min_ppm"] <= changed["i_max_ppm"] \
+                and kern_state.largest_floor(changed) <= kern_state.FEE_FLOOR_CAP:
             parameters, function = changed, proposal["payload"].get("to", function)
             protocol_phases.append("activated")
             continue
@@ -605,6 +706,8 @@ def _govern(network_id: bytes, tables: dict, bonds: Mapping[str, Any], level: in
         rates = payload.get("params", {})
         if "i_min_ppm" in rates and "i_max_ppm" in rates and rates["i_min_ppm"] > rates["i_max_ppm"]:
             return "crossed_rates"
+        if kern_state.largest_floor(rates) > kern_state.FEE_FLOOR_CAP:
+            return "floor_above_its_cap"
         if balances.get(sender, 0) < bond:
             return "bond_not_held"
         _move(balances, sender, -bond)
@@ -707,76 +810,134 @@ def attest(network_id: bytes, before: Mapping[str, Any], operations: Sequence[Ma
 DEFAULTS = {"int": 0, "bool": False, "string": ""}       # a field of the type `address` has none
 
 
-def _declares(question: Mapping[str, Any]) -> Optional[dict]:
+Read = Callable[[str], Any]                              # the code of a contract, read by the language
+
+
+def _declares(question: Mapping[str, Any], read: Read) -> Optional[dict]:
     """The fields a code declares, each with its type, or nothing when the language refuses the code."""
-    if type_check(question["code"]):
+    contract = read(question["code"])
+    if type_check(question["code"], contract):
         return None
-    return {field.name: field.type_ for field in skald.parse(question["code"]).storage_schema}
+    return {field.name: field.type_ for field in contract.storage_schema}
 
 
-def _takes(question: Mapping[str, Any]) -> Optional[dict]:
+def _takes(question: Mapping[str, Any], read: Read) -> Optional[dict]:
     """The parameters of an entry point, each with its type, or nothing
     when the contract has no entry point of that name. A view is not one."""
-    entry = skald.parse(question["code"]).functions.get(question["entry"])
+    entry = read(question["code"]).functions.get(question["entry"])
     if entry is None or entry.kind != "entry":
         return None
     return {parameter.name: parameter.type_ for parameter in entry.params}
 
 
-def _holds(question: Mapping[str, Any]) -> bool:
+def _holds(question: Mapping[str, Any], read: Read) -> bool:
     """Whether the invariants of a contract hold on its first storage."""
     given = question["receives"]
     kept = skald.interpret_origination(question["code"], copy.deepcopy(given["storage"]), sender=given["sender"],
-                                       self_addr=given["self"], balance=given["balance"])
+                                       self_addr=given["self"], balance=given["balance"],
+                                       contract=read(question["code"]))
     return kept == given["storage"] and given["amount"] == 0
 
 
-def _leaves(question: Mapping[str, Any]) -> dict:
+def _leaves(question: Mapping[str, Any], read: Read) -> dict:
     """The storage an execution leaves."""
     given = question["receives"]
     return skald.interpret_call(question["code"], copy.deepcopy(given["storage"]), question["entry"],
                                 copy.deepcopy(question["params"]), sender=given["sender"], amount=given["amount"],
-                                self_addr=given["self"], balance=given["balance"])
+                                self_addr=given["self"], balance=given["balance"], contract=read(question["code"]))
 
 
 _ASKED = {"declares": _declares, "takes": _takes, "holds": _holds, "leaves": _leaves}
 
 
-class Interpreter:
+class NodeInterpreter:
     """What the language says of the transactions of a block, asked of the
-    interpreter of the node (kern.skald), question by question.
+    interpreter of the node (kern.skald), question by question: the
+    interpreter that `apply`, `transition` and a `Building` take unless
+    they are given another, and the one of the node.
 
     A question is what an origination or a call asks: `declares`, the
     fields of a code; `holds`, whether its invariants hold on what the
     check is given (`receives`); `takes`, the parameters of an entry
     point; `leaves`, the storage an execution leaves, given what it
-    receives. The interpreter answers by a refusal, never by an exception:
-    whatever it raises, the operation fails, as it does in the node.
+    receives. The interpreter answers, or refuses by an error of the
+    language (kern.skald.SkaldError), and then the operation fails. Nothing
+    else it raises is an answer: a lack of memory, a recursion deeper than
+    the stack of the process, a defect, depends on the machine or on the
+    node and not on the block. It fails no operation, and goes up to
+    whoever applies the block, which does not judge it. Each question is
+    answered under the recursion limit of the node
+    (kern.skald.hold_the_recursion_limit), whatever a library made of it.
 
-    `language` keeps the answers under the position of each transaction,
-    in the form the vectors carry them in, so that the two can be put side
-    by side. An object of another class can answer in its place: it has
-    the same two methods."""
+    It keeps no answer and nothing a question gives. It reads the code of
+    a contract once for the block, the first time a question names it, and
+    forgets every code it read when the block is done: what it holds is
+    bounded by the codes of one block. An object of another class can
+    answer in its place: it has the methods `says` and `done`, and
+    `undone` when a building asks it."""
 
     def __init__(self) -> None:
+        self._read: dict[str, Any] = {}
+
+    def read(self, code: str) -> Any:
+        """The code of a contract, read once for the block (kern.skald.parse):
+        what the language says of it, a refusal included, is the same each
+        time it is asked. A refusal is raised with the calls of the question
+        that asks, and none of those before it."""
+        if code not in self._read:
+            try:
+                self._read[code] = skald.parse(code)
+            except skald.SkaldError as refusal:
+                self._read[code] = refusal
+        read = self._read[code]
+        if isinstance(read, skald.SkaldError):
+            raise read.with_traceback(None)
+        return read
+
+    def says(self, position: int, question: Mapping[str, Any]) -> Any:
+        skald.hold_the_recursion_limit()
+        try:
+            answer = _ASKED[question["asks"]](question, self.read)
+        except skald.SkaldError:                        # a refusal of the language: the operation fails
+            answer = None
+        return answer is True if question["asks"] == "holds" else answer
+
+    def undone(self, position: int) -> None:
+        """Called when a building takes back the execution it ran at a
+        position, which the next transaction it takes will have. What was
+        said of it is no part of the block. There is nothing to forget here."""
+
+    def done(self) -> None:
+        """Called once every transaction of a block has been looked at: the
+        codes read for the block are forgotten."""
+        self._read.clear()
+
+
+class Interpreter(NodeInterpreter):
+    """The interpreter of the node, which keeps besides what it says: the
+    answers under the position of each transaction, in the form the
+    vectors carry them in, and what each execution receives, in copies, so
+    that the two can be put side by side (`language`). The vectors and the
+    tests take it; the node does not, since it would hold every answer of
+    a block until its end."""
+
+    def __init__(self) -> None:
+        super().__init__()
         self.language: dict[str, dict] = {}
 
     def says(self, position: int, question: Mapping[str, Any]) -> Any:
         said, asks = self.language.setdefault(str(position), {}), question["asks"]
         if "receives" in question:
             said["receives"] = copy.deepcopy(question["receives"])
-        try:
-            answer = _ASKED[asks](question)
-        except Exception:                               # whatever the interpreter raises, the operation fails
-            answer = None
+        answer = super().says(position, question)
         if asks == "holds":
-            answer = said[asks] = answer is True
+            said[asks] = answer
         elif answer is not None:
             said[asks] = copy.deepcopy(answer)
         return answer
 
-    def done(self) -> None:
-        """Called once every transaction of a block has been looked at."""
+    def undone(self, position: int) -> None:
+        self.language.pop(str(position), None)
 
 
 def _asking(language: Any, position: int) -> Says:
@@ -811,10 +972,11 @@ def _is_a_name(text: Any) -> bool:
     return True
 
 
-def _contract(network_id: bytes, tables: dict, tx: Mapping[str, Any], says: Says) -> str:
+def _contract(network_id: bytes, tables: dict, tx: Mapping[str, Any], says: Says, growth: _Growth) -> str:
     """An `originate` or a `call` on the tables of a state: `originated`,
     `called`, or the rule that makes it fail, in which case nothing has
-    changed. `says` answers for the language."""
+    changed. `says` answers for the language, and `growth` weighs what the
+    operation leaves and records it."""
     sender, balances, contracts = tx["sender"], tables["balances"], tables["contracts"]
     if tx["kind"] == "originate":
         code, named = tx["code"], tx["initial_storage"]
@@ -836,7 +998,8 @@ def _contract(network_id: bytes, tables: dict, tx: Mapping[str, Any], says: Says
                     "storage": storage}
         if not says({"asks": "holds", "code": code, "receives": receives}):
             return "invariant_refused"
-        contracts[address] = {"code": code, "storage": copy.deepcopy(storage)}
+        if not growth.write(address, {"code": code, "storage": copy.deepcopy(storage)}):
+            return "adds_too_much"
         return "originated"
     recipient, amount = tx["recipient"], tx["amount"]
     called = contracts.get(recipient)
@@ -855,26 +1018,30 @@ def _contract(network_id: bytes, tables: dict, tx: Mapping[str, Any], says: Says
                  "receives": receives})
     if left is None:
         return "execution_refused"
+    if not growth.write(recipient, {"code": called["code"], "storage": copy.deepcopy(left)}):
+        return "adds_too_much"
     _move(balances, sender, -amount)
     _move(balances, recipient, amount)
-    called["storage"] = copy.deepcopy(left)
     return "called"
 
 
 def contract(network_id: bytes, before: Mapping[str, Any], transactions: Sequence[Mapping[str, Any]],
              language: Any = None) -> dict:
     """What the originations and the calls of a block do. `before` holds
-    `balances` and `contracts`. These are whole transactions: the address
+    `balances`, `contracts` and the constant `contract_bytes_per_block`,
+    under its name. These are whole transactions: the address
     of a contract comes from the identifier of the transaction that
     originates it. `language` answers for the language, question by
     question (`says`), and is told when everything is asked (`done`): by
-    default an `Interpreter`, which asks the interpreter of the node.
+    default a `NodeInterpreter`, which asks the interpreter of the node.
 
     Returns what each transaction did, `originated` or `called`, or the
     rule that makes it fail; then the two tables as they leave them."""
-    language = Interpreter() if language is None else language
+    language = NodeInterpreter() if language is None else language
     tables = copy.deepcopy({name: before[name] for name in ("balances", "contracts")})
-    did = [_contract(network_id, tables, tx, _asking(language, position)) for position, tx in enumerate(transactions)]
+    growth = _Growth(tables["contracts"], before["contract_bytes_per_block"])
+    did = [_contract(network_id, tables, tx, _asking(language, position), growth)
+           for position, tx in enumerate(transactions)]
     language.done()
     return {"did": did, **tables}
 
@@ -1121,7 +1288,7 @@ def _guard(state: dict, tx: Mapping[str, Any]) -> bool:
 
 
 def _operate(network_id: bytes, state: dict, tx: Mapping[str, Any], says: Says, verifier: Any,
-             known: _Known) -> bool:
+             known: _Known, growth: _Growth) -> bool:
     """The operation of a transaction that has paid, on a whole state:
     whether it succeeded. One that fails changes nothing else."""
     kind, level, constants = tx["kind"], state["level"], state["constants"]
@@ -1137,7 +1304,7 @@ def _operate(network_id: bytes, state: dict, tx: Mapping[str, Any], says: Says, 
     if kind in ("attest", "revoke_attestation"):
         return _attest(network_id, state, level, tx) not in ATTESTING_RULES
     if kind in ("originate", "call"):
-        return _contract(network_id, state, tx, says) not in CONTRACT_RULES
+        return _contract(network_id, state, tx, says, growth) not in CONTRACT_RULES
     if kind == "rotate_key":
         return _rotate(state["keys"], level, tx, known) not in ROTATING_RULES
     def signed(vote: Mapping[str, Any]) -> bool:
@@ -1248,7 +1415,7 @@ def _charged(network_id: bytes, new: Mapping[str, Any], tx: Mapping[str, Any], v
 
 
 def _taken(network_id: bytes, new: dict, proposer: str, tx: Mapping[str, Any], says: Says, verifier: Any,
-           known: _Known) -> bool:
+           known: _Known, growth: _Growth) -> bool:
     """A transaction that breaks no rule of what a block charges, taken by
     its block: its fee moves to the proposer, its sender takes its next
     nonce, the keys it carries are recorded from the level of the block,
@@ -1257,14 +1424,16 @@ def _taken(network_id: bytes, new: dict, proposer: str, tx: Mapping[str, Any], s
     stays in the block, having paid."""
     _pay(new["balances"], new["nonces"], proposer, tx)
     _record(new["keys"], new["level"], tx, known)
-    return _operate(network_id, new, tx, says, verifier, known)
+    return _operate(network_id, new, tx, says, verifier, known, growth)
 
 
-def _closed(new: dict, proposer: str) -> None:
+def _closed(new: dict, proposer: str, parent_hash: Optional[str]) -> None:
     """Steps 3 to 8 of a block, once its transactions are applied: the
     reward, the bonds and the delegations that return, the proposals that
     move on, what leaves the state, and the snapshot at the end of an
-    epoch (section 9.16)."""
+    epoch with the seed of its draws, the hash of the parent of the block,
+    `parent_hash` (section 9.16). Raises ValueError on a block that takes
+    the snapshot without the hash of its parent."""
     level = new["level"]
     balances, constants = new["balances"], new["constants"]
     minted = reward(new, proposer)                                                       # step 3
@@ -1290,8 +1459,30 @@ def _closed(new: dict, proposer: str) -> None:
                                     if "ended_at" not in proposal or proposal["ended_at"] + period != level]
     new["consensus_slashes"] = [vote for vote in new["consensus_slashes"] if vote["level"] + period != level]
     if level % constants["epoch_blocks"] == 0:                                           # step 8
-        new["consensus_set"] = [{"address": validator["address"], "stake": _backing(new, validator["address"])}
-                                for validator in new["validators"]]
+        new["consensus_set"] = _backings(new)
+        if parent_hash is None:
+            raise ValueError("the block that takes the snapshot of an epoch writes the hash of its parent")
+        new["draw_hash"] = parent_hash
+
+
+def _form(network_id: bytes, block: Any) -> Optional[dict]:
+    """What a block that is not of its schema (section 9.7) answers, or
+    nothing for a block of its schema: the block is invalid for the rule
+    the schema names, with the position of the transaction where the
+    schema finds it, as a rule of what a block charges is answered. The
+    header and the two roots are part of that form; a rule found there
+    has no position.
+
+    A node checks a block against its schema where it receives it
+    (kern.schemas). This module checks it again, before any other rule:
+    nothing it applies is of another form, whoever gives it the block."""
+    try:
+        schemas.check("block", block, network_id)
+    except schemas.Refused as refusal:
+        steps = refusal.steps
+        within = len(steps) > 1 and steps[0] == "transactions" and steps[1].isdigit()
+        return {"valid": False, "rule": refusal.rule, **({"at": int(steps[1])} if within else {})}
+    return None
 
 
 def transition(network_id: bytes, state: Mapping[str, Any], block: Mapping[str, Any], language: Any = None) -> dict:
@@ -1304,7 +1495,11 @@ def transition(network_id: bytes, state: Mapping[str, Any], block: Mapping[str, 
     Every signature of the block is verified, each with the key of its
     level, by this module's `Verifier`: no argument turns that off.
     `language` answers for the language where the block creates or calls
-    a contract: by default an `Interpreter`.
+    a contract: by default a `NodeInterpreter`.
+
+    A block that is not of its schema (section 9.7) is invalid for the
+    rule the schema names, before any other rule is looked at
+    (`_form`).
 
     Raises ValueError on what no block holds: a proposer that is not a
     validator, which the consensus refuses before this is called."""
@@ -1328,30 +1523,43 @@ def transition_verified_by(verifier: Any, network_id: bytes, state: Mapping[str,
     node calls it: tests/test_crypto_inventory.py reads the code of the
     node, its tools and its networks for a call that names it.
 
+    A block that breaks several rules is named by the first one, in the
+    order of section 9.18: its level, its size, its creations and its
+    calls, its transactions one by one, then what it adds to the
+    contracts.
+
     Raises ValueError as `transition` does, and, with a verifier that
     lets a rotation through without its second signature, on a rotation
     to a key that passes no check: no block holds one."""
+    refused = _form(network_id, block)
+    if refused is not None:
+        return refused
     header, transactions = block["header"], block["transactions"]
     level, proposer = header["level"], header["proposer"]
     if level != state["level"] + 1:
         return {"valid": False, "rule": "wrong_level"}
     if _too_large(state["parameters"], transactions):
         return {"valid": False, "rule": "block_too_large"}
+    constants = state["constants"]
+    if _too_many(constants, transactions):
+        return {"valid": False, "rule": "too_many_executions"}
     if _validating(state, proposer) is None:
         raise ValueError("the proposer of a block is a validator: the consensus says which one")
-    language = Interpreter() if language is None else language
+    language = NodeInterpreter() if language is None else language
     new = copy.deepcopy(dict(state))                                                     # the one copy
-    new["level"] = level                                                                 # step 1
-    known = _Known(new["keys"])
+    _opened(new)                                                                         # step 1
+    known, growth = _Known(new["keys"]), _Growth(new["contracts"], constants["contract_bytes_per_block"])
     failed = []
     for position, tx in enumerate(transactions):                                         # step 2
         rule = _charged(network_id, new, tx, verifier, known)
         if rule is not None:
             return {"valid": False, "rule": rule, "at": position}
-        if not _taken(network_id, new, proposer, tx, _asking(language, position), verifier, known):
+        if not _taken(network_id, new, proposer, tx, _asking(language, position), verifier, known, growth):
             failed.append(position)
     language.done()
-    _closed(new, proposer)                                                               # steps 3 to 8
+    if growth.added > growth.bound:
+        return {"valid": False, "rule": "contracts_grow_too_much"}
+    _closed(new, proposer, header["parent_hash"])                                        # steps 3 to 8
     return {"valid": True, "state": new, "failed": failed}
 
 
@@ -1385,7 +1593,9 @@ class Building:
 
     The state given to `begin` is copied once, there. A transaction that
     is not taken changes nothing of the working state: every rule of what
-    a block charges is looked at before anything moves, so no copy is
+    a block charges is looked at before anything moves, and a creation or
+    a call that has the contracts grow too much is taken back, the few
+    entries it can change put back as they were. No copy of the state is
     made to try one. Each transaction is looked at as `transition` looks
     at it, and the block a building gives is one `apply` accepts, leading
     to the same state. What verifies its signatures is given once, by
@@ -1393,18 +1603,23 @@ class Building:
     building is one a caller sets."""
 
     def __init__(self, network_id: bytes, state: Mapping[str, Any], proposer: str, language: Any,
-                 verifier: Any) -> None:
+                 verifier: Any, parent_hash: Optional[str] = None) -> None:
         level = state["level"] + 1
         if level > INT_MAX:
             raise ValueError("a state of the last level there is has no block after it")
         if _validating(state, proposer) is None:
             raise ValueError("the proposer of a block is a validator: the consensus says which one")
         self.network_id, self.proposer, self._verifier = network_id, proposer, verifier          # given once
-        self.language = Interpreter() if language is None else language
+        self.parent_hash = parent_hash                                  # the block it builds holds it in its header
+        self.language = NodeInterpreter() if language is None else language
         self.state = copy.deepcopy(dict(state))                                          # the one copy
-        self.state["level"] = level                                                      # step 1
+        _opened(self.state)                                                              # step 1
         self.known = _Known(self.state["keys"])
         self.room = state["parameters"]["max_block_bytes"]
+        # How many more creations and calls the block can hold (section 9.18).
+        constants = state["constants"]
+        self.executions = {kind: constants[bound] for kind, bound in EXECUTED.items()}
+        self.growth = _Growth(self.state["contracts"], constants["contract_bytes_per_block"])
         self.transactions: list[Mapping[str, Any]] = []
         self.failed: list[int] = []
         self.finished = False
@@ -1417,10 +1632,17 @@ class Building:
         changed.
 
         A transaction is left when its nonce is ahead of the one of its
-        sender, and below the last one there is, or when the block has no
-        room left for its size: a later block may take it. It is evicted
-        when it breaks any other rule of what a block charges, on the
-        state as it stands. Most of those rules read the state; three of
+        sender, and below the last one there is, when the block has no
+        room left for its size, or when it creates or calls a contract and
+        the block holds as many creations, or calls, as the constants of
+        the state allow, or would have its contracts grow by more bytes
+        than they allow (section 9.18): a later block may take it. That
+        last bound is known only once the transaction has run: it is run,
+        and taken back. It has cost its execution, so it counts against the
+        creations or the calls that this block may still run: a building
+        never runs more of them than a block holds. A transaction is
+        evicted when it breaks any other rule of what a block charges, on
+        the state as it stands. Most of those rules read the state; three of
         them read a part of it that can change so that the transaction is
         taken later, by this block or by a later one: `wrong_signature`,
         for one signed by a key that a rotation records, which signs from
@@ -1433,25 +1655,70 @@ class Building:
         document: it is this module's, and what a node does with a
         transaction that is evicted is not said here.
 
+        A transaction that is not of its schema (section 9.5) is evicted
+        for the rule the schema names, before any other rule is looked
+        at: no block can take it.
+
+        What the block looks at and keeps is a copy of the transaction,
+        made here once its schema has bounded how deep it is: what its caller does with the object afterwards changes
+        nothing of the block.
+
         Raises ValueError once the block is finished, and on what no
         block holds, as `transition` raises: the working state is then of
         no use."""
         if self.finished:
             raise ValueError("a block that is finished takes no more transactions")
+        try:
+            schemas.check("transaction", tx, self.network_id)
+        except schemas.Refused as refusal:
+            return EVICTED, refusal.rule
+        tx = copy.deepcopy(tx)
         size = schemas.transaction_size(tx)
         if size > self.room:
             return LEFT, "block_too_large"
+        if self.executions.get(tx["kind"]) == 0:
+            return LEFT, "too_many_executions"
         rule = _charged(self.network_id, self.state, tx, self._verifier, self.known)
         if rule is not None:
             ahead = self.state["nonces"].get(tx["sender"], 0) < tx["nonce"] < INT_MAX
             return (LEFT if rule == "wrong_nonce" and ahead else EVICTED), rule
         position = len(self.transactions)
-        if not _taken(self.network_id, self.state, self.proposer, tx, _asking(self.language, position),
-                      self._verifier, self.known):
+        touched = _touched(self.network_id, tx) if tx["kind"] in EXECUTED else None
+        before, added = [] if touched is None else self._held(tx, touched), self.growth.added
+        if touched is not None:
+            self.executions[tx["kind"]] -= 1
+        done = _taken(self.network_id, self.state, self.proposer, tx, _asking(self.language, position),
+                      self._verifier, self.known, self.growth)
+        if touched is not None and self.growth.added > max(added, self.growth.bound):
+            self.growth.back(touched, added)
+            self._put_back(tx, before)
+            self.language.undone(position)
+            return LEFT, "contracts_grow_too_much"
+        if not done:
             self.failed.append(position)
         self.transactions.append(tx)
         self.room -= size
         return TAKEN, None
+
+    def _held(self, tx: Mapping[str, Any], touched: str) -> list:
+        """Every entry of the working state that a creation or a call can
+        change, as it stands: the balances of its sender, of the proposer
+        and of the contract, the nonce and the keys of its sender, and the
+        contract. An entry that is absent is None."""
+        return [("contracts", touched, self.state["contracts"].get(touched)),
+                *(("balances", holder, self.state["balances"].get(holder))
+                  for holder in (tx["sender"], self.proposer, touched)),
+                *((table, tx["sender"], self.state[table].get(tx["sender"])) for table in ("nonces", "keys"))]
+
+    def _put_back(self, tx: Mapping[str, Any], before: Iterable[tuple]) -> None:
+        """The working state as it was before a creation or a call that the block does not take."""
+        for table, holder, entry in before:
+            if entry is None:
+                self.state[table].pop(holder, None)
+            else:
+                self.state[table][holder] = entry
+        if "public_key" in tx:                          # no address had this key: the block has just recorded it
+            self.known.forgotten(tx["public_key"])
 
     def finish(self) -> dict:
         """The block as its transactions leave it, once steps 3 to 8 are
@@ -1464,27 +1731,32 @@ class Building:
             raise ValueError("a block that is finished takes no more transactions, and ends once")
         self.finished = True
         self.language.done()
-        _closed(self.state, self.proposer)                                               # steps 3 to 8
+        _closed(self.state, self.proposer, self.parent_hash)                             # steps 3 to 8
         return {"transactions": list(self.transactions), "state": self.state, "failed": list(self.failed),
                 "state_root": kern_state.state_root(self.network_id, self.state).hex()}
 
 
-def begin(network_id: bytes, state: Mapping[str, Any], proposer: str, language: Any = None) -> Building:
+def begin(network_id: bytes, state: Mapping[str, Any], proposer: str, language: Any = None,
+          parent_hash: Optional[str] = None) -> Building:
     """The block of the level after `state`, proposed by `proposer`, to be
     built one transaction at a time (`Building`). Its signatures are
     verified as `transition` verifies them, and `language` answers for the
-    language as it does for `transition`.
+    language as it does for `transition`. `parent_hash` is the hash of the
+    block that left `state`, as the header of the block will hold it: a
+    block that takes the snapshot of an epoch writes it, the seed of the
+    draws of the next epoch (section 9.16, step 8), and `finish` raises
+    ValueError without it.
 
     Raises ValueError on a proposer that is not a validator, which the
     consensus names, and on a state of the last level there is."""
-    return Building(network_id, state, proposer, language, _VERIFIED)
+    return Building(network_id, state, proposer, language, _VERIFIED, parent_hash)
 
 
 def begin_verified_by(verifier: Any, network_id: bytes, state: Mapping[str, Any], proposer: str,
-                      language: Any = None) -> Building:
+                      language: Any = None, parent_hash: Optional[str] = None) -> Building:
     """`begin`, with the signatures verified by `verifier`, as
     `transition_verified_by` says: the reading of the vectors."""
-    return Building(network_id, state, proposer, language, verifier)
+    return Building(network_id, state, proposer, language, verifier, parent_hash)
 
 
 # ---------------------------------------------------------------------------
@@ -1512,6 +1784,19 @@ def cadence(constants: Mapping[str, int], parent: Mapping[str, Any], header: Map
     return None
 
 
+def behind(constants: Mapping[str, int], header: Mapping[str, Any], clock: int) -> bool:
+    """Whether a block is dated more than `behind_seconds` behind a clock.
+    A validator does not vote for the block of a first proposal dated so:
+    the block is not invalid, and a node applies it, final, whenever it
+    comes. A block proposed again under a certificate of pre-endorsements
+    keeps the moment of its first proposal, and this rule does not read it.
+
+    `constants` is the table of that name of a state, which the genesis
+    fixes: the one thing read in it is `behind_seconds`. `clock` is read as
+    for `ahead`."""
+    return clock - header["timestamp"] > constants["behind_seconds"]
+
+
 def ahead(header: Mapping[str, Any], clock: int) -> bool:
     """Whether a block is dated more than CLOCK_SECONDS ahead of a clock.
     A node does not apply such a block, and a validator does not vote for
@@ -1532,13 +1817,14 @@ def ahead(header: Mapping[str, Any], clock: int) -> bool:
 # In this part `state` is the state before the block: the one the parent
 # of the block left, or the first state for the block of level 1. That is
 # where the consensus reads its validators (docs/consensus-wire.md):
-# "Proposer selection, BFT vote weights, quorum verification and block
-# validation all read it from the parent state", and "The certificate of a
-# level is checked against the validators of that level, those of the
-# state after the block below it". Its `consensus_set` holds the
-# validators, in the order the draw follows, each with the weight the
-# consensus counts for it (section 9.12), and its registry holds the key
-# of each of them at the level of the block (section 9.14).
+# "BFT vote weights, quorum verification and block validation all read it
+# from the parent state", and "The certificate of a level is checked against
+# the validators of that level, those of the state after the block below
+# it". Its `consensus_set` holds the
+# validators, each with the weight the consensus counts for it, its
+# `draw_weights` the same validators with the weights the draw of the
+# proposers reads for the whole epoch (section 9.12), and its registry
+# the key of each of them at the level of the block (section 9.14).
 # ---------------------------------------------------------------------------
 
 # The rules of this part: one family of names, those section 9.6 gives
@@ -1552,47 +1838,63 @@ CONSENSUS_RULES = ("not_this_level", "wrong_parent", "not_the_proposer", "wrong_
                    "not_the_certificate_of_the_block")
 
 
-def proposer_draw(network_id: bytes, parent_hash: bytes, round_: int) -> int:
-    """The public draw of the proposer of a round (note, section 4.1): the
-    first 8 bytes of H("kern.proposer", parent hash || round), read as a
-    number. The hash of the parent block is its 48 bytes, and the round is
-    written on 4 bytes, most significant byte first.
+def draw_entry(state: Mapping[str, Any]) -> bytes:
+    """What the draw of the proposers of the level after `state` reads, its
+    entry (section 9.6): the 48 bytes of the seed of the epoch the state
+    holds, `draw_hash`, the last 8 of them XORed with that level,
+    written on 8 bytes, most significant byte first. The seed is the hash
+    of the parent of the block that took the snapshot of the epoch, and the
+    same for the whole epoch (section 9.16, step 8), as the weights are
+    that the draw counts (`proposer`): the proposer of a block does not
+    choose who proposes the block after it."""
+    seed, level = bytes.fromhex(state["draw_hash"]), (state["level"] + 1).to_bytes(8, "big")
+    return seed[:-8] + bytes(byte ^ other for byte, other in zip(seed[-8:], level))
 
-    Raises ValueError on a hash that is not 48 bytes, and on a round
+
+def proposer_draw(network_id: bytes, entry: bytes, round_: int) -> int:
+    """The public draw of the proposer of a round (note, section 4.1): the
+    first 8 bytes of H("kern.proposer", entry || round), read as a number.
+    The entry is 48 bytes, the one of the level of the round (`draw_entry`),
+    and the round is written on 4 bytes, most significant byte first.
+
+    Raises ValueError on an entry that is not 48 bytes, and on a round
     outside 0 to 2^32 - 1."""
-    if not isinstance(parent_hash, bytes) or len(parent_hash) != keys.HASH_BYTES:
-        raise ValueError("the hash of a parent block is 48 bytes")
+    if not isinstance(entry, bytes) or len(entry) != keys.HASH_BYTES:
+        raise ValueError("the entry of a draw is 48 bytes")
     if not 0 <= round_ <= schemas.ROUND_MAX:
         raise ValueError("a round is a number from 0 to 2^32 - 1")
-    return int.from_bytes(keys.H("kern.proposer", network_id, parent_hash + round_.to_bytes(4, "big"))[:8], "big")
+    return int.from_bytes(keys.H("kern.proposer", network_id, entry + round_.to_bytes(4, "big"))[:8], "big")
 
 
-def proposer(network_id: bytes, state: Mapping[str, Any], parent_hash: bytes, round_: int) -> str:
-    """The validator the draw names for a round on a parent block (note,
-    section 4.1): the number is taken modulo the total stake, and the
-    proposer is the first validator, in the order of the epoch snapshot, at
-    which the running total of the stakes exceeds it. The snapshot is
-    `consensus_set`, whose order is the order of the genesis and whose
-    stakes are the weights of the epoch (section 9.12). `state` is the
-    state before the block that is proposed, the one its parent left: the
-    selection of a proposer reads the snapshot from the parent state
-    (docs/consensus-wire.md).
+def proposer(network_id: bytes, state: Mapping[str, Any], entry: bytes, round_: int) -> str:
+    """The validator the draw names for a round on an entry (note, section
+    4.1; `draw_entry`): the number is taken modulo the total of the
+    weights of `draw_weights`, and the proposer is the first validator, in
+    the order of that list, at which the running total of the weights
+    exceeds it. Its order is the order of the genesis, and its stakes are
+    what backed each validator when the epoch opened (section 9.12).
+    Nothing moves them before the next epoch: a validator that is slashed,
+    or whose delegations end, is named with the weight it had then, and
+    its votes are counted with `consensus_set`. No other rule reads
+    `draw_weights`. `state` is the state before the block that is
+    proposed, the one its parent left (docs/consensus-wire.md), and the
+    entry is `draw_entry` of that state.
 
     Raises ValueError as `proposer_draw` does, and on weights that add up
     to nothing. A state has from 1 to 1,024 validators, each with a weight
     of 1 at least: its total is never zero, and the draw has no fallback
-    for a list that is not its snapshot."""
-    snapshot = state["consensus_set"]
-    total = sum(entry["stake"] for entry in snapshot)
+    for a list that is not the one of a state."""
+    weights = state["draw_weights"]
+    total = sum(listed["stake"] for listed in weights)
     if total < 1:
-        raise ValueError("weights that add up to nothing are not the snapshot of a state: the draw names nobody")
-    number = proposer_draw(network_id, parent_hash, round_) % total
+        raise ValueError("weights that add up to nothing are not those of a state: the draw names nobody")
+    number = proposer_draw(network_id, entry, round_) % total
     # The total exceeds the number, so one running total does: the search ends on a validator of the list.
-    place, running = 0, snapshot[0]["stake"]
+    place, running = 0, weights[0]["stake"]
     while running <= number:
         place += 1
-        running += snapshot[place]["stake"]
-    return snapshot[place]["address"]
+        running += weights[place]["stake"]
+    return weights[place]["address"]
 
 
 def _weights(state: Mapping[str, Any]) -> dict[str, int]:
@@ -1624,8 +1926,8 @@ def header_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[str
     - `wrong_parent`: its `parent_hash` is the hash of the block of the
       level before, the hash of `parent`.
     - `not_the_proposer`: its `proposer` is the proposer of the round
-      `payload_round`, the validator the draw names for that round on
-      that parent.
+      `payload_round`, the validator the draw names for that round at
+      that level, on the seed of the epoch (`draw_entry`).
     - `wrong_header_signature`: its signature is the one of its proposer,
       in the context `kern.header`: it verifies with the key of that
       address at the level of the header (section 9.14).
@@ -1640,7 +1942,7 @@ def header_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[str
     parent_hash = schemas.block_hash(network_id, parent)
     if header["parent_hash"] != parent_hash.hex():
         return "wrong_parent"
-    if header["proposer"] != proposer(network_id, state, parent_hash, header["payload_round"]):
+    if header["proposer"] != proposer(network_id, state, draw_entry(state), header["payload_round"]):
         return "not_the_proposer"
     key = kern_state.current_key(state, header["proposer"], header["level"])
     if key is None or not schemas.verify_header(network_id, header, key):
@@ -1653,15 +1955,18 @@ def propose_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[st
     """What the consensus checks of a propose message (section 9.6): the
     name of the first rule the message breaks, or nothing. `state` is the
     state before the block that is proposed, from which the selection of
-    a proposer reads its validators (docs/consensus-wire.md), and `parent`
-    the header of the block that left it, as for `header_rule`.
+    a proposer reads its validators and the seed of its draw
+    (docs/consensus-wire.md), and `parent` the header of the block that
+    left it, as for `header_rule`: since the draw reads the seed of the
+    epoch, nothing of `parent` is read here.
 
     - `not_this_level`: the message is of the level after the state.
     - `not_the_proposer`: its `validator` is the proposer of its round,
       the round at which the block is proposed: the validator the draw
-      names for `round` on that parent. A block proposed again keeps the
-      `payload_round` and the `proposer` of its first proposal in its
-      header; the message is the one of the proposer of the later round.
+      names for `round` at that level (`draw_entry`). A block proposed
+      again keeps the `payload_round` and the `proposer` of its first
+      proposal in its header; the message is the one of the proposer of
+      the later round.
     - `wrong_message_signature`: its signature is the one of that
       validator, in the context `kern.propose`: it verifies with the key
       of that address at the level of the message.
@@ -1671,7 +1976,7 @@ def propose_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[st
     the frame that carries them (section 9.8), and is not looked at."""
     if message["level"] != state["level"] + 1:
         return "not_this_level"
-    if message["validator"] != proposer(network_id, state, schemas.block_hash(network_id, parent), message["round"]):
+    if message["validator"] != proposer(network_id, state, draw_entry(state), message["round"]):
         return "not_the_proposer"
     if not _signed_by_its_validator(network_id, state, message):
         return "wrong_message_signature"
@@ -1810,8 +2115,13 @@ def smallest_certificate(state: Mapping[str, Any], certificate: Mapping[str, Any
     has accepted the certificate, on the same state, the one before the
     block: when the block is accepted, and while that state is at hand.
 
-    Raises ValueError when the signers do not hold the quorum, and as
-    `weight_held` does when one of them is not a validator."""
+    Raises ValueError on a state that is not the one before the block of
+    the certificate, of another level: its weights are not those the
+    certificate is judged by. And when the signers do not hold the
+    quorum, and as `weight_held` does when one of them is not a
+    validator."""
+    if certificate["level"] != state["level"] + 1:
+        raise ValueError("a certificate is reduced on the state before its block, the one of the level below it")
     signed = certificate["signatures"]
     held, total = weight_held(state, signed)
     if not _more_than_two_thirds(held, total):

@@ -2,26 +2,18 @@
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
 """A validator at genesis waits for its operator as well.
 
-A review of `main` (6f4fc9d) ran this on a validator alone:
+A validator alone that has finalised levels, whose signing journal is
+lost and whose data directory is made again from genesis, would build
+another block at level 1 if it took itself for a new validator: a new
+database does not say that a key is new.
 
-1. it finalises the levels 1 to 4;
-2. its signing journal is lost, and its database is again the one `init`
-   wrote: its data directory was made again from genesis;
-3. it starts again;
-4. it builds another block at level 1.
-
-Two endorsements for one round, which `SlashingEvidence.verify()` takes
-for a proof. A validator without a journal that says what it signed
-waited for its operator on a chain past genesis, and at genesis it was
-taken for a new one: a new database does not say that a key is new.
-
-What holds now, at genesis as above it: a validator whose journal is
-missing, holds nothing or could not be read signs nothing and builds no
-block, until its operator says from which level it signs. A new chain is
-told when its data directory is made: `init --sign-from-level 1` writes
-that word in the journal. A data directory made again by `init` alone
-waits, and `start --sign-from-level` is how its operator answers for a
-key that has signed.
+At genesis as above it, a validator whose journal is missing, holds
+nothing or could not be read signs nothing and builds no block, until its
+operator says from which level it signs. A new chain is told when its
+data directory is made: `init --sign-from-level 1` writes that word in
+the journal. A data directory made again by `init` alone waits, and
+`start --sign-from-level` is how its operator answers for a key that has
+signed.
 """
 
 from __future__ import annotations
@@ -40,18 +32,24 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import chain_v1
+import identities_v1
+import node_v1
+from kern import keys
 from kern.node import build_parser, cmd_init
 from kern.signing_journal import BLOCKS_FILE, JOURNAL_FILE, SigningJournal
 
 from test_data_directory import _run, _until
-from test_database_behind_journal import _copy, _files as _journal_files
+from test_database_behind_journal import _copy, _files as _journal_files, _hashes
 from test_signing_journal_recovery import _stored
 from test_start_refusals import _files, _one_line
 from test_validator_without_journal import FROM, MISSING, NO_RECORD, UNREADABLE, WAITS, _hash, _said, _started
 
 ROOT = Path(__file__).resolve().parent.parent
+NETWORK = identities_v1.NETWORK.hex()
 TOP = 4
 HOW = ["made again", "lost", "empty", "unreadable"]
 SAYS_NOTHING = HOW[:3]            # a journal that cannot be read has a test of its own
@@ -95,9 +93,9 @@ def _first_life(tmp_path, top):
     node = _started(directory, key)
     applied = node._after_block_applied
 
-    def then(block, *, broadcast):
-        applied(block, broadcast=broadcast)
-        if block.header.level == top:
+    def then(final, *, broadcast):
+        applied(final, broadcast=broadcast)
+        if final["block"]["header"]["level"] == top:
             _copy(node.storage.conn, tmp_path / "top.sqlite")
             node._halt()                    # it stops here: its engine signs nothing from now on
 
@@ -141,7 +139,7 @@ def _waits(directory, how):
 
 
 def _journal(directory, node):
-    return SigningJournal(str(directory / JOURNAL_FILE), node.chain.state.get("chain_id"))
+    return SigningJournal(str(directory / JOURNAL_FILE), node.network_id.hex())
 
 
 # ---------------------------------------------------------------------------
@@ -150,9 +148,9 @@ def _journal(directory, node):
 
 @pytest.mark.parametrize("how", SAYS_NOTHING)
 def test_a_validator_back_at_genesis_without_its_journal_builds_no_other_block(tmp_path, caplog, how):
-    """The scenario of the review. Before, this validator built blocks
-    again from level 1 on: other blocks than those it had signed, as soon
-    as its clock had moved by a second."""
+    """Back at genesis without its journal, the validator builds no block:
+    it would build other blocks than those it had signed, as soon as its
+    clock had moved by a second."""
     directory, genesis, key, at_genesis, _ = _first_life(tmp_path, TOP)
     _back_at_genesis(directory, genesis, at_genesis, how)
     caplog.set_level(logging.WARNING, logger="kern.node")
@@ -163,8 +161,7 @@ def test_a_validator_back_at_genesis_without_its_journal_builds_no_other_block(t
         await asyncio.sleep(0.8)
 
     _run(node, during)
-    assert node.chain.height == 0           # it built nothing: before, it was at level 1 and above
-    # Looked at after the blocks: on the code of before, this test fails above, on the blocks it built.
+    assert node.chain.height == 0           # it built nothing
     assert node.bft.signing_withheld is True and node.bft.no_signing_through_level == -1
     assert _said(caplog, WAITS) == _waits(directory, how)
     assert _journal(directory, node).records == [] and _journal(directory, node).signs_from() is None
@@ -181,20 +178,20 @@ def test_given_back_the_blocks_it_had_finalised_it_follows_them_and_signs_nothin
         await asyncio.sleep(0.3)
         for level in (1, 2):
             await node._on_block_msg(old[level])
-            seen[level] = node.chain.height >= level and node.chain.blocks[level].hash_hex() == _hash(old[level])
+            seen[level] = node.chain.height >= level and node.storage.stored_hash(level) == _hash(old[level])
         await asyncio.sleep(0.6)
 
     _run(node, during)
     assert seen == {1: True, 2: True}
-    assert node.chain.height == 2           # it builds nothing above what it was given: before, it built on
+    assert node.chain.height == 2           # it builds nothing above what it was given
     assert node.bft.signing_withheld is True
     assert _journal(directory, node).records == []
 
 
 def test_at_genesis_a_journal_that_cannot_be_read_is_moved_aside_and_its_validator_waits(tmp_path, caplog):
-    """Before, such a validator was held below level 2 for one start, in
-    memory. The next start found no journal, and took it for a new
-    validator."""
+    """At each start, not at the first one alone: the journal moved aside
+    at the first start is no journal at the second, and the validator
+    still waits."""
     directory, genesis, key, at_genesis, _ = _first_life(tmp_path, TOP)
     _back_at_genesis(directory, genesis, at_genesis, "unreadable")
     caplog.set_level(logging.WARNING, logger="kern.node")
@@ -208,7 +205,7 @@ def test_at_genesis_a_journal_that_cannot_be_read_is_moved_aside_and_its_validat
         _run(node, during)
         heights.append(node.chain.height)
         held.append((node.bft.signing_withheld, node.bft.no_signing_through_level))
-    assert heights == [0, 0]                # before, it signed at the second start
+    assert heights == [0, 0]
     assert held == [(True, -1), (True, -1)]
     said = _said(caplog, WAITS)
     aside = [path.name for path in directory.iterdir() if path.name.startswith(JOURNAL_FILE + ".unreadable-")]
@@ -225,7 +222,7 @@ def test_at_genesis_a_journal_that_cannot_be_read_is_moved_aside_and_its_validat
 @pytest.mark.parametrize("how", HOW)
 def test_control_the_word_at_start_lets_a_validator_back_at_genesis_follow_and_sign_above(tmp_path, caplog, how):
     """What the operator documentation says to do for a data directory
-    made again: the head of the network, plus two. It held before."""
+    made again: the head of the network, plus two."""
     directory, genesis, key, at_genesis, old = _first_life(tmp_path, TOP)
     _back_at_genesis(directory, genesis, at_genesis, how)
     caplog.set_level(logging.WARNING, logger="kern.node")
@@ -239,7 +236,7 @@ def test_control_the_word_at_start_lets_a_validator_back_at_genesis_follow_and_s
 
     _run(node, during)
     assert node.chain.height == TOP
-    assert [node.chain.blocks[level].hash_hex() for level in range(1, TOP + 1)] == \
+    assert [_hashes(node, 1, TOP)[level] for level in range(1, TOP + 1)] == \
         [_hash(old[level]) for level in range(1, TOP + 1)]
     assert _journal(directory, node).signs_from() == TOP + 2 and _journal(directory, node).records == []
     assert not _said(caplog, WAITS)
@@ -255,29 +252,31 @@ def test_init_writes_the_word_of_its_operator_in_the_journal(tmp_path, capsys):
     assert said.err == ""
     assert said.out.splitlines()[0] == f"Initialized node at {directory}"
     assert said.out.splitlines()[-1] == INITIALISED.format(1)
-    journal = SigningJournal(str(directory / JOURNAL_FILE))
+    journal = SigningJournal(str(directory / JOURNAL_FILE), NETWORK)
     assert journal.existed and journal.signs_from() == 1 and journal.records == [] and journal.lowest_level() is None
     lines = (directory / JOURNAL_FILE).read_bytes().splitlines()
     assert len(lines) == 1 and b'"kind":"signs_from"' in lines[0] and b'"level":1' in lines[0]
     assert not (directory / BLOCKS_FILE).exists()
 
 
-def test_init_writes_the_word_for_the_chain_of_its_genesis(tmp_path, caplog):
-    """A journal is the journal of one chain: the node of another chain
+def test_init_writes_the_word_for_the_network_of_its_genesis(tmp_path, caplog):
+    """A journal is the journal of one network: the node of another network
     cannot read it."""
-    genesis, key = _files(tmp_path)
-    named = json.loads(genesis.read_text(encoding="utf-8"))
-    named["chain_id"] = "a-new-chain"
-    genesis.write_text(json.dumps(named), encoding="utf-8")
+    other = bytes(range(0x10, 0x30))
+    validator = identities_v1.identity(0, other)
+    genesis = tmp_path / "genesis.json"
+    genesis.write_bytes(keys.canonical_json(chain_v1.genesis(
+        chain_v1.first_state([(validator, chain_v1.STAKE)], {validator.address: chain_v1.FUNDS}), other)))
+    key = node_v1.key_file(tmp_path / "baker0.json", 0)
     directory = tmp_path / "node"
     assert _init(genesis, directory, 1) == 0
     assert (directory / JOURNAL_FILE).exists()
-    assert b'"chain_id":"a-new-chain"' in (directory / JOURNAL_FILE).read_bytes()
-    assert SigningJournal(str(directory / JOURNAL_FILE), "a-new-chain").signs_from() == 1
+    assert f'"network_id":"{other.hex()}"'.encode("ascii") in (directory / JOURNAL_FILE).read_bytes()
+    assert SigningJournal(str(directory / JOURNAL_FILE), other.hex()).signs_from() == 1
     caplog.set_level(logging.WARNING, logger="kern.node")
     node = _started(directory, key)
     try:
-        assert node.chain.state.get("chain_id") == "a-new-chain"
+        assert node.network_id == other and node.baker.address == validator.address
         assert node.bft.signing_withheld is False and not _said(caplog, WAITS)
     finally:
         node.storage.close()
@@ -286,7 +285,7 @@ def test_init_writes_the_word_for_the_chain_of_its_genesis(tmp_path, caplog):
 def test_control_init_without_the_word_writes_no_journal_and_says_nothing_of_it(tmp_path, capsys):
     directory, _, _ = _made(tmp_path)
     said = capsys.readouterr()
-    assert said.err == "" and "signs from level" not in said.out and len(said.out.splitlines()) == 4
+    assert said.err == "" and "signs from level" not in said.out and len(said.out.splitlines()) == 5
     assert _journal_files(directory) == [None, None]
 
 
@@ -315,16 +314,15 @@ def test_a_data_directory_made_without_the_word_holds_a_validator_that_waits(tmp
         await asyncio.sleep(0.6)
 
     _run(node, during)
-    assert node.chain.height == 0           # before, a validator without a journal signed at genesis
+    assert node.chain.height == 0
     assert node.bft.signing_withheld is True
     assert _said(caplog, WAITS) == [MISSING.format(directory, 0)]
     assert _journal_files(directory) == [None, None]        # a start that waits writes nothing there
 
 
 def test_control_the_word_at_the_first_start_serves_a_data_directory_made_without_it(tmp_path, caplog):
-    """A data directory of a new chain made by `init` alone, before this
-    change or because the option was forgotten: its operator gives the
-    level at the first start, once. It held before."""
+    """A data directory of a new chain made by `init` alone, the option
+    forgotten: its operator gives the level at the first start, once."""
     directory, _, key = _made(tmp_path)
     caplog.set_level(logging.WARNING, logger="kern.node")
     node = _started(directory, key, word=1)
@@ -355,7 +353,7 @@ def test_a_level_above_the_first_given_to_init_holds_the_validator_below_it(tmp_
 
     _run(node, during)
     journal = _journal(directory, node)
-    assert journal.signs_from() == 3 and journal.records == []      # before, it signed from level 1 on
+    assert journal.signs_from() == 3 and journal.records == []
     assert node.chain.height == 0
     assert node.bft.signing_withheld is False and node.bft.no_signing_through_level == 2
     assert _said(caplog, "not signing until level") == [FROM.format(3, 0, 2)]
@@ -363,14 +361,14 @@ def test_a_level_above_the_first_given_to_init_holds_the_validator_below_it(tmp_
 
 @pytest.mark.parametrize("first", [1, None])
 def test_a_data_directory_that_is_initialised_takes_no_word_from_init(tmp_path, capsys, first):
-    """With `None`, this is a control: it held before."""
+    """With `None`, this is a control."""
     directory, genesis, _ = _made(tmp_path, word=first)
     before = _journal_files(directory)
     assert (before == [None, None]) == (first is None)
     capsys.readouterr()
     assert _init(genesis, directory, 5) == 1
     said = capsys.readouterr()
-    assert said.out == "" and said.err == "data-dir already initialized at level 0\n"
+    assert said.out == "" and said.err == "error: data-dir already initialized at level 0\n"
     assert _journal_files(directory) == before
 
 
@@ -388,9 +386,9 @@ def test_a_word_init_cannot_write_is_said_and_the_validator_of_that_directory_wa
     _one_line(said, NOT_WRITTEN)
     assert said.err.rstrip("\n").endswith(STILL_WAITS) and "No space left on device" in said.err
     monkeypatch.undo()
-    assert SigningJournal(str(directory / JOURNAL_FILE)).signs_from() is None
+    assert SigningJournal(str(directory / JOURNAL_FILE), NETWORK).signs_from() is None
     assert _init(genesis, directory, 1) == 1            # the directory is initialised: `init` does not take it again
-    assert capsys.readouterr().err == "data-dir already initialized at level 0\n"
+    assert capsys.readouterr().err == "error: data-dir already initialized at level 0\n"
     caplog.set_level(logging.WARNING, logger="kern.node")
     node = _started(directory, key)
     try:
@@ -465,8 +463,7 @@ def test_a_database_removed_under_its_journal_is_not_given_the_level_of_a_new_ch
         await _until(lambda: node.chain.height >= TOP)
 
     _run(node, during)
-    assert {level: node.chain.blocks[level].hash_hex() for level in range(1, TOP + 1)} == \
-        {level: _hash(old[level]) for level in range(1, TOP + 1)}        # the blocks it had signed, and no other
+    assert _hashes(node, 1, TOP) == {level: _hash(old[level]) for level in range(1, TOP + 1)}    # what it had signed
 
 
 def test_a_data_directory_init_cannot_list_is_given_no_level(tmp_path, capsys, monkeypatch):
@@ -496,7 +493,7 @@ def test_a_file_that_is_no_journal_does_not_keep_init_from_giving_the_level(tmp_
     (directory / "peers.json").write_text("[]", encoding="utf-8")
     (directory / "notes on the signing_journal.txt").write_text("kept apart", encoding="utf-8")
     assert _init(genesis, directory, 1) == 0
-    assert SigningJournal(str(directory / JOURNAL_FILE)).signs_from() == 1
+    assert SigningJournal(str(directory / JOURNAL_FILE), NETWORK).signs_from() == 1
 
 
 def test_the_command_init_takes_a_level_from_one_on(capsys):
@@ -520,7 +517,7 @@ def test_the_command_line_of_a_new_validator(tmp_path):
                           timeout=120)
     assert done.returncode == 0 and done.stderr == ""
     assert done.stdout.splitlines()[-1] == INITIALISED.format(1)
-    assert SigningJournal(str(directory / JOURNAL_FILE)).signs_from() == 1
+    assert SigningJournal(str(directory / JOURNAL_FILE), NETWORK).signs_from() == 1
     refused = subprocess.run([sys.executable, "-m", "kern.node", "init", "--genesis", str(genesis), "--data-dir",
                               str(tmp_path / "other"), "--sign-from-level", "0"], cwd=str(ROOT), capture_output=True,
                              text=True, timeout=120)
@@ -540,9 +537,8 @@ def _text(page):
     ("docs/consensus-wire.md",
      "A journal that does not say what its validator signed does not let it sign, at genesis as above it"),
     ("docs/consensus-wire.md",
-     "A validator without a journal was taken there for a new one, and signed: a data directory made again from "
-     "genesis, for a key that had signed, built another block at level 1."),
-    ("docs/consensus-wire.md", "A new database does not say that a key is new."),
+     "A new database does not say that a key is new: a data directory made again from genesis, for a key that has "
+     "signed, could build another block at level 1."),
     ("docs/consensus-wire.md",
      "The validators of a new chain are told when their data directory is made: `init --sign-from-level 1` writes "
      "that level in the journal, in the same line, and `start` is then given nothing."),
@@ -568,7 +564,7 @@ def _text(page):
      "running one"),
     ("docs/setup-validator.md",
      "On a new chain, where every validator starts at genesis, that level is 1, and you give it when you make the "
-     "data directory: `python -m kern.node init --genesis genesis.json --data-dir /var/lib/kern/data "
+     "data directory: `python -m kern.node init --genesis ~/.kern/genesis.json --data-dir /var/lib/kern/data "
      "--sign-from-level 1`."),
     ("docs/setup-validator.md",
      "Give a level to `init` for a key that has signed nothing, and for no other: a data directory made again for "

@@ -23,7 +23,7 @@ signer writes, with the answers to the questions about ECDSA taken for
 granted: the low s, and a nonce drawn afresh for each signature. What
 those questions hold is held here too, by a test that names it.
 
-Nothing in the node uses the module yet.
+The node uses the module.
 """
 
 from __future__ import annotations

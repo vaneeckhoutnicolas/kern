@@ -1050,7 +1050,7 @@ PAGE_TEMPLATE = """<!--
       <a href="#abstract">Abstract</a>
       <a href="#4-the-core-thesis-institutional-legibility">Thesis</a>
       <a href="#11-token-economy">Economy</a>
-      <a href="#14-v12-roadmap">Roadmap</a>
+      <a href="#14-what-a-later-version-may-add">Later</a>
       <a href="glossary.html">Glossary</a>
     </nav>
     <div class="header-actions">
@@ -1065,7 +1065,7 @@ PAGE_TEMPLATE = """<!--
      COVER
      ==================================================================== -->
 <section class="cover">
-  <p class="cover-eyebrow">Whitepaper · <span>v1.1 release candidate</span> · {date}</p>
+  <p class="cover-eyebrow">Whitepaper · <span>pre-audit reference implementation</span> · {date}</p>
   <h1>{title_html}</h1>
   <p class="cover-byline">{byline}</p>
   <div class="cover-meta">

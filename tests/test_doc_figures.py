@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (C) 2026 Kern contributors
+# Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
 """The figures and the explainer video shown by the documentation.
 
 Every image a markdown document shows must exist, every figure must be

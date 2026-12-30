@@ -4,39 +4,40 @@
 kern.consensus
 --------------
 
-Kern's consensus is a simplified Tenderbake-style BFT protocol. The
-production design (described in `docs/consensus.md`) has three message
-types per round — Propose, Preendorse, Endorse — and reaches finality
-in 2*delta_block_time after a successful round.
+What a validator needs to take part in the consensus beside its engine
+(kern.bft): its keys, the moment it dates the block it proposes, and how
+long each round lasts. The rules themselves are those of section 9.6 of
+docs/api-stability.md, in kern/transition.py: the proposer the draw names
+for a round (note, section 4.1), what is checked of a header, a propose
+message, a vote and a certificate, each on the state before the block.
 
-This reference implementation collapses the protocol to its essentials:
+The round protocol is the one of kern.bft and docs/consensus-locking.md: a
+proposal, pre-endorsements, endorsements, and a block is final once more
+than two thirds of the stake have endorsed it.
+In a network of one validator the proposer holds the quorum alone, and
+its own votes make the block final within the tick that proposes it.
 
-1. The round leader is selected deterministically from the validator
-   set, weighted by stake, using the parent block hash as a seed.
-2. The leader proposes a block.
-3. Each validator emits a commit signature over the block hash.
-4. A block with > 2/3 stake committing it is final.
-
-In a single-validator local network (the default), step 3 collapses to
-the proposer self-committing, and finality is achieved in one block time.
-
-`target_block_time` is configurable; the default is 1 second. Block
-production sleeps to maintain a steady cadence even when the mempool is
-empty.
+The moment of a block (section 9.7): a block is dated at least
+`min_block_seconds` after its parent, in whole seconds, and a node does
+not apply a block dated more than ten seconds ahead of its clock. A
+validator does not vote for the block of a first proposal dated more than
+`behind_seconds` behind its clock. A node applies a final block whatever
+its date is behind the clock, and says so when it was following the chain
+(HeadWatch). A proposer waits until its clock has
+reached the earliest moment the block may be dated, and then dates it
+with its clock: it never dates a block ahead of its own clock, so that
+what it received ahead of time is absorbed instead of passed on, and the
+block that starts a chain again after it stopped is dated with the clock
+of its proposer, which the validators vote for.
 """
 
 from __future__ import annotations
 
-import hashlib
-import time
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Union
+from typing import Any, Mapping, Optional
 
-from .block import Block, BlockHeader, txs_merkle_root_hex
-from .chain import apply_block, state_root_hex
-from .crypto import KernKeypair
-from .transaction import Transaction, Waiting
-
+from .bft import Keyring
+from .ledger import Ledger
 
 DEFAULT_BLOCK_TIME_S = 1.0
 DEFAULT_MAX_TXS_PER_BLOCK = 5_000
@@ -50,232 +51,105 @@ def round_timeout(base: float, round_: int) -> float:
     return base + round_ * base / 2
 
 
-def holds_quorum_alone(address: str, validators: List[dict]) -> bool:
-    """True when `address` holds strictly more than two thirds of the
-    consensus stake on its own (single-validator operation)."""
-    total = sum(v["stake"] for v in validators)
-    own = sum(v["stake"] for v in validators if v["address"] == address)
-    return total > 0 and own * 3 > total * 2
+def rounds_seconds(base: float, first: int, last: int) -> float:
+    """How long the rounds `first` to `last` of a level last together, both
+    included, each as long as `round_timeout` says."""
+    count = last - first + 1
+    return count * base + (first + last) * count * base / 4
 
 
-def select_proposer(
-    parent_hash_hex: str,
-    validators: List[dict],
-    round_: int,
-) -> dict:
-    """Deterministically select the proposer for a given round.
+def dated_late(constants: Mapping[str, int], header: Mapping[str, Any], round_: int, clock: int, elapsed: float,
+               base: float) -> bool:
+    """Whether the block of a header, final by a certificate of `round_`,
+    is dated behind a clock by more than its level explains:
+    `behind_seconds`, and the seconds of the rounds from its first proposal
+    to its certificate, both included, whose first round lasts `base`. The
+    round of a certificate is what a block says of itself: those seconds
+    count for no more than `elapsed`, the real seconds since the block
+    before it was applied.
 
-    Phase E: every level restarts at round 0, and the round is the round
-    of the PROPOSAL. A block proposed again in a later round keeps the
-    header proposer of its payload round; the PROPOSE message is signed by
-    the proposer of the current round.
-
-    Stake-weighted: each validator's chance of being selected is
-    proportional to its stake. The selection is seeded by
-    blake2b(parent_hash || round) for verifiability.
-    """
-    if not validators:
-        raise ValueError("empty validator set")
-    seed_bytes = parent_hash_hex.encode() + round_.to_bytes(4, "big")
-    digest = hashlib.blake2b(seed_bytes, digest_size=8).digest()
-    rnd = int.from_bytes(digest, "big")
-    total_stake = sum(v["stake"] for v in validators)
-    if total_stake <= 0:
-        return validators[round_ % len(validators)]
-    pick = rnd % total_stake
-    acc = 0
-    for v in validators:
-        acc += v["stake"]
-        if pick < acc:
-            return v
-    return validators[-1]
+    It judges nothing: a final block is applied, whatever its date is
+    behind the clock (section 9.7)."""
+    rounds = min(rounds_seconds(base, header["payload_round"], round_), max(elapsed, 0.0))
+    return clock - header["timestamp"] > constants["behind_seconds"] + rounds
 
 
-def propose_block(
-    *,
-    parent: Block,
-    mempool: Iterable[Union[Transaction, Waiting]],
-    proposer_keypair: KernKeypair,
-    proposer_pubkey_b58: str,
-    state_before: dict,
-    round_: int = 0,
-    max_txs: int = DEFAULT_MAX_TXS_PER_BLOCK,
-    evict_out: Optional[List[str]] = None,
-) -> Block:
-    """Construct, fill, and sign a new block proposing it as the next
-    head.
+def _seconds(count: float) -> str:
+    """A number of seconds, to the nearest one, as a line says it."""
+    whole = round(count)
+    return f"{whole:,} second" + ("" if whole == 1 else "s")
 
-    The mempool is read in its order, until the block is full: `max_txs`
-    transactions, or the bytes that `chain.proposed_block_bytes` allows. A
-    transaction is looked at through four facts first, its sender, nonce,
-    fee and size (`chain.mempool_verdict`), on the state as the block has
-    made it so far:
 
-    - the block takes what it can charge. A transaction that is charged is
-      in the block whether its operation then succeeds or fails: it paid
-      its fee and consumed its nonce, which is what `apply_block` does with
-      it on every validator;
-    - a transaction whose nonce is ahead of its account waits in the
-      mempool, at no cost;
-    - a transaction no block will charge stays out, and its hash goes to
-      `evict_out`, when it is given, so that the caller removes it from
-      the mempool: a nonce that is consumed or too far ahead, a sender that
-      cannot pay the fee, a fee under the floor, a size beyond what a node
-      takes, a sender that is the treasury address, a signature or a chain
-      that `apply_transaction` refuses.
+class HeadWatch:
+    """What a node says of the dates of the blocks it applies, one after
+    the other. A node follows the chain once its last block was applied
+    within its delay (`dated_late`): a node that starts does not follow it
+    yet. When a node that follows the chain applies a block that is late,
+    it says one line, and one more when a block is within its delay again;
+    nothing of the late blocks in between, nor of those that a node applies
+    while it catches up. It reads no clock: the caller gives both of its
+    own, the time in whole seconds and a count of real seconds."""
 
-    The state is copied once. Until this rule the proposer copied it before
-    each of the 5,000 oldest transactions, left out those whose operation
-    failed although the block would have charged them, and never looked at
-    the fee floor: transactions that could only fail stayed in the mempool
-    for ever and hid the others, and with the floor on the block was one
-    that every validator refused.
+    def __init__(self, date: int, now: float) -> None:
+        self.date, self.at = date, now                     # the date of the head, and when it was applied
+        self.follows = False
+        # The run of late blocks that a line was said of: how many, the date of the block before it, and when its
+        # first block was applied.
+        self._late: Optional[tuple[int, int, float]] = None
 
-    `round_` becomes the header's payload_round. Phase E: the proposer's
-    self-commit (an ENDORSE signature over the block) is only produced
-    when the proposer holds more than two thirds of the consensus stake on
-    its own, so that the signature is a complete quorum and no lock rule
-    is bypassed. With several validators, an endorsement signed before a
-    pre-endorsement certificate exists would let a large proposer plus a
-    byzantine minority finalize a block no honest validator is locked on.
+    def applied(self, constants: Mapping[str, int], header: Mapping[str, Any], round_: int, clock: int, now: float,
+                base: float) -> Optional[str]:
+        """The next block of the chain is applied: the line to say of it,
+        or nothing. The line that ends a run says how many levels it had,
+        the seconds of dates they cover, from the block before it to its
+        last one, and the real seconds in which they were applied, from its
+        first one to its last one."""
+        late, said = dated_late(constants, header, round_, clock, now - self.at, base), None
+        if late and self.follows:
+            self._late = (0, self.date, now)
+            said = (f"block {header['level']:,} is dated {_seconds(clock - header['timestamp'])} behind the clock of "
+                    "this node, which was following the chain and applied the block before it "
+                    f"{_seconds(now - self.at)} ago: either this node lost the chain and catches up with it, or the "
+                    "chain had stopped and starts again in the past, or the clock of this node is ahead. The block is "
+                    "applied")
+        if self._late is not None:
+            levels, date, since = self._late
+            if late:
+                self._late = (levels + 1, date, since)
+            else:
+                said = (f"block {header['level']:,} is within its delay again; levels applied late before it: "
+                        f"{levels:,}; seconds of dates they cover: {self.date - date:,}; real seconds they took: "
+                        f"{self.at - since:,.0f}")
+                self._late = None
+        self.follows, self.date, self.at = not late, header["timestamp"], now
+        return said
 
-    Block rewards are applied to working_state BEFORE computing the
-    state_root, so that the published state_root commits to the
-    post-reward state — matching what apply_block will produce on
-    validation.
 
-    Phase B (audit 1, finding 7): a transaction can never stop block
-    production. `apply_transaction` turns every handler exception into a
-    rejection, and this loop additionally guards the call so that a defect
-    anywhere in the application path discards the transaction instead of
-    propagating out of the baker loop."""
-    import copy
-    from . import chain
-    from .chain import DROP, TAKE, _apply_block_rewards
-
-    level = parent.header.level + 1
-    baker = proposer_keypair.address
-    fees = chain.fee_params(state_before)
-    room = chain.proposed_block_bytes(fees)
-    selected: List[Transaction] = []
-
-    def fresh_state() -> dict:
-        working = copy.deepcopy(state_before)
-        # Same rule as apply_block: transactions observe the block's own level.
-        working["_current_level"] = level
-        return working
-
-    def evict(waiting: Waiting) -> None:
-        if evict_out is not None:
-            evict_out.append(waiting.hash_hex)
-
-    working_state = fresh_state()
-    for candidate in mempool:
-        if len(selected) >= max_txs:
-            break
-        waiting = candidate if isinstance(candidate, Waiting) else Waiting.of(candidate)
-        verdict, _why = chain.mempool_verdict(waiting.sender, waiting.nonce, waiting.fee, waiting.size,
-                                              working_state, fees)
-        if verdict == DROP:
-            evict(waiting)
-            continue
-        if verdict != TAKE:
-            continue                              # its nonce is ahead: it waits
-        if waiting.size > room:
-            break                                 # the block is full
-        tx = waiting.transaction()
-        if tx is None:
-            evict(waiting)
-            continue
-        try:
-            chain.apply_transaction(working_state, tx, baker=baker)
-        except Exception:  # defensive: apply_transaction should not raise
-            # The transaction is removed, and the state, which may be half
-            # changed, is rebuilt from what the block holds so far.
-            evict(waiting)
-            working_state = fresh_state()
-            for taken in selected:
-                chain.apply_transaction(working_state, taken, baker=baker)
-            continue
-        if working_state["nonces"].get(tx.sender, 0) != tx.nonce + 1:
-            # Not charged: its signature or its chain was refused before
-            # anything changed. No block will take it.
-            evict(waiting)
-            continue
-        selected.append(tx)
-        room -= waiting.size
-
-    # Build a draft header so we can call _apply_block_rewards against the
-    # block (it uses block.header.level and block.header.proposer + commits).
-    draft_header = BlockHeader(
-        level=parent.header.level + 1,
-        payload_round=round_,
-        timestamp=int(time.time()),
-        parent_hash=parent.hash_hex(),
-        state_root="",   # placeholder, filled after reward application
-        txs_root=txs_merkle_root_hex(selected),
-        proposer=proposer_keypair.address,
-        proposer_pubkey=proposer_pubkey_b58,
-    )
-    draft_block = Block(header=draft_header, transactions=selected, commits=[])
-    # Self-commit: the proposer's own endorse-schema signature. It is
-    # populated (with a placeholder signature) before computing rewards so
-    # that the endorser set feeding _apply_block_rewards is known, then
-    # re-signed over the final block hash below. In multi-validator
-    # operation, additional endorsements gathered on the wire go into
-    # block.endorsements (see docs/consensus-wire.md) — they arrive after
-    # the header is signed and therefore cannot feed the state_root.
-    draft_block.commits.append(f"{proposer_keypair.address}:placeholder")
-
-    # Apply block rewards to working_state now that commits are known.
-    _apply_block_rewards(working_state, draft_block)
-
-    # Apply per-block governance tick (advance phases, settle bonds, apply
-    # activations). This must run BEFORE state_root computation so that
-    # the proposed state_root matches what apply_block will produce on
-    # validation.
-    from .chain import _apply_governance_tick, _release_matured_attestation_bonds
-    _release_matured_attestation_bonds(working_state, draft_block.header.level)
-    from .chain import _release_matured_delegation_bonds
-    _release_matured_delegation_bonds(working_state, draft_block.header.level)
-    _apply_governance_tick(working_state, draft_block.header.level)
-    from .chain import _epoch_tick
-    _epoch_tick(working_state, draft_block.header.level)
-
-    # Now compute the final state_root over the post-reward state.
-    draft_header.state_root = state_root_hex(working_state)
-    draft_header.sign(proposer_keypair)
-    # Sign the self-commit over the now-final block hash, using the same
-    # ENDORSE message schema that wire endorsements use, so that a solo
-    # proposer's block passes strict quorum verification identically to a
-    # multi-validator block (one schema, one verifier: bft.verify_commits).
-    # Phase E: only when the proposer alone holds the quorum (see above).
-    from .bft import ConsensusMessage, MsgKind, commit_entry
-    from .chain import consensus_validator_set
-    vs = consensus_validator_set(state_before)
-    if vs and not holds_quorum_alone(proposer_keypair.address, vs):
-        draft_block.commits = []
-        return draft_block
-    self_endorse = ConsensusMessage(
-        kind=MsgKind.ENDORSE,
-        level=draft_header.level,
-        round=draft_header.payload_round,
-        block_hash=draft_header.hash_hex(),
-        validator=proposer_keypair.address,
-        validator_pubkey=proposer_pubkey_b58,
-    )
-    self_endorse.sign(proposer_keypair)
-    draft_block.commits = [commit_entry(self_endorse)]
-    return draft_block
+def moment(chain: Ledger, clock: int) -> Optional[int]:
+    """The `timestamp` a proposer gives the block of the next level when
+    its clock reads `clock`, or None while it waits: the earliest moment
+    the block may be dated is the moment of the head and
+    `min_block_seconds` (section 9.7), and the proposer dates the block with
+    its clock once the clock has reached it, never ahead of it."""
+    return clock if clock >= chain.earliest() else None
 
 
 @dataclass
 class BakerConfig:
-    keypair: KernKeypair
-    pubkey_b58: str
+    """What a node that holds a validator key runs with.
+
+    `keyring` holds the identities of the validator: one, or two while it
+    rotates its key, the registry saying which one signs at each level
+    (kern.bft.Keyring)."""
+
+    keyring: Keyring
     block_time: float = DEFAULT_BLOCK_TIME_S
     max_txs_per_block: int = DEFAULT_MAX_TXS_PER_BLOCK
     # The level its operator says this validator signs from, at this start
     # (`--sign-from-level`), or None: what a validator is told when its
     # signing journal does not say what it signed (Node._open_signing_journal).
     sign_from_level: Optional[int] = None
+
+    @property
+    def address(self) -> str:
+        return self.keyring.address

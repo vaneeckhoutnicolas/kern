@@ -33,7 +33,7 @@ class WorldState:
 
 ```python
 result = call_contract(
-    world, kind=FrameKind.CALL, caller=0xabc, address=0x100,
+    network_id, world, kind=FrameKind.CALL, caller=0xabc, address=0x100,
     value=0, calldata=b"", gas=100_000,
 )
 ```
@@ -58,7 +58,7 @@ result = call_contract(
 
 ```python
 address, result = create_contract(
-    world, creator=0xabc, init_code=init_bytecode,
+    network_id, world, creator=0xabc, init_code=init_bytecode,
     value=0, gas=100_000,
 )
 ```
@@ -67,10 +67,10 @@ address, result = create_contract(
 
 | Creation | Address |
 |---|---|
-| Without a salt | 20 bytes of keyed BLAKE2b over the creator and its nonce |
-| With a salt | 20 bytes of keyed BLAKE2b over the creator, the salt and the hash of the init program |
+| Without a salt | The first 20 bytes of `H` under `kern.evm.create`, over the creator and its nonce |
+| With a salt | The first 20 bytes of `H` under `kern.evm.create2`, over the creator, the salt and the hash of the init program |
 
-The same creator, salt and init program give the same address. These are not the addresses of Ethereum, which derives them with Keccak-256.
+`H` is the hash function of the [design note](hybrid-signatures.md), section 4.1, and hashes the network given to the call. The same creator, salt and init program give the same address on one network. These are not the addresses of Ethereum, which derives them with Keccak-256.
 
 ## Precompiles
 
@@ -88,7 +88,7 @@ A call to one of the addresses 0x01 to 0x09 runs a built-in function instead of 
 | 0x08 | BN254 pairing check | Through py_ecc |
 | 0x09 | BLAKE2F | A placeholder: see the [cryptographic inventory](cryptographic-inventory.md) |
 
-Address 0x01 does not recover a key. It takes 128 bytes, a 32-byte message, a 32-byte Ed25519 public key and a 64-byte signature, and returns the address of that key, 20 bytes left-padded to 32. It returns 32 zero bytes when the input is short or the signature does not verify.
+Address 0x01 does not recover a key. It takes exactly 128 bytes, a 32-byte message, a 32-byte Ed25519 public key and a 64-byte signature, and returns the address of that key, 20 bytes left-padded to 32. It returns 32 zero bytes when the input has another length, shorter or longer, or the signature does not verify.
 
 The addresses and their roles are those of [section 2.10 of the API stability page](api-stability.md#210-precompile-addresses).
 

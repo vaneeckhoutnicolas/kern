@@ -1,8 +1,8 @@
 # Kern Protocol
 
-**Kern** is a Layer-1 blockchain protocol that combines the developer ecosystem and EVM tooling of Ethereum with on-chain governance, formal verifiability, and bonded Proof-of-Stake delegation.
+**Kern** is a Layer-1 blockchain protocol: on-chain governance in two tracks, bonded Proof-of-Stake delegation, and contracts whose declared invariants the chain checks after every call.
 
-Smart contracts are written in **Skald**, a resource-typed language with declared invariants compiled to verifiable bytecode and executed deterministically.
+Contracts are written in **Skald**, a small typed language that every node runs with the same interpreter.
 
 This site is the canonical documentation for the Kern protocol — its design, its economy, its governance, and the reference implementation.
 
@@ -20,65 +20,67 @@ If you want to **contribute** to the protocol → [Contributors program](contrib
 
 If you want to **run a node** → [Running a node](running-a-node.md).
 
-If you want to **explore the chain** (blocks, transactions, attestations, oracle health, STO compliance state) → set up [Heimdall](setup-heimdall-operator.md), the official block explorer and monitoring stack.
+If you want to **explore the chain** (blocks, transactions, accounts, validators) → set up [Heimdall](setup-heimdall-operator.md), the official block explorer and monitoring stack.
 
 If you're building **alternative client software** → [API stability spec](api-stability.md).
 
 ---
 
-## What's distinctive about Kern
+## What Kern does
 
-| Feature | Ethereum | Tezos | **Kern** |
-|---|---|---|---|
-| EVM compatibility | Native L1 | None at L1 | Via optimistic rollups |
-| Smart contract language safety | Solidity (no native invariants) | Michelson + LIGO | **Skald with declared, runtime-enforced invariants** |
-| Staking model | 32 ETH locked or LST | Liquid PoS, custody preserved | **Bonded delegation with unbonding, no LST needed** |
-| Governance | Off-chain, hard forks | On-chain, self-amending | **On-chain, transactional, dual-track (protocol + treasury)** |
-| zkSNARK precompiles | BN254 + KZG | None | **BN254 (via py_ecc)** |
-| Light-client proofs | Merkle-Patricia trie | Patricia tree | **Binary Merkle trie with O(log n) proofs** |
+| Subject | In Kern |
+|---|---|
+| Signatures | A composite of ML-DSA-65 and ECDSA on P-384, valid only if both are ([inventory](cryptographic-inventory.md)) |
+| Finality | A block is final with the endorsements of more than two thirds of the weight ([BFT](bft.md)) |
+| Contracts | Skald, with invariants checked after every call ([language](skald-language.md)) |
+| Staking | Bonded delegation with an unbonding period, no derivative token ([staking](staking.md)) |
+| Governance | On-chain, in two tracks, protocol and treasury ([governance](governance.md)) |
+| Attestations | Signed claims with a bond, which a contradiction puts at risk ([attestations](attestations.md)) |
+| EVM | A model of optimistic rollups, outside the chain, with a Mini-EVM ([rollups](rollups.md)) |
 
-The design philosophy: take the things Ethereum proved at scale (EVM ecosystem, smart contract tooling, account model) and the things Tezos proved at scale (on-chain governance, formal verifiability, no-lockup delegation), and put them in one protocol without forcing a choice.
+Every signature the node makes or checks is a composite of ML-DSA-65 and ECDSA on P-384, valid only if both are. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum computers until one has. The [cryptographic inventory](cryptographic-inventory.md) says what each part of the software uses.
 
 ---
 
-## Genesis economy
+## Planned genesis distribution
 
 | Pool | KRN | % | Vesting |
 |---|---:|---:|---|
-| Public sale | 70 000 000 | 70% | Liquid at genesis |
-| Founder | 10 000 000 | 10% | 1-year cliff + 4-year linear |
-| Foundation | 14 000 000 | 14% | Foundation legal entity multisig |
+| Public allocation | 70 000 000 | 70% | Liquid at genesis |
+| Founder | 10 000 000 | 10% | 4 years: a 1-year cliff, then 3-year linear |
+| Foundation | 14 000 000 | 14% | Custody by a rule of the Foundation |
 | Early contributors pool | 3 000 000 | 3% | 6-month cliff + 3-year linear |
 | Validator bootstrap | 2 000 000 | 2% | Released over 1 year |
 | Bootstrap validator stake | 1 000 000 | 1% | Own stake of the first validator |
 | **Total** | **100 000 000** | **100%** | |
 
-Modeled on the Ethereum 2014 ICO template with modern vesting practices. See [Tokenomics §4](tokenomics.md#4-distribution-at-genesis).
+**Public allocation.** Whether and how it is sold is not decided.
+
+The protocol enforces no vesting, and no account has several signers: a balance is spendable at once. These schedules and this custody are rules the Foundation keeps outside the chain ([tokenomics.md](tokenomics.md), section 4).
+
+No network holds value today, and the distribution is a plan. See [Tokenomics §4](tokenomics.md#4-distribution-at-genesis).
 
 ---
 
 ## Current status
 
-This documentation reflects **v1.0-rc** (release candidate). The reference implementation is feature-complete:
+This documentation follows the code of this repository, a release candidate. No interface is frozen before the first stable release ([API stability](api-stability.md)).
 
-- ⚠️ Multi-validator BFT consensus with bonded delegation (lock and valid round since Phase E; multi-machine devnet and audit pending, see [consensus-locking.md](consensus-locking.md))
-- ✅ Skald language + static type checker + invariant runtime enforcement
-- ✅ Mini-EVM with fraud-proof bisection (one program at a time: [what it executes](api-stability.md#28-kvm-evm-rollup-opcode-set))
-- ✅ Real BN254 pairing for zkSNARK verification
-- ✅ Gas pricing in the Mini-EVM: constants from the Ethereum Yellow Paper, and rules of its own in [section 2.9](api-stability.md#29-gas-pricing)
-- ✅ Two-track on-chain governance with quadratic + delegated voting + slashing
-- ✅ Bonded PoS delegation (no LST; delegated KRN locked and slashable, unbonding period on exit)
-- ✅ Adaptive issuance + treasury
-- ✅ 4642 tests passing, none skipped
+- ⚠️ Multi-validator BFT consensus with a lock, tested in simulation and on one machine; a network of several machines and an audit are to come ([consensus-locking.md](consensus-locking.md))
+- ✅ Skald, its static type checker and the checks of its invariants
+- ✅ Two-track governance, treasury with guardians, slashing of double votes
+- ✅ Bonded delegation, adaptive issuance
+- ✅ Outside the blocks, Mini-EVM with fraud-proof bisection (one program at a time: [what it executes](api-stability.md#28-kvm-evm-rollup-opcode-set), and [its gas](api-stability.md#29-gas-pricing)) and BN254 pairing, through `py_ecc`
+- ✅ 5178 tests passing, none skipped
 
 What remains before mainnet (Midgard):
 
-- 🟡 Audit cycle 1 (Trail of Bits, OtterSec, Hashlock, or Runtime Verification — pending Foundation setup)
+- 🟡 Review of the implementation by a cryptographer
+- 🟡 Audit cycle 1 (pending Foundation setup)
 - 🟡 Foundation legal entity (recommended: Estonian Sihtasutus; alternatives: AISBL or Stiftung)
 - 🟡 Yggdrasil public testnet launch
-- 🟡 Wallet integration (custom or via Ledger + Metamask Snap)
-- 🟡 Block explorer (fork Blockscout or build minimal)
-- 🟡 Public sale design (ICO / Dutch auction / LBP / staged)
+- 🟡 A wallet beyond the reference script
+- 🟡 Decision on the public allocation, sold or not
 - 🟡 Audit cycle 2 (post-fixes)
 - 🟡 Genesis ceremony
 
@@ -95,9 +97,9 @@ License: **Apache-2.0** (permissive). Use in proprietary, closed-source software
 ```bash
 git clone https://github.com/vaneeckhoutnicolas/kern.git
 cd kern
-pip install -r requirements.txt
+pip install -e ".[dev]"
 pytest tests/
-# 4642 passed in several minutes
+# 5178 passed in several minutes
 ```
 
 For a multi-node devnet:

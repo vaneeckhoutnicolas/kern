@@ -11,8 +11,11 @@ raises RecursionError, which no caller expected, or runs out of stack
 and takes the process with it.
 
 The node measures the nesting on the bytes (kern.nesting) and refuses
-beyond 64 before decoding. A transaction nests 32 deep at most, so that
-every frame a node builds from what it admitted is one the others read.
+beyond 64 before decoding: a frame and the body of a request are read by
+kern.schemas.receive, which measures them before anything is decoded
+(docs/api-stability.md, section 9.4). A transaction nests 32 deep at
+most, so that every frame a node builds from what it admitted is one the
+others read: the deepest, a reply that carries blocks, nests 37 deep.
 """
 
 import ast
@@ -34,11 +37,16 @@ sys.path.insert(0, str(ROOT))
 
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
-from kern import keys, network  # noqa: E402
-from kern.crypto import KernKeypair  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests"))
+
+import chain_v1  # noqa: E402
+import identities_v1  # noqa: E402
+from kern import keys, network, schemas  # noqa: E402
+from kern.ledger import Waiting  # noqa: E402
 from kern.rpc import build_app  # noqa: E402
 from kern.storage import Storage  # noqa: E402
-from kern.transaction import OpKind, Transaction, make_transfer  # noqa: E402
+
+NETWORK = identities_v1.NETWORK
 
 
 def nested(levels: int, inner: str = "") -> str:
@@ -251,9 +259,8 @@ def test_what_is_decoded_is_json_in_utf8():
 
 
 def test_a_text_that_has_a_limit_of_its_own_is_measured_against_it():
-    """The stored snapshot of a state may nest deeper than a frame
-    (kern.storage.MAX_SNAPSHOT_DEPTH): `decode` is given that limit, and
-    the text is still measured before it is decoded."""
+    """`decode` can be given a limit of its own: the text is measured
+    against it before it is decoded."""
     from kern import nesting
 
     assert nesting.decode(nested(200).encode("utf-8"), 200) == json.loads(nested(200))
@@ -288,27 +295,37 @@ def test_nests_beyond_reads_a_value_level_by_level():
 # ---------------------------------------------------------------------------
 
 def read_frame(payload: bytes):
+    """What kern.network.read_frame gives for a frame of these bytes: the
+    frame, REFUSED for one that is not of its schema, or None when the
+    connection is closed."""
     async def go():
         reader = asyncio.StreamReader()
         reader.feed_data(len(payload).to_bytes(4, "big") + payload)
         reader.feed_eof()
-        return await network._read_msg(reader)
+        return await network.read_frame(reader, NETWORK)
     return asyncio.run(go())
 
 
 def test_a_frame_nested_deeper_than_64_is_refused_like_any_malformed_frame():
+    """At 64 levels a frame is measured and passes: what refuses this one is
+    its schema, by which a transaction nests 32 deep at most, and its
+    connection is kept. One level more, and the connection is closed
+    before anything is decoded."""
     at_the_limit = ('{"kind":"transaction","tx":' + nested(63) + "}").encode()
-    assert value_depth(read_frame(at_the_limit)) == 64
+    assert obvious_depth(at_the_limit) == 64
+    assert read_frame(at_the_limit) is network.REFUSED
     assert read_frame(('{"kind":"transaction","tx":' + nested(64) + "}").encode()) is None
     assert read_frame(nested(5000).encode()) is None
-    assert read_frame(b'{"kind":"hello","level":3}') == {"kind": "hello", "level": 3}
-    assert read_frame(b'{"kind":') is None and read_frame(b"[1]") is None and read_frame(b"\xff{}") is None
+    hello = keys.canonical_json({"kind": "hello", "level": 3, "network_id": NETWORK.hex()})
+    assert read_frame(hello) == {"kind": "hello", "level": 3, "network_id": NETWORK.hex()}
+    assert read_frame(b'{"kind":') is None and read_frame(b"\xff{}") is None
+    assert read_frame(b"[1]") is network.REFUSED                  # canonical JSON, and not a frame
 
 
 CHILD_FRAME = r'''
 import asyncio, sys
 sys.path.insert(0, sys.argv[1])
-sys.setrecursionlimit(100_000)                     # what py_ecc does when the node imports it
+sys.setrecursionlimit(100_000)                     # what py_ecc does when it is imported
 from kern import network
 payload = b"[" * 100_000 + b"]" * 100_000
 async def main():
@@ -316,7 +333,8 @@ async def main():
     reader.feed_data(len(payload).to_bytes(4, "big") + payload)
     reader.feed_eof()
     try:
-        return "refused" if await network._read_msg(reader) is None else "read"
+        frame = await network.read_frame(reader, bytes(32))
+        return "refused" if frame is None or frame is network.REFUSED else "read"
     except BaseException as exc:
         return "raised " + type(exc).__name__
 print(asyncio.run(main()))
@@ -326,11 +344,11 @@ CHILD_REQUEST = r'''
 import asyncio, sys
 from types import SimpleNamespace
 sys.path.insert(0, sys.argv[1])
-sys.setrecursionlimit(100_000)                     # what py_ecc does when the node imports it
+sys.setrecursionlimit(100_000)                     # what py_ecc does when it is imported
 from aiohttp.test_utils import TestClient, TestServer
 from kern.rpc import build_app
 async def main():
-    client = TestClient(TestServer(build_app(SimpleNamespace())))
+    client = TestClient(TestServer(build_app(SimpleNamespace(network_id=bytes(32)))))
     await client.start_server()
     try:
         response = await client.post("/chain/inject_transaction", data=b"[" * 100_000 + b"]" * 100_000)
@@ -358,7 +376,7 @@ def test_a_hundred_thousand_nested_arrays_do_not_take_the_process_down(child, ex
 
 def post(body: bytes, node=None, headers=None):
     async def go():
-        client = TestClient(TestServer(build_app(node or SimpleNamespace())))
+        client = TestClient(TestServer(build_app(node or SimpleNamespace(network_id=NETWORK))))
         await client.start_server()
         try:
             response = await client.post("/chain/inject_transaction", data=body, headers=headers)
@@ -369,74 +387,84 @@ def post(body: bytes, node=None, headers=None):
 
 
 def test_a_request_that_is_not_json_or_nests_too_deep_is_answered_400(tmp_path):
+    """The body of an injection is read by kern.schemas.receive: what is
+    not the canonical JSON of a transaction is refused by the rule it
+    breaks, the nesting measured before anything is decoded."""
     for body in (b"{", b"", b"\xff", nested(65).encode(), ("[" * 70).encode()):
         status, answer = post(body)
-        assert status == 400 and answer["error"].startswith("malformed request body"), body
+        assert status == 400 and answer["error"].split(":")[0] in ("not_canonical", "too_deep"), body
     status, answer = post(nested(65).encode())
-    assert "nested more than 64 deep" in answer["error"]
+    assert answer["error"].startswith("too_deep: ") and "nested more than 64 deep" in answer["error"]
     # A body in another encoding is not read as that encoding.
     status, answer = post('{"kind":"transfer"}'.encode("utf-16"), headers={"Content-Type": "application/json; charset=utf-16"})
-    assert status == 400 and answer["error"].startswith("malformed request body")
-    # What decodes goes on to the gate of transactions, as before.
+    assert status == 400 and answer["error"].startswith("not_canonical: ")
+    # What decodes is then a transaction of its schema, or refused by the rule of that schema.
     status, answer = post(b"[1]")
-    assert status == 400 and answer["error"].startswith("malformed transaction")
+    assert status == 400 and answer["error"].startswith("wrong_type: ")
 
-    alice, bob = KernKeypair.generate(), KernKeypair.generate()
-    tx = make_transfer(alice, recipient=bob.address, amount=1, nonce=0)
+    tx = chain_v1.sent(identities_v1.identity(0), "transfer", 0, recipient=chain_v1.address("bob"), amount=1)
     storage = Storage(str(tmp_path))
-    node = SimpleNamespace(storage=storage, network=None,           # a node that takes what its mempool has room for
-                           admit_transaction=lambda taken: None if storage.add_to_mempool(taken) else "mempool full")
-    assert post(json.dumps(tx.to_dict()).encode(), node) == (200, {"hash": tx.hash_hex()})
+    node = SimpleNamespace(storage=storage, network=None, network_id=NETWORK,  # a node that takes what fits
+                           admit_transaction=lambda taken: None if storage.add_to_mempool(Waiting.of(NETWORK, taken))
+                           else "mempool full")
+    assert post(keys.canonical_json(tx), node) == (200, {"hash": schemas.transaction_id(NETWORK, tx).hex()})
 
 
 def test_every_entry_from_the_network_decodes_through_the_bound():
     """kern/network.py and kern/rpc.py are where bytes from outside become
     values: neither calls json.loads, nor the json() of a request, which
-    would decode before measuring."""
+    would decode before measuring. Both read them by kern.schemas.receive."""
     for name in ("network.py", "rpc.py"):
         tree = ast.parse((ROOT / "kern" / name).read_text(encoding="utf-8"))
         calls = {node.func.attr for node in ast.walk(tree)
                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
-        assert not calls & {"loads", "load", "json"}, name
-        assert "decode" in calls, name
+        assert not calls & {"loads", "load", "json", "decode"}, name
+        assert "receive" in calls, name
 
 
 # ---------------------------------------------------------------------------
 # Transactions, and the frames built around them
 # ---------------------------------------------------------------------------
 
-def a_call(params=None, initial_storage=None) -> Transaction:
-    return Transaction(kind=OpKind.CALL, sender="kn1sender", sender_pubkey="key", nonce=0, fee=1000,
-                       gas_limit=10_000, recipient="KT1contract", entry="run",
-                       params=params, initial_storage=initial_storage)
+def an_attestation(claim) -> dict:
+    """An `attest` of an identity whose claim is `claim`: the only
+    transaction that nests beyond 5 levels (section 9.4)."""
+    return chain_v1.sent(identities_v1.identity(0), "attest", 0, amount=0,
+                         params={"schema_id": "s", "subject": "x", "claim": claim})
 
 
 def test_a_transaction_nests_32_deep_at_most():
-    from kern.transaction import MAX_TX_NESTING
-
-    assert MAX_TX_NESTING == 32
-    deepest = json.loads(nested(31))                         # the transaction itself is the first level
-    for field in ("params", "initial_storage"):
-        tx = a_call(**{field: deepest})
-        assert value_depth(tx.to_dict()) == 32
-        assert Transaction.from_dict(tx.to_dict()).to_dict() == tx.to_dict()
-        assert a_call(**{field: {"a": json.loads(nested(30))}}).hash() != tx.hash()
-        with pytest.raises(ValueError, match="nested more than 32 deep"):
-            a_call(**{field: [deepest]})
-        with pytest.raises(ValueError, match="nested more than 32 deep"):
-            Transaction.from_dict({**tx.to_dict(), field: {"a": deepest}})
-    with pytest.raises(ValueError, match="nested more than 32 deep"):
-        Transaction.from_dict({**a_call().to_dict(), "params": deep_list(5_000)})
+    assert schemas.LIMITS["transaction_nesting"] == 32
+    deepest = {"a": json.loads(nested(29))}                  # the claim stands at the third level
+    tx = an_attestation(deepest)
+    assert value_depth(tx) == 32
+    schemas.check("transaction", tx, NETWORK)
+    assert schemas.receive("transaction", keys.canonical_json(tx), NETWORK) == tx
+    for claim in ({"a": [json.loads(nested(29))]}, [deepest]):
+        with pytest.raises(schemas.Refused) as refused:
+            schemas.check("transaction", an_attestation(claim), NETWORK)
+        assert refused.value.rule == "too_deep"
+    # A value of 5,000 levels, which no canonical text holds, is refused all the same, by the rule.
+    signed = an_attestation({"a": 1})
+    with pytest.raises(schemas.Refused) as refused:
+        schemas.check("transaction", {**signed, "params": {**signed["params"], "claim": deep_list(5_000)}}, NETWORK)
+    assert refused.value.rule == "too_deep"
 
 
 class Captured:
-    """A writer that keeps what the network writes to a peer."""
+    """A writer that keeps what the network writes to a peer, frame by
+    frame, whatever the pieces it is written in."""
 
     def __init__(self):
         self.frames = []
+        self.unread = b""
 
     def write(self, data: bytes) -> None:
-        self.frames.append(data[4:])
+        self.unread += data
+        while len(self.unread) >= 4 and len(self.unread) >= 4 + schemas.announced(self.unread[:4]):
+            size = schemas.announced(self.unread[:4])
+            self.frames.append(self.unread[4:4 + size])
+            self.unread = self.unread[4 + size:]
 
     async def drain(self) -> None:
         pass
@@ -448,34 +476,39 @@ class Captured:
 def test_every_frame_built_around_the_deepest_transaction_is_read():
     """The bound of transactions exists for this: what a node admitted,
     it can pass on. A transaction frame adds one level, a block and a
-    proposal three, the reply to a catch-up request four."""
+    proposal three, the reply to a request for blocks five (section 9.4)."""
     from kern.nesting import MAX_JSON_DEPTH, json_depth
-    from kern.transaction import MAX_TX_NESTING
+    from kern.ledger import Ledger
 
-    tx = a_call(params=json.loads(nested(MAX_TX_NESTING - 1))).to_dict()
-    block = {"header": {"level": 1, "payload_round": 0}, "transactions": [tx], "commits": ["a"], "endorsements": []}
-    proposal = {"block": block, "proposal": {"kind": "propose", "level": 1, "signature": "s"},
-                "proof": {"level": 1, "round": 0, "signatures": {"a": "s"}}}
+    tx = an_attestation({"a": json.loads(nested(29))})
+    pairs = [identities_v1.identity(n) for n in range(4)]
+    chain = Ledger(chain_v1.genesis(chain_v1.first_state([(pair, chain_v1.STAKE) for pair in pairs])))
+    proposer = next(pair for pair in pairs if pair.address == chain.proposer(0))
+    block = chain_v1.block(chain.state, chain.head, proposer, [tx])
+    final = {"block": block, "certificate": chain_v1.certificate(block, pairs[:3])}
+    proposal = {"block": block, "proposal": chain_v1.proposal(proposer, 1, 0, chain.block_hash(block["header"]))}
 
     async def noop(*_args):
         pass
 
     async def go():
-        net = network.Network("127.0.0.1", 0, on_block=noop, on_tx=noop, get_head_level=lambda: 0,
-                              get_blocks_fn=lambda lo, hi: [block])
+        net = network.Network("127.0.0.1", 0, network_id=NETWORK, on_block=noop, on_tx=noop,
+                              get_head_level=lambda: 0, blocks_of=lambda first, last: [keys.canonical_json(final)])
         peer = Captured()
-        net._writers.append(peer)
+        connection = net._attach(peer)
         await net.broadcast_tx(tx)
-        await net.broadcast_block(block)
+        await net.broadcast_block(final)
         await net.broadcast_proposal(proposal)
-        await net._dispatch({"kind": "get_blocks", "from": 0, "to": 0}, peer)
+        await net._dispatch({"kind": "get_blocks", "from": 1, "to": 1}, connection)
+        while connection.outbox:
+            await asyncio.sleep(0)
         return peer.frames
     frames = asyncio.run(go())
-    assert [json.loads(f)["kind"] for f in frames] == ["transaction", "block", "proposal", "blocks"]
-    assert [json_depth(f) for f in frames] == [33, 35, 35, 36]
+    assert [keys.decode_canonical(f)["kind"] for f in frames] == ["transaction", "block", "proposal", "blocks"]
+    assert [json_depth(f) for f in frames] == [33, 35, 35, 37]
     assert max(map(json_depth, frames)) <= MAX_JSON_DEPTH
     for frame in frames:
-        assert read_frame(frame) == json.loads(frame)
+        assert read_frame(frame) == keys.decode_canonical(frame)
 
 
 def test_the_canonical_decoder_of_the_profile_refuses_at_the_same_depth():

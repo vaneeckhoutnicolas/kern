@@ -5,56 +5,70 @@
 docs/consensus-locking.md, sections 4 and 9: block identity independent of
 the finalization round, signed proposals with a valid round, lock and
 valid round in the engine, votes only in the current round, persistent
-signing journal, proposer of the payload round checked by the chain,
-cert_round in quorum verification. The network-level behaviour is in
-tests/test_phase_e_consensus_harness.py."""
+signing journal, proposer of the payload round checked by the chain, the
+round of the certificate in what it signs. The network-level behaviour is
+in tests/test_phase_e_consensus_harness.py.
+
+On structure version 1 (docs/api-stability.md, sections 9.6 and 9.7): the
+messages and certificates are those of the schema, every signature is
+verified with the key the registry holds for its validator at its level,
+on the state before the block, and a final block is the block and its
+certificate of endorsements. A block holds no endorsement of its own: a
+proposer that holds the quorum alone finalizes its block by its own
+votes, as every validator does."""
 
 import asyncio
 import json
 import sys
-import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
 
-from kern.bft import (BftEngine, ConsensusMessage, MsgKind, ProposalEquivocation,
-                      QuorumCertificate, commit_entry)
-from kern.block import MAX_ROUND, Block, BlockHeader, txs_merkle_root_hex
-from kern.chain import Chain, state_root_hex
-from kern.consensus import (BakerConfig, holds_quorum_alone, propose_block, round_timeout,
-                            select_proposer)
-from kern.crypto import KernKeypair
+import chain_v1
+import identities_v1
+from kern import schemas, transition
+from kern import state as kern_state
+from kern.bft import BftEngine, ConsensusMessage, Keyring, MsgKind, ProposalEquivocation, QuorumCertificate
+from kern.consensus import BakerConfig, round_timeout
+from kern.ledger import Ledger
 from kern.signing_journal import JOURNAL_FILE, JournalError, SigningJournal
 
-A, B, C = "aa" * 32, "bb" * 32, "cc" * 32
+NETWORK = identities_v1.NETWORK
+A, B, C = "aa" * 48, "bb" * 48, "cc" * 48
+LATER = chain_v1.MOMENT + 20                    # a clock twenty seconds after the genesis of these tests
 
 
-def _keys(n=4, base=0x40):
-    return [KernKeypair.from_seed(bytes([base + i]) * 32) for i in range(n)]
+def _keys(n=4, base=40):
+    return [identities_v1.identity(base + i) for i in range(n)]
 
 
-def _vs(keys, stakes=None):
-    stakes = stakes or [100] * len(keys)
-    return [{"address": k.address, "pubkey": k.public_key_b58, "stake": s}
-            for k, s in zip(keys, stakes)]
+def _state(keys, stakes=None, level=0):
+    """The state before the block of level `level + 1`: these validators,
+    their stakes, their keys in the registry."""
+    state = chain_v1.first_state(list(zip(keys, stakes or [100] * len(keys))))
+    return {**state, "level": level}
 
 
 def _vote(kp, kind, h, level=1, round_=0):
-    m = ConsensusMessage(kind=kind, level=level, round=round_, block_hash=h,
-                         validator=kp.address, validator_pubkey=kp.public_key_b58)
+    m = ConsensusMessage(kind=kind, level=level, round=round_, block_hash=h, validator=kp.address)
     m.sign(kp)
     return m
 
 
-def _engine(keys, me=0, current_round=0, journal=None):
-    e = BftEngine(own_keypair=keys[me], own_pubkey_b58=keys[me].public_key_b58,
-                  validator_set=_vs(keys), current_round=current_round)
+def _engine(keys, me=0, current_round=0, journal=None, stakes=None):
+    e = BftEngine(network_id=NETWORK, keyring=Keyring(keys[me].address, [keys[me]]), state=_state(keys, stakes),
+                  current_round=current_round)
     e.min_level = 1
     if journal is not None:
         e.journal = journal
     return e
+
+
+def _journal(path):
+    return SigningJournal(str(path), NETWORK.hex())
 
 
 def _polka(keys, h, level=1, round_=0, who=(0, 1, 2)):
@@ -71,92 +85,108 @@ def _own(out, kind):
 
 # ------------------------------------------------------------ block format
 
-def _header(kp, payload_round=0):
-    h = BlockHeader(level=1, payload_round=payload_round, timestamp=1_700_000_000,
-                    parent_hash="ab" * 32, state_root="cd" * 32, txs_root="ef" * 32,
-                    proposer=kp.address, proposer_pubkey=kp.public_key_b58)
-    h.sign(kp)
-    return h
+def _chain(keys, stakes=None) -> Ledger:
+    state = chain_v1.first_state(list(zip(keys, stakes or [100] * len(keys))))
+    return Ledger(chain_v1.genesis(state))
+
+
+def _selected(chain: Ledger, round_, keys):
+    named = chain.proposer(round_)
+    return next(k for k in keys if k.address == named)
+
+
+def _block(chain: Ledger, keys, payload_round=0, proposer=None):
+    """The block of the next level on the chain, proposed first at
+    `payload_round` by the proposer the draw names for it, unless another
+    proposer is given, which then signs it."""
+    return chain_v1.block(chain.state, chain.head, proposer or _selected(chain, payload_round, keys), [],
+                          round_=payload_round)
 
 
 def test_payload_round_is_hashed_cert_round_is_not():
-    kp = _keys(1)[0]
-    b = Block(header=_header(kp, 3))
-    h = b.hash_hex()
-    b.cert_round = 9
-    b.endorsements = ["x:y"]
-    assert b.hash_hex() == h
-    assert Block(header=_header(kp, 4)).hash_hex() != h
+    """The hash of a block commits to its payload round; the round of the
+    certificate that makes it final is no part of the block (section 9.7)."""
+    keys = _keys()
+    chain = _chain(keys)
+    b = _block(chain, keys, 3)
+    h = schemas.block_hash(NETWORK, b["header"]).hex()
+    for cert_round in (3, 9):
+        final = {"block": b, "certificate": chain_v1.certificate(b, keys, round_=cert_round)}
+        schemas.check("final block", final, NETWORK)
+        assert schemas.block_hash(NETWORK, final["block"]["header"]).hex() == h
+    assert schemas.block_hash(NETWORK, _block(chain, keys, 4)["header"]).hex() != h
 
 
 def test_block_roundtrip_and_strict_cert_round():
-    kp = _keys(1)[0]
-    b = Block(header=_header(kp, 2), cert_round=5)
-    d = b.to_dict()
-    assert d["cert_round"] == 5 and d["header"]["payload_round"] == 2
-    assert Block.from_dict(d).cert_round == 5
-    assert Block(header=_header(kp, 2)).to_dict()["cert_round"] == 2   # default: payload round
-    for bad in (-1, True, "3", MAX_ROUND + 1):
-        d["cert_round"] = bad
-        with pytest.raises(ValueError, match="cert_round"):
-            Block.from_dict(d)
+    """A final block travels as canonical JSON and is read back the same;
+    the round of its certificate is an integer from its payload round to
+    2^32 - 1, and anything else is refused by the form of a final block."""
+    keys = _keys()
+    chain = _chain(keys)
+    b = _block(chain, keys, 2)
+    final = {"block": b, "certificate": chain_v1.certificate(b, keys, round_=5)}
+    text = json.loads(json.dumps(final))
+    schemas.check("final block", text, NETWORK)
+    assert text["certificate"]["round"] == 5 and text["block"]["header"]["payload_round"] == 2
+    for bad in (-1, True, "3", schemas.ROUND_MAX + 1, 1):
+        with pytest.raises(schemas.Refused):
+            schemas.check("final block", {**final, "certificate": {**final["certificate"], "round": bad}}, NETWORK)
 
 
 def test_old_header_field_round_is_refused():
-    kp = _keys(1)[0]
-    d = _header(kp).to_dict()
+    keys = _keys()
+    d = dict(_block(_chain(keys), keys)["header"])
     d["round"] = d.pop("payload_round")
-    with pytest.raises(ValueError, match="payload_round"):
-        BlockHeader.from_dict(d)
+    with pytest.raises(schemas.Refused, match="unknown_field at round"):
+        schemas.check("header", d, NETWORK)
 
 
 # --------------------------------------------------------- proposal message
 
 def test_propose_message_signs_its_valid_round():
-    kp = _keys(1)[0]
-    m = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=3, block_hash=A,
-                         validator=kp.address, validator_pubkey=kp.public_key_b58,
+    keys = _keys()
+    kp, state = keys[0], _state(keys)
+    m = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=3, block_hash=A, validator=kp.address,
                          valid_round=1)
     m.sign(kp)
-    assert m.verify_signature()
+    assert m.signed_by(NETWORK, state)
     d = m.to_dict()
     assert d["valid_round"] == 1
-    assert ConsensusMessage.from_dict(d).verify_signature()
+    assert ConsensusMessage.from_dict(d, NETWORK).signed_by(NETWORK, state)
     d["valid_round"] = 0                                   # tampered
-    assert not ConsensusMessage.from_dict(d).verify_signature()
+    assert not ConsensusMessage.from_dict(d, NETWORK).signed_by(NETWORK, state)
 
 
 def test_vote_signatures_are_unchanged_and_carry_no_valid_round():
-    kp = _keys(1)[0]
+    kp = _keys()[0]
     v = _vote(kp, MsgKind.ENDORSE, A)
     assert "valid_round" not in v.to_dict()
     bad = v.to_dict()
     bad["valid_round"] = 0
     with pytest.raises(ValueError, match="valid_round"):
-        ConsensusMessage.from_dict(bad)
+        ConsensusMessage.from_dict(bad, NETWORK)
 
 
 def test_propose_valid_round_must_be_below_its_round():
-    kp = _keys(1)[0]
-    d = {"kind": "propose", "level": 1, "round": 2, "block_hash": A,
-         "validator": kp.address, "validator_pubkey": kp.public_key_b58,
-         "signature": None, "valid_round": 2}
+    kp = _keys()[0]
+    d = {"kind": "propose", "level": 1, "round": 2, "block_hash": A, "validator": kp.address,
+         "signature": _vote(kp, MsgKind.ENDORSE, A).signature, "valid_round": 2}
     with pytest.raises(ValueError, match="valid_round"):
-        ConsensusMessage.from_dict(d)
-    d["round"] = MAX_ROUND + 1
+        ConsensusMessage.from_dict(d, NETWORK)
+    d["round"] = schemas.ROUND_MAX + 1
     with pytest.raises(ValueError, match="round"):
-        ConsensusMessage.from_dict(d)
+        ConsensusMessage.from_dict(d, NETWORK)
 
 
 def test_certificate_decoding_is_strict():
     keys = _keys()
     qc = _polka(keys, A)
-    assert QuorumCertificate.from_dict(qc.to_dict()).verify(_vs(keys))[0]
-    for field, bad in (("level", -1), ("round", "0"), ("block_hash", 3), ("signatures", [])):
+    assert QuorumCertificate.from_dict(qc.to_dict(), NETWORK).verify(NETWORK, _state(keys))[0]
+    for field, bad in (("level", -1), ("round", "0"), ("block_hash", 3), ("signatures", []), ("signatures", {})):
         d = qc.to_dict()
         d[field] = bad
         with pytest.raises(ValueError):
-            QuorumCertificate.from_dict(d)
+            QuorumCertificate.from_dict(d, NETWORK)
 
 
 # ------------------------------------------------------------- engine rules
@@ -279,8 +309,7 @@ def test_proposal_equivocation_is_kept_not_slashed():
     p = keys[0]
 
     def prop(h):
-        m = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=0, block_hash=h,
-                             validator=p.address, validator_pubkey=p.public_key_b58)
+        m = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=0, block_hash=h, validator=p.address)
         m.sign(p)
         return m
 
@@ -288,15 +317,14 @@ def test_proposal_equivocation_is_kept_not_slashed():
     assert e.on_proposal(1, 0, B, proposal_msg=prop(B)) == []
     assert len(e.proposal_evidence) == 1
     ev = e.proposal_evidence[0]
-    assert isinstance(ev, ProposalEquivocation) and ev.verify()[0]
+    assert isinstance(ev, ProposalEquivocation) and ev.verify(NETWORK, e.state)[0]
     assert e.take_evidence() == []                          # not handed over for slashing
 
 
 def test_a_mismatching_propose_message_is_refused():
     keys = _keys()
     e = _engine(keys, me=1)
-    m = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=0, block_hash=A,
-                         validator=keys[0].address, validator_pubkey=keys[0].public_key_b58)
+    m = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=0, block_hash=A, validator=keys[0].address)
     m.sign(keys[0])
     assert e.on_proposal(1, 0, B, proposal_msg=m) == []
     assert (1, 0) not in e.states
@@ -306,7 +334,7 @@ def test_a_mismatching_propose_message_is_refused():
 
 def test_journal_records_before_signing_and_restores(tmp_path):
     keys = _keys()
-    j = SigningJournal(str(tmp_path / JOURNAL_FILE), "devnet")
+    j = _journal(tmp_path / JOURNAL_FILE)
     e = _engine(keys, journal=j)
     e.on_proposal(1, 0, A)
     for k in keys[1:3]:
@@ -314,47 +342,47 @@ def test_journal_records_before_signing_and_restores(tmp_path):
     kinds = [(r["kind"], r["round"], r["block_hash"]) for r in j.records]
     assert kinds == [("preendorse", 0, A), ("endorse", 0, A)]
     assert j.records[-1]["locked_round"] == 0 and j.records[-1]["locked_hash"] == A
-    reopened = SigningJournal(str(tmp_path / JOURNAL_FILE), "devnet")
+    reopened = _journal(tmp_path / JOURNAL_FILE)
     rec = reopened.restore(1)
     assert (rec.locked_round, rec.locked_hash, rec.valid_round, rec.max_round) == (0, A, 0, 0)
 
 
 def test_journal_refuses_a_conflicting_signature_after_restart(tmp_path):
     keys = _keys()
-    path = str(tmp_path / JOURNAL_FILE)
-    e = _engine(keys, journal=SigningJournal(path))
+    path = tmp_path / JOURNAL_FILE
+    e = _engine(keys, journal=_journal(path))
     e.on_proposal(1, 0, A)                                 # pre-endorsed A at round 0
-    fresh = _engine(keys, journal=SigningJournal(path))    # restart, lock not restored
+    fresh = _engine(keys, journal=_journal(path))          # restart, lock not restored
     out = fresh.on_proposal(1, 0, B)
     assert _own(out, MsgKind.PREENDORSE) == []
-    again = _engine(keys, journal=SigningJournal(path))
+    again = _engine(keys, journal=_journal(path))
     assert [m.block_hash for m in _own(again.on_proposal(1, 0, A), MsgKind.PREENDORSE)] == [A]
 
 
 def test_journal_ignores_a_cut_final_record_and_rejects_corruption(tmp_path):
     path = tmp_path / JOURNAL_FILE
-    j = SigningJournal(str(path))
+    j = _journal(path)
     j.append("preendorse", 1, 0, A, locked_round=-1, locked_hash=None,
              valid_round=-1, valid_hash=None)
     with open(path, "a", encoding="utf-8") as f:
         f.write('{"kind": "endorse", "lev')                 # crash during the write
-    j2 = SigningJournal(str(path))
+    j2 = _journal(path)
     assert len(j2.records) == 1
     assert path.read_text(encoding="utf-8").endswith("\n")
     with open(path, "a", encoding="utf-8") as f:
         f.write("not json\n")
     with pytest.raises(JournalError):
-        SigningJournal(str(path))
+        _journal(path)
 
 
 def test_journal_compaction(tmp_path):
-    j = SigningJournal(str(tmp_path / JOURNAL_FILE))
+    j = _journal(tmp_path / JOURNAL_FILE)
     for lvl in (1, 2, 3):
         j.append("endorse", lvl, 0, A, locked_round=0, locked_hash=A, valid_round=0, valid_hash=A)
     j.compact(3)
     # The records of level 2, the highest level below the bound, stay: a
     # journal never forgets the last level it signed at.
-    assert [r["level"] for r in SigningJournal(str(tmp_path / JOURNAL_FILE)).records] == [2, 3]
+    assert [r["level"] for r in _journal(tmp_path / JOURNAL_FILE).records] == [2, 3]
 
 
 def test_signing_suspended_until_the_level_is_final():
@@ -365,132 +393,107 @@ def test_signing_suspended_until_the_level_is_final():
     assert e.make_proposal(1, 0, A, -1) is None
 
 
-# ------------------------------------------------------ proposer self-commit
+# ------------------------------------------------ a proposer and its own votes
 
-def _genesis(keys, stakes):
-    vs = _vs(keys, stakes)
-    state = {"balances": {}, "nonces": {}, "contracts": {}, "validators": vs}
-    h = BlockHeader(level=0, payload_round=0, timestamp=int(time.time()), parent_hash="0" * 64,
-                    state_root=state_root_hex(state), txs_root=txs_merkle_root_hex([]),
-                    proposer=keys[0].address, proposer_pubkey=keys[0].public_key_b58)
-    h.sign(keys[0])
-    return Chain(Block(header=h), vs, initial_state=state)
-
-
-def _selected(chain, round_, keys):
-    sel = select_proposer(chain.head.hash_hex(), chain.validators, round_)["address"]
-    return next(k for k in keys if k.address == sel)
-
-
-def test_no_self_commit_without_the_quorum_alone():
-    """A proposer with 40 % of the stake signs no endorsement when it builds
-    its block: with a byzantine 30 %, that signature alone would finalize a
-    block nobody honest is locked on."""
+def test_no_endorsement_without_a_certificate_of_pre_endorsements():
+    """A proposer with 40 % of the stake signs no endorsement on its own
+    proposal: with a byzantine 30 %, that signature would finalize a block
+    nobody honest is locked on. It pre-endorses, and waits."""
     keys = _keys(4)
-    chain = _genesis(keys, [40, 30, 15, 15])
-    kp = _selected(chain, 0, keys)
-    b = propose_block(parent=chain.head, mempool=[], proposer_keypair=kp,
-                      proposer_pubkey_b58=kp.public_key_b58, state_before=chain.state, round_=0)
-    assert b.commits == []
-    assert not holds_quorum_alone(keys[0].address, chain.validators)
+    e = _engine(keys, stakes=[40, 30, 15, 15])
+    out = e.on_proposal(1, 0, A)
+    assert [m.kind for m in out] == [MsgKind.PREENDORSE]
+    assert e.find_endorse_qc(1, A) is None and e.level_state(1).locked_round == -1
 
 
-def test_self_commit_of_a_proposer_holding_the_quorum_alone():
+def test_a_proposer_holding_the_quorum_alone_finalizes_by_its_own_votes():
+    """A block holds no endorsement of its own (section 9.7). A validator
+    with 90 % of the stake makes the certificates of its block with its
+    own two votes, one after the other, the lock between them."""
     keys = _keys(2)
-    chain = _genesis(keys, [90, 10])
-    kp = _selected(chain, 0, keys)
-    b = propose_block(parent=chain.head, mempool=[], proposer_keypair=kp,
-                      proposer_pubkey_b58=kp.public_key_b58, state_before=chain.state, round_=0)
-    assert (len(b.commits) == 1) == holds_quorum_alone(kp.address, chain.validators)
+    e = _engine(keys, stakes=[90, 10])
+    out = e.on_proposal(1, 0, A)
+    for message in list(out):
+        out += e.on_message(message)
+    assert [m.kind for m in out] == [MsgKind.PREENDORSE, MsgKind.ENDORSE]
+    assert e.level_state(1).locked_hash == A
+    qc = e.find_endorse_qc(1, A)
+    assert qc is not None and list(qc.signatures) == [keys[0].address]
 
 
-def test_adopted_self_commit_locks_and_is_journaled(tmp_path):
+def test_its_own_endorsement_is_journaled_before_it_is_signed(tmp_path):
     keys = _keys(1)
-    j = SigningJournal(str(tmp_path / JOURNAL_FILE))
+    j = _journal(tmp_path / JOURNAL_FILE)
     e = _engine(keys, journal=j)
-    m = _vote(keys[0], MsgKind.ENDORSE, A, round_=0)
-    assert e.adopt_self_commit(m)
-    assert e.level_state(1).locked_hash == A and j.records[-1]["kind"] == "endorse"
-    assert not e.adopt_self_commit(_vote(keys[0], MsgKind.ENDORSE, B, round_=0))
+    out = e.on_proposal(1, 0, A)
+    for message in list(out):
+        out += e.on_message(message)
+    assert [r["kind"] for r in j.records] == ["preendorse", "endorse"]
+    assert e.level_state(1).locked_hash == A and j.records[-1]["locked_hash"] == A
+    e.enter_round(1, 1)
+    assert _own(e.on_proposal(1, 1, B), MsgKind.PREENDORSE) == []          # locked on A
 
 
 # ---------------------------------------------------------- chain validation
 
-def _endorse_all(keys, block, round_, who=None):
-    who = range(len(keys)) if who is None else who
-    return sorted(commit_entry(_vote(keys[i], MsgKind.ENDORSE, block.hash_hex(),
-                                     level=block.header.level, round_=round_)) for i in who)
-
-
 def test_block_from_a_proposer_not_selected_for_its_payload_round_is_invalid():
     keys = _keys(4)
-    chain = _genesis(keys, [100] * 4)
+    chain = _chain(keys)
     selected = _selected(chain, 0, keys)
     other = next(k for k in keys if k.address != selected.address)
-    b = propose_block(parent=chain.head, mempool=[], proposer_keypair=other,
-                      proposer_pubkey_b58=other.public_key_b58, state_before=chain.state, round_=0)
-    with pytest.raises(ValueError, match="selected proposer"):
-        chain.append(b)                                     # even without a quorum check
+    b = _block(chain, keys, 0, proposer=other)
+    assert chain.proposal_rule(b, LATER) == "not_the_proposer"            # before any certificate
+    final = {"block": b, "certificate": chain_v1.certificate(b, keys)}
+    assert chain.judge(final, LATER) == "not_the_proposer"
 
 
 def test_quorum_is_verified_at_cert_round():
+    """The round of a certificate is part of what each vote signs: a
+    certificate whose round is changed holds no signature."""
     keys = _keys(4)
-    chain = _genesis(keys, [100] * 4)
-    kp = _selected(chain, 0, keys)
-    b = propose_block(parent=chain.head, mempool=[], proposer_keypair=kp,
-                      proposer_pubkey_b58=kp.public_key_b58, state_before=chain.state, round_=0)
-    b.endorsements = _endorse_all(keys, b, round_=2)
-    b.cert_round = 3                                         # wrong round
-    c = Chain(chain.blocks[0], chain.validators, initial_state=chain.state)
-    with pytest.raises(ValueError, match="invalid commit signature"):
-        c.append(Block.from_dict(b.to_dict()), require_quorum=True)
-    b.cert_round = 2
-    c.append(Block.from_dict(b.to_dict()), require_quorum=True)
-    assert c.height == 1
+    chain = _chain(keys)
+    b = _block(chain, keys, 0)
+    certificate = chain_v1.certificate(b, keys, round_=2)
+    assert chain.judge({"block": b, "certificate": {**certificate, "round": 3}}, LATER) == "wrong_message_signature"
+    chain.append({"block": b, "certificate": certificate}, LATER)
+    assert chain.height == 1
 
 
 def test_cert_round_below_the_payload_round_is_invalid():
     keys = _keys(4)
-    chain = _genesis(keys, [100] * 4)
-    kp = _selected(chain, 2, keys)
-    b = propose_block(parent=chain.head, mempool=[], proposer_keypair=kp,
-                      proposer_pubkey_b58=kp.public_key_b58, state_before=chain.state, round_=2)
-    b.endorsements = _endorse_all(keys, b, round_=1)
-    b.cert_round = 1
-    with pytest.raises(ValueError, match="cert_round"):
-        chain.append(b, require_quorum=True)
+    chain = _chain(keys)
+    b = _block(chain, keys, 2)
+    final = {"block": b, "certificate": chain_v1.certificate(b, keys, round_=1)}
+    assert chain.judge(final, LATER) == "inconsistent"                     # the form of a final block
+    assert transition.final_block_rule(NETWORK, chain.state, chain.head, final) == "not_the_certificate_of_the_block"
 
 
 def test_new_node_verifies_finality_of_every_block_on_its_own():
-    """Five blocks, finalized at various rounds (re-proposals included);
-    a node that starts from genesis checks every quorum from the blocks
-    alone and reaches the same head. A tampered cert_round is refused."""
+    """Five blocks, finalized at various rounds (proposals at later rounds
+    included); a node that starts from genesis checks every certificate
+    from the final blocks alone and reaches the same head. A tampered
+    round of a certificate is refused."""
     keys = _keys(4)
-    source = _genesis(keys, [100] * 4)
-    genesis = source.blocks[0]
+    source = _chain(keys)
+    genesis = source.genesis
     wire = []
-    for level, (payload_round, cert_round) in enumerate([(0, 0), (0, 2), (1, 1), (3, 5), (0, 0)], 1):
-        kp = _selected(source, payload_round, keys)
-        b = propose_block(parent=source.head, mempool=[], proposer_keypair=kp,
-                          proposer_pubkey_b58=kp.public_key_b58, state_before=source.state,
-                          round_=payload_round)
-        b.endorsements = _endorse_all(keys, b, cert_round, who=(0, 1, 3))
-        b.cert_round = cert_round
-        source.append(b, require_quorum=True)
-        wire.append(json.loads(json.dumps(b.to_dict())))
+    for payload_round, cert_round in [(0, 0), (0, 2), (1, 1), (3, 5), (0, 0)]:
+        b = chain_v1.block(source.state, source.head, _selected(source, payload_round, keys), [],
+                           round_=payload_round)
+        final = {"block": b, "certificate": chain_v1.certificate(b, [keys[0], keys[1], keys[3]], round_=cert_round)}
+        kept = source.append(final, LATER)
+        wire.append(json.loads(json.dumps({"block": b, "certificate": kept})))
 
-    fresh = Chain(genesis, _vs(keys), initial_state=_genesis(keys, [100] * 4).state)
+    fresh = Ledger(genesis)
     for d in wire:
-        fresh.append(Block.from_dict(d), require_quorum=True)
-    assert fresh.head.hash_hex() == source.head.hash_hex()
-    assert state_root_hex(fresh.state) == state_root_hex(source.state)
+        fresh.append(d, LATER)
+    assert fresh.head_hash == source.head_hash
+    assert kern_state.state_root(NETWORK, fresh.state) == kern_state.state_root(NETWORK, source.state)
 
-    tampered = Chain(genesis, _vs(keys), initial_state=_genesis(keys, [100] * 4).state)
-    tampered.append(Block.from_dict(wire[0]), require_quorum=True)
-    bad = dict(wire[1])
-    bad["cert_round"] = 0
-    with pytest.raises(ValueError):
-        tampered.append(Block.from_dict(bad), require_quorum=True)
+    tampered = Ledger(genesis)
+    tampered.append(wire[0], LATER)
+    bad = {**wire[1], "certificate": {**wire[1]["certificate"], "round": 0}}
+    assert tampered.judge(bad, LATER) is not None
 
 
 # ---------------------------------------------------------- node integration
@@ -500,15 +503,16 @@ def _node(tmp_path, keys, me=0, chain=None, word=1):
     validator signs nothing without a journal that says what it signed."""
     from kern.node import Node
     from kern.storage import Storage
-    chain = chain or _genesis(keys, [100] * len(keys))
+    chain = chain or _chain(keys)
     storage = Storage(str(tmp_path))
-    return Node(str(tmp_path), chain, storage, BakerConfig(keys[me], keys[me].public_key_b58, sign_from_level=word),
-                rpc_port=0, p2p_port=0, peers=[], block_time=1.0), storage
+    return Node(str(tmp_path), chain, storage,
+                BakerConfig(Keyring(keys[me].address, [keys[me]]), sign_from_level=word),
+                rpc_port=0, p2p_port=0, peers=[], block_time=1.0, clock=lambda: LATER), storage
 
 
 def test_node_restores_lock_and_round_from_its_journal(tmp_path):
     keys = _keys(4)
-    j = SigningJournal(str(tmp_path / JOURNAL_FILE))
+    j = _journal(tmp_path / JOURNAL_FILE)
     j.append("endorse", 1, 2, A, locked_round=2, locked_hash=A, valid_round=2, valid_hash=A)
     node, storage = _node(tmp_path, keys)
     lv = node.bft.level_state(1)
@@ -530,19 +534,17 @@ def _envelope(chain, keys, round_, *, valid_round=-1, proof=None, block=None, si
     from kern.node import Node
     kp = signer or _selected(chain, round_, keys)
     if block is None:
-        block = propose_block(parent=chain.head, mempool=[], proposer_keypair=kp,
-                              proposer_pubkey_b58=kp.public_key_b58, state_before=chain.state,
-                              round_=round_)
-    m = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=round_, block_hash=block.hash_hex(),
-                         validator=kp.address, validator_pubkey=kp.public_key_b58,
-                         valid_round=valid_round)
+        block = _block(chain, keys, round_, proposer=kp)
+    m = ConsensusMessage(kind=MsgKind.PROPOSE, level=1, round=round_,
+                         block_hash=schemas.block_hash(NETWORK, block["header"]).hex(),
+                         validator=kp.address, valid_round=valid_round)
     m.sign(kp)
     return Node._envelope(block, m, proof), block
 
 
 def test_node_accepts_a_signed_proposal_and_pre_endorses(tmp_path):
     keys = _keys(4)
-    chain = _genesis(keys, [100] * 4)
+    chain = _chain(keys)
     proposer = _selected(chain, 0, keys)
     me = next(i for i, k in enumerate(keys) if k.address != proposer.address)
     node, storage = _node(tmp_path, keys, me=me, chain=chain)
@@ -553,26 +555,36 @@ def test_node_accepts_a_signed_proposal_and_pre_endorses(tmp_path):
         sent.extend(msgs)
     node._emit_consensus = capture
     asyncio.run(node._on_proposal_msg(env))
-    assert (1, block.hash_hex()) in node._pending
+    assert (1, schemas.block_hash(NETWORK, block["header"]).hex()) in node._pending
     assert [m.kind for m in sent] == [MsgKind.PREENDORSE]
     assert [r["kind"] for r in node.journal.records] == ["preendorse"]
     storage.close()
 
 
-@pytest.mark.parametrize("case", ["wrong_signer", "reproposal_without_proof",
-                                  "payload_round_mismatch"])
+@pytest.mark.parametrize("case", ["wrong_signer", "forged_signature", "reproposal_without_proof",
+                                  "reproposal_with_the_proof_of_another_block", "payload_round_mismatch"])
 def test_node_rejects_bad_proposals(tmp_path, case):
     keys = _keys(4)
-    chain = _genesis(keys, [100] * 4)
+    chain = _chain(keys)
     p0 = _selected(chain, 0, keys)
     me = next(i for i, k in enumerate(keys) if k.address != p0.address)
     node, storage = _node(tmp_path, keys, me=me, chain=chain)
     if case == "wrong_signer":
         env, block = _envelope(chain, keys, 0, signer=keys[me])
+    elif case == "forged_signature":
+        # The block of the proposer of the round, and its propose message
+        # under a signature of another validator's key.
+        env, block = _envelope(chain, keys, 0)
+        forged = ConsensusMessage.from_dict(env["proposal"], NETWORK)
+        forged.sign(keys[me])
+        env = {**env, "proposal": forged.to_dict()}
     elif case == "reproposal_without_proof":
         _, block = _envelope(chain, keys, 0)
         r = 1
         env, _ = _envelope(chain, keys, r, valid_round=0, block=block)
+    elif case == "reproposal_with_the_proof_of_another_block":
+        _, block = _envelope(chain, keys, 0)
+        env, _ = _envelope(chain, keys, 1, valid_round=0, block=block, proof=_polka(keys, A, round_=0))
     else:
         _, block = _envelope(chain, keys, 0)
         r = 1

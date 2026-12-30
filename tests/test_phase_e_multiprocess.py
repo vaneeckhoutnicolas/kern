@@ -17,7 +17,13 @@ real peer-to-peer layer on localhost. It checks that:
    transaction appears).
 
 This is still one machine. It is not the multi-machine devnet with
-independent operators, which remains to be run."""
+independent operators, which remains to be run.
+
+On structure version 1 the genesis is the one scripts/genesis_v1.py writes, each
+node holds the seed of its numbered identity, and a fresh verifier is a
+kern.ledger.Ledger that judges every final block it is given: the block
+and its certificate of endorsements (docs/api-stability.md, section
+9.7). Every node listens on 127.0.0.1 only."""
 
 import json
 import os
@@ -33,11 +39,12 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 
-from kern.block import Block  # noqa: E402
-from kern.chain import Chain, initial_state_from_genesis  # noqa: E402
-from kern.crypto import KernKeypair  # noqa: E402
-from kern.node import build_genesis_block  # noqa: E402
+import chain_v1  # noqa: E402
+import identities_v1  # noqa: E402
+from kern import keys  # noqa: E402
+from kern.ledger import Ledger  # noqa: E402
 from kern.signing_journal import JOURNAL_FILE  # noqa: E402
 
 N = 4
@@ -57,10 +64,8 @@ _rng = random.Random()
 
 def _bindable(port):
     # A probe, not a server: each socket is bound and closed at once, never
-    # listens. It checks the wildcard address because the nodes started by
-    # these tests listen on 0.0.0.0 (kern/node.py), and a port taken there
-    # would make a node fail to start.
-    for host in ("0.0.0.0", "127.0.0.1"):
+    # listens. The nodes started by these tests listen on 127.0.0.1.
+    for host in ("127.0.0.1",):
         s = socket.socket()
         try:
             s.bind((host, port))
@@ -101,27 +106,24 @@ def _wait(pred, timeout, what):
     raise AssertionError(f"timed out waiting for {what}")
 
 
+FIRST = 180                                 # the numbered identities of the validators of these tests
+
+
 def _make_devnet(tmp_path, stakes):
     n_nodes = len(stakes)
-    keys = [KernKeypair.from_seed(bytes([0xD0 + i]) * 32) for i in range(n_nodes)]
-    genesis = {
-        "chain_id": "kern-e1-integration",
-        "timestamp": int(time.time()),
-        "balances": {k.address: 2 * s for k, s in zip(keys, stakes)},
-        "validators": [{"address": k.address, "pubkey": k.public_key_b58, "stake": s}
-                       for k, s in zip(keys, stakes)],
-        "genesis_proposer": {"address": keys[0].address, "pubkey": keys[0].public_key_b58},
-    }
+    keys_ = [identities_v1.identity(FIRST + i) for i in range(n_nodes)]
+    state = chain_v1.first_state(list(zip(keys_, stakes)), {k.address: 2 * s for k, s in zip(keys_, stakes)})
+    genesis = chain_v1.genesis(state, timestamp=int(time.time()))
     gpath = tmp_path / "genesis.json"
-    gpath.write_text(json.dumps(genesis))
+    gpath.write_bytes(keys.canonical_json(genesis))
     p2p = _free_ports(n_nodes)
     rpc = _free_ports(n_nodes)
     env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHONUNBUFFERED="1")
     nodes = []
-    for i, k in enumerate(keys):
+    for i, k in enumerate(keys_):
         d = tmp_path / f"node{i}"
         keyfile = tmp_path / f"baker{i}.json"
-        keyfile.write_text(json.dumps({"seed_hex": (bytes([0xD0 + i]) * 32).hex()}))
+        keyfile.write_text(json.dumps({"seed_hex": identities_v1.seed(FIRST + i).hex()}))
         subprocess.run([sys.executable, "-m", "kern.node", "init", "--genesis", str(gpath),
                         "--data-dir", str(d), "--sign-from-level", "1"], check=True, env=env, cwd=ROOT,
                        capture_output=True)
@@ -136,8 +138,8 @@ def _make_devnet(tmp_path, stakes):
                 peers += ["--peer", f"127.0.0.1:{nodes[j]['p2p']}"]
         n["proc"] = subprocess.Popen(
             [sys.executable, "-m", "kern.node", "start", "--data-dir", str(n["dir"]),
-             "--rpc-port", str(n["rpc"]), "--p2p-port", str(n["p2p"]),
-             "--baker-key", str(n["key"]), "--block-time", str(BLOCK_TIME), *peers],
+             "--rpc-port", str(n["rpc"]), "--p2p-port", str(n["p2p"]), "--rpc-bind", "127.0.0.1",
+             "--p2p-bind", "127.0.0.1", "--baker-key", str(n["key"]), "--block-time", str(BLOCK_TIME), *peers],
             env=dict(env, **(extra_env or {})), cwd=ROOT, stdout=n["log"],
             stderr=subprocess.STDOUT)
 
@@ -195,7 +197,19 @@ def _logs(devnet):
 
 
 def _blocks(port, hi):
-    return [_get(port, f"/chain/block/{lvl}") for lvl in range(1, hi + 1)]
+    """The final blocks of levels 1 to `hi`, as the RPC returns them, without
+    the hash it adds."""
+    return [{"block": answer["block"], "certificate": answer["certificate"]}
+            for answer in (_get(port, f"/chain/block/{lvl}") for lvl in range(1, hi + 1))]
+
+
+def _verified(genesis, finals):
+    """A fresh verifier: the chain of the genesis, which judges and appends
+    every final block, its certificate included. Returns its head hash."""
+    fresh = Ledger(genesis)
+    for final in finals:
+        fresh.append(final, int(time.time()) + 60)
+    return fresh.head_hash
 
 
 def test_four_node_processes_agree_survive_a_stop_and_resync(devnet):
@@ -209,18 +223,15 @@ def test_four_node_processes_agree_survive_a_stop_and_resync(devnet):
 
     # 1. Agreement on every block.
     common = min(_height(n["rpc"]) for n in nodes)
-    chains = [[b["header"] for b in _blocks(n["rpc"], common)] for n in nodes]
+    chains = [[b["block"]["header"] for b in _blocks(n["rpc"], common)] for n in nodes]
     hashes = [[json.dumps(h, sort_keys=True) for h in c] for c in chains]
     assert all(h == hashes[0] for h in hashes), "nodes disagree on a finalized block"
 
     # 2. A fresh verifier checks every quorum from the blocks alone.
     genesis = devnet["genesis"]
-    gblock = build_genesis_block(genesis)
-    assert gblock.hash_hex() == Block.from_dict(_get(nodes[0]["rpc"], "/chain/block/0")).hash_hex()
-    fresh = Chain(gblock, genesis["validators"], initial_state=initial_state_from_genesis(genesis))
-    for d in _blocks(nodes[1]["rpc"], common):
-        fresh.append(Block.from_dict(d), require_quorum=True)
-    assert fresh.head.hash_hex() == Block.from_dict(_get(nodes[2]["rpc"], f"/chain/block/{common}")).hash_hex()
+    assert Ledger(genesis).head_hash == _get(nodes[0]["rpc"], "/chain/block/0")["hash"]
+    head = _get(nodes[2]["rpc"], f"/chain/block/{common}")["hash"]
+    assert _verified(genesis, _blocks(nodes[1]["rpc"], common)) == head
 
     # 3. One validator down: three quarters of the stake keep going.
     devnet["stop"](3)
@@ -241,7 +252,7 @@ def test_four_node_processes_agree_survive_a_stop_and_resync(devnet):
     except AssertionError:
         raise AssertionError(_logs(devnet))
     common = min(_height(n["rpc"]) for n in nodes)
-    heads = {json.dumps(_get(n["rpc"], f"/chain/block/{common}")["header"], sort_keys=True)
+    heads = {json.dumps(_get(n["rpc"], f"/chain/block/{common}")["block"]["header"], sort_keys=True)
              for n in nodes}
     assert len(heads) == 1
 
@@ -251,13 +262,13 @@ def test_four_node_processes_agree_survive_a_stop_and_resync(devnet):
         assert "submitted slashing evidence" not in (devnet["path"] / f"node{i}.log").read_text(
             errors="replace")
     for d in _blocks(nodes[0]["rpc"], common):
-        assert not any(t.get("kind") == "slash_consensus_equivocation" for t in d["transactions"])
+        assert not any(t.get("kind") == "slash_consensus_equivocation" for t in d["block"]["transactions"])
 
 
 def test_weighted_90_10_survives_repeated_crashes_of_the_dominant_validator(weighted_devnet):
     """Review of f24564b, P1. Two validators, 90 % and 10 % of the stake.
     The 90 % validator is the proposer of almost every round and finalizes
-    alone through its self-commit. It is killed outright several times, at
+    alone, by its own votes. It is killed outright several times, at
     different moments of block production, and restarted from the same data
     directory and signing journal. Expected: no stuck level, the same block
     at every level on both nodes, every block verified independently, and
@@ -275,7 +286,7 @@ def test_weighted_90_10_survives_repeated_crashes_of_the_dominant_validator(weig
             before = _height(small["rpc"])
             time.sleep(1.0)
             # The 10 % validator alone cannot finalize anything new: at most
-            # the block its partner had already proposed with its self-commit.
+            # the block whose votes its partner had already sent.
             assert _height(small["rpc"]) <= before + 1
             d["start"](0)
             goal = max(_height(n["rpc"]) for n in nodes) + 3
@@ -285,26 +296,23 @@ def test_weighted_90_10_survives_repeated_crashes_of_the_dominant_validator(weig
         raise AssertionError(_logs(d))
 
     common = min(_height(n["rpc"]) for n in nodes)
-    headers = [[json.dumps(b["header"], sort_keys=True) for b in _blocks(n["rpc"], common)]
+    headers = [[json.dumps(b["block"]["header"], sort_keys=True) for b in _blocks(n["rpc"], common)]
                for n in nodes]
     assert headers[0] == headers[1], "the two nodes disagree on a finalized block"
 
-    genesis = d["genesis"]
-    fresh = Chain(build_genesis_block(genesis), genesis["validators"],
-                  initial_state=initial_state_from_genesis(genesis))
-    for blk in _blocks(small["rpc"], common):
-        fresh.append(Block.from_dict(blk), require_quorum=True)
+    head = _get(small["rpc"], f"/chain/block/{common}")["hash"]
+    assert _verified(d["genesis"], _blocks(small["rpc"], common)) == head
 
     log = (d["path"] / "node0.log").read_text(errors="replace")
     assert "submitted slashing evidence" not in log
 
 
-@pytest.mark.parametrize("failpoint", ["after_self_commit", "after_proposal_signed",
+@pytest.mark.parametrize("failpoint", ["before_endorse_broadcast", "after_proposal_signed",
                                        "after_proposal_broadcast"])
 def test_weighted_90_10_crash_at_each_failpoint(weighted_devnet, failpoint):
     """Review of f24564b, P1, with the crash placed exactly: the 90 %
     validator dies at the named point of its third proposal (after the
-    self-commit and lock are synced; after the PROPOSE is signed; after
+    endorsement and lock are synced; after the PROPOSE is signed; after
     the proposal is broadcast, before the block is finalized). It restarts
     from the same data directory. Expected: the level it was working on is
     finalized with the same payload on both nodes, the chain moves on, and
@@ -332,18 +340,15 @@ def test_weighted_90_10_crash_at_each_failpoint(weighted_devnet, failpoint):
         raise AssertionError(_logs(d))
 
     common = min(_height(n["rpc"]) for n in nodes)
-    headers = [[json.dumps(b["header"], sort_keys=True) for b in _blocks(n["rpc"], common)]
+    headers = [[json.dumps(b["block"]["header"], sort_keys=True) for b in _blocks(n["rpc"], common)]
                for n in nodes]
     assert headers[0] == headers[1]
-    final = Block.from_dict(_get(small["rpc"], f"/chain/block/{stuck_level}"))
+    final = _get(small["rpc"], f"/chain/block/{stuck_level}")
     # The block finalized at the crash level is the one the lock named.
-    assert {r["block_hash"] for r in locked} <= {final.hash_hex()}
+    assert {r["block_hash"] for r in locked} <= {final["hash"]}
 
-    genesis = d["genesis"]
-    fresh = Chain(build_genesis_block(genesis), genesis["validators"],
-                  initial_state=initial_state_from_genesis(genesis))
-    for blk in _blocks(small["rpc"], common):
-        fresh.append(Block.from_dict(blk), require_quorum=True)
+    head = _get(small["rpc"], f"/chain/block/{common}")["hash"]
+    assert _verified(d["genesis"], _blocks(small["rpc"], common)) == head
 
 
 def test_whole_cluster_crash_after_endorsing_then_restart(devnet):
@@ -385,18 +390,16 @@ def test_whole_cluster_crash_after_endorsing_then_restart(devnet):
         raise AssertionError(_logs(d))
 
     common = min(_height(n["rpc"]) for n in nodes)
-    finals = {_get(n["rpc"], f"/chain/block/{level}")["header"]["parent_hash"] for n in nodes}
+    finals = {_get(n["rpc"], f"/chain/block/{level}")["block"]["header"]["parent_hash"]
+              for n in nodes}
     assert len(finals) == 1
-    final = Block.from_dict(_get(nodes[0]["rpc"], f"/chain/block/{level}"))
-    assert final.hash_hex() in locked                      # the locked payload, not a new one
-    headers = [[json.dumps(b["header"], sort_keys=True) for b in _blocks(n["rpc"], common)]
+    final = _get(nodes[0]["rpc"], f"/chain/block/{level}")
+    assert final["hash"] in locked                         # the locked payload, not a new one
+    headers = [[json.dumps(b["block"]["header"], sort_keys=True) for b in _blocks(n["rpc"], common)]
                for n in nodes]
     assert all(h == headers[0] for h in headers)
-    genesis = d["genesis"]
-    fresh = Chain(build_genesis_block(genesis), genesis["validators"],
-                  initial_state=initial_state_from_genesis(genesis))
-    for blk in _blocks(nodes[3]["rpc"], common):
-        fresh.append(Block.from_dict(blk), require_quorum=True)
+    head = _get(nodes[3]["rpc"], f"/chain/block/{common}")["hash"]
+    assert _verified(d["genesis"], _blocks(nodes[3]["rpc"], common)) == head
     for i in range(N):
         assert "submitted slashing evidence" not in (d["path"] / f"node{i}.log").read_text(
             errors="replace")

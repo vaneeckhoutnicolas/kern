@@ -22,10 +22,10 @@ address to one network.
 Every byte rule here is held by the vectors of tests/vectors/kern, which
 tests/profile_reference.py and a Go program reproduce independently.
 
-Nothing in the node uses this module yet: it still hashes with BLAKE2b and
-signs with Ed25519 (docs/cryptographic-inventory.md). The schemas of what
+The node uses this module: every signature it makes or verifies, every hash
+of what it receives and keeps, is one of this profile. The schemas of what
 is signed and what travels are in kern.schemas, and the state with its key
-registry in kern.state: the node uses neither.
+registry in kern.state.
 
 A component key is never used outside the composite (RFC 10073, sections
 3.1 and 9.3). No function here signs with one component, and none returns
@@ -137,20 +137,22 @@ def _refuse_number(literal: str) -> object:
     raise ValueError(f"{literal!r} is not an integer")
 
 
-def decode_canonical(data: bytes) -> object:
+def decode_canonical(data: bytes, nesting_measured: bool = False) -> object:
     """Decode bytes that must be the canonical encoding of their value:
     they are decoded, encoded again and compared. Raises ValueError on
     anything else: white space, another key order, a repeated key, a
     float, an exponent, a leading zero, null, another spelling of a
     string, bytes that are not UTF-8, arrays and objects nested more than
-    MAX_NESTING deep.
+    MAX_NESTING deep. With `nesting_measured`, the caller has measured the
+    nesting of the bytes already, and it is not measured again.
 
     This is the check of reception. Whether an object has the fields of
     its schema is another check, made by whoever knows the schema.
     """
     if not isinstance(data, bytes):
         raise ValueError("canonical JSON is a string of bytes")
-    _check_nesting(data)
+    if not nesting_measured:
+        _check_nesting(data)
     try:
         value = json.loads(data.decode("utf-8"), parse_float=_refuse_number, parse_constant=_refuse_number)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:

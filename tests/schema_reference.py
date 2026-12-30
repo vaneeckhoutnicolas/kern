@@ -21,11 +21,12 @@ and how a request for blocks finds its answer. Chapter 3: what is hashed
 outside blocks. Rollup batches, forced inclusion requests, states of the
 Mini-EVM and verifier keys.
 
-Nothing here is used by the node, which still writes the formats of
-sections 2.1 to 2.7 of that document. The byte rules all schemas share
-(canonical JSON, the hash function, Merkle trees, text forms, addresses)
-are those of tests/profile_reference.py, the reference of the frozen
-signature profile, which this file imports and does not change.
+The node does not read this file: it uses kern.schemas, kern.state and
+kern.transition, and the tests compare what they answer with what this file
+answers. The byte rules all schemas share (canonical JSON, the hash
+function, Merkle trees, text forms, addresses) are those of
+tests/profile_reference.py, the reference of the frozen signature profile,
+which this file imports and does not change.
 """
 
 from __future__ import annotations
@@ -187,6 +188,22 @@ class Bool(Type):
 
     def words(self):
         return "`true` or `false`"
+
+
+class OnlyTrue(Type):
+    """`true`, and no other value: what an object says by a member it may
+    leave out, so that one meaning has one sequence of bytes."""
+
+    json = "boolean"
+
+    def check(self, value, cx, where):
+        if not isinstance(value, bool):
+            refuse("wrong_type", where, "true or false")
+        if value is not True:
+            refuse("out_of_range", where, "true")
+
+    def words(self):
+        return "`true`"
 
 
 @dataclass(frozen=True)
@@ -1249,6 +1266,10 @@ BALLOT = Choice(("yes", "no", "abstain"))
 BALLOTS = Map(ADDRESS, BALLOT, 0, LIMITS["validators"])
 STILL_HELD = Int(0, ROUND_MAX, "in blocks")       # a period that can be none at all
 SPACING = Int(1, ROUND_MAX, "in seconds")         # the least time between two blocks: never none at all
+LATENESS = Int(1, ROUND_MAX, "in seconds")        # how far behind a clock a first proposal may be dated
+LENGTH_MS = Int(1, ROUND_MAX, "in milliseconds")  # a length of time: never none at all
+EXECUTIONS = Int(1, ROUND_MAX, "in a block")      # executions of the language: never none at all
+ADDED_BYTES = Int(1, ROUND_MAX, "in bytes")       # what contracts add to a state: never none at all
 
 
 def _tranches_add_up(holding, cx, where):
@@ -1413,10 +1434,28 @@ def _bounds_in_order(parameters, cx, where):
         refuse("inconsistent", _join(where, "i_min_ppm"), "above i_max_ppm")
 
 
+# The most a transaction pays to the fee floor, in mukrn: 100 KRN. The largest transaction a block can carry has
+# as many bytes as a transaction may, since `max_block_bytes` is never lower.
+FEE_FLOOR_CAP = 100_000_000
+
+
+def largest_floor(values: Mapping[str, int]) -> int:
+    """The floor of the largest transaction a block can carry, by the two
+    values of the floor that `values` holds, 0 for one it does not hold."""
+    return values.get("fee_floor_base", 0) + values.get("fee_floor_per_byte", 0) * LIMITS["transaction_bytes"]
+
+
+def _floor_within_its_cap(parameters, cx, where):
+    if largest_floor(parameters) > FEE_FLOOR_CAP:
+        refuse("inconsistent", _join(where, "fee_floor_per_byte"), "a floor above 100,000,000")
+
+
 # The nine parameters a protocol proposal can change (section 9.5), each one
 # with the range it has there. In the state every one of them has a value.
 STATE_PARAMETERS = Obj("state parameters", [(name, type_, "required") for name, type_, _ in PARAMETERS.fields], [
     ("`i_min_ppm` is not above `i_max_ppm`.", _bounds_in_order),
+    (f"`fee_floor_base` plus {number(LIMITS['transaction_bytes'])} times `fee_floor_per_byte`, the floor of the "
+     f"largest transaction, is not above {number(FEE_FLOOR_CAP)}.", _floor_within_its_cap),
 ])
 
 
@@ -1448,6 +1487,12 @@ CONSTANTS = Obj("constants", [
     ("treasury_bond", AMOUNT, "required"),
     ("backup_key_delay_blocks", PERIOD, "required"),
     ("min_block_seconds", SPACING, "required"),
+    ("behind_seconds", LATENESS, "required"),
+    ("declaration_blocks", PERIOD, "required"),
+    ("emergency_round_ms", LENGTH_MS, "required"),
+    ("creations_per_block", EXECUTIONS, "required"),
+    ("calls_per_block", EXECUTIONS, "required"),
+    ("contract_bytes_per_block", ADDED_BYTES, "required"),
 ], [
     ("`delegation_unbonding_blocks` is not lower than `epoch_blocks`.", _unbonding_covers_an_epoch),
     ("`guardian_delay_blocks` is not above `treasury_release_blocks`.", _others_can_release),
@@ -1509,8 +1554,9 @@ def _validators_once(state, cx, where):
     listed = _listed(state)
     if len(set(listed)) != len(listed):
         refuse("inconsistent", _join(where, "validators"), "an address twice")
-    if [entry["address"] for entry in state["consensus_set"]] != listed:
-        refuse("inconsistent", _join(where, "consensus_set"), "not the addresses of validators, in their order")
+    for name in ("consensus_set", "draw_weights"):
+        if [entry["address"] for entry in state[name]] != listed:
+            refuse("inconsistent", _join(where, name), "not the addresses of validators, in their order")
 
 
 def _validators_have_keys(state, cx, where):
@@ -1794,6 +1840,8 @@ STATE = Obj("state", [
     ("keys", Map(ADDRESS, List(KEY_ENTRY, 1, None), 0, None), "required"),
     ("validators", List(VALIDATOR, 1, LIMITS["validators"]), "required"),
     ("consensus_set", List(VALIDATOR, 1, LIMITS["validators"]), "required"),
+    ("draw_hash", HASH, "required"),
+    ("draw_weights", List(VALIDATOR, 1, LIMITS["validators"]), "required"),
     ("delegations", Map(ADDRESS, DELEGATION, 0, None), "required"),
     ("delegation_unbonding", List(UNBONDING, 0, None), "required"),
     ("attestations", Map(HASH, ATTESTATION, 0, None), "required"),
@@ -1802,7 +1850,8 @@ STATE = Obj("state", [
     ("parameters", STATE_PARAMETERS, "required"),
     ("constants", CONSTANTS, "required"),
 ], [
-    ("`validators` holds an address once, and `consensus_set` holds the same addresses in the same order.",
+    ("`validators` holds an address once, and `consensus_set` and `draw_weights` hold the same addresses in the same "
+     "order.",
      _validators_once),
     ("The weight of a validator in `consensus_set` is not above its stake plus the amounts delegated to it.",
      _weights_are_backed),
@@ -1898,6 +1947,16 @@ def _snapshot_is_the_set(genesis, cx, where):
         refuse("inconsistent", _join(where, "state.consensus_set"), "not validators")
 
 
+def _draws_read_the_snapshot(genesis, cx, where):
+    if genesis["state"]["draw_weights"] != genesis["state"]["consensus_set"]:
+        refuse("inconsistent", _join(where, "state.draw_weights"), "not consensus_set")
+
+
+def _seed_of_zeros(genesis, cx, where):
+    if set(genesis["state"]["draw_hash"]) != {"0"}:
+        refuse("inconsistent", _join(where, "state.draw_hash"), "not 48 bytes of zeros")
+
+
 class Genesis(Obj):
     """A genesis is read on the network it names: its `network_id` is in
     the checksum of every address it holds, whatever network the reader
@@ -1916,12 +1975,15 @@ GENESIS = Genesis("genesis", [
     ("network_id", NETWORK, "required"),
     ("timestamp", TIME, "required"),
     ("state", STATE, "required"),
+    ("holds_value", OnlyTrue(), "optional"),
 ], [
     ("The `level` of `state` is 0.", _starts_at_zero),
     ("`nonces`, `contracts`, `delegations`, `delegation_unbonding`, `attestations`, `consensus_slashes` and the two "
      "lists of `governance` are empty.", _nothing_yet),
     ("Each validator has one key, current from level 0.", _keys_of_validators),
     ("`consensus_set` is `validators`.", _snapshot_is_the_set),
+    ("The `draw_hash` of `state` is 48 bytes of zeros.", _seed_of_zeros),
+    ("`draw_weights` is `consensus_set`.", _draws_read_the_snapshot),
 ])
 
 SCHEMAS.update({"state": STATE, "account": ACCOUNT, "genesis": GENESIS})
@@ -2013,6 +2075,18 @@ def _moved(table: dict, address: str, by: int) -> None:
 
 def _too_large(parameters: dict, transactions: list[dict]) -> bool:
     return sum(transaction_size(tx) for tx in transactions) > parameters["max_block_bytes"]
+
+
+def _too_many(constants: dict, transactions: list[dict]) -> bool:
+    """More creations, or more calls, than the constants allow a block: counted by their kind (section 9.18)."""
+    kinds = [tx["kind"] for tx in transactions]
+    return kinds.count("originate") > constants["creations_per_block"] or \
+        kinds.count("call") > constants["calls_per_block"]
+
+
+def _weighed(state: dict) -> int:
+    """What the contracts of a state weigh: the bytes of the canonical JSON of the entry of each (section 9.18)."""
+    return sum(len(ref.canonical_json(contract)) for contract in state["contracts"].values())
 
 
 def _charged(state: dict, balances: dict, nonces: dict, proposer: str, tx: dict) -> str | None:
@@ -2182,7 +2256,7 @@ DECIDING_RULES = [
     "A proposal whose vote does not pass is rejected.",
     "A protocol proposal whose second vote passes is activated: its `params` replace the parameters of those "
     "names, and its `swap` sets `state_root_function`. It is rejected instead when its `params` would leave "
-    "`i_min_ppm` above `i_max_ppm`.",
+    "`i_min_ppm` above `i_max_ppm`, or the floor of the largest transaction above 100,000,000.",
     "A treasury proposal whose vote passes is not paid: it waits, in the phase `passed`, and its bond stays held.",
     "A payment that still waits at the end of `passed` is rejected.",
     "The bond of a proposal that is activated returns to its submitter. Half the bond of a proposal that is "
@@ -2211,7 +2285,7 @@ def decide(before: dict, protocol: list[dict], treasury: list[dict]) -> dict:
 
     for proposal in protocol:
         after = {**parameters, **proposal["payload"].get("params", {})}
-        if proposal["passes"] and after["i_min_ppm"] <= after["i_max_ppm"]:
+        if proposal["passes"] and after["i_min_ppm"] <= after["i_max_ppm"] and largest_floor(after) <= FEE_FLOOR_CAP:
             parameters = after
             function = proposal["payload"].get("to", function)
             phases["protocol"].append("activated")
@@ -2383,6 +2457,8 @@ PROPOSING_RULES = {
     "not_by_a_validator": "A `governance_propose` of the protocol track is sent by a validator.",
     "known_proposal": "No proposal of its track, in the state, has its identifier.",
     "crossed_rates": "Its `params` do not hold an `i_min_ppm` above their `i_max_ppm`.",
+    "floor_above_its_cap": "Its `params` do not put the floor of the largest transaction above 100,000,000, with 0 "
+                           "for a value of the floor they do not hold.",
     "bond_not_held": "Its sender holds the bond of its track.",
     "voter_not_a_validator": "A `governance_vote` is sent by a validator.",
     "unknown_proposal": "It names a proposal of its `track`, in the state.",
@@ -2411,6 +2487,8 @@ def _governed(network_id: bytes, tables: dict, bonds: Mapping[str, int], level: 
             return "known_proposal"
         if "i_min_ppm" in rates and "i_max_ppm" in rates and rates["i_min_ppm"] > rates["i_max_ppm"]:
             return "crossed_rates"
+        if largest_floor(rates) > FEE_FLOOR_CAP:
+            return "floor_above_its_cap"
         if balances.get(sender, 0) < bond:
             return "bond_not_held"
         _moved(balances, sender, -bond)
@@ -2532,6 +2610,9 @@ CONTRACT_RULES = {
     "execution_refused": "The execution succeeds: no `require` refuses, no value leaves the type `value`, the "
                          "execution stays within its 10,000 steps and its 64 levels, and the invariants hold on the "
                          "storage it leaves.",
+    "adds_too_much": "What it adds by itself to its contract is `contract_bytes_per_block` bytes at most, in what a "
+                     "contract weighs (section 9.18): for an origination, the contract it creates; for a call, its "
+                     "storage once it has run, less its storage before.",
 }
 CONTRACT_TABLES = ("balances", "contracts")
 DEFAULTS = {"int": 0, "bool": False, "string": ""}                  # a field of the type `address` has none
@@ -2596,7 +2677,7 @@ def _is_a_name(text: str) -> bool:
     return True
 
 
-def _contracted(network_id: bytes, tables: dict, tx: dict, says: Callable[[dict], Any]) -> str:
+def _contracted(network_id: bytes, tables: dict, bound: int, tx: dict, says: Callable[[dict], Any]) -> str:
     """An `originate` or a `call` on the tables of a state: `originated`,
     `called`, or the rule that makes it fail, in which case nothing has
     changed. `says` answers for the language."""
@@ -2620,7 +2701,10 @@ def _contracted(network_id: bytes, tables: dict, tx: dict, says: Callable[[dict]
                     "storage": storage}
         if not says({"asks": "holds", "code": code, "receives": receives}):
             return "invariant_refused"
-        contracts[address] = {"code": code, "storage": copy.deepcopy(storage)}
+        created = {"code": code, "storage": copy.deepcopy(storage)}
+        if len(ref.canonical_json(created)) > bound:
+            return "adds_too_much"
+        contracts[address] = created
         return "originated"
     recipient, amount = tx["recipient"], tx["amount"]
     contract = contracts.get(recipient)
@@ -2638,6 +2722,9 @@ def _contracted(network_id: bytes, tables: dict, tx: dict, says: Callable[[dict]
                  "receives": receives})
     if left is None:
         return "execution_refused"
+    # The code stays, so that what the call adds is what its storage grows by.
+    if len(ref.canonical_json(left)) - len(ref.canonical_json(contract["storage"])) > bound:
+        return "adds_too_much"
     _moved(balances, sender, -amount)
     _moved(balances, recipient, amount)
     contract["storage"] = copy.deepcopy(left)
@@ -2646,9 +2733,10 @@ def _contracted(network_id: bytes, tables: dict, tx: dict, says: Callable[[dict]
 
 def contract(network_id: bytes, before: dict, transactions: list[dict], language: Any) -> dict:
     """What the originations and the calls of a block do. `before` holds
-    `balances` and `contracts`. These are whole transactions: the address
-    of a contract comes from the identifier of the transaction that
-    originates it. `language` answers for the language, question by
+    `balances`, `contracts` and the constant `contract_bytes_per_block`,
+    under its name. These are whole transactions: the address of a
+    contract comes from the identifier of the transaction that originates
+    it. `language` answers for the language, question by
     question (`says`), and is told when everything is asked (`done`): a
     `Said`, which reads the answers a vector carries, or anything that has
     these two methods.
@@ -2656,7 +2744,8 @@ def contract(network_id: bytes, before: dict, transactions: list[dict], language
     Returns what each transaction did, `originated` or `called`, or the
     rule that makes it fail; then the two tables as they leave them."""
     tables = copy.deepcopy({name: before[name] for name in CONTRACT_TABLES})
-    did = [_contracted(network_id, tables, tx, lambda question, at=i: language.says(at, question))
+    did = [_contracted(network_id, tables, before["contract_bytes_per_block"], tx,
+                       lambda question, at=i: language.says(at, question))
            for i, tx in enumerate(transactions)]
     language.done()
     return {"did": did, **tables}
@@ -2917,6 +3006,12 @@ def slash(before: dict, operations: list[dict]) -> dict:
 
 WHOLE_BLOCK_RULES = {
     "wrong_level": "The `level` of its header is the `level` of the state plus 1.",
+    "too_many_executions": "It holds `creations_per_block` transactions of the kind `originate` at most, and "
+                           "`calls_per_block` of the kind `call` at most.",
+    "contracts_grow_too_much": "It adds `contract_bytes_per_block` bytes to the contracts of the state at most: what "
+                               "they weigh once its transactions are applied, less what they weighed before it. A "
+                               "contract weighs the bytes of the canonical JSON of its entry in `contracts`, its "
+                               "`code` and its `storage`.",
     "wrong_state_root": "The `state_root` of its header is the root of the state the block leads to, computed by "
                         "the function that state names.",
 }
@@ -2989,7 +3084,7 @@ def _operated(network_id: bytes, state: dict, tx: dict, says: Callable[[dict], A
     if kind in ("attest", "revoke_attestation"):
         return _attested(network_id, state, level, tx) not in ATTESTING_RULES
     if kind in ("originate", "call"):
-        return _contracted(network_id, state, tx, says) not in CONTRACT_RULES
+        return _contracted(network_id, state, constants["contract_bytes_per_block"], tx, says) not in CONTRACT_RULES
     if kind == "rotate_key":
         return _rotated(state["keys"], level, tx) not in ROTATING_RULES
     outcome = _reported(state, state["governance"]["protocol"], state["level"],
@@ -3064,12 +3159,19 @@ def transition(network_id: bytes, state: dict, block: dict, language: Any = None
         return {"valid": False, "rule": "wrong_level"}
     if _too_large(state["parameters"], transactions):
         return {"valid": False, "rule": "block_too_large"}
+    if _too_many(state["constants"], transactions):
+        return {"valid": False, "rule": "too_many_executions"}
     if proposer not in _listed(state):
         raise ValueError("the proposer of a whole block of these vectors is a validator")
     new = copy.deepcopy(state)
     balances, constants = new["balances"], new["constants"]
     language = Said() if language is None else language
     new["level"] = level                                                                 # step 1
+    opens = level % constants["epoch_blocks"] == 0
+    if opens:                                          # what stood before the block, for the draws of the next epoch
+        new["draw_weights"] = [{"address": validator["address"],
+                                "stake": validator["stake"] + _delegated(state, validator["address"])}
+                               for validator in state["validators"]]
     failed = []
     for i, tx in enumerate(transactions):                                                # step 2
         rule = _charged(new, balances, new["nonces"], proposer, tx) or _keyed(network_id, new["keys"], level, tx)
@@ -3078,6 +3180,8 @@ def transition(network_id: bytes, state: dict, block: dict, language: Any = None
         if not _operated(network_id, new, tx, lambda question, at=i: language.says(at, question)):
             failed.append(i)
     language.done()
+    if _weighed(new) - _weighed(state) > constants["contract_bytes_per_block"]:
+        return {"valid": False, "rule": "contracts_grow_too_much"}
     minted = reward(new, proposer)                                                       # step 3
     for address, amount in minted["credits"].items():
         _moved(balances, address, amount)
@@ -3097,10 +3201,11 @@ def transition(network_id: bytes, state: dict, block: dict, language: Any = None
         new["governance"][track] = [proposal for proposal in new["governance"][track]
                                     if "ended_at" not in proposal or proposal["ended_at"] + period != level]
     new["consensus_slashes"] = [vote for vote in new["consensus_slashes"] if vote["level"] + period != level]
-    if level % constants["epoch_blocks"] == 0:                                           # step 8
+    if opens:                                                                            # step 8
         new["consensus_set"] = [{"address": validator["address"],
                                  "stake": validator["stake"] + _delegated(new, validator["address"])}
                                 for validator in new["validators"]]
+        new["draw_hash"] = header["parent_hash"]                       # the seed of the draws of the next epoch
     return {"valid": True, "state": new, "failed": failed}
 
 
@@ -3114,10 +3219,10 @@ def apply(network_id: bytes, state: dict, block: dict, language: Any = None) -> 
 
 
 # -- the moment of a block (section 9.7) ---------------------------------------
-# One rule of a block and one thing a node does. The rule reads two headers
-# and a constant of the network, and no state: any client checks it on a
-# whole history. What a node does reads its own clock, so it says nothing of
-# the block itself.
+# One rule of a block, one thing a node does and one thing a validator does.
+# The rule reads two headers and a constant of the network, and no state: any
+# client checks it on a whole history. The other two read a clock, so they
+# say nothing of the block itself.
 
 CADENCE_RULES = {
     "too_soon": "The `timestamp` of a block is at least the `timestamp` of its parent plus `min_block_seconds`.",
@@ -3126,6 +3231,8 @@ CLOCK_SECONDS = 10                                 # how far ahead of its clock 
 CLOCK_RULES = [
     f"A node does not apply a block whose `timestamp` is more than {CLOCK_SECONDS} seconds ahead of its clock, "
     "and a validator does not vote for one.",
+    "A validator does not vote for the block of a first proposal whose `timestamp` is more than `behind_seconds` "
+    "behind its clock.",
 ]
 
 
@@ -3149,6 +3256,16 @@ def ahead(header: dict, clock: int) -> bool:
     `timestamp` is. The block is not invalid: the same node applies it
     once its clock has caught up."""
     return header["timestamp"] - clock > CLOCK_SECONDS
+
+
+def behind(constants: Mapping[str, int], header: dict, clock: int) -> bool:
+    """Whether a block is dated too far behind a clock for a validator to
+    vote for it as the block of a first proposal: more than
+    `behind_seconds`, which `constants` holds and the genesis fixes. A
+    block proposed again keeps the moment of its first proposal, and is
+    not judged so. The block is not invalid: a node applies it, final,
+    whenever it comes. `clock` is read as for `ahead`."""
+    return clock - header["timestamp"] > constants["behind_seconds"]
 
 
 # -- one request for blocks at a time (section 9.8) ---------------------------

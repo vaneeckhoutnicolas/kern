@@ -47,25 +47,29 @@ Key design points
 - **State roots, not full state.** Kern stores only the L2 state root,
   the batch metadata, and the L2 transaction hash list. Full L2 state
   reconstruction is the rollup operator's responsibility.
+
+Structure version 1
+-------------------
+
+A batch is an object of structure version 1 (docs/api-stability.md,
+section 9.20): eight fields that its sequencer signs, in the context
+`kern.batch`, and the signature. Its hash, and the hash of the program it
+executed, are H with the network identifier, as kern.schemas computes
+them. A batch carries no key: the key that verifies it is the one the key
+registry holds for its sequencer (section 9.14), which whoever posts the
+batch reads and gives. What a rollup notes about a batch, the level at
+which it was posted and where it stands, is kept beside the batch
+(`PostedBatch`), and is neither hashed nor signed. A rollup lives on one
+network, the one its state is given.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from .crypto import (
-    KernKeypair,
-    blake2b256,
-    pubkey_from_b58,
-    signature_from_b58,
-    verify,
-    address_from_pubkey,
-)
+from . import keys, schemas
 
 
 # ---------------------------------------------------------------------------
@@ -74,15 +78,15 @@ from .crypto import (
 
 @dataclass
 class Rollup:
-    """Static descriptor of a registered rollup."""
+    """Static descriptor of a registered rollup. Its sequencer is an
+    address: the key that verifies its batches is in the key registry."""
 
-    rollup_id: str                       # human-readable identifier (e.g. "kern-evm-1")
+    rollup_id: str                       # a `rollup` of section 9.2 (e.g. "kern-evm-1")
     bridge_address: str                  # kn1... address of the bridge contract on L1
     sequencer_address: str               # kn1... address authorized to post batches
-    sequencer_pubkey: str                # kpk... pubkey for signature verification
     sequencer_bond: int                  # mukrn locked as fraud-proof collateral
     challenge_window_seconds: int = 7 * 24 * 3600  # 7 days
-    genesis_state_root: str = "0" * 64
+    genesis_state_root: str = "0" * (2 * keys.HASH_BYTES)   # a `hash`: the state before the first batch
     # Versioning: which L2 protocol version this rollup runs (EVM-Shanghai,
     # EVM-Cancun, custom-WASM, etc.). Future amendments may upgrade this.
     l2_protocol: str = "evm-shanghai"
@@ -92,7 +96,6 @@ class Rollup:
             "rollup_id": self.rollup_id,
             "bridge_address": self.bridge_address,
             "sequencer_address": self.sequencer_address,
-            "sequencer_pubkey": self.sequencer_pubkey,
             "sequencer_bond": self.sequencer_bond,
             "challenge_window_seconds": self.challenge_window_seconds,
             "genesis_state_root": self.genesis_state_root,
@@ -117,74 +120,80 @@ class BatchStatus(str, Enum):
 
 @dataclass
 class Batch:
-    """A batch of L2 transactions, with the resulting state-root commitment."""
+    """A batch of L2 transactions, with the resulting state-root
+    commitment: the nine fields of a rollup batch of structure version 1,
+    in the order of section 9.20. `signature` is the text of the signature
+    of the sequencer, which a batch has once it is signed."""
 
     rollup_id: str
     batch_index: int                          # 0, 1, 2, ...
     parent_state_root: str                    # state root before this batch
     state_root: str                           # state root after applying this batch
     tx_hashes: List[str]                      # hashes of the L2 transactions, in order
-    tx_data_hash: str                         # blake2b of the concatenated raw tx data
-    timestamp: int                            # unix epoch at which this was posted
+    tx_data_hash: str                         # H("kern.rollup.program", ...) of the program executed
+    timestamp: int                            # the moment the sequencer gives the batch
     sequencer: str                            # kn1...
-    sequencer_pubkey: str
     signature: Optional[str] = None
-    # L1-side bookkeeping (set by the bridge contract on posting):
-    posted_at_level: Optional[int] = None     # Kern level at which this was accepted
-    status: BatchStatus = BatchStatus.PENDING
-
-    def _signed_payload(self) -> bytes:
-        d = {
-            "rollup_id": self.rollup_id,
-            "batch_index": self.batch_index,
-            "parent_state_root": self.parent_state_root,
-            "state_root": self.state_root,
-            "tx_hashes": list(self.tx_hashes),
-            "tx_data_hash": self.tx_data_hash,
-            "timestamp": self.timestamp,
-            "sequencer": self.sequencer,
-            "sequencer_pubkey": self.sequencer_pubkey,
-        }
-        return json.dumps(d, sort_keys=True, separators=(",", ":")).encode("utf-8")
-
-    def sign(self, kp: KernKeypair) -> None:
-        if kp.address != self.sequencer:
-            raise ValueError("keypair does not match sequencer")
-        self.signature = kp.sign_b58(self._signed_payload())
-
-    def verify_signature(self) -> bool:
-        if self.signature is None:
-            return False
-        try:
-            pk = pubkey_from_b58(self.sequencer_pubkey)
-            if address_from_pubkey(pk) != self.sequencer:
-                return False
-            sig = signature_from_b58(self.signature)
-            return verify(pk, self._signed_payload(), sig)
-        except Exception:
-            return False
-
-    def hash(self) -> bytes:
-        return blake2b256(self._signed_payload(), key=b"kern.batch")
-
-    def hash_hex(self) -> str:
-        return self.hash().hex()
 
     def to_dict(self) -> dict:
-        return {
-            "rollup_id": self.rollup_id,
-            "batch_index": self.batch_index,
-            "parent_state_root": self.parent_state_root,
-            "state_root": self.state_root,
-            "tx_hashes": list(self.tx_hashes),
-            "tx_data_hash": self.tx_data_hash,
-            "timestamp": self.timestamp,
-            "sequencer": self.sequencer,
-            "sequencer_pubkey": self.sequencer_pubkey,
-            "signature": self.signature,
-            "posted_at_level": self.posted_at_level,
-            "status": self.status.value,
-        }
+        """The batch as an object of section 9.20, without `signature` until
+        it is signed: a field without a value is absent."""
+        written = {item.name: getattr(self, item.name) for item in fields(self)}
+        if isinstance(self.tx_hashes, (list, tuple)):
+            written["tx_hashes"] = list(self.tx_hashes)
+        if self.signature is None:
+            del written["signature"]
+        return written
+
+    @classmethod
+    def from_dict(cls, batch: Mapping[str, Any]) -> "Batch":
+        """A batch from an object that holds its fields and no other.
+        Whether it is an object of section 9.20 is for kern.schemas to
+        say."""
+        given: Dict[str, Any] = dict(batch)
+        if isinstance(given.get("tx_hashes"), list):
+            given["tx_hashes"] = list(given["tx_hashes"])
+        return cls(**given)
+
+    def sign(self, keypair: keys.Keypair) -> None:
+        """Sign the batch with `keypair`, in the context `kern.batch`, on the
+        network of the key. The key that verifies it is the one the registry
+        holds for the sequencer at the level where the batch is posted
+        (section 9.14); after a rotation, that key is not the one the
+        address was made from. `RollupState.post_batch` verifies with it."""
+        self.signature = schemas.sign_batch(keypair, self.to_dict())
+
+    def verify_signature(self, network_id: bytes, public_key: Optional[bytes]) -> bool:
+        """Whether the batch is signed by `public_key` on the network
+        `network_id`, in the context `kern.batch`: both parts of the
+        signature must hold. The key is the one the registry holds for the
+        sequencer, which a batch never carries. Never raises: no key, no
+        signature, or a signature text that is not one, verify nothing."""
+        if public_key is None or self.signature is None:
+            return False
+        try:
+            return schemas.verify_batch(network_id, self.to_dict(), public_key)
+        except ValueError:
+            return False
+
+    def hash(self, network_id: bytes) -> bytes:
+        """H("kern.batch", ...) of the batch without its signature, on the
+        network `network_id` (section 9.20)."""
+        return schemas.batch_hash(network_id, self.to_dict())
+
+    def hash_hex(self, network_id: bytes) -> str:
+        return self.hash(network_id).hex()
+
+
+@dataclass
+class PostedBatch:
+    """What a rollup keeps about a batch it took: the batch, the level of
+    the chain at which it was posted, and where it stands. Only the batch
+    is hashed and signed."""
+
+    batch: Batch
+    posted_at_level: int
+    status: BatchStatus = BatchStatus.PENDING
 
 
 # ---------------------------------------------------------------------------
@@ -214,8 +223,9 @@ class FraudProof:
 
     Commitment convention for the reference EVM rollup: a batch's
     `parent_state_root` and `state_root` are the mini-EVM state
-    commitments (VmState.commitment_hex) before and after executing the
-    batch program, and `tx_data_hash` is `program_hash(code)`.
+    commitments (VmState.commitment_hex, on the network of the rollup)
+    before and after executing the batch program, and `tx_data_hash` is
+    `program_hash(network_id, code)`.
 
     `witness_data` must carry {"n_steps": int >= 1}, the length of the
     execution trace both parties bisect over.
@@ -238,10 +248,12 @@ class FraudProof:
         return True, "ok"
 
 
-def program_hash(code: bytes) -> str:
+def program_hash(network_id: bytes, code: bytes) -> str:
     """Binding between a batch and the program executed for it:
-    batch.tx_data_hash must equal program_hash(code)."""
-    return blake2b256(code, key=b"kern.rollup.program").hex()
+    batch.tx_data_hash must equal program_hash(network_id, code), the text
+    of H("kern.rollup.program", ...) of the bytes that are run, on the
+    network of the rollup (section 9.20)."""
+    return schemas.program_hash(network_id, code).hex()
 
 
 # ---------------------------------------------------------------------------
@@ -250,10 +262,12 @@ def program_hash(code: bytes) -> str:
 
 @dataclass
 class RollupState:
-    """L1-side state of one rollup."""
+    """L1-side state of one rollup, on the network `network_id`: the
+    network of every hash and every signature it checks."""
 
     rollup: Rollup
-    batches: List[Batch] = field(default_factory=list)
+    network_id: bytes
+    batches: List[PostedBatch] = field(default_factory=list)
     # Active challenge per batch index (only one challenge in flight per batch).
     active_challenges: Dict[int, FraudProof] = field(default_factory=dict)
     # Pending withdrawals: each withdrawal references the batch that authorized
@@ -264,13 +278,25 @@ class RollupState:
 
     # ------------------------------------------------------------ posting
 
-    def post_batch(self, batch: Batch, current_level: int, now: int) -> Tuple[bool, str]:
-        """Accept a new batch from the sequencer."""
+    def post_batch(self, batch: Batch, current_level: int, now: int,
+                   sequencer_key: Optional[bytes]) -> Tuple[bool, str]:
+        """Accept a new batch from the sequencer.
+
+        The batch is an object of section 9.20, or nothing of it is read.
+        `sequencer_key` is the key the key registry holds for the sequencer
+        of the rollup, at the level the caller reads it (section 9.14): the
+        signature is verified with that key, on the network of the rollup,
+        and with no other. What the rollup notes, the level and the status,
+        is kept beside the batch."""
+        try:
+            schemas.check("rollup batch", batch.to_dict(), self.network_id)
+        except schemas.Refused as refusal:
+            return False, f"not a rollup batch: {refusal}"
         if batch.rollup_id != self.rollup.rollup_id:
             return False, "rollup_id mismatch"
         if batch.sequencer != self.rollup.sequencer_address:
             return False, "batch not signed by current sequencer"
-        if not batch.verify_signature():
+        if not batch.verify_signature(self.network_id, sequencer_key):
             return False, "invalid sequencer signature"
         if batch.batch_index != self.next_batch_index():
             return False, f"out-of-order batch: expected {self.next_batch_index()}"
@@ -279,34 +305,47 @@ class RollupState:
         if batch.timestamp > now + 300 or batch.timestamp < now - 300:
             return False, "batch timestamp outside acceptable window"
 
-        batch.posted_at_level = current_level
-        batch.status = BatchStatus.PENDING
-        self.batches.append(batch)
+        self.batches.append(PostedBatch(batch=batch, posted_at_level=current_level))
         return True, "ok"
 
     def next_batch_index(self) -> int:
         # Skip reverted batches when computing next index.
         for i in range(len(self.batches) - 1, -1, -1):
             if self.batches[i].status != BatchStatus.REVERTED:
-                return self.batches[i].batch_index + 1
+                return self.batches[i].batch.batch_index + 1
         return 0
 
     def current_state_root(self) -> str:
         for b in reversed(self.batches):
             if b.status != BatchStatus.REVERTED:
-                return b.state_root
+                return b.batch.state_root
         return self.rollup.genesis_state_root
 
     # ------------------------------------------------------------ challenges
 
+    def _position(self, batch_index: int) -> Optional[int]:
+        """Where the batch of number `batch_index` stands among the batches
+        posted: the one of that number that is not reverted, since a
+        reverted batch gives its number to the next batch posted. A number
+        below 0 names no batch."""
+        if isinstance(batch_index, int) and batch_index < 0:
+            return None
+        for position, posted in enumerate(self.batches):
+            if posted.status != BatchStatus.REVERTED and posted.batch.batch_index == batch_index:
+                return position
+        return None
+
     def open_challenge(self, proof: FraudProof, now: int) -> Tuple[bool, str]:
+        """Open a challenge on the batch the proof names by its number."""
         if proof.rollup_id != self.rollup.rollup_id:
             return False, "rollup_id mismatch"
-        if proof.batch_index >= len(self.batches):
+        position = self._position(proof.batch_index)
+        if position is None:
             return False, "no such batch"
-        batch = self.batches[proof.batch_index]
-        if batch.status not in (BatchStatus.PENDING,):
-            return False, f"batch is not challengeable (status={batch.status.value})"
+        posted = self.batches[position]
+        batch = posted.batch
+        if posted.status not in (BatchStatus.PENDING,):
+            return False, f"batch is not challengeable (status={posted.status.value})"
         if now > batch.timestamp + self.rollup.challenge_window_seconds:
             return False, "challenge window expired"
         ok, reason = proof.verify_shape()
@@ -322,7 +361,7 @@ class RollupState:
             final_commitment_seq=batch.state_root,
             final_commitment_chal=proof.expected_state_root,
         )
-        batch.status = BatchStatus.CHALLENGED
+        posted.status = BatchStatus.CHALLENGED
         return True, "ok"
 
     def challenge_round(self, batch_index: int, seq_commitment_at_mid: str,
@@ -343,9 +382,10 @@ class RollupState:
         """Decide a challenge by executing the single disputed step.
 
         Preconditions: the bisection has narrowed the dispute to one step;
-        `code` is the batch program (program_hash(code) == tx_data_hash);
-        `pre_state` is the VM state both parties agreed on at step `lo`
-        (its commitment must equal that agreed commitment). A `pre_state`
+        `code` is the batch program (program_hash(network_id, code) ==
+        tx_data_hash); `pre_state` is the VM state both parties agreed on at
+        step `lo` (its commitment on the network of the rollup must equal
+        that agreed commitment). A `pre_state`
         that is not a state of the Mini-EVM (its sizes, the type and the
         range of every field) is turned away before it is hashed, and so
         is a program beyond the limit of the machine: the challenge stays
@@ -367,10 +407,14 @@ class RollupState:
             return False, "no active challenge"
         if not bis.is_ready_for_single_step:
             return False, "bisection not finished"
-        batch = self.batches[batch_index]
+        position = self._position(batch_index)
+        if position is None:
+            return False, "no active challenge"
+        posted = self.batches[position]
+        batch = posted.batch
         if isinstance(code, (bytes, bytearray)) and len(code) > MAX_CODE_BYTES:
             return False, "code is beyond the limit of the Mini-EVM"  # its length only: nothing is hashed yet
-        if not isinstance(code, (bytes, bytearray)) or program_hash(bytes(code)) != batch.tx_data_hash:
+        if not isinstance(code, (bytes, bytearray)) or program_hash(self.network_id, bytes(code)) != batch.tx_data_hash:
             return False, "code does not match the batch's tx_data_hash"
         agreed = bis.revealed_seq.get(bis.lo)
         if agreed is None or agreed != bis.revealed_chal.get(bis.lo):
@@ -378,9 +422,10 @@ class RollupState:
         reason = not_a_state(pre_state)  # its sizes first, then every field: nothing is hashed yet
         if reason:
             return False, f"pre_state is not a state of the Mini-EVM: {reason}"
-        if pre_state.commitment_hex() != agreed:
+        if pre_state.commitment_hex(self.network_id) != agreed:
             return False, "pre_state does not match the agreed commitment"
         result = single_step_verify(
+            network_id=self.network_id,
             code=bytes(code),
             pre_state=pre_state,
             claimed_post_commitment_seq=bis.revealed_seq[bis.hi],
@@ -390,19 +435,20 @@ class RollupState:
         if result.challenger_wins:
             self._revert_from(batch_index)
             return True, "challenger"
-        batch.status = BatchStatus.PENDING
+        posted.status = BatchStatus.PENDING
         del self.active_challenges[batch_index]
         del self.bisections[batch_index]
         return True, "sequencer"
 
     def _revert_from(self, batch_index: int) -> None:
-        """Revert this batch and every batch on top of it. Private: only
-        resolve_challenge calls it, after an executed step refuted the
-        sequencer."""
-        for b in self.batches[batch_index:]:
+        """Revert the batch of number `batch_index` that is not reverted, and
+        every batch on top of it. Private: only resolve_challenge calls it,
+        after an executed step refuted the sequencer."""
+        position = self._position(batch_index)
+        for b in self.batches[position:] if position is not None else []:
             if b.status != BatchStatus.REVERTED:
                 b.status = BatchStatus.REVERTED
-                self.pending_withdrawals.pop(b.batch_index, None)
+                self.pending_withdrawals.pop(b.batch.batch_index, None)
         self.active_challenges.pop(batch_index, None)
         self.bisections.pop(batch_index, None)
 
@@ -414,9 +460,9 @@ class RollupState:
         newly-finalized batches."""
         finalized: List[int] = []
         for b in self.batches:
-            if b.status == BatchStatus.PENDING and now > b.timestamp + self.rollup.challenge_window_seconds:
+            if b.status == BatchStatus.PENDING and now > b.batch.timestamp + self.rollup.challenge_window_seconds:
                 b.status = BatchStatus.FINAL
-                finalized.append(b.batch_index)
+                finalized.append(b.batch.batch_index)
         return finalized
 
     # ------------------------------------------------------------ withdrawals
@@ -433,7 +479,7 @@ class RollupState:
         out: List[dict] = []
         for b in self.batches:
             if b.status == BatchStatus.FINAL:
-                out.extend(self.pending_withdrawals.get(b.batch_index, []))
+                out.extend(self.pending_withdrawals.get(b.batch.batch_index, []))
         return out
 
 

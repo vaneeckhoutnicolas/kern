@@ -4,17 +4,42 @@
 kern_explorer.indexer
 =====================
 
-Background chain follower. Polls the Kern RPC for new blocks, parses each
-block's transactions, materializes them into the SQLite tables, and
-maintains derived state (account balances, contract storage snapshots,
-attestation registry mirror, slashing log).
+Background chain follower. Polls the Kern RPC for new blocks, reads each
+one as structure version 1 makes it, and writes it into the SQLite tables:
+the block, each of its transactions, and the counters of the accounts that
+send and receive them.
+
+What the node gives is what is written (docs/api-stability.md, sections
+9.5, 9.7 and 9.15): for a level, the final block it holds, its hash, and
+the identifier of each of its transactions, `transaction_ids`, in their
+order; for level 0, the genesis. Each transaction is written under the
+identifier the node gives it, at its place in its block. An answer that is
+not a final block of its level is refused as what it is, InvalidAnswer,
+and nothing of it is written: a transaction without its identifier, two
+under one identifier, a kind that is not in KINDS, a field of its kind that
+is missing or of another type, a parent that is not the block the index
+holds one level below, a certificate that is not that of the hash of the
+block. A level and a transaction are inserted once, and nothing is written
+over them. An index holds one network, the one it read first: a node of
+another network is refused, AnotherNetwork, whatever its head, and so is
+the genesis of another network at level 0.
+
+The tables of contracts, attestations and slashings are written from no
+block: the answer of the node for a block gives no outcome of the
+operation of a transaction (section 9.16), and no identifier of what it
+creates.
 
 Design:
 - Single async task started by the web app at startup
 - One block at a time, in order; if the node is ahead by N blocks we
   catch up sequentially (no parallel fetch — simpler, and devnet/testnet
   block production is slow enough that this is fine)
-- On RPC error, exponential backoff up to 30s, then retry
+- One read of the node for each level, and one of its head when the index
+  has reached the head it knows, within the part of the indexer in the
+  reads the node gives one client (kern_explorer/reads.py)
+- On RPC error, exponential backoff up to 30s, then retry; an answer that
+  is refused is asked for again in the same way. When the node bounds its
+  reads and says how long to wait (`Retry-After`), we wait that long
 - The indexer cursor (latest_indexed_level) is persisted to the `meta`
   table, so restart resumes where it left off
 
@@ -33,11 +58,14 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 import time
-from typing import Optional
+from typing import Any, Optional
 
-from .client import KernRpcClient, KernRpcError
+from .client import ROUND_MAX, KernRpcClient, KernRpcError, is_address, is_hash, is_level, is_network
 from .db import (
+    get_block,
+    get_meta,
     init_schema,
     latest_indexed_level,
     open_db,
@@ -45,6 +73,7 @@ from .db import (
     transaction,
     upsert_account,
 )
+from .reads import INDEXER_READS_MAX, NODE_WINDOW_S, ReadBudget
 
 
 logger = logging.getLogger("heimdall.indexer")
@@ -210,6 +239,134 @@ def compute_vertical_summary(template: Optional[str], storage: Any) -> Optional[
     return None
 
 
+# The fields each kind of transaction has besides those of every transaction, in the order of the table of
+# kinds of kern/schemas.py (docs/api-stability.md, section 9.5). The explorer imports nothing of the node: the
+# table is written here, and tests/test_heimdall_indexer_v1.py holds it equal to the one of the node.
+KINDS: dict[str, tuple[str, ...]] = {
+    "transfer": ("recipient", "amount"),
+    "originate": ("code", "initial_storage"),
+    "call": ("recipient", "amount", "entry", "params"),
+    "governance_propose": ("params",),
+    "governance_vote": ("params",),
+    "release_payment": ("params",),
+    "cancel_payment": ("params",),
+    "slash_equivocation": ("params",),
+    "slash_consensus_equivocation": ("params",),
+    "delegate_stake": ("amount", "params"),
+    "undelegate_stake": (),
+    "attest": ("amount", "params"),
+    "revoke_attestation": ("params",),
+    "slash_attestation_equivocation": ("params",),
+    "rotate_key": ("params",),
+}
+
+# What the fields of the kinds hold, as the indexer reads them: an address, a whole number, a text, an object.
+_FIELD_CHECKS = {
+    "recipient": (is_address, "an address"),
+    "amount": (is_level, "a whole number from 0 to 2^63 - 1"),
+    "entry": (lambda value: isinstance(value, str), "a text"),
+    "code": (lambda value: isinstance(value, str), "a text"),
+    "params": (lambda value: isinstance(value, dict), "an object"),
+    "initial_storage": (lambda value: isinstance(value, dict), "an object"),
+}
+
+# The first wait after an error, and the longest.
+BACKOFF_FIRST_S = 1.0
+BACKOFF_MOST_S = 30.0
+
+
+class InvalidAnswer(ValueError):
+    """An answer of the node that is not what structure version 1 makes
+    it: for a level, a final block of that level, or the genesis at level
+    0. Nothing of it is written."""
+
+    def __init__(self, level: Optional[int], detail: str) -> None:
+        where = "its head" if level is None else f"level {level}"
+        what = "a head" if level is None else "a block"
+        super().__init__(f"the answer of the node for {where} is not {what} of structure version 1: {detail}")
+        self.level = level
+
+
+class AnotherNetwork(ValueError):
+    """A node of another network than the one the index holds: nothing of
+    it is written."""
+
+
+def read_block(level: int, answer: Any) -> dict:
+    """What the indexer writes of the answer of the node for a level: the
+    block, and each of its transactions with the identifier the node gives
+    it, at its place. Nothing is computed, nothing is taken from elsewhere:
+    raises InvalidAnswer on an answer that is not a final block of that
+    level (section 9.7), or at level 0 the genesis (section 9.15)."""
+    if not isinstance(answer, dict):
+        raise InvalidAnswer(level, "not an object")
+    if not is_hash(answer.get("hash")):
+        raise InvalidAnswer(level, "its hash is not 96 hexadecimal digits")
+    if level == 0:
+        # The block of level 0 is computed from the genesis, and is given as the genesis.
+        if "block" in answer or not is_level(answer.get("timestamp")) or not isinstance(answer.get("state"), dict) \
+                or not is_network(answer.get("network_id")):
+            raise InvalidAnswer(level, "not a genesis")
+        return {"level": 0, "network_id": answer["network_id"], "hash": answer["hash"], "parent_hash": None,
+                "timestamp": answer["timestamp"], "proposer": None, "payload_round": None, "state_root": None,
+                "certificate_round": None, "certificate_signatures": None, "transactions": []}
+    block, certificate = answer.get("block"), answer.get("certificate")
+    if not isinstance(block, dict) or not isinstance(certificate, dict):
+        raise InvalidAnswer(level, "no final block, a block and its certificate")
+    header, transactions = block.get("header"), block.get("transactions")
+    if not isinstance(header, dict) or not isinstance(transactions, list):
+        raise InvalidAnswer(level, "a block without its header or its list of transactions")
+    if not is_level(header.get("level")) or header["level"] != level:
+        raise InvalidAnswer(level, f"the header of another level, {header.get('level')!r}")
+    if not is_hash(header.get("parent_hash")) or not is_hash(header.get("state_root")):
+        raise InvalidAnswer(level, "a header whose hashes are not 96 hexadecimal digits")
+    if not is_level(header.get("timestamp")) or not is_level(header.get("payload_round"), ROUND_MAX):
+        raise InvalidAnswer(level, "a header whose moment or round is not a whole number")
+    if not is_address(header.get("proposer")):
+        raise InvalidAnswer(level, "a header whose proposer is not an address")
+    signatures = certificate.get("signatures")
+    if (certificate.get("block_hash") != answer["hash"] or not is_level(certificate.get("round"), ROUND_MAX)
+            or not isinstance(signatures, dict) or not signatures):
+        raise InvalidAnswer(level, "a certificate that is not the certificate of the hash of the block")
+    identifiers = answer.get("transaction_ids")
+    if not isinstance(identifiers, list) or len(identifiers) != len(transactions):
+        raise InvalidAnswer(level, "not one identifier for each of its transactions, from the node")
+    for position, identifier in enumerate(identifiers):
+        if not is_hash(identifier):
+            raise InvalidAnswer(level, f"the identifier of transaction {position} is not 96 hexadecimal digits")
+    if len(set(identifiers)) != len(identifiers):
+        raise InvalidAnswer(level, "two of its transactions under one identifier")
+    read = [_read_transaction(level, position, tx) for position, tx in enumerate(transactions)]
+    return {"level": level, "hash": answer["hash"], "parent_hash": header["parent_hash"],
+            "timestamp": header["timestamp"], "proposer": header["proposer"],
+            "payload_round": header["payload_round"], "state_root": header["state_root"],
+            "certificate_round": certificate["round"], "certificate_signatures": len(signatures),
+            "transactions": list(zip(identifiers, read))}
+
+
+def _read_transaction(level: int, position: int, tx: Any) -> dict:
+    """What the indexer writes of one transaction (section 9.5): the fields
+    of every transaction it keeps, and those of its kind."""
+    if not isinstance(tx, dict):
+        raise InvalidAnswer(level, f"transaction {position} is not an object")
+    kind = tx.get("kind")
+    if not isinstance(kind, str) or kind not in KINDS:
+        named = kind[:64] if isinstance(kind, str) else kind
+        raise InvalidAnswer(level, f"transaction {position} is of no kind of the table of kinds: {named!r}")
+    if not is_address(tx.get("sender")):
+        raise InvalidAnswer(level, f"transaction {position} has a sender that is not an address")
+    for name in ("nonce", "fee", "gas_limit"):
+        if not is_level(tx.get(name)):
+            raise InvalidAnswer(level, f"the {name} of transaction {position} is not a whole number")
+    fields = KINDS[kind]
+    for name in fields:
+        check, what = _FIELD_CHECKS[name]
+        if name not in tx or not check(tx[name]):
+            raise InvalidAnswer(level, f"transaction {position}, a {kind}, has no {name} that is {what}")
+    return {"kind": kind, "sender": tx["sender"], "nonce": tx["nonce"], "fee": tx["fee"],
+            "gas_limit": tx["gas_limit"], **{name: tx.get(name) if name in fields else None for name in _FIELD_CHECKS}}
+
+
 class Indexer:
     """Polling-based chain follower."""
 
@@ -219,144 +376,152 @@ class Indexer:
         self.rpc_base_url = rpc_base_url
         self.poll_interval_s = poll_interval_s
         self._stop = asyncio.Event()
+        self._network_checked = False
+        self._head_level = -1                       # the head of the node, as it last gave it; -1 before
+        self._budget = ReadBudget(INDEXER_READS_MAX, NODE_WINDOW_S)
 
     async def run(self) -> None:
         """Main loop. Returns when self.stop() is called."""
         conn = open_db(self.db_path)
         init_schema(conn)
-        backoff = 1.0
+        backoff = BACKOFF_FIRST_S
 
         async with KernRpcClient(self.rpc_base_url) as rpc:
             while not self._stop.is_set():
                 try:
-                    head = await rpc.head()
-                    head_level = head.get("level", 0)
-                    cursor = latest_indexed_level(conn)
-                    if cursor >= head_level:
+                    if not await self.step(conn, rpc):
                         # Caught up — sleep briefly and re-check
                         await asyncio.sleep(self.poll_interval_s)
-                        backoff = 1.0
-                        continue
-                    # Index one block forward
-                    next_level = cursor + 1
-                    await self._index_block(conn, rpc, next_level)
-                    backoff = 1.0
+                    backoff = BACKOFF_FIRST_S
+                    continue
                 except KernRpcError as e:
+                    # The node may have been started again, on another network: it is asked again.
+                    self._network_checked, self._head_level = False, -1
+                    if e.retry_after is not None:
+                        delay = min(max(e.retry_after, BACKOFF_FIRST_S), BACKOFF_MOST_S)
+                        logger.warning("RPC error: %s (the node says to wait: %.1fs)", e, delay)
+                        await asyncio.sleep(delay)
+                        backoff = BACKOFF_FIRST_S
+                        continue
                     logger.warning("RPC error: %s (backoff %.1fs)", e, backoff)
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, 30.0)
+                except (InvalidAnswer, AnotherNetwork) as e:
+                    self._network_checked, self._head_level = False, -1
+                    logger.error("%s. Nothing of it is written (backoff %.1fs)", e, backoff)
                 except Exception:
                     logger.exception("indexer unexpected error")
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, 30.0)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, BACKOFF_MOST_S)
         conn.close()
 
     def stop(self) -> None:
         self._stop.set()
 
+    async def step(self, conn, rpc: KernRpcClient) -> bool:
+        """Indexes the level above the head of the index, when the node
+        holds it: True when a level is written, False when the index holds
+        the head of the node. The network of the node is compared before
+        its head, and again at each look of an index that has nothing to
+        write: another node may have taken its place. Raises KernRpcError,
+        InvalidAnswer or AnotherNetwork, and then has written nothing."""
+        if not self._network_checked:
+            await self._check_network(conn, rpc)
+        cursor = latest_indexed_level(conn)
+        if cursor >= self._head_level:
+            await self._turn()
+            head = await rpc.head()
+            head_level = head.get("level") if isinstance(head, dict) else None
+            if not is_level(head_level):
+                raise InvalidAnswer(None, "its level is not a whole number")
+            self._head_level = head_level
+        if cursor >= self._head_level:
+            self._network_checked = False
+            return False
+        await self._turn()
+        await self._index_block(conn, rpc, cursor + 1)
+        return True
+
+    async def _turn(self) -> None:
+        """Counts one read of the node, once the part of the indexer has room for it."""
+        while not self._budget.take():
+            await asyncio.sleep(self._budget.free_in_s())
+
+    async def _check_network(self, conn, rpc: KernRpcClient) -> None:
+        """The network of the node, as its health gives it (note, section
+        3.1), is the one the index holds, or the index holds none yet and
+        notes it."""
+        health = await rpc.health()
+        network = health.get("network_id") if isinstance(health, dict) else None
+        if not is_network(network):
+            raise AnotherNetwork("the health of the node gives no identifier of a network, 64 hexadecimal digits")
+        if get_meta(conn, "network_id") is None:
+            set_meta(conn, "network_id", network)
+        self._same_network(conn, network)
+        self._network_checked = True
+
+    def _same_network(self, conn, network: str) -> None:
+        """Raises AnotherNetwork on a network that is not the one the index holds."""
+        held = get_meta(conn, "network_id")
+        if held != network:
+            raise AnotherNetwork(f"this index holds the network {held}, and the node serves the network {network}: "
+                                 "an index is rebuilt from the node, and a new network is read with a new database "
+                                 "(HEIMDALL_DB)")
+
     # --- per-block work --------------------------------------------------
 
     async def _index_block(self, conn, rpc: KernRpcClient, level: int) -> None:
-        """Fetch block at `level`, write its rows, advance the cursor."""
-        block = await rpc.block(level)
-        # The node returns {"hash", "header": {...}, "transactions", ...}
-        # (docs/api.md); older test fixtures put the fields at the top level.
-        header = block.get("header") or {}
-        ts = header.get("timestamp", block.get("timestamp", int(time.time())))
-        block_hash = block.get("hash", "")
-        parent_hash = header.get("parent_hash", block.get("parent_hash"))
-        baker = header.get("proposer", block.get("baker"))
-        txs = block.get("transactions") or block.get("operations") or []
-        tx_count = len(txs)
+        """Fetch block at `level`, write its rows, advance the cursor: all
+        of it in one transaction, or nothing. What says that a block is of
+        the chain the index holds is its parent, and at level 0, which has
+        none, the network of the genesis."""
+        read = read_block(level, await rpc.block(level))
+        if level == 0:
+            self._same_network(conn, read["network_id"])
+        else:
+            below = get_block(conn, level - 1)
+            if below is None or below["hash"] != read["parent_hash"]:
+                raise InvalidAnswer(level, f"its parent is not the block the index holds at level {level - 1}")
         indexed_at = int(time.time())
-
-        # Track which contracts were called this block — we refresh their
-        # storage snapshot from the live RPC after writing the block.
-        called_contracts: set[str] = set()
-
-        with transaction(conn):
-            # Block row
-            conn.execute(
-                "INSERT OR REPLACE INTO blocks(level, hash, parent_hash, timestamp, "
-                "baker, tx_count, indexed_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
-                (level, block_hash, parent_hash, ts, baker, tx_count, indexed_at),
-            )
-            if baker:
-                upsert_account(
-                    conn,
-                    address=baker,
-                    is_validator=1,
-                    last_seen_level=level,
-                )
-
-            for tx in txs:
-                self._index_tx(conn, tx, level, ts)
-                # If it was a CALL to a known contract, schedule a refresh
-                if tx.get("kind") == "call":
-                    recipient = tx.get("recipient")
-                    if recipient:
-                        called_contracts.add(recipient)
-
-            set_meta(conn, "indexer.cursor", str(level))
-
-        # Refresh storage for called contracts (outside the SQLite tx so
-        # the async RPC fetches don't hold the write lock).
-        for addr in called_contracts:
-            try:
-                data = await rpc.contract(addr)
-            except KernRpcError:
-                continue
-            if data is None:
-                continue
-            row = conn.execute(
-                "SELECT skald_template FROM contracts WHERE address = ?", (addr,)
-            ).fetchone()
-            if not row:
-                continue
-            template = row["skald_template"]
-            storage = data.get("storage")
-            summary = compute_vertical_summary(template, storage)
+        try:
             with transaction(conn):
-                from .db import update_contract_storage
-                update_contract_storage(conn, addr, storage, summary, level)
+                conn.execute(
+                    "INSERT INTO blocks(level, hash, parent_hash, timestamp, proposer, payload_round, state_root, "
+                    "certificate_round, certificate_signatures, tx_count, indexed_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (level, read["hash"], read["parent_hash"], read["timestamp"], read["proposer"],
+                     read["payload_round"], read["state_root"], read["certificate_round"],
+                     read["certificate_signatures"], len(read["transactions"]), indexed_at),
+                )
+                if read["proposer"]:
+                    upsert_account(
+                        conn,
+                        address=read["proposer"],
+                        is_validator=1,
+                        last_seen_level=level,
+                    )
+                for position, (identifier, tx) in enumerate(read["transactions"]):
+                    self._index_tx(conn, identifier, position, tx, level, read["timestamp"])
+                set_meta(conn, "indexer.cursor", str(level))
+        except sqlite3.IntegrityError as error:
+            raise InvalidAnswer(level, f"a level or an identifier the index holds already ({error})") from None
 
-        logger.info("indexed block %d (hash=%s txs=%d refreshed=%d)",
-                    level, block_hash[:12], tx_count, len(called_contracts))
+        logger.info("indexed block %d (hash=%s txs=%d)", level, read["hash"][:12], len(read["transactions"]))
 
-    def _index_tx(self, conn, tx: dict, block_level: int, block_ts: int) -> None:
-        """Materialize a single transaction into the txs and derived tables."""
-        kind = tx.get("kind", "unknown")
-        sender = tx.get("sender", "")
-        recipient = tx.get("recipient")
-        amount = int(tx.get("amount", 0) or 0)
-        fee = int(tx.get("fee", 0) or 0)
-        nonce = int(tx.get("nonce", 0) or 0)
-        gas_used = int(tx.get("gas_used", 0) or 0)
-
-        result = tx.get("result") or {}
-        success = 1 if result.get("ok", True) else 0
-        error = result.get("error")
-        extra = result.get("extra") or {}
-
-        params = tx.get("params")
-
-        # Compute or fetch the tx hash; chain RPC should provide it but
-        # fall back to a deterministic identifier if needed.
-        h = tx.get("hash") or f"tx-{block_level}-{nonce}-{sender[:8]}"
-
+    def _index_tx(self, conn, identifier: str, position: int, tx: dict, block_level: int, block_ts: int) -> None:
+        """Writes one transaction under the identifier the node gives it,
+        at its place in its block, and counts it for its sender and its
+        recipient (light cache; chain RPC is source of truth)."""
+        sender, recipient = tx["sender"], tx["recipient"]
         conn.execute(
-            "INSERT OR REPLACE INTO txs(hash, block_level, block_ts, kind, sender, "
-            "recipient, amount, fee, gas_used, nonce, success, error, params_json, extra_json) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO txs(hash, block_level, position, block_ts, kind, sender, recipient, amount, fee, nonce, "
+            "gas_limit, entry, code, params_json, initial_storage_json) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                h, block_level, block_ts, kind, sender, recipient,
-                amount, fee, gas_used, nonce, success, error,
-                json.dumps(params) if params is not None else None,
-                json.dumps(extra) if extra else None,
+                identifier, block_level, position, block_ts, tx["kind"], sender, recipient,
+                tx["amount"], tx["fee"], tx["nonce"], tx["gas_limit"], tx["entry"], tx["code"],
+                json.dumps(tx["params"]) if tx["params"] is not None else None,
+                json.dumps(tx["initial_storage"]) if tx["initial_storage"] is not None else None,
             ),
         )
-
-        # Maintain account counters (light cache; chain RPC is source of truth)
         upsert_account(
             conn, address=sender,
             last_seen_level=block_level,
@@ -368,128 +533,6 @@ class Indexer:
                 last_seen_level=block_level,
                 tx_count_recv=(_get_count(conn, recipient, "tx_count_recv") + 1),
             )
-
-        # Vertical-specific materialization
-        if success:
-            if kind == "originate":
-                self._index_origination(conn, tx, h, block_level, sender, extra)
-            elif kind == "attest":
-                self._index_attestation(conn, tx, h, block_level, block_ts, sender,
-                                        amount, params, extra)
-            elif kind == "revoke_attestation":
-                self._index_revoke(conn, params, block_level)
-            elif kind == "slash_attestation_equivocation":
-                self._index_slash(conn, h, block_level, block_ts, sender, extra, params)
-
-    def _index_origination(self, conn, tx, h, block_level, sender, extra) -> None:
-        contract_addr = extra.get("new_contract") or extra.get("contract_address")
-        if not contract_addr:
-            return
-        code = tx.get("code")
-        initial_storage = tx.get("initial_storage")
-        template = detect_template(code)
-        summary = compute_vertical_summary(template, initial_storage)
-        conn.execute(
-            "INSERT OR REPLACE INTO contracts(address, code, storage_json, skald_template, "
-            "originated_at_level, originated_by, last_refreshed_at_level, vertical_summary_json) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                contract_addr, code,
-                json.dumps(initial_storage) if initial_storage is not None else None,
-                template, block_level, sender, block_level,
-                json.dumps(summary) if summary is not None else None,
-            ),
-        )
-        upsert_account(conn, address=contract_addr, is_contract=1,
-                       first_seen_level=block_level, last_seen_level=block_level)
-
-    def _refresh_contract_after_call(self, conn, rpc_client, contract_addr: str,
-                                     block_level: int) -> None:
-        """Re-fetch a contract's storage from the live RPC and update our snapshot.
-
-        Called after each successful CALL transaction so the dashboards
-        always show recent storage. The fetch is best-effort: on RPC error
-        we leave the previous snapshot in place.
-
-        This refresh happens INSIDE the indexer transaction, but the
-        RPC call itself is async so we accept the coupling cost.
-        """
-        # We import here to avoid circular dependency at module load
-        from .db import update_contract_storage
-        # Look up template
-        row = conn.execute(
-            "SELECT skald_template FROM contracts WHERE address = ?", (contract_addr,)
-        ).fetchone()
-        if not row:
-            return
-        template = row["skald_template"]
-        try:
-            data = rpc_client(contract_addr)
-        except Exception:
-            return
-        if data is None:
-            return
-        storage = data.get("storage")
-        summary = compute_vertical_summary(template, storage)
-        update_contract_storage(conn, contract_addr, storage, summary, block_level)
-
-    def _index_attestation(self, conn, tx, h, block_level, block_ts, sender,
-                           amount, params, extra) -> None:
-        att_id = extra.get("attestation_id")
-        if not att_id:
-            return
-        schema_id = (params or {}).get("schema_id", "")
-        subject = (params or {}).get("subject", "")
-        claim = (params or {}).get("claim", {})
-        # Heuristic: ZK claim if it has proof_system / verifier_key_hash
-        is_zk = 1 if (isinstance(claim, dict) and "proof_system" in claim) else 0
-        conn.execute(
-            "INSERT OR REPLACE INTO attestations(attestation_id, issuer, schema_id, "
-            "subject, claim_json, bond, issued_at_level, issued_at_ts, is_zk) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (att_id, sender, schema_id, subject, json.dumps(claim),
-             amount, block_level, block_ts, is_zk),
-        )
-
-    def _index_revoke(self, conn, params, block_level) -> None:
-        att_id = (params or {}).get("attestation_id")
-        if not att_id:
-            return
-        conn.execute(
-            "UPDATE attestations SET revoked_at_level = ? WHERE attestation_id = ?",
-            (block_level, att_id),
-        )
-
-    def _index_slash(self, conn, h, block_level, block_ts, sender, extra, params) -> None:
-        att1 = (params or {}).get("attestation_id_1")
-        att2 = (params or {}).get("attestation_id_2")
-        conn.execute(
-            "INSERT OR REPLACE INTO slashings(tx_hash, block_level, block_ts, issuer, "
-            "schema_id, subject, whistleblower, slashed_amount, whistleblower_reward, "
-            "burned_amount, refunded_to_issuer, attestation_id_1, attestation_id_2) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                h, block_level, block_ts,
-                extra.get("issuer", ""),
-                extra.get("schema_id", ""),
-                extra.get("subject", ""),
-                sender,
-                int(extra.get("slashed", 0)),
-                int(extra.get("whistleblower_reward", 0)),
-                int(extra.get("burned", 0)),
-                int(extra.get("refunded_to_issuer", 0)),
-                att1, att2,
-            ),
-        )
-        # Mark both attestations as consumed
-        if att1:
-            conn.execute(
-                "UPDATE attestations SET consumed_for_slashing = 1 WHERE attestation_id = ?",
-                (att1,))
-        if att2:
-            conn.execute(
-                "UPDATE attestations SET consumed_for_slashing = 1 WHERE attestation_id = ?",
-                (att2,))
 
 
 def _get_count(conn, address: str, col: str) -> int:

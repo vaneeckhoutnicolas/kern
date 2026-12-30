@@ -28,8 +28,9 @@ from typing import Any
 
 # Arrays and objects nested deeper than this are refused before decoding.
 # The frames of the peer-to-peer protocol stay far below it: a transaction
-# nests 32 deep at most (kern.transaction), and the deepest frame, a reply
-# to a catch-up request, adds four levels around a transaction.
+# nests 32 deep at most, and the deepest frame, a reply to a request for
+# blocks, adds five levels around a transaction (docs/api-stability.md,
+# sections 9.3 and 9.4).
 MAX_JSON_DEPTH = 64
 
 # A backslash takes the byte that follows it out of the reading: an

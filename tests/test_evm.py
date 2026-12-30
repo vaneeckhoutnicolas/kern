@@ -22,6 +22,10 @@ from kern.evm import (
     step,
 )
 
+import identities_v1  # noqa: E402
+
+NETWORK = identities_v1.NETWORK                 # the network identifier of the vectors
+
 
 # ===========================================================================
 # Mini-EVM execution tests
@@ -29,7 +33,7 @@ from kern.evm import (
 
 def test_stop_immediately():
     code = bytes([Op.STOP])
-    trace = execute(code)
+    trace = execute(NETWORK, code)
     assert trace.n_steps == 1
     assert trace.states[-1].halted
     assert not trace.states[-1].reverted
@@ -38,7 +42,7 @@ def test_stop_immediately():
 def test_push_and_add():
     # PUSH1 3, PUSH1 4, ADD, STOP  →  stack top = 7
     code = bytes([Op.PUSH1, 3, Op.PUSH1, 4, Op.ADD, Op.STOP])
-    trace = execute(code)
+    trace = execute(NETWORK, code)
     assert trace.states[-1].halted
     assert trace.states[-1].stack == [7]
 
@@ -51,7 +55,7 @@ def test_arithmetic_chain():
         Op.PUSH1, 3, Op.SWAP1, Op.SUB,        # 21
         Op.STOP,
     ])
-    trace = execute(code)
+    trace = execute(NETWORK, code)
     assert trace.states[-1].stack == [21]
 
 
@@ -59,7 +63,7 @@ def test_div_by_zero_returns_zero():
     # EVM semantics: DIV by zero yields 0, not an exception
     code = bytes([Op.PUSH1, 5, Op.PUSH1, 0, Op.DIV, Op.STOP])
     # stack: [5, 0]; DIV pops [5, 0] and does 5 // 0 → 0
-    trace = execute(code)
+    trace = execute(NETWORK, code)
     assert trace.states[-1].stack == [0]
 
 
@@ -77,14 +81,14 @@ def test_jump_and_jumpdest():
         Op.JUMPDEST,                   # PC=6
         Op.PUSH1, 42, Op.STOP,         # PC=7..9
     ])
-    trace = execute(code)
+    trace = execute(NETWORK, code)
     assert trace.states[-1].halted
     assert trace.states[-1].stack == [42]
 
 
 def test_jump_to_non_jumpdest_reverts():
     code = bytes([Op.PUSH1, 3, Op.JUMP, Op.STOP])
-    trace = execute(code)
+    trace = execute(NETWORK, code)
     assert trace.states[-1].halted
     assert trace.states[-1].reverted
 
@@ -96,7 +100,7 @@ def test_mstore_mload_roundtrip():
         Op.PUSH1, 0xde, Op.PUSH1, 0, Op.MSTORE,
         Op.PUSH1, 0, Op.MLOAD, Op.STOP,
     ])
-    trace = execute(code)
+    trace = execute(NETWORK, code)
     assert trace.states[-1].stack == [0xde]
 
 
@@ -106,7 +110,7 @@ def test_return_with_output():
         Op.PUSH1, 0xbe, Op.PUSH1, 0, Op.MSTORE,
         Op.PUSH1, 32, Op.PUSH1, 0, Op.RETURN,
     ])
-    trace = execute(code)
+    trace = execute(NETWORK, code)
     assert trace.states[-1].halted
     assert not trace.states[-1].reverted
     assert trace.states[-1].output[-1] == 0xbe  # last byte
@@ -114,7 +118,7 @@ def test_return_with_output():
 
 def test_stack_underflow_reverts():
     code = bytes([Op.ADD, Op.STOP])  # ADD with empty stack
-    trace = execute(code)
+    trace = execute(NETWORK, code)
     assert trace.states[-1].halted
     assert trace.states[-1].reverted
     assert "underflow" in (trace.states[-1].last_error or "")
@@ -124,7 +128,7 @@ def test_out_of_gas_reverts():
     code = bytes([Op.PUSH1, 1, Op.PUSH1, 1, Op.ADD, Op.STOP])
     # PUSH1 = 3, PUSH1 = 3, ADD = 3, STOP = 0; total 9
     # Start with 5 gas — should run out partway through.
-    trace = execute(code, gas=5)
+    trace = execute(NETWORK, code, gas=5)
     assert trace.states[-1].halted
     assert trace.states[-1].reverted
     assert "out of gas" in (trace.states[-1].last_error or "")
@@ -138,7 +142,7 @@ def test_infinite_loop_halts_on_gas():
     loops and recursion is statically rejected, so it terminates by construction.)
     """
     code = bytes([Op.JUMPDEST, Op.PUSH1, 0, Op.JUMP])  # pc0: loop target; jump to pc0
-    trace = execute(code, gas=1000, max_steps=10_000)
+    trace = execute(NETWORK, code, gas=1000, max_steps=10_000)
     last = trace.states[-1]
     assert last.halted and last.reverted
     assert "out of gas" in (last.last_error or "")
@@ -158,7 +162,7 @@ def test_dup_and_swap():
         Op.SWAP2,                                 # stack=[1, 1, 3, 2]
         Op.STOP,
     ])
-    trace = execute(code)
+    trace = execute(NETWORK, code)
     assert trace.states[-1].stack == [1, 1, 3, 2]
 
 
@@ -166,13 +170,13 @@ def test_commitment_changes_with_state():
     """Two different states must have different commitments."""
     a = VmState(pc=0, stack=[1, 2, 3], gas=100)
     b = VmState(pc=0, stack=[1, 2, 4], gas=100)
-    assert a.commitment_hex() != b.commitment_hex()
+    assert a.commitment_hex(NETWORK) != b.commitment_hex(NETWORK)
 
 
 def test_commitment_is_deterministic():
     a = VmState(pc=5, stack=[10], gas=50, memory=bytearray(b"x" * 32))
     b = VmState(pc=5, stack=[10], gas=50, memory=bytearray(b"x" * 32))
-    assert a.commitment_hex() == b.commitment_hex()
+    assert a.commitment_hex(NETWORK) == b.commitment_hex(NETWORK)
 
 
 # ===========================================================================
@@ -194,7 +198,7 @@ def test_honest_trace_no_disagreement():
     """If both parties have honest, identical traces, the bisection should
     fail to start (or report no disagreement)."""
     code = _simple_program()
-    trace = execute(code)
+    trace = execute(NETWORK, code)
     # Both parties have the same trace. final commitments agree.
     state = BisectionState(
         n_steps=trace.n_steps,
@@ -211,7 +215,7 @@ def test_bisection_with_diverging_traces():
     """Sequencer cheats: their final commitment is wrong. Challenger
     catches them via bisection."""
     code = _simple_program()
-    honest_trace = execute(code)
+    honest_trace = execute(NETWORK, code)
 
     # Forge a sequencer trace where the final commitment is just wrong.
     # (We simulate this by claiming a bogus final commitment.)
@@ -243,11 +247,11 @@ def test_bisection_with_diverging_traces():
 def test_run_full_bisection_finds_first_diff():
     """When sequencer's trace diverges at step k, bisection finds exactly k."""
     code = _simple_program()
-    honest = execute(code)
+    honest = execute(NETWORK, code)
 
     # Build a fake sequencer trace that diverges at a specific step.
     DIVERGE_AT = 4
-    fake_seq = execute(code)  # start from honest copy
+    fake_seq = execute(NETWORK, code)  # start from honest copy
     # Replace commitments from DIVERGE_AT onward with garbage.
     for i in range(DIVERGE_AT, len(fake_seq.commitments)):
         fake_seq.commitments[i] = bytes([0xaa] * 32)
@@ -264,7 +268,7 @@ def test_single_step_verify_picks_truth():
     """Given a pre-state, the verifier executes one step and decides who
     is correct."""
     code = _simple_program()
-    honest = execute(code)
+    honest = execute(NETWORK, code)
     DIVERGE_AT = 4
 
     pre_state = honest.states[DIVERGE_AT - 1]
@@ -272,7 +276,7 @@ def test_single_step_verify_picks_truth():
     lie_commitment = "bb" * 32
 
     # Sequencer lies, challenger tells truth → challenger wins.
-    r = single_step_verify(
+    r = single_step_verify(NETWORK,
         code=code,
         pre_state=pre_state,
         claimed_post_commitment_seq=lie_commitment,
@@ -286,14 +290,14 @@ def test_single_step_verify_picks_truth():
 def test_single_step_verify_sequencer_wins_when_honest():
     """If the sequencer's claim matches truth, the sequencer wins."""
     code = _simple_program()
-    honest = execute(code)
+    honest = execute(NETWORK, code)
     DIVERGE_AT = 4
 
     pre_state = honest.states[DIVERGE_AT - 1]
     truth_commitment = honest.commitments[DIVERGE_AT].hex()
     chal_lie = "cc" * 32
 
-    r = single_step_verify(
+    r = single_step_verify(NETWORK,
         code=code,
         pre_state=pre_state,
         claimed_post_commitment_seq=truth_commitment,
@@ -309,7 +313,7 @@ def test_end_to_end_fraud_proof():
     a bisection; protocol narrows to one step; verifier vindicates the
     challenger."""
     code = _simple_program()
-    honest = execute(code)
+    honest = execute(NETWORK, code)
 
     # Sequencer claims an incorrect final state (off by one).
     # We fake this by producing a "trace" whose commitments match honest
@@ -332,7 +336,7 @@ def test_end_to_end_fraud_proof():
 
     # Single-step verification.
     pre_state = honest.states[DIVERGE_AT - 1]
-    r = single_step_verify(
+    r = single_step_verify(NETWORK,
         code=code,
         pre_state=pre_state,
         claimed_post_commitment_seq=seq_commitments[DIVERGE_AT].hex(),
