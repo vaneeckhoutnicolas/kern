@@ -246,12 +246,19 @@ Every validator, on a valid proposal or a vote:
    (`BftEngine.wants`): a vote of a validator of the set, for a level and
    a round inside the window, that is the first vote of that validator
    for that kind, level and round, or the first one that conflicts with
-   it. Only then is its signature checked. Any other vote is dropped
-   unchecked.
+   it, or, when neither is for the block of the round's proposal, the one
+   that is: it takes the place of the second. Only then is its signature
+   checked. Any other vote is dropped unchecked. A node keeps two votes of
+   a validator at most for one kind, level and round. A vote for a round
+   beyond the window goes another way ("Rounds and timeouts").
 2. Give the vote to the engine; broadcast the votes it returns, and give
    them to it as well.
 3. Relay the vote taken in step 1 to every peer, once. A vote the engine
-   did not want, or whose signature does not hold, is never relayed.
+   did not want, or whose signature does not hold, is never relayed. When
+   the node holds two votes of a validator and has judged the proposal of
+   the round, it sends the one for the block of that proposal once more,
+   after the proposal: a peer that kept two others before it knew the
+   proposal takes that one now.
 4. Try to finalize: an endorsement certificate at any round for a block
    the node holds makes a final block, which the chain judges and
    appends. The node stores it, removes its transactions from the
@@ -280,7 +287,9 @@ Every level starts at round 0. Round `r` lasts
 `base = max(2 s, 4 × block_time)`. The node moves to a later round when
 the round times out, or when validators holding more than one third of
 the stake, each counted once with its weight, have already voted in a
-later round (`round_to_skip_to`). A valid proposal for a later round is
+later round: to the highest round that they reached or passed
+(`round_to_skip_to`), beyond the window of 8 rounds too (next paragraph).
+A valid proposal for a later round is
 kept as the first of its round and judged, and moves no validator: it is
 voted for once the validator reaches that round. A node without an engine
 follows the valid proposals it accepts within the window of 8 rounds, to
@@ -290,6 +299,15 @@ finalized. Equivocation (two conflicting signed votes of the same kind at
 the same level and round) is slashable evidence (`SlashingEvidence`); two
 different PROPOSE messages from one proposer for one round are kept as
 `ProposalEquivocation` evidence, and no rule slashes them.
+
+**A vote for a round beyond the window**, of the level in progress, tells
+the node where its validator is, and nothing else: the node keeps the
+round, the highest for each validator, and no vote. It looks at one of
+each validator in the base duration of a round, checks its signature, and
+relays it once. A round above the one that the timeouts reach since the
+date of the block before, and 8 more, is not looked at, nor is one that is
+not above the round kept. A false signature there is counted against the
+connection, as that of any vote of the level.
 
 ![One level of consensus, from proposal to final block](figures/consensus-level.svg)
 
@@ -505,10 +523,11 @@ database, on one line with the code 1.
 
 These rules hold in every client.
 
-**Certificates are bound to the proposed block.** A validator's first
-vote per (kind, level, round) is stored with its block hash. A quorum is
-weighed only over votes whose hash equals the round's proposed block, the
-certificate contains only those votes, and it is stored only after
+**Certificates are bound to the proposed block.** A vote is stored with
+its block hash, two at most per validator and (kind, level, round). A
+quorum is weighed only over votes whose hash equals the round's proposed
+block, one of each validator, the certificate contains only those votes,
+and it is stored only after
 `QuorumCertificate.verify` succeeds on the state before the block. Until a
 valid certificate exists, every new vote or the late arrival of the
 proposal re-evaluates the round. A vote for another block can therefore
@@ -516,8 +535,10 @@ neither poison a certificate nor freeze a round.
 
 **Equivocation is visible and punishable.** A second, conflicting vote
 of a validator reaches the engine and is relayed, once: every node then
-holds the two votes. Further votes of that validator for the same kind,
-level and round add nothing and are dropped. The engine turns the pair into
+holds the two votes, and each counts for its own block. Further votes of
+that validator for the same kind, level and round are dropped, but the one
+for the block of the proposal when neither of the two is. The engine turns
+the first pair into
 `SlashingEvidence` once per offence; the validator's node files a
 `slash_consensus_equivocation` transaction carrying both signed votes.
 Its operation slashes when both votes are of one validator, of one kind,

@@ -15,8 +15,10 @@ a vote the node already held was checked again before it was recognized.
 The node now asks the engine first (`BftEngine.wants`): a PREENDORSE or
 an ENDORSE of a validator of the set, for a level and a round inside the
 window, that is the first vote of that validator there or the first one
-that conflicts with it. Only such a vote has its signature checked, and
-only such a vote is relayed. The tests fail on 785bcd1, except the six
+that conflicts with it, or the one for the block of the proposal. Only
+such a vote has its signature checked, and only such a vote is relayed; and
+beyond the window, one of each validator in the base duration of a round,
+for its round alone. The tests fail on 785bcd1, except the six
 marked as controls.
 
 On structure version 1 a vote names its validator and carries no key: its
@@ -134,12 +136,16 @@ def test_a_vote_for_a_level_outside_the_window_is_not_relayed(tmp_path):
     storage.close()
 
 
-def test_a_vote_for_a_round_outside_the_window_is_not_relayed(tmp_path):
+def test_of_a_vote_for_a_round_outside_the_window_the_engine_keeps_the_round_alone(tmp_path):
+    """Rounds 0 to 8 are in. One vote beyond is relayed, and not the next one
+    a moment later, nor one for a round that no level reaches
+    (tests/test_a_node_that_was_away_joins_the_round.py)."""
     node, storage, other = _ready(tmp_path)
-    _deliver(node, _vote(other, round_=9), _vote(other, round_=10**6))    # rounds 0 to 8 are in
-    assert node.network.votes == []
+    _deliver(node, _vote(other, round_=10**9), _vote(other, round_=9), _vote(other, round_=10))
+    assert [message["round"] for message in _relayed(node, other)] == [9]
+    assert node.bft.states == {} and node.bft.from_afar[(1, other.address)][0] == 9
     _deliver(node, _vote(other, round_=8))
-    assert len(_relayed(node, other)) == 1
+    assert [message["round"] for message in _relayed(node, other)] == [9, 8] and set(node.bft.states) == {(1, 8)}
     storage.close()
 
 
@@ -233,7 +239,7 @@ def test_a_vote_the_node_already_holds_is_not_checked_again(tmp_path, monkeypatc
 def test_a_vote_the_engine_cannot_use_is_dropped_before_its_signature_is_checked(tmp_path, monkeypatch):
     node, storage, other = _ready(tmp_path)
     checks = _count_checks(monkeypatch)
-    _deliver(node, _vote(OUTSIDER), _vote(other, level=10**9), _vote(other, round_=9))
+    _deliver(node, _vote(OUTSIDER), _vote(other, level=10**9), _vote(other, round_=10**9))
     assert checks == []
     storage.close()
 
