@@ -61,6 +61,7 @@ ENGINES = {
     "decide": ("before", "protocol", "treasury"),
     "guard": ("before", "operations"),
     "delegate": ("before", "operations"),
+    "mature": ("before",),
     "govern": ("network_id", "before", "operations"),
     "attest": ("network_id", "before", "operations"),
     "contract": ("network_id", "before", "transactions", "language"),
@@ -146,7 +147,7 @@ def test_the_module_reads_neither_the_reference_nor_a_file():
                 imported.setdefault(alias.name, set())
         elif isinstance(node, ast.ImportFrom):
             imported.setdefault("." * node.level + (node.module or ""), set()).update(a.name for a in node.names)
-    assert set(imported) == {"__future__", "copy", "math", "typing", ".", ".skald.typecheck"}
+    assert set(imported) == {"__future__", "bisect", "copy", "math", "typing", ".", ".skald.typecheck"}
     assert imported["."] == {"keys", "schemas", "skald", "state"} and imported[".skald.typecheck"] == {"type_check"}
     assert "open(" not in source and "import_module" not in source and "__import__" not in source
     assert "schema_reference" not in source and "schema_vectors" not in source and "profile_reference" not in source
@@ -259,15 +260,23 @@ def test_what_a_guardian_does_is_what_the_vectors_say():
 
 
 def test_what_a_delegation_does_is_what_the_vectors_say():
-    seen = _family("delegations", transition.delegate, transition.DELEGATING_RULES, ("delegated", "ended"))
-    assert (seen["delegated"], seen["ended"], len(FILE["delegations"])) == (9, 8, 24)
+    seen = _family("delegations", transition.delegate, transition.DELEGATING_RULES, ("delegated", "ending"))
+    assert (seen["delegated"], seen["ending"], len(FILE["delegations"])) == (8, 8, 27)
+
+
+def test_what_matures_in_a_block_is_what_the_vectors_say():
+    for record in FILE["matures"]:
+        given = _same(record["before"])
+        assert transition.mature(record["before"]) == record["then"] == sch.mature(record["before"]), record["why"]
+        assert record["before"] == given, record["why"]
+    assert len(FILE["matures"]) == 33 and transition.MATURING_TABLES == sch.MATURING_TABLES
 
 
 def test_a_delegation_that_breaks_several_rules_is_named_for_the_first(read):
     """Section 9.16, what a delegation does: an operation that breaks
     several rules fails for the first one of the list. The vectors break
-    the rules one at a time. Here each operation breaks two, three or all
-    four of the rules of a `delegate_stake`, every pair of them is broken
+    the rules one at a time. Here each operation breaks two rules or more
+    of the five of a `delegate_stake`, every pair of them is broken
     together, and the module names the rule the reference names: the
     first of the list among those the operation breaks."""
     quick = read["objects"]["state_quick"]
@@ -280,29 +289,31 @@ def test_a_delegation_that_breaks_several_rules_is_named_for_the_first(read):
     def delegation(sender: str, validator: str, amount: int) -> dict:
         return {"sender": sender, "kind": "delegate_stake", "amount": amount, "params": {"validator": validator}}
 
-    # An account delegates to the second validator, and so does the first validator: each has a delegation.
-    start = {"level": 1, "delegation_unbonding_blocks": quick["constants"]["delegation_unbonding_blocks"],
-             **{name: quick[name] for name in transition.DELEGATING_TABLES}}
-    first = transition.delegate(start, [delegation(account, b, 1_000), delegation(a, b, 1_000)])
-    assert first["did"] == ["delegated", "delegated"]
-    before = {"level": 2, "delegation_unbonding_blocks": start["delegation_unbonding_blocks"],
-              **{name: first[name] for name in transition.DELEGATING_TABLES}}
+    # An account delegates to the second validator, and so does the first validator: each has a delegation, and the
+    # end of the one of the account is asked.
+    periods = {name: quick["constants"][name] for name in ("weight_period_blocks", "backup_key_delay_blocks",
+                                                           "delegation_unbonding_blocks")}
+    start = {"level": 1, **periods, **{name: quick[name] for name in transition.DELEGATING_TABLES}}
+    first = transition.delegate(start, [delegation(account, b, 1_000), delegation(a, b, 1_000),
+                                        {"sender": account, "kind": "undelegate_stake"}])
+    assert first["did"] == ["delegated", "delegated", "ending"]
+    before = {"level": 2, **periods, **{name: first[name] for name in transition.DELEGATING_TABLES}}
     listed = [validator["address"] for validator in before["validators"]]
-    four = transition.DELEGATING_RULES[:4]
-    assert four == ("no_such_validator", "own_validator", "other_validator", "stake_not_held")
+    five = transition.DELEGATING_RULES[:5]
+    assert five == ("no_such_validator", "own_validator", "other_validator", "delegation_ending", "stake_not_held")
 
     def broken(sender: str, validator: str, amount: int) -> tuple:
         """The rules a delegation breaks, each one read alone on the tables, in the order of the list."""
         mine = before["delegations"].get(sender)
         alone = (validator not in listed, validator == sender, mine is not None and mine["validator"] != validator,
-                 before["balances"].get(sender, 0) < amount)
-        return tuple(rule for rule, breaks in zip(four, alone) if breaks)
+                 mine is not None and "ends_at" in mine, before["balances"].get(sender, 0) < amount)
+        return tuple(rule for rule, breaks in zip(five, alone) if breaks)
 
     more = lambda address: before["balances"].get(address, 0) + 1                         # noqa: E731
     cases = [(other, other, 1), (other, other, more(other)), (other, stranger, more(other)),
              (account, account, 1), (account, account, more(account)), (account, stranger, 1),
-             (account, stranger, more(account)), (account, c, more(account)), (c, c, more(c)), (a, a, 1),
-             (a, a, more(a)), (a, c, more(a))]
+             (account, stranger, more(account)), (account, c, more(account)), (account, c, 1),
+             (account, b, more(account)), (c, c, more(c)), (a, a, 1), (a, a, more(a)), (a, c, more(a))]
     together, named = set(), Counter()
     for sender, validator, amount in cases:
         rules = broken(sender, validator, amount)
@@ -312,11 +323,12 @@ def test_a_delegation_that_breaks_several_rules_is_named_for_the_first(read):
         assert answer == sch.delegate(before, [operation]), rules
         assert answer["did"] == [rules[0]], (rules, answer["did"])
         assert all(answer[name] == before[name] for name in transition.DELEGATING_TABLES)   # and nothing has moved
-        together |= {(one, two) for one in rules for two in rules if four.index(one) < four.index(two)}
+        together |= {(one, two) for one in rules for two in rules if five.index(one) < five.index(two)}
         named[rules[0]] += 1
-    assert together == {(one, two) for one in four for two in four if four.index(one) < four.index(two)}
-    assert len(together) == 6 and named == {"no_such_validator": 7, "own_validator": 3, "other_validator": 2}
-    assert broken(account, account, more(account)) == four
+    assert together == {(one, two) for one in five for two in five if five.index(one) < five.index(two)}
+    assert len(together) == 10 and named == {"no_such_validator": 7, "own_validator": 3, "other_validator": 3,
+                                             "delegation_ending": 1}
+    assert broken(account, account, more(account)) == five
 
 
 def test_proposals_and_votes_are_what_the_vectors_say():
@@ -368,28 +380,31 @@ def test_the_arithmetic_of_a_block_is_what_the_vectors_say():
         assert answer == record["then"] == sch.slash(*given), record["why"]
         assert (record["before"], record["operations"]) == given, record["why"]
         seen.update(answer["did"])
-    assert set(seen) == {"slashed"} | set(transition.SLASH_RULES) and len(FILE["slashes"]) == 54
+    assert set(seen) == {"slashed", "reported"} | set(transition.SLASH_RULES) and len(FILE["slashes"]) == 73
     # No number is cut to 64 bits on the way: the vectors hold supplies near the end of the range.
     assert max(record["before"]["total_supply"] for record in FILE["rewards"]) == INT_MAX
     assert any(record["before"]["total_supply"] * 10**6 > 2**64 for record in FILE["rewards"])
 
 
-def test_votes_nobody_signed_make_a_report_fail_after_the_five_rules_of_its_kind_and_before_the_last():
+def test_votes_nobody_signed_make_a_report_fail_after_the_five_rules_of_its_kind_and_before_the_last_three():
     """Section 9.17: the rule of a report whose votes are not signed with
     the key of their level has no vector, since a schema verifies no
     signature. The module names it `votes_not_signed`, and looks at it
     once the five rules of a `slash_consensus_equivocation` hold, before
-    the slash is looked at. Here every report of the vectors is asked
-    again, with votes that nobody signed."""
+    the level of the slash, the places the validator has left and what
+    there is to take are looked at. Here every report of the vectors is
+    asked again, with votes that nobody signed."""
     five = transition.SLASH_RULES[1:6]
     assert five == ("not_an_offence", "not_a_validator", "not_yet", "too_old", "slashed_already")
-    assert transition.SLASH_RULES[-1] == "nothing_to_take" and transition.EVIDENCE_RULE == "votes_not_signed"
+    assert transition.SLASH_RULES[-3:] == ("due_out_of_range", "pending_full", "nothing_to_take")
+    assert transition.EVIDENCE_RULE == "votes_not_signed"
     seen: Counter = Counter()
     for record in FILE["slashes"]:
         before = record["before"]
         tables = _same({name: before[name] for name in transition.SLASHED_TABLES})
         for operation, did in zip(record["operations"], record["then"]["did"]):
-            given = (before["level"], before["delegation_unbonding_blocks"], operation)
+            given = lambda found, operation=operation: (                                      # noqa: E731
+                found, found["protocol"], before["level"], before, transition._Backers(found), operation)
             if operation["kind"] == "slash_consensus_equivocation":
                 first, second = operation["params"]["msg_a"], operation["params"]["msg_b"]
                 for signed_first in (False, True):
@@ -400,23 +415,23 @@ def test_votes_nobody_signed_make_a_report_fail_after_the_five_rules_of_its_kind
                         return signed_first and len(asked) == 1
 
                     found = _same(tables)
-                    answer = transition._report(found, found["protocol"], *given, signed)
+                    answer = transition._report(*given(found), signed)
                     if did in five:
                         assert answer == did and asked == [], record["why"]     # an earlier rule: nothing is verified
                     else:
-                        # The report would slash, or would find nothing to take: its votes are verified first,
-                        # in their order, and it fails for them. Nothing has moved.
-                        assert did in ("slashed", "nothing_to_take"), did
+                        # The report would be recorded, or would find no level, no place or nothing to take: its votes
+                        # are verified first, in their order, and it fails for them. Nothing has moved.
+                        assert did in ("reported", *transition.SLASH_RULES[-3:]), did
                         assert answer == "votes_not_signed" and found == tables, record["why"]
                         assert asked == ([first, second] if signed_first else [first]), record["why"]
                 seen[did] += 1
             # With votes that are signed, or with none to verify, the report does what its vector says.
             for signed_or_not in (lambda vote: True, None):
                 found = _same(tables)
-                outcome = transition._report(found, found["protocol"], *given, signed_or_not)
-                assert (outcome if isinstance(outcome, str) else "slashed") == did, record["why"]
+                outcome = transition._report(*given(found), signed_or_not)
+                assert (outcome if isinstance(outcome, str) else outcome[0]) == did, record["why"]
             tables = found
-    assert set(seen) == {"slashed", "nothing_to_take", *five} and min(seen.values()) >= 1, seen
+    assert set(seen) == {"reported", *transition.SLASH_RULES[-3:], *five} and min(seen.values()) >= 1, seen
 
 
 # ---------------------------------------------------------------------------
@@ -626,7 +641,7 @@ def test_a_whole_block_leads_to_the_state_and_to_the_root_the_vectors_give(read)
         state.check("state", answer["state"], NETWORK)
         assert state.state_root(NETWORK, answer["state"]).hex() == then["state_root"] == block["header"]["state_root"]
         assert len(keys.canonical_json(answer["state"])) == then["bytes"]
-        # Without the root of the header the eight steps give the same state, whatever the header commits to.
+        # Without the root of the header the nine steps give the same state, whatever the header commits to.
         blind = {"header": {**block["header"], "state_root": "00" * 48}, "transactions": block["transactions"]}
         assert transition.transition_verified_by(sv.FILLERS, NETWORK, before, blind, sch.Said(language)) == answer
         assert transition.apply_verified_by(sv.FILLERS, NETWORK, before, blind, sch.Said(language)) == \
@@ -637,7 +652,7 @@ def test_a_whole_block_leads_to_the_state_and_to_the_root_the_vectors_give(read)
         assert spoken.language == language, record["why"]
         spoken_of += bool(language)
         kinds |= {tx["kind"] for tx in block["transactions"]}
-    assert len(FILE["transitions"]) == 53 and kinds == set(schemas.KINDS) and spoken_of == 7
+    assert len(FILE["transitions"]) == 58 and kinds == set(schemas.KINDS) and spoken_of == 7
     assert invalid == {"wrong_level": 2, "wrong_state_root": 2, "wrong_nonce": 1, "block_too_large": 3,
                        "too_many_executions": 2, "contracts_grow_too_much": 1, "key_missing": 1,
                        "key_carried_again": 1, "key_of_another": 1,
@@ -667,7 +682,7 @@ def test_the_signatures_of_a_block_are_verified_unless_a_caller_gives_another_ve
         else:
             assert answer == {"valid": False, "rule": "wrong_signature", "at": 0}, record["why"]
             answers["wrong_signature"] += 1
-    assert answers == {"no signature to look at": 18, "an earlier rule": 4, "wrong_signature": 31}
+    assert answers == {"no signature to look at": 22, "an earlier rule": 4, "wrong_signature": 32}
 
 
 # The order in which the rules that make a block invalid are looked at, for one transaction.
@@ -878,7 +893,8 @@ def test_the_two_rules_of_the_moment_bound_a_clock_from_the_date_a_block_carries
 STARTS = ("state_quick",) * 8 + ("after_quick_3", "after_quick_5", "quick_with_a_floor", "state_small_blocks") * 2 + (
     "state_full", "state_due", "state_release", "state_payments", "state_swap", "after_rotations",
     "state_top", "state_first", "state_full_json", "full_with_a_floor", "state_small_blocks", "state_swap") + (
-    "state_shortest",) * 4 + ("after_shortest_3", "after_shortest_4")
+    "state_shortest",) * 4 + ("after_shortest_3", "after_shortest_4", "state_waiting", "no_place_left",
+                              "state_due_slashes")
 # The starts whose periods are a few blocks, or one block: the lowest value of every constant (`shortest`).
 QUICK = ("state_quick", "after_quick_3", "after_quick_5", "quick_with_a_floor", "state_shortest", "after_shortest_3",
          "after_shortest_4")
@@ -902,12 +918,17 @@ UNREACHED = {"creations_per_block": 1_024, "calls_per_block": 1_024, "contract_b
 
 
 def _starts(objects: dict) -> dict:
-    """The states the blocks are drawn on: those of the file, and two of them with the fee floor enabled, each with
-    the bounds of UNREACHED."""
+    """The states the blocks are drawn on: those of the file, two of them with the fee floor enabled, and one in
+    which a validator has no place left for a slash and keeps none for the levels that are drawn, each with the
+    bounds of UNREACHED."""
     states = dict(objects)
     for name, start in (("quick_with_a_floor", "state_quick"), ("full_with_a_floor", "state_full")):
         states[name] = _same(objects[start])
         states[name]["parameters"]["fee_floor_enabled"] = True
+    waiting = states["no_place_left"] = _same(objects["state_waiting"])
+    first, *others = waiting["pending_slashes"]
+    kept = next(place for place, slash in enumerate(others) if slash["validator"] == first["validator"])
+    waiting["pending_slashes"] = [*others[:kept], _same(others[kept]), *others[kept:]]
     for name in set(STARTS):
         if any(states[name]["constants"][bound] != value for bound, value in UNREACHED.items()):
             states[name] = _same(states[name])
@@ -1028,7 +1049,10 @@ class Drawing:
             return sender, {"amount": rng.choice([1, min(1_000, spare), max(1, spare // 3)]),
                             "params": {"validator": validator}}
         if kind == "undelegate_stake":
-            senders = [address for address in sorted(delegations) if address in able]
+            # The end of a delegation is asked once: now and then its delegator asks again.
+            again = rng.random() < 0.1
+            senders = [address for address in sorted(delegations)
+                       if address in able and ("ends_at" in delegations[address]) is again]
             return (rng.choice(senders), {}) if senders else None
         if kind == "governance_propose":
             tracks = [track for track in ("protocol", "treasury")
@@ -1088,15 +1112,19 @@ class Drawing:
             return sender, {"params": {"proposal_id": payment["proposal_id"]}}
         if kind == "slash_equivocation":
             doubles = [(proposal["proposal_id"], double["voter"]) for proposal in governance["protocol"]
-                       for double in proposal["double_votes"] if not double["punished"]]
+                       for double in proposal["double_votes"] if not double["reported"]]
             if not doubles:
                 return None
             identifier, voter = rng.choice(doubles)
             return rng.choice(able), {"params": {"proposal_id": identifier, "equivocator": voter}}
         if kind == "slash_consensus_equivocation":
-            offence = max(0, level - rng.choice([0, 0, 1, 2, constants["delegation_unbonding_blocks"]]))
+            offence = max(0, level - rng.choice([0, 0, 1, 2, constants["report_window_blocks"]]))
             vote = {"kind": rng.choice(["endorse", "preendorse"]), "level": offence, "round": rng.choice([0, 0, 1]),
                     "block_hash": self.digest(), "validator": rng.choice(listed), "signature": self.second}
+            full = [address for address in listed if sum(slash["validator"] == address for slash in value[
+                "pending_slashes"]) >= state.LIMITS["pending_slashes_per_validator"]]
+            if full and rng.random() < 0.5:
+                vote["validator"] = rng.choice(full)                        # a validator that has no place left
             if value["consensus_slashes"] and rng.random() < 0.1:
                 vote.update(rng.choice(value["consensus_slashes"]))         # an offence that is punished already
             return rng.choice(able), {"params": {"msg_a": vote, "msg_b": {**vote, "block_hash": self.digest()}}}
@@ -1299,7 +1327,7 @@ class Drawing:
         header = {"version": 1, "level": level, "payload_round": 0, "timestamp": 1_794_000_000 + level,
                   "parent_hash": "ab" * 48, "state_root": "00" * 48,
                   "txs_root": schemas.txs_root(NETWORK, transactions).hex(),
-                  "witness_root": schemas.witness_root(NETWORK, transactions).hex(),
+                  "witness_root": schemas.witness_root(NETWORK, transactions).hex(), "draw_salt": "5a" * 16,
                   "proposer": proposer, "signature": self.signature}
         return {"header": header, "transactions": transactions}
 
@@ -1321,8 +1349,14 @@ def _happened(before: dict, after: dict) -> Counter:
         now = {proposal["proposal_id"]: proposal["phase"] for proposal in after["governance"][track]}
         seen.update(f"{track} {phase}" for identifier, phase in now.items() if was.get(identifier, phase) != phase)
         seen["proposals forgotten"] += len(set(was) - set(now))
-    seen["delegations released"] += sum(leaving["release_at"] == after["level"]
-                                        for leaving in before["delegation_unbonding"])
+    level = after["level"]
+    seen["delegations released"] += sum(leaving["release_at"] == level for leaving in before["delegation_unbonding"])
+    seen["slashes that bite"] += sum(slash["due"] == level for slash in before["pending_slashes"])
+    ending = [holding for holding in before["delegations"].values() if holding.get("ends_at") == level]
+    seen["delegations that stop weighing"] += len(ending)
+    # A slash and an end of the same validator, in one block.
+    seen["slashes with an end"] += any(slash["due"] == level and holding["validator"] == slash["validator"]
+                                       for slash in before["pending_slashes"] for holding in ending)
     seen["bonds returned"] += sum(
         "revoked_at" in attestation and attestation["bond"] > 0 and not after["attestations"][identifier]["slashed"]
         and after["attestations"][identifier]["bond"] == 0
@@ -1335,7 +1369,9 @@ def _happened(before: dict, after: dict) -> Counter:
         for identifier, attestation in before["attestations"].items())
     seen["slashed votes forgotten"] += sum(vote not in after["consensus_slashes"]
                                            for vote in before["consensus_slashes"])
-    seen["snapshots"] += after["level"] % after["constants"]["epoch_blocks"] == 0
+    seen["snapshots"] += level % after["constants"]["weight_period_blocks"] == 0
+    seen["epochs opened inside a period"] += level % after["constants"]["epoch_blocks"] == 0 < level % after[
+        "constants"]["weight_period_blocks"]
     seen["blocks of an epoch of one block"] += after["constants"]["epoch_blocks"] == 1
     seen["functions swapped"] += before["state_root_function"] != after["state_root_function"]
     seen["parameters changed"] += before["parameters"] != after["parameters"]
@@ -1344,20 +1380,20 @@ def _happened(before: dict, after: dict) -> Counter:
 
 
 # The engines that say what each operation of a family did, with the names of the operations that succeed.
-FAMILIES = {"rotate": ("rotated",), "guard": ("paid", "recorded", "cancelled"), "delegate": ("delegated", "ended"),
+FAMILIES = {"rotate": ("rotated",), "guard": ("paid", "recorded", "cancelled"), "delegate": ("delegated", "ending"),
             "govern": ("submitted", "voted"), "attest": ("attested", "revoked"), "contract": ("originated", "called"),
-            "slash": ("slashed",)}
+            "slash": ("reported", "slashed")}
 RULES_OF = {"rotate": "ROTATING_RULES", "guard": "GUARDIAN_RULES", "delegate": "DELEGATING_RULES",
             "govern": "PROPOSING_RULES", "attest": "ATTESTING_RULES", "contract": "CONTRACT_RULES",
             "slash": "SLASH_RULES"}
-# Two rules need a level next to 2^63 - 1, which no chain of these blocks reaches: their vectors hold them. The
+# Three rules need a level next to 2^63 - 1, which no chain of these blocks reaches: their vectors hold them. The
 # floor above its cap is not drawn: one more payload in the draw moves every block after it, and rules of other
 # families that are rare fall under their least count. Its vectors
 # hold it, and tests/test_fee_floor_cap.py in whole blocks; every proposal drawn here is judged by it all the same.
 # So are the bounds of the creations and the calls of a block and of what they add to the contracts, past every drawn
 # block (UNREACHED).
-OUT_OF_REACH = {"level_out_of_range", "release_out_of_range", "floor_above_its_cap", "too_many_executions",
-                "contracts_grow_too_much", "adds_too_much"}
+OUT_OF_REACH = {"level_out_of_range", "release_out_of_range", "due_out_of_range", "floor_above_its_cap",
+                "too_many_executions", "contracts_grow_too_much", "adds_too_much"}
 
 
 def _parts(value: dict, block: dict) -> dict[str, tuple]:
@@ -1365,7 +1401,7 @@ def _parts(value: dict, block: dict) -> dict[str, tuple]:
     engine is given: the tables of the state as the block finds them, at
     the level of the block."""
     level, constants, treasury = value["level"] + 1, value["constants"], value["treasury_address"]
-    period = constants["delegation_unbonding_blocks"]
+    wait = {name: constants[name] for name in ("weight_period_blocks", "backup_key_delay_blocks")}
 
     def of(*kinds: str) -> list[dict]:
         return [tx for tx in block["transactions"] if tx["kind"] in kinds]
@@ -1390,8 +1426,9 @@ def _parts(value: dict, block: dict) -> dict[str, tuple]:
         "rotate": (NETWORK, tables("keys"), [tx for tx in of("rotate_key") if tx["sender"] in value["keys"]]),
         "guard": (guarding, [{"sender": tx["sender"], "kind": tx["kind"], "proposal_id": tx["params"]["proposal_id"]}
                              for tx in of("release_payment", "cancel_payment")]),
-        "delegate": (tables("balances", "validators", "consensus_set", "delegations", "delegation_unbonding",
-                            delegation_unbonding_blocks=period), of("delegate_stake", "undelegate_stake")),
+        "delegate": (tables("balances", "validators", "delegations", **wait,
+                            delegation_unbonding_blocks=constants["delegation_unbonding_blocks"]),
+                     of("delegate_stake", "undelegate_stake")),
         "govern": (NETWORK, tables("balances", "validators", "governance", protocol_bond=constants["protocol_bond"],
                                    treasury_bond=constants["treasury_bond"]),
                    of("governance_propose", "governance_vote")),
@@ -1399,8 +1436,8 @@ def _parts(value: dict, block: dict) -> dict[str, tuple]:
         "contract": (NETWORK, tables("balances", "contracts",
                                       contract_bytes_per_block=constants["contract_bytes_per_block"]),
                      of("originate", "call")),
-        "slash": (tables("validators", "consensus_set", "delegations", "delegation_unbonding", "attestations",
-                         "consensus_slashes", delegation_unbonding_blocks=period,
+        "slash": (tables("validators", "delegations", "delegation_unbonding", "attestations", "consensus_slashes",
+                         "pending_slashes", **wait, report_window_blocks=constants["report_window_blocks"],
                          protocol=value["governance"]["protocol"]),
                   of("slash_equivocation", "slash_consensus_equivocation", "slash_attestation_equivocation")),
     }
@@ -1421,7 +1458,7 @@ def test_blocks_drawn_at_random_lead_the_module_and_the_reference_to_the_same_st
     tables the block finds: the two say the same of each operation, the
     rule that makes it fail included."""
     vectors, states = read["vectors"], _starts(read["objects"])
-    drawing = Drawing(20261222, vectors)
+    drawing = Drawing(20261224, vectors)
     outcomes, done, failed, later, checked, chains = Counter(), Counter(), Counter(), Counter(), 0, 0
     named: dict[str, Counter] = {name: Counter() for name in ("charge", "first_keys", *FAMILIES)}
     drawn = 0
@@ -1443,6 +1480,9 @@ def test_blocks_drawn_at_random_lead_the_module_and_the_reference_to_the_same_st
             mine = _answer(transition.apply_verified_by, sv.FILLERS, NETWORK, value, block)
             assert mine == theirs, (drawn, theirs if isinstance(theirs, str) else theirs.get("rule"))
             assert _answer(transition.transition_verified_by, sv.FILLERS, NETWORK, value, block) == first, drawn
+            due = {"level": value["level"] + 1, **value["constants"],
+                   **{name: value[name] for name in transition.MATURING_TABLES}}
+            assert transition.mature(due) == sch.mature(due), drawn
             for name, given in _parts(value, block).items():
                 if not given[-1]:
                     continue
@@ -1491,7 +1531,9 @@ def test_blocks_drawn_at_random_lead_the_module_and_the_reference_to_the_same_st
     least = {"protocol exploration": 80, "protocol cooldown": 25, "protocol adoption": 25, "protocol activated": 12,
              "protocol rejected": 70, "treasury voting": 100, "treasury passed": 40, "treasury executed": 15,
              "treasury rejected": 100, "proposals forgotten": 100, "delegations released": 30, "bonds returned": 30,
-             "slashed votes forgotten": 60, "snapshots": 600, "functions swapped": 3, "parameters changed": 8,
+             "slashes that bite": 60, "delegations that stop weighing": 40, "slashes with an end": 3,
+             "slashed votes forgotten": 60, "snapshots": 300, "epochs opened inside a period": 300,
+             "functions swapped": 3, "parameters changed": 8,
              "roots of a trie": 100, "blocks of an epoch of one block": 500, "bonds returned at once": 8}
     assert all(later[name] >= count for name, count in least.items()), (later, least)
     # Family by family, every operation that succeeds and every rule that makes one fail was met, and named
@@ -1542,7 +1584,7 @@ def _block(value: dict, proposer: str, transactions: list, verifier=None) -> dic
     header = {"version": 1, "level": level, "payload_round": 0, "timestamp": 1_794_000_000 + level,
               "parent_hash": "ab" * 48, "state_root": "00" * 48,
               "txs_root": schemas.txs_root(NETWORK, transactions).hex(),
-              "witness_root": schemas.witness_root(NETWORK, transactions).hex(),
+              "witness_root": schemas.witness_root(NETWORK, transactions).hex(), "draw_salt": "5a" * 16,
               "proposer": proposer, "signature": FILLER}
     block = {"header": header, "transactions": transactions}
     schemas.check("block", block, NETWORK)
@@ -1564,7 +1606,7 @@ def real(read, identities):
     was = start["validators"][0]["address"]
     del start["keys"][was]
     start["balances"][validator.address] = start["balances"].pop(was)
-    for listed in ("validators", "consensus_set", "draw_weights"):
+    for listed in ("validators", "consensus_set", "previous_consensus_set", "draw_weights"):
         start[listed][0]["address"] = validator.address
     start["keys"][validator.address] = [{"from": 0, "public_key": keys.public_key_text(validator.public_key),
                                          "backup_key": keys.backup_key_text(validator.backup_key)}]
@@ -1707,12 +1749,12 @@ def test_a_signature_made_for_another_network_is_no_signature_in_a_block(real, i
                        params={"msg_a": vote("11" * 48, first), "msg_b": vote("22" * 48, second)})
         answer = transition.apply(NETWORK, one, _block(one, proposer, [report]))
         assert answer["valid"], answer
-        punished = answer["state"]["validators"][0]["stake"] < one["validators"][0]["stake"]
-        assert punished == (answer["failed"] == []) and answer["state"]["nonces"][account.address] == 2
+        recorded = len(answer["state"]["pending_slashes"]) == 1 + len(one["pending_slashes"])
+        assert recorded == (answer["failed"] == []) and answer["state"]["nonces"][account.address] == 2
         return answer["failed"]
 
     assert schemas.verify_message(OTHER, vote("11" * 48, True), validator.public_key)
-    assert reported(False, False) == []                 # signed for this network: the offence is punished
+    assert reported(False, False) == []                 # signed for this network: the offence is recorded
     assert reported(True, True) == [0]                  # signed for another one: no evidence, the report fails
     assert reported(False, True) == reported(True, False) == [0]
     # A block of this network, given as a block of another one: the signature of its one transaction, which a
@@ -1900,23 +1942,27 @@ def test_the_votes_a_report_quotes_are_signed_with_the_key_of_their_level(real, 
         state.check("state", after, NETWORK)
         # Either way the report is a transaction of its block: it has paid its fee and taken its nonce.
         assert after["nonces"][account.address] == 2
-        return {"failed": answer["failed"], "stake": after["validators"][0]["stake"],
-                "kept": after["consensus_slashes"], "sender": after["balances"][account.address]}
+        # And no stake has moved: the slash of a report that succeeds waits.
+        assert after["validators"] == two["validators"] and after["balances"][account.address] == held - 1000
+        return {"failed": answer["failed"], "waits": after["pending_slashes"], "kept": after["consensus_slashes"]}
 
-    stake, held = two["validators"][0]["stake"], two["balances"][account.address]
+    held = two["balances"][account.address]
     a, b = "11" * 48, "22" * 48
-    slashed = {"failed": [], "stake": stake - stake * 30 // 100, "sender": held - 1000 + stake * 30 // 100 // 10}
-    spared = {"failed": [0], "stake": stake, "kept": [], "sender": held - 1000}
+    spared = {"failed": [0], "waits": [], "kept": []}
 
-    def entry(level: int) -> list:
-        return [{"validator": validator.address, "kind": "endorse", "level": level, "round": 0}]
+    def recorded(level: int) -> dict:
+        """What a report of two votes of a level leaves: the slash that waits, and the vote that is kept."""
+        return {"failed": [],
+                "waits": [{"validator": validator.address, "offence": level, "reporter": account.address,
+                           "due": state.matures_at(two["constants"], 3)}],
+                "kept": [{"validator": validator.address, "kind": "endorse", "level": level, "round": 0}]}
 
-    # Two votes of level 2, signed with the key that was current at level 2: the offence is punished.
-    assert reported(vote(2, a, validator), vote(2, b, validator)) == {**slashed, "kept": entry(2)}
+    # Two votes of level 2, signed with the key that was current at level 2: the offence is recorded.
+    assert reported(vote(2, a, validator), vote(2, b, validator)) == recorded(2)
     # The same two votes signed with the key the rotation recorded, which is current from level 3: no evidence.
     assert reported(vote(2, a, newer), vote(2, b, newer)) == spared
     # Two votes of level 3: the new key is the key of that level, and the old one signs nothing more.
-    assert reported(vote(3, a, newer), vote(3, b, newer)) == {**slashed, "kept": entry(3)}
+    assert reported(vote(3, a, newer), vote(3, b, newer)) == recorded(3)
     assert reported(vote(3, a, validator), vote(3, b, validator)) == spared
     # One vote signed and the other not, in either place.
     assert reported(vote(2, a, validator), vote(2, b, newer)) == spared
@@ -1928,7 +1974,7 @@ def test_the_votes_a_report_quotes_are_signed_with_the_key_of_their_level(real, 
     assert reported(vote(2, a, account), vote(2, b, account)) == spared
     # Read as the vectors are read, with a verifier that takes every signature as it is, nothing of this is
     # looked at.
-    assert reported(vote(2, a, newer), vote(2, b, newer), sv.FILLERS) == {**slashed, "kept": entry(2)}
+    assert reported(vote(2, a, newer), vote(2, b, newer), sv.FILLERS) == recorded(2)
     # A report that breaks a rule of the list fails for that rule whatever its signatures: here two votes for
     # one block, which are no offence.
     assert reported(vote(2, a, validator), vote(2, a, validator)) == spared
@@ -1976,14 +2022,14 @@ def test_the_signatures_of_a_block_and_the_votes_a_report_quotes_are_two_rules_a
 
     evidence, forged = report(validator), report(account)          # votes of the validator; votes of another key
     filled = {name: {**tx, "signature": FILLER} for name, tx in (("evidence", evidence), ("forged", forged))}
-    # Both on, as `apply` reads a block: a report of real votes slashes, one of forged votes fails, and a
+    # Both on, as `apply` reads a block: a report of real votes succeeds, one of forged votes fails, and a
     # transaction whose signature is a filler makes the block invalid.
     assert read(evidence) == [] and read(forged) == [0]
     assert read(filled["evidence"]) == read(filled["forged"]) == "wrong_signature"
     # The signatures of transactions off, the votes on: the votes alone decide what the report does.
     assert read(filled["evidence"], _Transactions()) == [] and read(filled["forged"], _Transactions()) == [0]
     assert read(evidence, _Transactions()) == [] and read(forged, _Transactions()) == [0]
-    # The votes off, the signatures of transactions on: a filler makes the block invalid, and forged votes slash.
+    # The votes off, the signatures of transactions on: a filler makes the block invalid, and forged votes are taken.
     assert read(filled["evidence"], _Votes()) == read(filled["forged"], _Votes()) == "wrong_signature"
     assert read(evidence, _Votes()) == read(forged, _Votes()) == []
     # Both off, as the vectors are read: nothing is looked at.
@@ -2002,7 +2048,7 @@ def test_what_no_block_holds_is_refused_loudly(read):
     nothing = schemas.txs_root(NETWORK, []).hex()
     block = {"header": {"version": 1, "level": full["level"] + 1, "payload_round": 0, "timestamp": 1_794_000_001,
                         "parent_hash": "ab" * 48, "state_root": "00" * 48, "txs_root": nothing,
-                        "witness_root": nothing, "proposer": stranger,
+                        "witness_root": nothing, "draw_salt": "5a" * 16, "proposer": stranger,
                         "signature": read["vectors"].expand({"$sig": 7})}, "transactions": []}
     for engine in (functools.partial(transition.transition_verified_by, sv.FILLERS), transition.apply, sch.apply):
         with pytest.raises(ValueError, match="is a validator"):

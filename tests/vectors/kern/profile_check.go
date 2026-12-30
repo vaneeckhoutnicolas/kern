@@ -2123,7 +2123,7 @@ func witnessLeafOf(tx map[string]any) []byte {
 var aHeader = object(map[string]field{
 	"version": required(integer(1, 1)), "level": required(aLevel), "payload_round": required(aRound),
 	"timestamp": required(integer(0, maxInt)), "parent_hash": required(aHash), "state_root": required(aHash),
-	"txs_root": required(aHash), "witness_root": required(aHash), "proposer": required(anAddress),
+	"txs_root": required(aHash), "witness_root": required(aHash), "draw_salt": required(hexOf(32)), "proposer": required(anAddress),
 	"signature": required(aSignature),
 })
 
@@ -2314,6 +2314,8 @@ func receive(name string, text []byte) string {
 
 const maxValidators = 1024
 const maxGuardians = 8
+const maxPending = 64 // the pending slashes of one validator
+const maxNarrow = 62  // those of them that take from what backed their offence alone
 
 type sentence struct {
 	text  string
@@ -2488,6 +2490,7 @@ var tranchesAddUp = rule("`amount` is the sum of the amounts of `tranches`, whos
 
 var aDelegation = ruled(map[string]field{
 	"validator": required(anAddress), "amount": required(aPositive), "tranches": required(someOf(aTranche, 1, -1)),
+	"ends_at": optional(aLevel),
 }, tranchesAddUp)
 
 var anUnbonding = ruled(map[string]field{
@@ -2514,7 +2517,12 @@ var aSlashedVote = ruled(map[string]field{
 
 var aDoubleVote = ruled(map[string]field{
 	"voter": required(anAddress), "phase": required(oneOf("exploration", "adoption")), "level": required(aLevel),
-	"punished": required(boolean),
+	"reported": required(boolean),
+})
+
+var aPendingSlash = ruled(map[string]field{
+	"due": required(aLevel), "offence": required(aLevel), "reporter": required(anAddress),
+	"validator": required(anAddress), "ended_from": optional(aLevel),
 })
 
 // The phases of each track before a proposal is over, with the constant
@@ -2615,7 +2623,8 @@ var theParameters = ruled(map[string]field{
 }))
 
 var theConstants = ruled(map[string]field{
-	"epoch_blocks": required(aPeriod), "delegation_unbonding_blocks": required(aPeriod),
+	"epoch_blocks": required(aPeriod), "weight_period_blocks": required(aPeriod),
+	"delegation_unbonding_blocks": required(aPeriod), "report_window_blocks": required(aPeriod),
 	"attestation_unbonding_blocks": required(integer(0, maxRound)),
 	"protocol_proposal_blocks":     required(aPeriod), "protocol_exploration_blocks": required(aPeriod),
 	"protocol_cooldown_blocks": required(aPeriod), "protocol_adoption_blocks": required(aPeriod),
@@ -2637,9 +2646,34 @@ var theConstants = ruled(map[string]field{
 	rule("`guardian_delay_blocks` is not above `treasury_release_blocks`.", func(o map[string]any) bool {
 		return number(o["guardian_delay_blocks"]) <= number(o["treasury_release_blocks"])
 	}),
-	rule("`delegation_unbonding_blocks` is not lower than `epoch_blocks`.", func(o map[string]any) bool {
-		return number(o["delegation_unbonding_blocks"]) >= number(o["epoch_blocks"])
+	// The weights of the period before count for a period more what stopped weighing, and what they back can be
+	// reported for a window after that: it is all held until then. A period is longer than a wait, so the slash of an
+	// offence of the last level at which a delegation weighs is in the queue before the delegation can return.
+	rule("`delegation_unbonding_blocks` is not lower than `weight_period_blocks` plus `report_window_blocks`.",
+		func(o map[string]any) bool {
+			return levelAt(o, "delegation_unbonding_blocks") >=
+				levelAt(o, "weight_period_blocks")+levelAt(o, "report_window_blocks")
+		}),
+	rule("`weight_period_blocks` is not lower than `epoch_blocks` plus `backup_key_delay_blocks`, nor than `epoch_blocks` "+
+		"plus `declaration_blocks`.", func(o map[string]any) bool {
+		period, epoch := levelAt(o, "weight_period_blocks"), levelAt(o, "epoch_blocks")
+		return period >= epoch+levelAt(o, "backup_key_delay_blocks") && period >= epoch+levelAt(o, "declaration_blocks")
+	}),
+	rule("`weight_period_blocks` is a multiple of `epoch_blocks`.", func(o map[string]any) bool {
+		return levelAt(o, "weight_period_blocks")%levelAt(o, "epoch_blocks") == 0
 	}))
+
+// boundaryOf gives the boundary of a level: the first multiple of the period
+// of the weights that is not below that level plus the wait. What the block of
+// a level asks of the weights is done there. A level, a wait and a period stay
+// under 2^64 together.
+func boundaryOf(constants map[string]any, level uint64) uint64 {
+	waited, period := level+levelAt(constants, "backup_key_delay_blocks"), levelAt(constants, "weight_period_blocks")
+	if over := waited % period; over != 0 {
+		waited += period - over
+	}
+	return waited
+}
 
 // endsOf gives the level at which each phase of a proposal ends. A level
 // and six periods stay under 2^64, so the sums are made without a sign.
@@ -2712,6 +2746,41 @@ func everythingIn(state map[string]any) *big.Int {
 	return total
 }
 
+// lastSnapshot is the level of the last snapshot of the weights in the state
+// of a level: the last boundary that is not above it.
+func lastSnapshot(constants map[string]any, level uint64) uint64 {
+	return level / levelAt(constants, "weight_period_blocks") * levelAt(constants, "weight_period_blocks")
+}
+
+// hasWaited says whether a tranche weighs in the snapshot of a level: one
+// wait has passed since the block that bonded it. A level and a wait stay
+// under 2^64, and nothing is subtracted.
+func hasWaited(constants, tranche map[string]any, snapshot uint64) bool {
+	return levelAt(tranche, "level")+levelAt(constants, "backup_key_delay_blocks") <= snapshot
+}
+
+// weightsOf gives, by address, what the snapshot of a level counts for each
+// validator of some tables: its stake, and the tranches that have waited by
+// then in the delegations to it that stand.
+func weightsOf(tables, constants map[string]any, snapshot uint64) map[string]*big.Int {
+	weights := map[string]*big.Int{}
+	for _, validator := range objectsOf(listAt(tables, "validators")) {
+		if _, twice := weights[textAt(validator, "address")]; !twice {
+			weights[textAt(validator, "address")] = amountAt(validator, "stake")
+		}
+	}
+	for _, raw := range mapAt(tables, "delegations") {
+		delegation := raw.(map[string]any)
+		weight, listed := weights[textAt(delegation, "validator")]
+		for _, tranche := range objectsOf(listAt(delegation, "tranches")) {
+			if listed && hasWaited(constants, tranche, snapshot) {
+				weight.Add(weight, amountAt(tranche, "amount"))
+			}
+		}
+	}
+	return weights
+}
+
 var aState = ruled(map[string]field{
 	"level": required(aLevel), "chain_id": required(aChain), "state_root_function": required(oneOf("json", "trie")),
 	"total_supply": required(anAmount), "treasury_address": required(anAddress),
@@ -2720,17 +2789,20 @@ var aState = ruled(map[string]field{
 	"contracts":  required(tableOf(anAddress, aContract, 0, -1)),
 	"keys":       required(tableOf(anAddress, someOf(aKeyEntry, 1, -1), 0, -1)),
 	"validators": required(someOf(aValidator, 1, maxValidators)), "consensus_set": required(someOf(aValidator, 1, maxValidators)),
-	"draw_hash":            required(aHash),
-	"draw_weights":         required(someOf(aValidator, 1, maxValidators)),
-	"delegations":          required(tableOf(anAddress, aDelegation, 0, -1)),
-	"delegation_unbonding": required(someOf(anUnbonding, 0, -1)),
-	"attestations":         required(tableOf(aHash, anAttestation, 0, -1)),
-	"consensus_slashes":    required(someOf(aSlashedVote, 0, -1)), "governance": required(theGovernance),
-	"parameters": required(theParameters), "constants": required(theConstants),
+	"previous_consensus_set": required(someOf(aValidator, 1, maxValidators)),
+	"draw_seed":              required(aHash),
+	"draw_bits":              required(aHash),
+	"draw_weights":           required(someOf(aValidator, 1, maxValidators)),
+	"delegations":            required(tableOf(anAddress, aDelegation, 0, -1)),
+	"delegation_unbonding":   required(someOf(anUnbonding, 0, -1)),
+	"attestations":           required(tableOf(aHash, anAttestation, 0, -1)),
+	"consensus_slashes":      required(someOf(aSlashedVote, 0, -1)), "governance": required(theGovernance),
+	"pending_slashes": required(someOf(aPendingSlash, 0, -1)),
+	"parameters":      required(theParameters), "constants": required(theConstants),
 },
 	// Votes.
 	// A double vote has no check of its own here: its voter has a vote in the same phase.
-	rule("A vote and a slashed vote are those of a validator.", func(s map[string]any) bool {
+	rule("A vote, a slashed vote and a pending slash are those of a validator.", func(s map[string]any) bool {
 		listed := validatorsOf(s)
 		for _, p := range proposalsOf(s) {
 			for _, votes := range []string{"votes", "exploration_votes", "adoption_votes"} {
@@ -2741,19 +2813,21 @@ var aState = ruled(map[string]field{
 				}
 			}
 		}
-		for _, vote := range objectsOf(listAt(s, "consensus_slashes")) {
-			if !listed[textAt(vote, "validator")] {
-				return false
+		for _, table := range []string{"pending_slashes", "consensus_slashes"} {
+			for _, entry := range objectsOf(listAt(s, table)) {
+				if !listed[textAt(entry, "validator")] {
+					return false
+				}
 			}
 		}
 		return true
 	}),
 	// Proposals.
-	rule("A proposal that is over ended less than `delegation_unbonding_blocks` levels before `level`.",
+	rule("A proposal that is over ended less than `report_window_blocks` levels before `level`.",
 		func(s map[string]any) bool {
 			for _, p := range proposalsOf(s) {
 				if isOver(p.track, p.proposal) && hasMember(p.proposal, "ended_at") &&
-					levelAt(p.proposal, "ended_at")+levelAt(mapAt(s, "constants"), "delegation_unbonding_blocks") <= levelAt(s, "level") {
+					levelAt(p.proposal, "ended_at")+levelAt(mapAt(s, "constants"), "report_window_blocks") <= levelAt(s, "level") {
 					return false
 				}
 			}
@@ -2851,12 +2925,91 @@ var aState = ruled(map[string]field{
 			return true
 		}),
 	// What is due.
-	rule("No two slashed votes are of the same validator, kind, level and round, and none is "+
-		"`delegation_unbonding_blocks` levels old or more.", func(s map[string]any) bool {
+	rule("No validator has more than 64 pending slashes.", func(s map[string]any) bool {
+		waiting := map[string]int{}
+		for _, slash := range objectsOf(listAt(s, "pending_slashes")) {
+			waiting[textAt(slash, "validator")]++
+		}
+		for _, count := range waiting {
+			if count > maxPending {
+				return false
+			}
+		}
+		return true
+	}),
+	rule("The 63rd and the 64th pending slashes of one validator, in the order of the list, hold `ended_from`.",
+		func(s map[string]any) bool {
+			waiting := map[string]int{}
+			for _, slash := range objectsOf(listAt(s, "pending_slashes")) {
+				waiting[textAt(slash, "validator")]++
+				if waiting[textAt(slash, "validator")] > maxNarrow && !hasMember(slash, "ended_from") {
+					return false
+				}
+			}
+			return true
+		}),
+	// 0 stands for every report of a level up to the window: the last of these leads to `due`, or past it.
+	rule("The `ended_from` of a pending slash is the level of its report less `report_window_blocks`, or 0 where that is "+
+		"less than 0: the level of a report that the rule of `due` allows.", func(s map[string]any) bool {
+		constants, level := mapAt(s, "constants"), levelAt(s, "level")
+		window := levelAt(constants, "report_window_blocks")
+		for _, slash := range objectsOf(listAt(s, "pending_slashes")) {
+			if !hasMember(slash, "ended_from") {
+				continue
+			}
+			from, offence, due := levelAt(slash, "ended_from"), levelAt(slash, "offence"), levelAt(slash, "due")
+			report := from + window
+			if from == 0 {
+				if report = min(window, level); offence > report || boundaryOf(constants, report) < due {
+					return false
+				}
+			} else if report < offence || report > level || from > offence || boundaryOf(constants, report) != due {
+				return false
+			}
+		}
+		return true
+	}),
+	// The boundary of a level only grows with it, by one period at a time: the report was made at some level between
+	// the offence and the last one it can be of when the slash is due between the boundaries of these two.
+	rule("The level `due` of a pending slash is a boundary above `level`: the boundary of the level of its report, which is "+
+		"not above `level`, nor before the `offence`, nor more than `report_window_blocks` levels after it. The list is in "+
+		"the order of `due`.", func(s map[string]any) bool {
+		constants, level, before := mapAt(s, "constants"), levelAt(s, "level"), uint64(0)
+		for _, slash := range objectsOf(listAt(s, "pending_slashes")) {
+			due, offence := levelAt(slash, "due"), levelAt(slash, "offence")
+			last := offence + levelAt(constants, "report_window_blocks")
+			if last > level {
+				last = level
+			}
+			if due <= level || due != lastSnapshot(constants, due) || due < before || offence > last ||
+				due < boundaryOf(constants, offence) || due > boundaryOf(constants, last) {
+				return false
+			}
+			before = due
+		}
+		return true
+	}),
+	rule("The level `ends_at` of a delegation is a boundary above `level`, and not above the boundary of `level`.",
+		func(s map[string]any) bool {
+			constants, level := mapAt(s, "constants"), levelAt(s, "level")
+			for _, raw := range mapAt(s, "delegations") {
+				delegation := raw.(map[string]any)
+				if !hasMember(delegation, "ends_at") {
+					continue
+				}
+				if ends := levelAt(delegation, "ends_at"); ends <= level || ends > boundaryOf(constants, level) ||
+					ends != lastSnapshot(constants, ends) {
+					return false
+				}
+			}
+			return true
+		}),
+	rule("No two slashed votes are of the same validator, kind, level and round, and none is `report_window_blocks` "+
+		"levels old or more.", func(s map[string]any) bool {
 		seen := map[string]bool{}
 		for _, vote := range objectsOf(listAt(s, "consensus_slashes")) {
 			offence := string(without(vote))
-			if seen[offence] || levelAt(vote, "level")+levelAt(mapAt(s, "constants"), "delegation_unbonding_blocks") <= levelAt(s, "level") {
+			if seen[offence] || levelAt(vote, "level")+levelAt(mapAt(s, "constants"), "report_window_blocks") <= levelAt(s, "level") {
 				return false
 			}
 			seen[offence] = true
@@ -2874,16 +3027,28 @@ var aState = ruled(map[string]field{
 			}
 			return true
 		}),
-	rule("A delegation that is unbonding is released `delegation_unbonding_blocks` levels after `unbonding_from`, at a "+
-		"level above `level`, and the list is in the order in which the delegations ended.", func(s map[string]any) bool {
-		last := uint64(0)
+	rule("A delegation that is unbonding, and whose `release_at` is not above `level`, is one that a pending slash "+
+		"reaches: a slash of its `validator` that takes its share of one of its tranches when it bites (section 9.17), "+
+		"even where that share is rounded down to 0.", func(s map[string]any) bool {
 		for _, leaving := range objectsOf(listAt(s, "delegation_unbonding")) {
-			from, release := levelAt(leaving, "unbonding_from"), levelAt(leaving, "release_at")
-			if from < last || release <= levelAt(s, "level") ||
-				release != from+levelAt(mapAt(s, "constants"), "delegation_unbonding_blocks") {
+			if levelAt(leaving, "release_at") <= levelAt(s, "level") && !heldBySlash(s, mapAt(s, "constants"), leaving) {
 				return false
 			}
-			last = from
+		}
+		return true
+	}),
+	rule("The level `unbonding_from` of a delegation that is unbonding is a boundary, and its `release_at` is "+
+		"`delegation_unbonding_blocks` levels after. The list is in the order in which the delegations ended, and of "+
+		"their delegators where they ended at one level.", func(s map[string]any) bool {
+		last, delegator := uint64(0), ""
+		for _, leaving := range objectsOf(listAt(s, "delegation_unbonding")) {
+			from, release := levelAt(leaving, "unbonding_from"), levelAt(leaving, "release_at")
+			if from < last || from == last && textAt(leaving, "delegator") < delegator ||
+				release != from+levelAt(mapAt(s, "constants"), "delegation_unbonding_blocks") ||
+				from != lastSnapshot(mapAt(s, "constants"), from) {
+				return false
+			}
+			last, delegator = from, textAt(leaving, "delegator")
 		}
 		return true
 	}),
@@ -3037,34 +3202,28 @@ var aState = ruled(map[string]field{
 		}
 		return true
 	}),
-	rule("The weight of a validator in `consensus_set` is not above its stake plus the amounts delegated to it.",
+	// A weight is read again from the state alone, whatever led to it.
+	rule("The weight of a validator in `consensus_set` is its stake plus, in each delegation to it, the tranches whose "+
+		"level is not above that of the last snapshot less `backup_key_delay_blocks`. The last snapshot is of the last "+
+		"boundary that is not above `level`.",
 		func(s map[string]any) bool {
-			backing := map[string]*big.Int{}
-			for _, validator := range objectsOf(listAt(s, "validators")) {
-				if _, twice := backing[textAt(validator, "address")]; !twice {
-					backing[textAt(validator, "address")] = amountAt(validator, "stake")
-				}
-			}
-			for _, delegation := range mapAt(s, "delegations") {
-				if behind, ok := backing[textAt(delegation.(map[string]any), "validator")]; ok {
-					behind.Add(behind, amountAt(delegation.(map[string]any), "amount"))
-				}
-			}
+			constants := mapAt(s, "constants")
+			weights := weightsOf(s, constants, lastSnapshot(constants, levelAt(s, "level")))
 			for _, weighed := range objectsOf(listAt(s, "consensus_set")) {
-				if behind, ok := backing[textAt(weighed, "address")]; ok && amountAt(weighed, "stake").Cmp(behind) > 0 {
+				if weight, listed := weights[textAt(weighed, "address")]; listed && amountAt(weighed, "stake").Cmp(weight) != 0 {
 					return false
 				}
 			}
 			return true
 		}),
-	rule("`validators` holds an address once, and `consensus_set` and `draw_weights` hold the same addresses in the same "+
-		"order.",
+	rule("`validators` holds an address once, and `consensus_set`, `previous_consensus_set` and `draw_weights` hold the "+
+		"same addresses in the same order.",
 		func(s map[string]any) bool {
 			listed := objectsOf(listAt(s, "validators"))
 			if len(validatorsOf(s)) != len(listed) {
 				return false
 			}
-			for _, name := range []string{"consensus_set", "draw_weights"} {
+			for _, name := range []string{"consensus_set", "previous_consensus_set", "draw_weights"} {
 				weighed := objectsOf(listAt(s, name))
 				if len(listed) != len(weighed) {
 					return false
@@ -3089,16 +3248,16 @@ var theGenesis = ruled(map[string]field{
 	"version": required(integer(1, 1)), "scheme": required(integer(1, 1)), "network_id": required(aNetwork),
 	"timestamp": required(integer(0, maxInt)), "state": required(aState), "holds_value": optional(onlyTrue),
 },
-	rule("`draw_weights` is `consensus_set`.", func(g map[string]any) bool {
-		return bytes.Equal(without(map[string]any{"is": mapAt(g, "state")["draw_weights"]}),
-			without(map[string]any{"is": mapAt(g, "state")["consensus_set"]}))
+	rule("`previous_consensus_set` and `draw_weights` are `consensus_set`.", func(g map[string]any) bool {
+		written := func(name string) []byte { return without(map[string]any{"is": mapAt(g, "state")[name]}) }
+		return bytes.Equal(written("draw_weights"), written("consensus_set")) &&
+			bytes.Equal(written("previous_consensus_set"), written("consensus_set"))
 	}),
-	rule("The `draw_hash` of `state` is 48 bytes of zeros.", func(g map[string]any) bool {
-		return textAt(mapAt(g, "state"), "draw_hash") == strings.Repeat("0", 96)
+	rule("The `draw_bits` of `state` is 48 bytes of zeros.", func(g map[string]any) bool {
+		return bytes.Equal(unhex(textAt(mapAt(g, "state"), "draw_bits")), make([]byte, 48))
 	}),
-	rule("`consensus_set` is `validators`.", func(g map[string]any) bool {
-		return bytes.Equal(without(map[string]any{"is": mapAt(g, "state")["consensus_set"]}),
-			without(map[string]any{"is": mapAt(g, "state")["validators"]}))
+	rule("The `draw_seed` of `state` is 48 bytes of zeros.", func(g map[string]any) bool {
+		return textAt(mapAt(g, "state"), "draw_seed") == strings.Repeat("0", 96)
 	}),
 	rule("Each validator has one key, current from level 0.", func(g map[string]any) bool {
 		state := mapAt(g, "state")
@@ -3113,12 +3272,12 @@ var theGenesis = ruled(map[string]field{
 		}
 		return true
 	}),
-	rule("`nonces`, `contracts`, `delegations`, `delegation_unbonding`, `attestations`, `consensus_slashes` and the two "+
-		"lists of `governance` are empty.", func(g map[string]any) bool {
+	rule("`nonces`, `contracts`, `delegations`, `delegation_unbonding`, `attestations`, `consensus_slashes`, "+
+		"`pending_slashes` and the two lists of `governance` are empty.", func(g map[string]any) bool {
 		state := mapAt(g, "state")
 		return len(mapAt(state, "nonces"))+len(mapAt(state, "contracts"))+len(mapAt(state, "delegations"))+
 			len(listAt(state, "delegation_unbonding"))+len(mapAt(state, "attestations"))+
-			len(listAt(state, "consensus_slashes"))+len(proposalsOf(state)) == 0
+			len(listAt(state, "consensus_slashes"))+len(listAt(state, "pending_slashes"))+len(proposalsOf(state)) == 0
 	}),
 	rule("The `level` of `state` is 0.", func(g map[string]any) bool { return number(mapAt(g, "state")["level"]) == 0 }))
 
@@ -3153,7 +3312,7 @@ func accountsOf(network []byte, state map[string]any) map[string]any {
 	return accounts
 }
 
-// firstHeader gives the nine fields of the block of level 0, which a node
+// firstHeader gives the ten fields of the block of level 0, which a node
 // computes from its genesis, in canonical JSON, and the hash of that block.
 func firstHeader(genesis map[string]any) ([]byte, string) {
 	network, state := unhex(textAt(genesis, "network_id")), mapAt(genesis, "state")
@@ -3162,7 +3321,7 @@ func firstHeader(genesis map[string]any) ([]byte, string) {
 		"version": json.Number("1"), "level": json.Number("0"), "payload_round": json.Number("0"),
 		"timestamp": genesis["timestamp"], "parent_hash": strings.Repeat("0", 96),
 		"state_root": hex.EncodeToString(h("kern.state", network, hashedState(network, state))),
-		"txs_root":   nothing, "witness_root": nothing,
+		"txs_root":   nothing, "witness_root": nothing, "draw_salt": strings.Repeat("0", 32),
 		"proposer": textAt(listAt(state, "validators")[0].(map[string]any), "address"),
 	})
 	if err != nil {
@@ -3523,10 +3682,11 @@ func tallyOf(snapshot []any, ballots map[string]any, track string) map[string]an
 // slashRules are the rules a report of an offence keeps, in the order of
 // the document: a vector names the first one that is broken.
 var slashRules = []string{"no_double_vote", "not_an_offence", "not_a_validator", "not_yet", "too_old",
-	"slashed_already", "not_two", "no_contradiction", "slashed_before", "not_at_once", "nothing_to_take"}
+	"slashed_already", "not_two", "no_contradiction", "slashed_before", "not_at_once", "due_out_of_range", "pending_full",
+	"nothing_to_take"}
 
-var slashedTables = []string{"validators", "consensus_set", "delegations", "delegation_unbonding", "attestations",
-	"consensus_slashes", "protocol"}
+var slashedTables = []string{"validators", "delegations", "delegation_unbonding", "attestations", "consensus_slashes",
+	"pending_slashes", "protocol"}
 
 func firstBroken(breaks map[string]bool) string {
 	for _, name := range slashRules {
@@ -3540,25 +3700,41 @@ func firstBroken(breaks map[string]bool) string {
 // thirtyIn100 is the share a slash takes of a stake, of a tranche or of a bond.
 func thirtyIn100(of *big.Int) *big.Int { return over(times(of, big.NewInt(30)), big.NewInt(100)) }
 
-// slashValidator slashes a validator for an offence of a level: its stake,
-// and every tranche that backed it then. It gives what the sender of the
-// report receives and what is burned, or says that there was nothing to
-// take, in which case nothing has moved.
-func slashValidator(tables map[string]any, offender string, offence uint64) (*big.Int, *big.Int, bool) {
-	var validator, weight map[string]any
+// A cut is what a slash takes of one tranche.
+type cut struct {
+	holding, tranche map[string]any
+	amount           *big.Int
+}
+
+// answers says whether a tranche of a delegation, one that stands or one that
+// has stopped weighing, answers for a slash of the validator it is bonded to:
+// it backed the offence; or, for a slash that holds `ended_from`, a snapshot
+// has counted it, and it still weighs when the slash bites, or it stopped at
+// that level or after.
+func answers(constants, slash, holding, tranche map[string]any) bool {
+	offence, bonded, until := levelAt(slash, "offence"), levelAt(tranche, "level"), uint64(math.MaxUint64)
+	if hasMember(holding, "unbonding_from") {
+		until = levelAt(holding, "unbonding_from")
+	}
+	if bonded <= offence && offence <= until {
+		return true
+	}
+	if !hasMember(slash, "ended_from") || until < levelAt(slash, "ended_from") {
+		return false
+	}
+	return boundaryOf(constants, bonded) < min(until, levelAt(slash, "due"))
+}
+
+// cutsOf looks for what a slash takes when it bites: its share of the stake
+// of its validator, and one of every tranche that answers for it. Nothing
+// moves.
+func cutsOf(tables, constants, slash map[string]any) (map[string]any, *big.Int, []cut) {
+	offender := textAt(slash, "validator")
+	var validator map[string]any
 	for _, entry := range objectsOf(listAt(tables, "validators")) {
 		if textAt(entry, "address") == offender {
 			validator = entry
 		}
-	}
-	for _, entry := range objectsOf(listAt(tables, "consensus_set")) {
-		if textAt(entry, "address") == offender {
-			weight = entry
-		}
-	}
-	type cut struct {
-		holding, tranche map[string]any
-		amount           *big.Int
 	}
 	var cuts []cut
 	look := func(holding map[string]any) {
@@ -3566,7 +3742,7 @@ func slashValidator(tables map[string]any, offender string, offence uint64) (*bi
 			return
 		}
 		for _, tranche := range objectsOf(listAt(holding, "tranches")) {
-			if amount := thirtyIn100(amountAt(tranche, "amount")); levelAt(tranche, "level") <= offence && amount.Sign() > 0 {
+			if amount := thirtyIn100(amountAt(tranche, "amount")); amount.Sign() > 0 && answers(constants, slash, holding, tranche) {
 				cuts = append(cuts, cut{holding, tranche, amount})
 			}
 		}
@@ -3575,45 +3751,131 @@ func slashValidator(tables map[string]any, offender string, offence uint64) (*bi
 		look(delegation.(map[string]any))
 	}
 	for _, leaving := range objectsOf(listAt(tables, "delegation_unbonding")) {
-		if levelAt(leaving, "unbonding_from") >= offence { // it still backed the validator at the offence
-			look(leaving)
+		look(leaving)
+	}
+	return validator, thirtyIn100(amountAt(validator, "stake")), cuts
+}
+
+// matureAt does what is due in the block of a level, once its transactions
+// are applied: the slashes that wait for that level bite, in the order of
+// their list, then the delegations whose end is due stop weighing, in the
+// order of the addresses of their delegators. The weights are then counted
+// again, on what is left of what the last snapshot counted, the one taken
+// before this block. It gives what each slash did, what they burned together,
+// and the delegators.
+func matureAt(tables, constants map[string]any, book credits, level uint64) ([]any, *big.Int, []any) {
+	bitten, burned, stopped, waiting := []any{}, new(big.Int), []any{}, []any{}
+	for _, slash := range objectsOf(listAt(tables, "pending_slashes")) {
+		if levelAt(slash, "due") != level {
+			waiting = append(waiting, slash)
+			continue
+		}
+		validator, taken, cuts := cutsOf(tables, constants, slash)
+		validator["stake"] = asNumber(new(big.Int).Sub(amountAt(validator, "stake"), taken))
+		tenth := over(taken, big.NewInt(10))
+		gone := new(big.Int).Sub(taken, tenth)
+		for _, c := range cuts {
+			c.tranche["amount"] = asNumber(new(big.Int).Sub(amountAt(c.tranche, "amount"), c.amount))
+			c.holding["amount"] = asNumber(new(big.Int).Sub(amountAt(c.holding, "amount"), c.amount))
+			gone.Add(gone, c.amount)
+		}
+		book.add(textAt(slash, "reporter"), tenth)
+		burned.Add(burned, gone)
+		bitten = append(bitten, map[string]any{"validator": slash["validator"], "reporter": slash["reporter"],
+			"received": asNumber(tenth), "burned": asNumber(gone)})
+	}
+	tables["pending_slashes"] = waiting
+	delegations := mapAt(tables, "delegations")
+	for _, delegator := range sortedNames(delegations) {
+		delegation := delegations[delegator].(map[string]any)
+		if !hasMember(delegation, "ends_at") || levelAt(delegation, "ends_at") != level {
+			continue
+		}
+		delete(delegations, delegator)
+		stopped = append(stopped, delegator)
+		tables["delegation_unbonding"] = append(listAt(tables, "delegation_unbonding"), map[string]any{
+			"delegator": delegator, "validator": delegation["validator"], "amount": delegation["amount"],
+			"tranches": delegation["tranches"], "unbonding_from": levelOf(level),
+			"release_at": levelOf(level + levelAt(constants, "delegation_unbonding_blocks"))})
+	}
+	if len(bitten)+len(stopped) > 0 {
+		weights := weightsOf(tables, constants, lastSnapshot(constants, level-1))
+		for _, weighed := range objectsOf(listAt(tables, "consensus_set")) {
+			weighed["stake"] = asNumber(weights[textAt(weighed, "address")])
 		}
 	}
-	taken := thirtyIn100(amountAt(validator, "stake"))
-	if taken.Sign() == 0 && len(cuts) == 0 {
-		return nil, nil, false
-	}
-	toSender := over(taken, big.NewInt(10))
-	burned := new(big.Int).Sub(taken, toSender)
-	left := new(big.Int).Sub(amountAt(validator, "stake"), taken)
-	validator["stake"] = asNumber(left)
-	for _, c := range cuts {
-		c.tranche["amount"] = asNumber(new(big.Int).Sub(amountAt(c.tranche, "amount"), c.amount))
-		c.holding["amount"] = asNumber(new(big.Int).Sub(amountAt(c.holding, "amount"), c.amount))
-		burned.Add(burned, c.amount)
-	}
-	// The weight comes down to what backs the validator now, and never goes up.
-	backs := new(big.Int).Set(left)
-	for _, raw := range mapAt(tables, "delegations") {
-		if delegation := raw.(map[string]any); textAt(delegation, "validator") == offender {
-			backs.Add(backs, amountAt(delegation, "amount"))
+	return bitten, burned, stopped
+}
+
+// heldBySlash says whether a pending slash of a state, or of the tables of a
+// block, still has something to do with a delegation that has stopped
+// weighing: one of its tranches answers for it. The first one is the oldest,
+// and answers whenever another one does.
+func heldBySlash(tables, constants, leaving map[string]any) bool {
+	first := objectsOf(listAt(leaving, "tranches"))[0]
+	for _, slash := range objectsOf(listAt(tables, "pending_slashes")) {
+		if slash["validator"] == leaving["validator"] && answers(constants, slash, leaving, first) {
+			return true
 		}
 	}
-	if backs.Cmp(amountAt(weight, "stake")) < 0 {
-		weight["stake"] = asNumber(backs)
+	return false
+}
+
+// releaseAt returns to their delegators the delegations that the block of a
+// level releases, those whose level has come and that no slash holds, and
+// gives those delegators.
+func releaseAt(tables, constants map[string]any, book credits, level uint64) []any {
+	held, released := []any{}, []any{}
+	for _, leaving := range objectsOf(listAt(tables, "delegation_unbonding")) {
+		if levelAt(leaving, "release_at") <= level && !heldBySlash(tables, constants, leaving) {
+			book.add(textAt(leaving, "delegator"), amountAt(leaving, "amount"))
+			released = append(released, leaving["delegator"])
+			continue
+		}
+		held = append(held, leaving)
 	}
-	return toSender, burned, true
+	tables["delegation_unbonding"] = held
+	return released
+}
+
+// matureBlock takes the tables that the transactions of a block left through
+// what matures in it, and then through what it releases.
+func matureBlock(before map[string]any) map[string]any {
+	tables := map[string]any{}
+	for _, name := range []string{"validators", "consensus_set", "delegations", "delegation_unbonding",
+		"pending_slashes"} {
+		tables[name] = deepCopy(before[name])
+	}
+	book, level := bookOf(mapAt(before, "balances")), levelAt(before, "level")
+	bitten, burned, stopped := matureAt(tables, before, book, level)
+	tables["bitten"], tables["burned"], tables["stopped"] = bitten, asNumber(burned), stopped
+	tables["released"] = releaseAt(tables, before, book, level)
+	tables["balances"] = book.balances()
+	return tables
+}
+
+// withItsBit moves 48 bytes one bit to the left, the first bit falling out,
+// and puts the last bit of the hash of a block in the place that is free, in
+// hexadecimal text (section 9.16, step 9).
+func withItsBit(bits, hash []byte) string {
+	moved, carried := make([]byte, len(bits)), hash[len(hash)-1]&1
+	for i := len(bits) - 1; i >= 0; i-- {
+		moved[i], carried = bits[i]<<1|carried, bits[i]>>7
+	}
+	return hex.EncodeToString(moved)
 }
 
 // reportOffence applies the report of an offence to the tables of a state:
-// `slashed`, with what each address receives and what is burned, or the
+// `reported` for a validator, whose slash then waits, `slashed` for two
+// attestations, with what each address receives and what is burned, or the
 // first rule it breaks. A report that fails changes nothing. When `signed`
 // is given, it says of a vote whether its validator signed it with the key
 // of its level: the two votes of a report of consensus are asked once the
-// rules that read them hold, before anything is taken (section 9.17).
-func reportOffence(tables map[string]any, protocol []any, level, period uint64, operation map[string]any,
+// rules that read them hold, before anything is recorded (section 9.17).
+func reportOffence(tables map[string]any, protocol []any, level uint64, constants, operation map[string]any,
 	signed func(vote map[string]any) bool) (string, credits, *big.Int) {
 	sender, params := textAt(operation, "sender"), mapAt(operation, "params")
+	window := levelAt(constants, "report_window_blocks")
 	breaks, paid := map[string]bool{}, credits{}
 	if textAt(operation, "kind") == "slash_attestation_equivocation" {
 		first, second := textAt(params, "attestation_id_1"), textAt(params, "attestation_id_2")
@@ -3653,16 +3915,22 @@ func reportOffence(tables map[string]any, protocol []any, level, period uint64, 
 	var offence uint64
 	var mark func()
 	if textAt(operation, "kind") == "slash_equivocation" {
+		// The first double vote that nobody reported and that is not too old. Without one, the report breaks the rule
+		// on the age of an offence when there is one that nobody reported, and the first rule when there is none.
 		breaks["no_double_vote"] = true
 		for _, proposal := range objectsOf(protocol) {
 			if textAt(proposal, "proposal_id") != textAt(params, "proposal_id") {
 				continue
 			}
 			for _, double := range objectsOf(listAt(proposal, "double_votes")) {
-				if breaks["no_double_vote"] && textAt(double, "voter") == textAt(params, "equivocator") && double["punished"] == false {
-					breaks["no_double_vote"] = false
+				if mark != nil || textAt(double, "voter") != textAt(params, "equivocator") || double["reported"] == true {
+					continue
+				}
+				breaks["no_double_vote"] = false
+				breaks["too_old"] = levelAt(double, "level")+window < level
+				if !breaks["too_old"] {
 					offender, offence = textAt(double, "voter"), levelAt(double, "level")
-					mark = func() { double["punished"] = true }
+					mark = func() { double["reported"] = true }
 				}
 			}
 		}
@@ -3675,7 +3943,7 @@ func reportOffence(tables map[string]any, protocol []any, level, period uint64, 
 		breaks["not_an_offence"] = !bytes.Equal(mine, theirs) || textAt(one, "block_hash") == textAt(two, "block_hash")
 		breaks["not_a_validator"] = !validatorsOf(tables)[offender]
 		breaks["not_yet"] = offence > level
-		breaks["too_old"] = offence+period < level
+		breaks["too_old"] = offence+window < level
 		for _, kept := range listAt(tables, "consensus_slashes") {
 			if encoding, _ := canonicalJSON(kept); bytes.Equal(encoding, mine) {
 				breaks["slashed_already"] = true
@@ -3690,13 +3958,29 @@ func reportOffence(tables map[string]any, protocol []any, level, period uint64, 
 		!(signed(mapAt(params, "msg_a")) && signed(mapAt(params, "msg_b"))) {
 		return "votes_not_signed", nil, nil
 	}
-	toSender, burned, took := slashValidator(tables, offender, offence)
-	if !took {
+	due := boundaryOf(constants, level)
+	if due > maxInt {
+		return "due_out_of_range", nil, nil
+	}
+	waiting := 0
+	for _, slash := range objectsOf(listAt(tables, "pending_slashes")) {
+		if textAt(slash, "validator") == offender {
+			waiting++
+		}
+	}
+	if waiting >= maxPending {
+		return "pending_full", nil, nil
+	}
+	recorded := map[string]any{"validator": offender, "offence": levelOf(offence), "reporter": sender, "due": levelOf(due)}
+	if waiting >= maxNarrow {
+		recorded["ended_from"] = levelOf(level - min(level, window))
+	}
+	if _, taken, cuts := cutsOf(tables, constants, recorded); taken.Sign() == 0 && len(cuts) == 0 {
 		return "nothing_to_take", nil, nil
 	}
 	mark()
-	paid.add(sender, toSender)
-	return "slashed", paid, burned
+	tables["pending_slashes"] = append(listAt(tables, "pending_slashes"), recorded)
+	return "reported", paid, new(big.Int)
 }
 
 // slashBlock applies the reports of offences of one block to the tables a
@@ -3709,9 +3993,9 @@ func slashBlock(before map[string]any, operations []any) map[string]any {
 	did, paid, burned := []any{}, credits{}, new(big.Int)
 	for _, operation := range objectsOf(operations) {
 		outcome, received, gone := reportOffence(tables, listAt(tables, "protocol"), levelAt(before, "level"),
-			levelAt(before, "delegation_unbonding_blocks"), operation, nil)
+			before, operation, nil)
 		did = append(did, outcome)
-		if outcome != "slashed" {
+		if outcome != "slashed" && outcome != "reported" {
 			continue
 		}
 		for address, amount := range received {
@@ -3730,8 +4014,8 @@ func slashBlock(before map[string]any, operations []any) map[string]any {
 // that is broken.
 var (
 	keyRules        = []string{"key_missing", "key_carried_again", "key_of_another", "not_a_key", "key_known"}
-	delegatingRules = []string{"no_such_validator", "own_validator", "other_validator", "stake_not_held",
-		"no_delegation", "release_out_of_range"}
+	delegatingRules = []string{"no_such_validator", "own_validator", "other_validator", "delegation_ending",
+		"stake_not_held", "no_delegation", "ending_already", "release_out_of_range"}
 	proposingRules = []string{"not_by_a_validator", "known_proposal", "crossed_rates", "floor_above_its_cap",
 		"bond_not_held", "voter_not_a_validator", "unknown_proposal", "vote_not_open"}
 	attestingRules = []string{"amount_not_held", "unknown_attestation", "not_the_issuer", "revoked_already",
@@ -3881,8 +4165,10 @@ func rotationsBlock(before map[string]any, transactions []any) (map[string]any, 
 	return keys, did
 }
 
-// stakeOperation applies a delegate_stake or an undelegate_stake.
-func stakeOperation(tables map[string]any, book credits, level, period uint64, tx map[string]any) string {
+// stakeOperation applies a delegate_stake or an undelegate_stake. Neither
+// moves a weight: the second writes the level at which the delegation stops
+// weighing.
+func stakeOperation(tables, constants map[string]any, book credits, level uint64, tx map[string]any) string {
 	sender, delegations := textAt(tx, "sender"), mapAt(tables, "delegations")
 	mine, delegated := delegations[sender].(map[string]any)
 	stakes := map[string]*big.Int{}
@@ -3893,7 +4179,8 @@ func stakeOperation(tables map[string]any, book credits, level, period uint64, t
 		validator, amount := textAt(mapAt(tx, "params"), "validator"), amountAt(tx, "amount")
 		_, listed := stakes[validator]
 		breaks := map[string]bool{"stake_not_held": book.held(sender).Cmp(amount) < 0, "own_validator": validator == sender,
-			"other_validator": delegated && textAt(mine, "validator") != validator, "no_such_validator": !listed}
+			"other_validator": delegated && textAt(mine, "validator") != validator, "no_such_validator": !listed,
+			"delegation_ending": delegated && hasMember(mine, "ends_at")}
 		if rule := firstOf(delegatingRules, breaks); rule != "" {
 			return rule
 		}
@@ -3912,27 +4199,14 @@ func stakeOperation(tables map[string]any, book credits, level, period uint64, t
 		}
 		return "delegated"
 	}
-	breaks := map[string]bool{"release_out_of_range": level+period > maxInt, "no_delegation": !delegated}
+	ends := boundaryOf(constants, level)
+	breaks := map[string]bool{"release_out_of_range": ends+levelAt(constants, "delegation_unbonding_blocks") > maxInt,
+		"ending_already": delegated && hasMember(mine, "ends_at"), "no_delegation": !delegated}
 	if rule := firstOf(delegatingRules, breaks); rule != "" {
 		return rule
 	}
-	delete(delegations, sender)
-	validator := textAt(mine, "validator")
-	tables["delegation_unbonding"] = append(listAt(tables, "delegation_unbonding"), map[string]any{
-		"delegator": sender, "validator": validator, "amount": mine["amount"], "tranches": mine["tranches"],
-		"unbonding_from": levelOf(level), "release_at": levelOf(level + period)})
-	backing := new(big.Int).Set(stakes[validator]) // the weight of a validator is backed, or comes down at once
-	for _, raw := range delegations {
-		if delegation := raw.(map[string]any); textAt(delegation, "validator") == validator {
-			backing.Add(backing, amountAt(delegation, "amount"))
-		}
-	}
-	for _, weight := range objectsOf(listAt(tables, "consensus_set")) {
-		if textAt(weight, "address") == validator && amountAt(weight, "stake").Cmp(backing) > 0 {
-			weight["stake"] = asNumber(backing)
-		}
-	}
-	return "ended"
+	mine["ends_at"] = levelOf(ends)
+	return "ending"
 }
 
 // governOperation applies a governance_propose or a governance_vote.
@@ -4001,7 +4275,7 @@ func governOperation(tables map[string]any, book credits, bonds map[string]any, 
 	}
 	if !doubled {
 		named["double_votes"] = append(listAt(named, "double_votes"), map[string]any{"voter": sender, "phase": phase,
-			"level": levelOf(level), "punished": false})
+			"level": levelOf(level), "reported": false})
 	}
 	return "voted"
 }
@@ -4196,7 +4470,7 @@ func operateBlock(before map[string]any, operations []any, tables []string, lang
 	for i, tx := range objectsOf(operations) {
 		switch textAt(tx, "kind") {
 		case "delegate_stake", "undelegate_stake":
-			did = append(did, stakeOperation(after, book, levelAt(before, "level"), levelAt(before, "delegation_unbonding_blocks"), tx))
+			did = append(did, stakeOperation(after, before, book, levelAt(before, "level"), tx))
 		case "governance_propose", "governance_vote":
 			did = append(did, governOperation(after, book, before, levelAt(before, "level"), tx))
 		case "attest", "revoke_attestation":
@@ -4321,7 +4595,7 @@ func weightOf(value any) int64 {
 
 // ------------------------------------------------- a whole block
 
-// applyBlock takes a whole state through a block, by the eight steps of
+// applyBlock takes a whole state through a block, by the nine steps of
 // section 9.16, and gives the state the block leads to and the positions of
 // the transactions whose operation failed; or the rule that makes the block
 // invalid and the position of the transaction that breaks it (-1 when the
@@ -4361,10 +4635,13 @@ func applyBlock(state, block map[string]any, language *spoken,
 	after["level"] = header["level"] // step 1
 	constants, parameters, nonces := mapAt(after, "constants"), mapAt(after, "parameters"), mapAt(after, "nonces")
 	treasury, governance := textAt(after, "treasury_address"), mapAt(after, "governance")
-	period := levelAt(constants, "delegation_unbonding_blocks")
-	opens := level%levelAt(constants, "epoch_blocks") == 0
-	if opens { // the weights of the draws of the epoch: what stood before the first transaction of the block
-		after["draw_weights"] = backingsOf(state)
+	window := levelAt(constants, "report_window_blocks")
+	opens, snapshot := level%levelAt(constants, "epoch_blocks") == 0, lastSnapshot(constants, level)
+	if snapshot == level { // what each validator weighed at the last level of the period that ends
+		after["previous_consensus_set"] = deepCopy(state["consensus_set"])
+	}
+	if opens { // the weights of the draws of the epoch: what weighs before the first transaction of the block
+		after["draw_weights"] = weighingAt(state, snapshot)
 	}
 	supply := amountAt(after, "total_supply")
 	book := credits{} // what every address holds
@@ -4470,7 +4747,7 @@ func applyBlock(state, block map[string]any, language *spoken,
 				payment["phase"], done = "executed", true
 			}
 		case "delegate_stake", "undelegate_stake":
-			done = !has(delegatingRules, stakeOperation(after, book, level, period, tx))
+			done = !has(delegatingRules, stakeOperation(after, constants, book, level, tx))
 		case "governance_propose", "governance_vote":
 			done = !has(proposingRules, governOperation(after, book, constants, level, tx))
 		case "attest", "revoke_attestation":
@@ -4485,11 +4762,11 @@ func applyBlock(state, block map[string]any, language *spoken,
 			if verified != nil {
 				signed = func(vote map[string]any) bool { return messageSigned(after, vote) }
 			}
-			outcome, received, burned := reportOffence(after, listAt(governance, "protocol"), level, period, tx, signed)
+			outcome, received, burned := reportOffence(after, listAt(governance, "protocol"), level, constants, tx, signed)
 			if verified != nil && textAt(tx, "kind") == "slash_consensus_equivocation" {
 				verified.reports[strconv.Itoa(i)] = outcome
 			}
-			if outcome == "slashed" {
+			if outcome == "slashed" || outcome == "reported" {
 				for address, amount := range received {
 					book.add(address, amount)
 				}
@@ -4507,29 +4784,23 @@ func applyBlock(state, block map[string]any, language *spoken,
 	if !validatorsOf(after)[proposer] {
 		panic("the proposer of a whole block of the vectors is a validator")
 	}
-	after["total_supply"] = asNumber(supply) // step 3
+	_, burned, _ := matureAt(after, constants, book, level) // step 3
+	supply.Sub(supply, burned)
+	after["total_supply"] = asNumber(supply) // step 4
 	minted := rewardOf(after, proposer)
 	for address, amount := range mapAt(minted, "credits") {
 		book.add(address, big.NewInt(number(amount)))
 	}
 	supply = amountAt(minted, "total_supply")
-	for _, raw := range mapAt(after, "attestations") { // step 4
+	for _, raw := range mapAt(after, "attestations") { // step 5
 		attestation := raw.(map[string]any)
 		if hasMember(attestation, "revoked_at") && levelAt(attestation, "revoked_at")+levelAt(constants, "attestation_unbonding_blocks") == level {
 			book.add(textAt(attestation, "issuer"), amountAt(attestation, "bond"))
 			attestation["bond"] = json.Number("0")
 		}
 	}
-	held := []any{} // step 5
-	for _, leaving := range objectsOf(listAt(after, "delegation_unbonding")) {
-		if levelAt(leaving, "release_at") == level {
-			book.add(textAt(leaving, "delegator"), amountAt(leaving, "amount"))
-			continue
-		}
-		held = append(held, leaving)
-	}
-	after["delegation_unbonding"] = held
-	decided := map[string][]map[string]any{} // step 6
+	releaseAt(after, constants, book, level) // step 6
+	decided := map[string][]map[string]any{} // step 7
 	entries := map[string][]any{"protocol": {}, "treasury": {}}
 	for _, track := range []string{"protocol", "treasury"} {
 		for _, proposal := range objectsOf(listAt(governance, track)) {
@@ -4579,10 +4850,10 @@ func applyBlock(state, block map[string]any, language *spoken,
 			}
 		}
 	}
-	for _, track := range []string{"protocol", "treasury"} { // step 7
+	for _, track := range []string{"protocol", "treasury"} { // step 8
 		staying := []any{}
 		for _, proposal := range objectsOf(listAt(governance, track)) {
-			if !hasMember(proposal, "ended_at") || levelAt(proposal, "ended_at")+period != level {
+			if !hasMember(proposal, "ended_at") || levelAt(proposal, "ended_at")+window != level {
 				staying = append(staying, proposal)
 			}
 		}
@@ -4590,14 +4861,17 @@ func applyBlock(state, block map[string]any, language *spoken,
 	}
 	recent := []any{}
 	for _, vote := range objectsOf(listAt(after, "consensus_slashes")) {
-		if levelAt(vote, "level")+period != level {
+		if levelAt(vote, "level")+window != level {
 			recent = append(recent, vote)
 		}
 	}
 	after["consensus_slashes"] = recent
-	if opens { // step 8
-		after["consensus_set"] = backingsOf(after)
-		after["draw_hash"] = header["parent_hash"] // the seed of the draws of the next epoch
+	after["draw_bits"] = withItsBit(unhex(textAt(after, "draw_bits")), unhex(textAt(header, "parent_hash"))) // step 9
+	if snapshot == level {
+		after["consensus_set"] = weighingAt(after, level)
+	}
+	if opens {
+		after["draw_seed"] = after["draw_bits"] // the seed of the draws of the next epoch
 	}
 	balances := map[string]any{}
 	for address, balance := range book {
@@ -4609,20 +4883,15 @@ func applyBlock(state, block map[string]any, language *spoken,
 	return after, failed, "", -1
 }
 
-// backingsOf is what stands behind each validator of a state, in the order of
-// `validators`: its stake, and the delegations to it that have not ended.
-func backingsOf(state map[string]any) []any {
-	backings := []any{}
+// weighingAt is what the snapshot of a boundary counts for each validator of a
+// state, in the order of `validators`: the form of its lists of weights.
+func weighingAt(state map[string]any, level uint64) []any {
+	weights, weighing := weightsOf(state, mapAt(state, "constants"), level), []any{}
 	for _, validator := range objectsOf(listAt(state, "validators")) {
-		weight := amountAt(validator, "stake")
-		for _, raw := range mapAt(state, "delegations") {
-			if delegation := raw.(map[string]any); textAt(delegation, "validator") == textAt(validator, "address") {
-				weight.Add(weight, amountAt(delegation, "amount"))
-			}
-		}
-		backings = append(backings, map[string]any{"address": validator["address"], "stake": asNumber(weight)})
+		weighing = append(weighing, map[string]any{"address": validator["address"],
+			"stake": asNumber(weights[textAt(validator, "address")])})
 	}
-	return backings
+	return weighing
 }
 
 // ------------------------------------------------- the moment of a block
@@ -4630,7 +4899,7 @@ func backingsOf(state map[string]any) []any {
 // cadenceRule gives the rule a block breaks by its moment, or the empty
 // string: its timestamp is at least that of its parent plus the constant
 // min_block_seconds. The parent is the header of the block of the level
-// before, and for the block of level 1 the nine fields of the block of level
+// before, and for the block of level 1 the ten fields of the block of level
 // 0. None of the three numbers is negative, and the sum of two of them may
 // pass 64 bits: what separates the two moments is compared with the
 // constant, and nothing is added.
@@ -4746,7 +5015,7 @@ func headerRule(state, parent, header map[string]any) string {
 	if textAt(header, "parent_hash") != parentHash {
 		return "wrong_parent"
 	}
-	entry := drawEntry(unhex(textAt(state, "draw_hash")), uint64(levelAt(state, "level")+1))
+	entry := drawEntry(unhex(textAt(state, "draw_seed")), uint64(levelAt(state, "level")+1))
 	if textAt(header, "proposer") != proposerOf(state, entry, uint32(levelAt(header, "payload_round"))) {
 		return "not_the_proposer"
 	}
@@ -4764,7 +5033,7 @@ func proposeRule(state, parent, message map[string]any) string {
 	if levelAt(message, "level") != levelAt(state, "level")+1 {
 		return "not_this_level"
 	}
-	entry := drawEntry(unhex(textAt(state, "draw_hash")), uint64(levelAt(state, "level")+1))
+	entry := drawEntry(unhex(textAt(state, "draw_seed")), uint64(levelAt(state, "level")+1))
 	if textAt(message, "validator") != proposerOf(state, entry, uint32(levelAt(message, "round"))) {
 		return "not_the_proposer"
 	}
@@ -5493,6 +5762,11 @@ func checkSchemas(path string) {
 			Operations json.RawMessage `json:"operations"`
 			Then       json.RawMessage `json:"then"`
 		} `json:"slashes"`
+		Matures []struct {
+			Why    string          `json:"why"`
+			Before json.RawMessage `json:"before"`
+			Then   json.RawMessage `json:"then"`
+		} `json:"matures"`
 		KeyRules          map[string]string `json:"key_rules"`
 		FirstTransactions []struct {
 			Why          string          `json:"why"`
@@ -5579,7 +5853,7 @@ func checkSchemas(path string) {
 		"transaction_bytes": maxTransactionBytes, "block_bytes": maxBlockBytes,
 		"certificate_signatures": maxCertificateSignatures, "code_bytes": maxCodeBytes, "value_bytes": maxValueBytes,
 		"contract_fields": maxContractFields, "claim_bytes": maxClaimBytes, "recipients": maxRecipients,
-		"validators": maxValidators, "guardians": maxGuardians,
+		"validators": maxValidators, "guardians": maxGuardians, "pending_slashes_per_validator": maxPending,
 		"batch_transactions": maxBatchTransactions, "payload_bytes": maxPayloadBytes, "evm_stack": maxEvmStack,
 		"evm_bytes": maxEvmBytes, "evm_storage": maxEvmStorage, "verifier_key_points": maxVerifierKeyPoints,
 	}
@@ -5637,7 +5911,7 @@ func checkSchemas(path string) {
 			}
 		case "genesis":
 			hashed, hash := firstHeader(o)
-			check(v.Name+": the nine fields of the block of level 0", string(hashed) == v.Hashed)
+			check(v.Name+": the ten fields of the block of level 0", string(hashed) == v.Hashed)
 			check(v.Name+": the hash of the block of level 0", hash == v.BlockHash)
 		case "rollup batch":
 			// The hash is taken on the batch without its signature, which is also what the sequencer signs.
@@ -5790,6 +6064,11 @@ func checkSchemas(path string) {
 		theirs, _ := canonicalJSON(mustParse(v.Then))
 		check("slash, "+v.Why, bytes.Equal(mine, theirs))
 	}
+	for _, v := range file.Matures {
+		mine, _ := canonicalJSON(matureBlock(mustParse(v.Before).(map[string]any)))
+		theirs, _ := canonicalJSON(mustParse(v.Then))
+		check("what matures, "+v.Why, bytes.Equal(mine, theirs))
+	}
 	named := func(rules map[string]string, mine []string) bool {
 		return fmt.Sprint(sortedNames(asAny(rules))) == fmt.Sprint(sortedCopy(mine))
 	}
@@ -5819,7 +6098,7 @@ func checkSchemas(path string) {
 		vectors []operated
 	}{
 		{"delegation", file.DelegatingRules, delegatingRules,
-			[]string{"balances", "validators", "consensus_set", "delegations", "delegation_unbonding"}, file.Delegations},
+			[]string{"balances", "validators", "delegations"}, file.Delegations},
 		{"proposal or vote", file.ProposingRules, proposingRules, []string{"balances", "validators", "governance"}, file.Proposals},
 		{"attestation", file.AttestingRules, attestingRules, []string{"balances", "attestations"}, file.Attestations},
 	}
@@ -5970,8 +6249,8 @@ func checkSchemas(path string) {
 		fmt.Printf("what is kept: %d sentences each broken alone, %d blocks charged, %d decisions, %d blocks of guardians, %d blocks with their parents, %d blocks on a clock, %d exchanges and %d connections served, as the Python reference\n",
 			len(sentences), len(file.Charges), len(file.Decisions), len(file.Payments), len(file.Cadences), len(file.Clocks),
 			len(file.Exchanges), len(file.Served))
-		fmt.Printf("the arithmetic of a block: %d rewards, %d votes, %d blocks of reports and %d whole blocks, as the Python reference\n",
-			len(file.Rewards), len(file.Tallies), len(file.Slashes), len(file.Transitions))
+		fmt.Printf("the arithmetic of a block: %d rewards, %d votes, %d blocks of reports, %d of what matures and %d whole blocks, as the Python reference\n",
+			len(file.Rewards), len(file.Tallies), len(file.Slashes), len(file.Matures), len(file.Transitions))
 		fmt.Printf("what each kind of transaction does: %d blocks of first transactions, %d of rotations, %d of delegations, %d of proposals and votes, %d of attestations and %d of contracts, as the Python reference\n",
 			len(file.FirstTransactions), len(file.Rotations), len(file.Delegations), len(file.Proposals), len(file.Attestations),
 			len(file.Contracts))
@@ -6149,7 +6428,7 @@ func checkSigned(path string) {
 		theirs, _ = canonicalJSON(did)
 		check(why+": what each report did, "+string(mine), bytes.Equal(mine, theirs))
 		for _, outcome := range verified.reports {
-			named(why, outcome.(string), append([]string{"slashed", "votes_not_signed"}, slashRules...)...)
+			named(why, outcome.(string), append([]string{"reported", "votes_not_signed"}, slashRules...)...)
 		}
 	}
 	for _, v := range objectsOf(listAt(file, "headers")) {
@@ -6249,7 +6528,7 @@ func checkSigned(path string) {
 		}
 	}
 	for i, v := range objectsOf(listAt(file, "draws")) {
-		entry := drawEntry(unhex(textAt(v, "draw_hash")), uint64(levelAt(v, "level")))
+		entry := drawEntry(unhex(textAt(v, "draw_seed")), uint64(levelAt(v, "level")))
 		round := uint32(levelAt(v, "round"))
 		check(fmt.Sprintf("signed, draw %d: its entry, the seed and the level", i),
 			hex.EncodeToString(entry) == textAt(v, "entry"))

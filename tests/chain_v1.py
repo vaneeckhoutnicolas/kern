@@ -36,9 +36,8 @@ and so can their lengths (kern.composite). The identifier of a
 transaction and the hash of a block do not read a signature, but the
 witness root of a block does, and the hash of that block with it. From
 one run of the tests to the next, a block that holds a transaction has
-another hash, its transactions other sizes, and when that block is the
-parent of the one that takes a snapshot, the draws of the epoch after it
-another seed. A test compares none
+another hash, its transactions other sizes, and the draws of the epochs
+after it another seed. A test compares none
 of these with a constant: it computes what it expects from the objects
 it holds.
 
@@ -87,11 +86,13 @@ PARAMETERS = {
     "treasury_share_ppm": 50_000, "fee_floor_enabled": True, "fee_floor_base": 100,
     "fee_floor_per_byte": 2, "max_block_bytes": 1_048_576,
 }
-# The twenty one constants of a first state when a test names none: those of the vectors, with periods of a few
+# The twenty three constants of a first state when a test names none: those of the vectors, with periods of a few
 # hundred blocks, and bounds of the creations and the calls of a block, and of what they add to the state, that a test
 # reaches only when it names them.
 CONSTANTS = {
-    "epoch_blocks": 120, "delegation_unbonding_blocks": 300, "attestation_unbonding_blocks": 150,
+    "epoch_blocks": 100, "weight_period_blocks": 500, "delegation_unbonding_blocks": 1_000,
+    "report_window_blocks": 300,
+    "attestation_unbonding_blocks": 150,
     "protocol_proposal_blocks": 100, "protocol_exploration_blocks": 100, "protocol_cooldown_blocks": 100,
     "protocol_adoption_blocks": 100, "treasury_proposal_blocks": 200, "treasury_vote_blocks": 100,
     "guardian_delay_blocks": 50, "treasury_release_blocks": 150,
@@ -100,6 +101,11 @@ CONSTANTS = {
     "behind_seconds": 30, "declaration_blocks": 400, "emergency_round_ms": 5_000,
     "creations_per_block": 1_024, "calls_per_block": 1_024, "contract_bytes_per_block": 1_073_741_824,
 }
+# The periods of a network that holds value, for the tests of what a node refuses of one: the wait of the note, a period
+# of the weights an epoch longer, a window of reports of a day, and the period and the window, for which a delegation
+# that has stopped weighing is held.
+VALUED = {"epoch_blocks": 14_400, "weight_period_blocks": 1_224_000, "delegation_unbonding_blocks": 1_310_400,
+          "report_window_blocks": 86_400, "backup_key_delay_blocks": 1_209_600, "declaration_blocks": 1_209_600}
 # The fee of a transaction built here: above the floor of the largest transaction there is, at the parameters
 # above (100 + 2 * 131,072), so that a block is charged whatever it holds.
 FEE = 300_000
@@ -183,13 +189,15 @@ def rotation(pair: keys.Keypair, nonce: int, newer: keys.Keypair, signer: Option
 
 
 def block(state: Mapping[str, Any], parent: Mapping[str, Any], proposer: keys.Keypair,
-          transactions: Sequence[Mapping[str, Any]], round_: int = 0, signer: Optional[keys.Keypair] = None) -> dict:
+          transactions: Sequence[Mapping[str, Any]], round_: int = 0, signer: Optional[keys.Keypair] = None,
+          salt: str = "5a" * 16) -> dict:
     """The block of the next level on a state (section 9.7), first
     proposed at a round: the hash of its parent, the root of the state
     `transition` says it leads to, the least moment `cadence` accepts,
     and the signature of the proposer that is given, unless another
     signer is. `parent` is the header of the block before it, or the
-    block of level 0 of a genesis.
+    block of level 0 of a genesis. `salt` is its `draw_salt`, which a
+    proposer draws and a test gives.
 
     When the transactions make the block invalid it leads to no state:
     its header commits to NO_ROOT, and the block is refused for the rule
@@ -200,7 +208,7 @@ def block(state: Mapping[str, Any], parent: Mapping[str, Any], proposer: keys.Ke
         "timestamp": parent["timestamp"] + state["constants"]["min_block_seconds"],
         "parent_hash": schemas.block_hash(network_id, parent).hex(), "state_root": NO_ROOT,
         "txs_root": schemas.txs_root(network_id, transactions).hex(),
-        "witness_root": schemas.witness_root(network_id, transactions).hex(),
+        "witness_root": schemas.witness_root(network_id, transactions).hex(), "draw_salt": salt,
         "proposer": proposer.address,
     }
     led = transition.transition(network_id, state, {"header": {**header, "signature": UNSIGNED},

@@ -16,7 +16,7 @@ are of its identifier:
    that network, given, or derived here from the seed of their holder; and
    the address of the treasury, which nobody holds a key for, given, or
    made on that network from the hash it holds;
-4. the first state with its nine parameters and its twenty one constants,
+4. the first state with its nine parameters and its twenty three constants,
    checked by kern.state: its schema on the network it names, and the keys
    that no signature could be verified with (note, section 4.5, rule 4);
 5. the hash of the block of level 0, which two operators compare.
@@ -27,7 +27,7 @@ as it receives a text: one genesis is one sequence of bytes.
 Every value a network fixes at its genesis is an argument, and the
 program has no value of its own for any but six: the moment the network
 starts, the name of the chain, the function of the state root, eight of
-the parameters, fifteen of the twenty one constants, the validators, the
+the parameters, seventeen of the twenty three constants, the validators, the
 guardians and the treasury. Without one it writes nothing and says what is
 missing. The wait of a backup key, `backup_key_delay_blocks`, takes the
 value of the note, 1,209,600 levels, about fourteen days at one level per
@@ -57,8 +57,9 @@ member `holds_value` of its genesis (docs/api-stability.md, section
 that the repository publishes, whoever reads the repository holding the
 keys of those seeds, and when the node would refuse to start from it
 (kern.node.check_genesis_safety): its fee floor off or of 0, its backup keys
-waiting fewer levels than the note asks, a `behind_seconds` under 10 or
-above 300, a `creations_per_block` or a `calls_per_block` above 1, a
+waiting fewer levels than the note asks, a `report_window_blocks` under
+86,400, a `weight_period_blocks` above 2,419,200, a `behind_seconds` under 10
+or above 300, a `creations_per_block` or a `calls_per_block` above 1, a
 `contract_bytes_per_block` above 81,920, an `epoch_blocks` under 14,400, or
 a validator, a funded account or a guardian made from those of the seeds it
 looks for.
@@ -113,7 +114,7 @@ from kern.node import (MEASURED_CALLS_PER_BLOCK, MEASURED_CREATIONS_PER_BLOCK,  
                        MOST_CONTRACT_BYTES_PER_BLOCK, NOTE_BACKUP_KEY_DELAY_BLOCKS, GenesisRefused,
                        check_genesis_safety, public_seeds)
 
-# The nine parameters and the twenty one constants of a state, in the order of their tables (section 9.12). A run
+# The nine parameters and the twenty three constants of a state, in the order of their tables (section 9.12). A run
 # gives all of them, but the switch of the fee floor and the six constants below.
 PARAMETERS = tuple(name for name, _, _ in kern_state.STATE_PARAMETERS.fields)       # type: ignore[attr-defined]
 CONSTANTS = tuple(name for name, _, _ in kern_state.CONSTANTS.fields)               # type: ignore[attr-defined]
@@ -132,9 +133,10 @@ DEFAULTS = {"backup_key_delay_blocks": NOTE_BACKUP_KEY_DELAY_BLOCKS, "declaratio
             "contract_bytes_per_block": MOST_CONTRACT_BYTES_PER_BLOCK}
 
 Validator = tuple[bytes, bytes, int]                 # its public key, its backup key, its stake
-# The seed of the draws of the proposers of the first epoch of a network, 48 bytes of zeros: the first block that
-# takes the snapshot of an epoch replaces it with the hash of its parent (section 9.16, step 8).
-FIRST_DRAW_HASH = kern_state.FIRST_DRAW_HASH
+# The seed of the draws of the proposers of the first epoch of a network, 48 bytes of zeros, as the bits that the next
+# seed is made of: each block writes one of them, and the first block that ends an epoch makes the seed of them (section
+# 9.16, step 9).
+FIRST_DRAW_SEED = kern_state.FIRST_DRAW_SEED
 
 
 class Refused(ValueError):
@@ -153,9 +155,11 @@ def first_state(network_id: bytes, chain_id: str, state_root_function: str, trea
     """The first state of a network (sections 9.12 and 9.15), as it is
     given: the validators in their order, each with its stake and its two
     keys from level 0, under the address their hash is; `consensus_set`,
-    which is `validators`, the weights of the draws, `draw_weights`, which
-    are `consensus_set`, and the seed of the draws, FIRST_DRAW_HASH, until
-    the first epoch ends; the funded accounts, which have no key; the
+    which is `validators`, the weights of the period before, which are the
+    same, `previous_consensus_set`, and those of the draws, `draw_weights`,
+    which are too, and the seed of the draws, FIRST_DRAW_SEED, until
+    the first epoch ends, with `draw_bits`, in which no block has written;
+    the funded accounts, which have no key; the
     treasury and the guardians; the parameters and the constants. Nobody
     has sent anything: every other table is empty, and `total_supply` is
     what the balances and the stakes add up to.
@@ -172,10 +176,12 @@ def first_state(network_id: bytes, chain_id: str, state_root_function: str, trea
         "keys": {entry["address"]: [{"from": 0, "public_key": keys.public_key_text(public_key),
                                      "backup_key": keys.backup_key_text(backup_key)}]
                  for entry, (public_key, backup_key, _) in zip(listed, validators)},
-        "validators": listed, "consensus_set": [dict(entry) for entry in listed], "draw_hash": FIRST_DRAW_HASH,
+        "validators": listed, "consensus_set": [dict(entry) for entry in listed],
+        "previous_consensus_set": [dict(entry) for entry in listed], "draw_seed": FIRST_DRAW_SEED,
+        "draw_bits": FIRST_DRAW_SEED,
         "draw_weights": [dict(entry) for entry in listed],
         "delegations": {}, "delegation_unbonding": [], "attestations": {}, "consensus_slashes": [],
-        "governance": {"protocol": [], "treasury": []},
+        "pending_slashes": [], "governance": {"protocol": [], "treasury": []},
         "parameters": dict(parameters), "constants": dict(constants),
     }
 
@@ -221,7 +227,7 @@ def build(network_id: bytes, timestamp: int, chain_id: str, state_root_function:
     """The genesis these values give, once it is checked: Refused
     otherwise. `parameters` holds the eight parameters but the switch of
     the fee floor, which is on unless the argument that follows the
-    constants turns it off; `constants` the twenty one constants. An account
+    constants turns it off; `constants` the twenty three constants. An account
     is funded once. What a network that holds value refuses is looked at by
     the command line, which reads the key files."""
     _all_named("parameters", parameters, GIVEN_PARAMETERS)

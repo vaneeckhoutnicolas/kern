@@ -6,7 +6,7 @@
    is reduced with the weights of the state before its block, the state
    whose level is the one below the level of the certificate: a state of
    another level is refused, since its weights can be other ones, after
-   a block that closes an epoch.
+   the block of a boundary.
 2. The proof that travels with a block proposed again is the certificate
    of the pre-endorsements of that block, at its valid round
    (`kern.ledger.proof_rule`): a certificate of another block, of

@@ -351,9 +351,10 @@ def test_two_votes_ahead_for_two_blocks_are_reported_once_their_level_is_in_prog
     """A validator signs two votes of level 3 for two blocks and gives them
     to a node during level 1. A report of a level after the one of its block
     fails: the node files none before level 3 is in progress. It then files
-    the report of these two, and the block of level 3 punishes them. When the
-    key of level 3 is a new one, those two are no votes of that level and are
-    forgotten, and two votes signed with the new key are reported."""
+    the report of these two, and the block of level 3 records it: the slash
+    waits. When the key of level 3 is a new one, those two are no votes of
+    that level and are forgotten, and two votes signed with the new key are
+    reported."""
     pairs, rotating, newer, final_one, node, storage = _four_with_a_rotation(tmp_path)
     sent: list = []
     node.network = _Links(sent)

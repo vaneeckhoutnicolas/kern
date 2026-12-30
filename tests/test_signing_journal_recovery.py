@@ -13,7 +13,7 @@ again by itself: it waits for its operator
 
 The certificate of a level is checked with the validators of that level,
 those of the state after the block below it (docs/api-stability.md,
-section 9.6): after a block that changes them, at an epoch boundary, the
+section 9.6): after a block that changes them, at a boundary, the
 engine is given the state of the chain before the level is restored.
 
 And the name of a file is an entry of its directory, which syncing the
@@ -43,7 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import chain_v1
 import identities_v1
-from kern import signing_journal
+from kern import ledger, signing_journal
 from kern.bft import Keyring, MsgKind, QuorumCertificate
 from kern.consensus import BakerConfig
 from kern.ledger import Ledger
@@ -237,12 +237,15 @@ STAKE = 1_000_000_000
 
 
 def _two_validators(tmp_path, me):
-    """Two validators of the same stake, an epoch of three blocks, and an
-    account that can delegate. The node is the validator `me`."""
+    """Two validators of the same stake, a period of the weights of three
+    blocks, a wait of one block before a delegation weighs, and an account
+    that can delegate.
+    The node is the validator `me`."""
     v0, v1, delegator = (identities_v1.identity(number) for number in (95, 96, 97))
     state = chain_v1.first_state([(v0, STAKE), (v1, STAKE)],
                                  {v0.address: 10 * STAKE, v1.address: 10 * STAKE, delegator.address: 5 * STAKE},
-                                 constants={"epoch_blocks": 3})
+                                 constants={"epoch_blocks": 1, "weight_period_blocks": 3,
+                                            "backup_key_delay_blocks": 1, "declaration_blocks": 1})
     chain = Ledger(chain_v1.genesis(state))
     storage = Storage(str(tmp_path))
     own = (v0, v1)[me]
@@ -280,7 +283,7 @@ DELEGATED = 5 * STAKE - 10_000 - chain_v1.FEE     # what the delegator delegates
 
 def _to_the_boundary(node, v0, v1, delegator):
     """Blocks 1 and 2. A delegation to the second validator is in block 1:
-    it weighs from the block of level 3, where the epoch ends."""
+    it weighs from the block of level 3, a boundary."""
     delegation = chain_v1.sent(delegator, "delegate_stake", 0, amount=DELEGATED, params={"validator": v1.address},
                                **chain_v1.carried(delegator))
     _next_block(node, (v0, v1), [delegation])
@@ -295,7 +298,7 @@ def _signed_at_level_4(node, certificate):
                         valid_qc=certificate.to_dict())
 
 
-def test_the_certificate_of_the_level_after_an_epoch_boundary_comes_back_from_the_journal(tmp_path, caplog):
+def test_the_certificate_of_the_level_after_a_boundary_of_the_weights_comes_back_from_the_journal(tmp_path, caplog):
     node, storage, v0, v1, delegator = _two_validators(tmp_path, me=1)
     try:
         _to_the_boundary(node, v0, v1, delegator)
@@ -305,7 +308,7 @@ def test_the_certificate_of_the_level_after_an_epoch_boundary_comes_back_from_th
         _signed_at_level_4(node, certificate)
         caplog.set_level(logging.INFO)
         before = node.chain.state
-        _next_block(node, (v0, v1))                               # the block of level 3: the epoch ends
+        _next_block(node, (v0, v1))                               # the block of level 3: the period ends
         assert node.chain.height == 3 and _shares(node) == [14.3, 85.7]
         assert certificate.verify(NETWORK, node.chain.state)[0]
         assert certificate.verify(NETWORK, {**before, "level": 3}) == (False, "no_quorum")   # the weights before
@@ -322,7 +325,7 @@ def test_the_certificate_of_the_level_after_an_epoch_boundary_comes_back_from_th
 
 
 def test_a_certificate_the_validators_of_its_level_do_not_back_is_still_ignored(tmp_path, caplog):
-    """The other way round: backed by one half of the stake when the epoch
+    """The other way round: backed by one half of the stake when the period
     ends, by one seventh of it at its own level: ignored, by the weights of
     its level."""
     node, storage, v0, v1, delegator = _two_validators(tmp_path, me=0)
@@ -344,7 +347,7 @@ def test_a_certificate_the_validators_of_its_level_do_not_back_is_still_ignored(
         storage.close()
 
 
-def test_control_inside_an_epoch_the_certificate_of_a_level_comes_back(tmp_path, caplog):
+def test_control_inside_a_period_the_certificate_of_a_level_comes_back(tmp_path, caplog):
     node, storage, v0, v1, delegator = _two_validators(tmp_path, me=1)
     try:
         certificate = _certificate(2, [v0, v1])
@@ -369,6 +372,41 @@ def test_control_the_lock_of_a_level_comes_back_whatever_becomes_of_its_certific
         assert (level.locked_round, level.locked_hash) == (0, A) and node._round == 0
     finally:
         storage.close()
+
+
+# ---------------------------------------------------------------------------
+# A block that is built twice
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("drawn", [True, False])
+def test_a_proposer_that_starts_again_does_not_propose_a_second_block_at_its_round(tmp_path, caplog, monkeypatch,
+                                                                                  drawn):
+    """A validator proposes, stops before anything is final, and starts again
+    in the same round, with the same clock and the same transactions. The
+    `draw_salt` of a block is drawn when it is built (docs/api-stability.md,
+    section 9.7): the second building is another block, whose proposal the
+    journal refuses to sign. Were it the same twice, the second block would
+    be the first, and would be proposed again."""
+    if not drawn:
+        monkeypatch.setattr(ledger, "drawn_salt", lambda: "5a" * 16)
+    probe, storage, v0, v1, _ = _two_validators(tmp_path / "probe", me=0)
+    me = int(probe.chain.proposer(0) == v1.address)
+    storage.close()
+    proposed = []
+    for life in range(2):
+        node, storage, *_ = _two_validators(tmp_path / "node", me)
+        try:
+            caplog.clear()
+            asyncio.run(node._propose())
+            proposed.append([given for given, _, _ in node._round_proposal.values()])       # the hash of the block
+        finally:
+            storage.close()
+    [first], second = proposed
+    refused = _warnings(caplog, "not proposing at level 1 round 0: refused by the signing journal")
+    if drawn:
+        assert second == [] and len(refused) == 1
+    else:
+        assert second == [first] and refused == []
 
 
 # ---------------------------------------------------------------------------

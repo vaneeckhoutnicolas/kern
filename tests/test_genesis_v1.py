@@ -6,7 +6,7 @@ scripts/genesis_v1.py builds a genesis in the order that section 9.15 of
 docs/api-stability.md and the note ask for: the network identifier
 first, the keys of the validators derived for that network, the
 addresses of the funded accounts and of the guardians, the first state
-with its nine parameters and its twenty one constants, checked, and the
+with its nine parameters and its twenty three constants, checked, and the
 hash of the block of level 0. What holds it here:
 
 - a genesis it writes is the canonical JSON of a genesis that kern.state
@@ -71,7 +71,7 @@ ROOT = Path(__file__).resolve().parent.parent
 NETWORK = identities_v1.NETWORK
 OTHER = bytes(range(0xC0, 0xE0))                # another network
 STAKE = chain_v1.STAKE
-# The eight parameters a run gives, the fee floor being on unless a run says otherwise, and the twenty one
+# The eight parameters a run gives, the fee floor being on unless a run says otherwise, and the twenty three
 # constants: those of the helpers of the tests.
 EIGHT = {name: value for name, value in chain_v1.PARAMETERS.items() if name != "fee_floor_enabled"}
 # The hash inside the address of the treasury of the helpers: an address nobody holds a key for, on any network.
@@ -89,7 +89,7 @@ def _key_file(directory: Path, number: int, seed: bytes | None = None) -> Path:
 
 
 def _values(parameters: dict = EIGHT, constants: dict = chain_v1.CONSTANTS) -> list[str]:
-    """The arguments that give the eight parameters and the twenty one constants."""
+    """The arguments that give the eight parameters and the twenty three constants."""
     out: list[str] = []
     for name, value in {**parameters, **constants}.items():
         out += [f"--{name.replace('_', '-')}", str(value)]
@@ -313,7 +313,7 @@ def test_the_fee_floor_is_on_and_only_an_argument_that_says_nobody_else_joins_tu
 def test_every_value_a_network_fixes_is_an_argument_for_which_the_program_has_no_value_of_its_own(
         tmp_path, capsys):
     """The moment, the name of the chain, the function of the root, the
-    eight parameters and fifteen of the twenty one constants, the treasury,
+    eight parameters and seventeen of the twenty three constants, the treasury,
     the validators and the guardians are given, and the program has no
     value of its own for any of them: without one it writes nothing, and
     names what is missing. The network identifier alone has a way of its
@@ -332,7 +332,7 @@ def test_every_value_a_network_fixes_is_an_argument_for_which_the_program_has_no
     assert {name: default for name, default in defaults.items() if default not in (None, False, [])} == {
         "backup_key_delay_blocks": 1_209_600, "declaration_blocks": 1_209_600, "behind_seconds": 30,
         "creations_per_block": 1, "calls_per_block": 1, "contract_bytes_per_block": 81_920} == genesis_v1.DEFAULTS
-    assert "emergency_round_ms" in given and len(given) == 15
+    assert {"emergency_round_ms", "report_window_blocks", "weight_period_blocks"} <= set(given) and len(given) == 17
     whole = _given(tmp_path)
     flags = [f"--{name.replace('_', '-')}" for name in [*EIGHT, *given]]
     for flag in flags + ["--out", "--timestamp", "--chain-id", "--state-root-function", "--treasury", "--validator"]:
@@ -410,7 +410,12 @@ def test_a_wrong_input_is_refused_and_nothing_is_written(tmp_path, capsys):
          "out_of_range at state.parameters.max_block_bytes"),
         ("a fee floor beyond its range", _with(whole, "--fee-floor-base", str(10**12 + 1)),
          "out_of_range at state.parameters.fee_floor_base"),
-        ("an unbonding shorter than an epoch", _with(whole, "--delegation-unbonding-blocks", "119"),
+        ("a period of the weights that is no number of epochs", _with(whole, "--weight-period-blocks", "501"),
+         "inconsistent at state.constants.weight_period_blocks"),
+        ("a period of the weights shorter than an epoch and a wait", _with(whole, "--weight-period-blocks", "400"),
+         "inconsistent at state.constants.weight_period_blocks"),
+        ("an unbonding one level shorter than a period of the weights and the window of reports",
+         _with(whole, "--delegation-unbonding-blocks", "799"),
          "inconsistent at state.constants.delegation_unbonding_blocks"),
         ("a delay of a guardian beyond the wait of a payment", _with(whole, "--guardian-delay-blocks", "151"),
          "inconsistent at state.constants.guardian_delay_blocks"),
@@ -612,7 +617,7 @@ def test_nothing_secret_is_in_the_file_or_in_what_the_program_says(tmp_path, cap
     for seed in seeds.values():
         for written in (seed, seed.hex().encode("ascii"), seed.hex().upper().encode("ascii")):
             assert written not in data and written not in said
-    # No member of the genesis is named for a seed.
+    # No member of the genesis is named for a seed, but the seed of the draw of the proposers, which everybody reads.
     names: set[str] = set()
     remaining = [json.loads(data)]
     while remaining:
@@ -622,7 +627,7 @@ def test_nothing_secret_is_in_the_file_or_in_what_the_program_says(tmp_path, cap
             remaining += item.values()
         elif isinstance(item, list):
             remaining += item
-    assert names and not [name for name in names if "seed" in name]
+    assert [name for name in names if "seed" in name] == ["draw_seed"]
     # Every text of the registry is a public key or a backup key; every account is an address of the network.
     first = json.loads(data)["state"]
     for holder, entries in first["keys"].items():
@@ -694,15 +699,21 @@ MAINNET = "kern-mainnet-midgard"                # a `chain_id` that names a main
 UNPUBLISHED = bytes(range(0x5A, 0x7A))          # a seed of this file alone, of neither form the guards look for
 
 
+def _valued(argv: list[str]) -> list[str]:
+    """The same run with the periods of a network that holds value."""
+    for name, value in chain_v1.VALUED.items():
+        argv = _with(argv, f"--{name.replace('_', '-')}", str(value))
+    return argv
+
+
 def _mainnet(argv: list[str]) -> list[str]:
     """The same run for a main network, which holds value and says so: its
-    backup keys wait the value of the note, its blocks hold one creation and
-    one call of a contract and add 81,920 bytes to the contracts at most, and
-    its epochs last 14,400 levels."""
-    for option, value in (("--chain-id", MAINNET), ("--backup-key-delay-blocks", "1209600"),
-                          ("--creations-per-block", "1"), ("--calls-per-block", "1"),
-                          ("--contract-bytes-per-block", "81920"), ("--epoch-blocks", "14400"),
-                          ("--delegation-unbonding-blocks", "14400")):
+    periods are those of such a network, the wait of the note among them
+    (tests/chain_v1.py), and its blocks hold one creation and one call of a
+    contract and add 81,920 bytes to the contracts at most."""
+    argv = _with(_valued(argv), "--chain-id", MAINNET)
+    for option, value in (("--creations-per-block", "1"), ("--calls-per-block", "1"),
+                          ("--contract-bytes-per-block", "81920")):
         argv = _with(argv, option, value)
     return argv + ["--holds-value"]
 
@@ -783,9 +794,8 @@ def test_the_node_refuses_a_main_network_whose_validator_is_one_of_the_devnet():
     pair, guardians = keys.Keypair(DEVNET_SEEDS[1], NETWORK), [chain_v1.address(f"guardian {n}") for n in range(3)]
     genesis = genesis_v1.build(NETWORK, chain_v1.MOMENT, MAINNET, "json", chain_v1.address("the treasury"),
                                guardians, [(pair.public_key, pair.backup_key, STAKE)], [], dict(EIGHT),
-                               {**chain_v1.CONSTANTS, "backup_key_delay_blocks": 1_209_600, "creations_per_block": 1,
-                                "calls_per_block": 1, "contract_bytes_per_block": 81_920, "epoch_blocks": 14_400,
-                                "delegation_unbonding_blocks": 14_400}, holds_value=True)
+                               {**chain_v1.CONSTANTS, **chain_v1.VALUED, "creations_per_block": 1,
+                                "calls_per_block": 1, "contract_bytes_per_block": 81_920}, holds_value=True)
     with pytest.raises(kern.node.GenesisRefused, match="holds value, and its validators hold keys"):
         kern.node.check_genesis_safety(genesis)
 
@@ -802,17 +812,23 @@ def test_control_a_main_network_of_seeds_nobody_published_is_written(tmp_path, c
 def test_a_network_that_holds_value_is_refused_what_the_node_refuses_of_it(tmp_path, capsys):
     """What the node refuses of a network that holds value, the program
     refuses to write: a fee floor that is off, backup keys that wait less
-    than the value of the note, first proposals dated too near to the clock
-    of a validator, or too far behind it, blocks that hold more than one
-    creation or more than one call of a contract or that add too much to the
-    contracts, and epochs that are too short. Without `--holds-value` the same
-    run is a network of tests, and is written."""
+    than the value of the note, offences reported for less than a day, a
+    period of the weights above twice that wait, first proposals dated too
+    near to the clock of a validator, or too far behind it, blocks that hold
+    more than one creation or more than one call of a contract or that add
+    too much to the contracts, and epochs that are too short. Without
+    `--holds-value` the same run is a network of tests, and is written."""
     mine = _with(_given(tmp_path), "--validator", str(_key_file(tmp_path, 99, UNPUBLISHED)), str(STAKE))
     for name, argv, said in (
             ("off.json", _mainnet(mine) + ["--fee-floor-off-on-a-network-nobody-else-joins"],
              "holds value, and its fee floor is off"),
             ("short.json", _with(_mainnet(mine), "--backup-key-delay-blocks", "400"),
              "holds value, and its backup keys wait 400 levels, fewer than the 1,209,600 of the note"),
+            ("window.json", _with(_mainnet(mine), "--report-window-blocks", "86399"),
+             "holds value, and an offence can be reported for 86,399 levels, fewer than 86,400"),
+            ("period.json", _with(_with(_mainnet(mine), "--weight-period-blocks", "2433600"),
+                                  "--delegation-unbonding-blocks", "2520000"),
+             "holds value, and its weights change every 2,433,600 levels, more than 2,419,200"),
             ("near.json", _with(_mainnet(mine), "--behind-seconds", "9"),
              "holds value, and its validators vote for a first proposal dated up to 9 seconds behind their clock, "
              "which is not within 10 and 300"),
@@ -827,7 +843,9 @@ def test_a_network_that_holds_value_is_refused_what_the_node_refuses_of_it(tmp_p
              "is measured"),
             ("bytes.json", _with(_mainnet(mine), "--contract-bytes-per-block", "81921"),
              "holds value, and its blocks add up to 81,921 bytes to the contracts of the state, more than 81,920"),
-            ("epoch.json", _with(_mainnet(mine), "--epoch-blocks", "14399"),
+            ("epoch.json", _with(_with(_with(_mainnet(mine), "--epoch-blocks", "14399"),
+                                       "--weight-period-blocks", "1238314"),
+                                 "--delegation-unbonding-blocks", "2476628"),
              "holds value, and its epochs last 14,399 levels, fewer than 14,400")):
         code, out, err = _run(_with(argv, "--out", str(tmp_path / name)), capsys)
         assert code == 1 and out == "" and err == f"refused: genesis '{MAINNET}' {said}\n", err
@@ -889,7 +907,7 @@ def test_the_backup_key_waits_the_value_of_the_note_unless_a_run_gives_another(t
     fourteen days at one level per second, for a network that holds value
     (note, section 6.4). A run that gives another, a network of tests,
     has its own."""
-    argv = _without(_given(tmp_path, "note.json"), "--backup-key-delay-blocks")
+    argv = _without(_valued(_given(tmp_path, "note.json")), "--backup-key-delay-blocks")
     code, _, err = _run(argv, capsys)
     assert code == 0, err
     assert _read(tmp_path / "note.json")["state"]["constants"]["backup_key_delay_blocks"] == 1_209_600
@@ -904,7 +922,7 @@ def test_a_declaration_counts_and_a_first_proposal_is_dated_behind_by_the_values
     how far behind its clock a validator lets the block of a first proposal
     be dated, 30 seconds (docs/api-stability.md, section 9.7). A run that
     gives others has its own."""
-    argv = _without(_without(_given(tmp_path, "defaults.json"), "--declaration-blocks"), "--behind-seconds")
+    argv = _without(_without(_valued(_given(tmp_path, "defaults.json")), "--declaration-blocks"), "--behind-seconds")
     code, _, err = _run(argv, capsys)
     assert code == 0, err
     constants = _read(tmp_path / "defaults.json")["state"]["constants"]

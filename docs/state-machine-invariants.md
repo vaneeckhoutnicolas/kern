@@ -65,15 +65,16 @@ votes for it (section 9.7), and never what the block does.
 
 What backs a validator is its stake and the delegations to it that stand.
 
-- The reward of a block reads it as the transactions of the block leave it.
+- The reward of a block reads it once the transactions of the block are applied
+  and what matures in it is done.
 - The votes of the consensus and of the governance read `consensus_set`, the
-  weights of the last snapshot. Inside an epoch a weight only goes down, at
-  once, when a slash or the end of a delegation lowers what backs it.
+  weights of the last boundary, a multiple of `weight_period_blocks`. A weight
+  moves there and nowhere else, and is never more than what backs it.
 - The draw of the proposer reads `draw_weights`, which nothing moves before the
-  next snapshot.
+  next epoch.
 
 `tests/test_the_draw_reads_the_weights_of_its_epoch.py` and
-`tests/test_consensus_rules.py::test_a_slash_lowers_a_weight_at_once_and_its_block_is_certified_with_the_weight_before`.
+`tests/test_consensus_rules.py::test_a_slash_that_bites_lowers_a_weight_at_once_and_its_block_is_certified_with_the_weight_before`.
 
 ## 6. One network
 
@@ -104,12 +105,15 @@ No reward depends on a certificate.
 Every unit of weight is backed by KRN that are held and that a slash can take:
 the stake of a validator, which no transaction withdraws, and the delegations.
 A balance has no weight. KRN that leave a delegation can be slashed for
-`delegation_unbonding_blocks` more levels, never fewer than an epoch, and an
-offence of the consensus can be reported for as long.
+`delegation_unbonding_blocks` more levels at least, never fewer than a period of
+the weights and the levels for which an offence can be reported,
+`report_window_blocks`. A slash that waits holds what it reaches until it has
+taken effect.
 
 A slash for an offence at level `L` reaches what backed the validator at `L`:
 its stake, and each tranche of a delegation bonded at `L` or before whose
-delegation had not ended before `L`. The amount of a delegation is the sum of
+delegation had not stopped weighing before `L`. The last two of the 64 slashes
+that can wait for one validator reach more (section 9.12). The amount of a delegation is the sum of
 its tranches.
 `tests/test_transition.py::test_the_arithmetic_of_a_block_is_what_the_vectors_say`.
 

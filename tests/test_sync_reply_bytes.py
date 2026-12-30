@@ -53,7 +53,7 @@ def a_block(level: int, weight: int) -> dict:
     header = {"version": 1, "level": level, "payload_round": 0, "timestamp": chain_v1.MOMENT + level,
               "parent_hash": "00" * keys.HASH_BYTES, "state_root": chain_v1.NO_ROOT,
               "txs_root": schemas.txs_root(NETWORK, transactions).hex(),
-              "witness_root": schemas.witness_root(NETWORK, transactions).hex(),
+              "witness_root": schemas.witness_root(NETWORK, transactions).hex(), "draw_salt": "5a" * 16,
               "proposer": _SENDER.address, "signature": chain_v1.UNSIGNED}
     certificate = {"kind": "endorse", "level": level, "round": 0,
                    "block_hash": schemas.block_hash(NETWORK, header).hex(),
@@ -198,7 +198,7 @@ def test_a_reply_is_filled_to_the_byte():
 
 def test_a_block_alone_always_travels(monkeypatch):
     """A block always fits in a frame (section 9.8): the heaviest frame that
-    carries one block is a `proposal` of 13,147,221 bytes in the vectors.
+    carries one block is a `proposal` of 13,147,268 bytes in the vectors.
     Two such blocks travel one answer each. Below, with the bound of an
     answer at 100,000 bytes, blocks of more than half of it travel one at
     a time, and the node that is behind asks for each next one."""

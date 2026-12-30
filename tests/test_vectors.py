@@ -43,7 +43,7 @@ FROZEN = ("profile.json", "ed25519_edge_cases.json", "composite_signatures.json"
 # writes from the signatures it holds. A file built again, for another fee floor, takes changing its digest here.
 # And what precompile 0x01 answers (docs/hybrid-signatures.md, sections 2.5 and 8), whose program draws nothing:
 # tests/test_precompile_0x01.py builds that file again.
-KEPT = {"signed.json": "03f8743620f5be8ebc45353f7a64e036110d5eba2ed2033d35d18381840c07d8",
+KEPT = {"signed.json": "718f9bd0ab4c328983691d12444026608eb80f123172de8d908fa16f8dfd07ce",
         "precompile_0x01.json": "181142315ba1aea072e1312e00eb06a86c858f166e0be64fe734f1b51d446872"}
 
 sys.path.insert(0, str(ROOT / "scripts"))

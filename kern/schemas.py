@@ -347,6 +347,8 @@ LEVEL = NONCE = AMOUNT = GAS = TIME = integer(0, INT_MAX)
 ROUND = integer(0, ROUND_MAX)
 POSITIVE = integer(1, INT_MAX)
 HASH = text(96, 96, r"[0-9a-f]{96}")
+DRAW_SALT_BYTES = 16                                 # what the proposer of a block draws for it
+DRAW_SALT = text(2 * DRAW_SALT_BYTES, 2 * DRAW_SALT_BYTES, r"[0-9a-f]{32}")
 NETWORK = text(64, 64, r"[0-9a-f]{64}")
 CHAIN = text(1, 64, r"[a-z][a-z0-9-]*")
 NAME = text(1, 64, r"[A-Za-z_][A-Za-z0-9_]*")
@@ -607,6 +609,7 @@ HEADER = obj("header", [
     ("state_root", HASH, True),
     ("txs_root", HASH, True),
     ("witness_root", HASH, True),
+    ("draw_salt", DRAW_SALT, True),
     ("proposer", address, True),
     ("signature", signature, True),
 ])

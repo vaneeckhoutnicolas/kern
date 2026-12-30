@@ -85,12 +85,23 @@ DEVNET_DECLARATION_BLOCKS = 400
 # The base length of a round of the instance of the emergency on a devnet of a few validators on one machine, in
 # milliseconds: provisional, the exercise of the network measures it.
 DEVNET_EMERGENCY_ROUND_MS = 5_000
-# The twenty one constants of a devnet: its periods and its bonds, short waits for a payment of the treasury, for a
+# The period of the weights on a devnet, five epochs of 120 levels, ten minutes at a block a second: the least multiple
+# of the epoch that is one epoch longer than the wait of a backup key and than the time a declaration counts.
+DEVNET_WEIGHT_PERIOD_BLOCKS = 600
+# How long an offence can be reported on a devnet, a little less than a day at a block a second, and how long a
+# delegation that has stopped weighing stays held there: that window and one period of the weights, the least a state
+# can have.
+DEVNET_REPORT_WINDOW_BLOCKS = 86_000
+DEVNET_DELEGATION_UNBONDING_BLOCKS = DEVNET_WEIGHT_PERIOD_BLOCKS + DEVNET_REPORT_WINDOW_BLOCKS
+# The twenty three constants of a devnet: its periods and its bonds, short waits for a payment of the treasury, for a
 # backup key and for a declaration, a block a second at most, the 30 seconds of the genesis program by which a
 # first proposal may be dated behind the clock of a validator, and its bounds of the creations and the calls of a
 # block and of what they add to the contracts of the state.
 DEVNET_CONSTANTS = {
-    "epoch_blocks": 120, "delegation_unbonding_blocks": 86_400, "attestation_unbonding_blocks": 86_400,
+    "epoch_blocks": 120, "weight_period_blocks": DEVNET_WEIGHT_PERIOD_BLOCKS,
+    "delegation_unbonding_blocks": DEVNET_DELEGATION_UNBONDING_BLOCKS,
+    "report_window_blocks": DEVNET_REPORT_WINDOW_BLOCKS,
+    "attestation_unbonding_blocks": 86_400,
     "protocol_proposal_blocks": 100, "protocol_exploration_blocks": 100, "protocol_cooldown_blocks": 100,
     "protocol_adoption_blocks": 100, "treasury_proposal_blocks": 200, "treasury_vote_blocks": 100,
     "guardian_delay_blocks": 50, "treasury_release_blocks": 150,

@@ -407,7 +407,7 @@ def cmd_delegate(args):
     confirm_and_inject(args, tx, [
         f"Delegating {args.amount} KRN ({amount} mukrn) to {args.validator}",
         "The amount is BONDED: it leaves your spendable balance and is slashed if the validator",
-        "misbehaves. Undelegating starts an unbonding period before the KRN return to your balance."])
+        "misbehaves. Undelegating takes effect after a wait, then an unbonding period starts, and the KRN return to your balance after it."])
 
 
 def cmd_undelegate(args):

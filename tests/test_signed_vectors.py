@@ -79,7 +79,8 @@ def _without_signatures(value: dict, tx: dict) -> Any:
     read: the engine of section 9.17, `slash`."""
     tables = {name: value[name] for name in transition.SLASHED_TABLES if name != "protocol"}
     tables.update(level=value["level"] + 1, protocol=value["governance"]["protocol"],
-                  delegation_unbonding_blocks=value["constants"]["delegation_unbonding_blocks"])
+                  **{name: value["constants"][name] for name in ("report_window_blocks", "weight_period_blocks",
+                                                                 "backup_key_delay_blocks")})
     return transition.slash(tables, [{"sender": tx["sender"], "kind": tx["kind"], "params": tx["params"]}])["did"][0]
 
 
@@ -214,11 +215,11 @@ def test_every_whole_block_leads_where_the_file_says_with_its_signatures_verifie
             unsigned = _without_signatures(before, block["transactions"][position])
             votes = _Votes()
             trusted = transition.transition_verified_by(votes, NETWORK, before, block)
-            if did == "slashed":
-                assert unsigned == "slashed" and position not in answer["failed"], why
+            if did == "reported":
+                assert unsigned == "reported" and position not in answer["failed"], why
             elif did == transition.EVIDENCE_RULE:
                 # The rules before it hold: the signatures alone make the report fail, and the block stays valid.
-                assert unsigned == "slashed" and position in answer["failed"], why
+                assert unsigned == "reported" and position in answer["failed"], why
                 assert position not in trusted["failed"] and votes.asked > 0, why
             else:
                 # A rule of the list before it is broken: the report fails for it, whatever its signatures.
@@ -226,7 +227,7 @@ def test_every_whole_block_leads_where_the_file_says_with_its_signatures_verifie
                 assert position in answer["failed"] and position in trusted["failed"] and votes.asked == 0, why
             seen[did] += 1
         seen["valid"] += 1
-    assert seen == {"valid": 24, transition.SIGNATURE_RULE: 18, "slashed": 5, transition.EVIDENCE_RULE: 3,
+    assert seen == {"valid": 27, transition.SIGNATURE_RULE: 18, "reported": 5, transition.EVIDENCE_RULE: 3,
                     "too_old": 2, "not_an_offence": 1}
 
 
@@ -287,9 +288,9 @@ def test_an_object_that_breaks_two_rules_is_named_for_the_first_in_the_order_of_
 
 
 def test_a_certificate_is_judged_on_the_state_before_its_block_where_the_weights_change(document):
-    """Three kinds of blocks change weights: the block that closes an
-    epoch, a block that slashes a validator, and a block that ends a
-    delegation. A certificate of such a block holds on the state before it
+    """Three kinds of blocks change weights, each the block of a boundary:
+    the one whose snapshot counts a delegation, one in which a slash bites,
+    and one in which a delegation stops weighing. A certificate of such a block holds on the state before it
     and not after, or the other way round: the verdict is the one of the
     state before, and the weights of the state after would say the other
     one."""
@@ -304,25 +305,27 @@ def test_a_certificate_is_judged_on_the_state_before_its_block_where_the_weights
         holds_after = transition.two_thirds(after, certificate["signatures"])
         assert holds_after is vector["holds_after"] is (vector["rule"] is not None), why
         readings.add((before["consensus_set"] != after["consensus_set"], vector["rule"]))
-        kinds = {tx["kind"] for tx in block["transactions"]}
-        if block["header"]["level"] % before["constants"]["epoch_blocks"] == 0:
-            changes.add("the end of an epoch")
-        if kinds & {"slash_consensus_equivocation", "slash_equivocation"}:
+        level, constants = block["header"]["level"], before["constants"]
+        assert level % constants["weight_period_blocks"] == 0, why
+        if any(tranche["level"] > level - constants["weight_period_blocks"] - constants["backup_key_delay_blocks"]
+               for holding in before["delegations"].values() for tranche in holding["tranches"]):
+            changes.add("a delegation counted")
+        if any(slash["due"] == level for slash in before["pending_slashes"]):
             changes.add("a slash")
-        if "undelegate_stake" in kinds:
+        if any(holding.get("ends_at") == level for holding in before["delegations"].values()):
             changes.add("the end of a delegation")
     # Weights that change, and a certificate of each reading; and each of the three kinds of blocks that change
     # them (section 9.6).
     assert readings == {(True, None), (True, "no_quorum")}
-    assert changes == {"the end of an epoch", "a slash", "the end of a delegation"}
+    assert changes == {"a delegation counted", "a slash", "the end of a delegation"}
 
 
 def test_the_draw_reads_the_weights_the_epoch_opened_with_and_no_other_list(document):
     """Two kinds of headers say which list the draw reads. The one of a
-    block that takes the snapshot of an epoch: its proposer is named with
+    block that opens an epoch on other weights: its proposer is named with
     `draw_weights` of the state before the block, and another validator with
     those it writes. The one of a block that follows, in the same epoch, a
-    block that slashed a validator or ended a delegation: its proposer is
+    block in which a slash bit or a delegation stopped weighing: its proposer is
     named with `draw_weights`, and another validator with `consensus_set`,
     which that block lowered."""
     states, parted = document["states"], []
@@ -341,9 +344,8 @@ def test_the_draw_reads_the_weights_the_epoch_opened_with_and_no_other_list(docu
             assert transition.proposer(NETWORK, {**before, "draw_weights": weights}, entry, round_) != \
                 header["proposer"], vector["why"]
             parted.append((vector["state"], header["level"], which))
-    assert parted == [("epoch_1", 2, "written by the block"),
-                      ("epoch_3", 4, "written by the block"), ("epoch_3", 4, "consensus_set"),
-                      ("slashing_4_1", 2, "consensus_set"), ("slashing_2_1", 2, "consensus_set")]
+    assert parted == [("period_3", 4, "written by the block"), ("period_8", 9, "consensus_set"),
+                      ("slashing_4_4", 5, "consensus_set"), ("slashing_2_4", 5, "consensus_set")]
 
 
 def test_an_account_that_has_a_key_and_is_no_validator_signs_no_vote_and_no_certificate(document):
@@ -412,7 +414,7 @@ def test_a_kept_certificate_holds_the_quorum_with_signatures_of_the_one_it_was_m
 
 def test_the_draws_the_quorums_and_the_backup_keys_of_a_level(document):
     for vector in document["draws"]:
-        entry = transition.draw_entry({"draw_hash": vector["draw_hash"], "level": vector["level"] - 1})
+        entry = transition.draw_entry({"draw_seed": vector["draw_seed"], "level": vector["level"] - 1})
         assert entry.hex() == vector["entry"]
         assert str(transition.proposer_draw(NETWORK, entry, vector["round"])) == vector["number"]
         assert transition.proposer(NETWORK, vector, entry, vector["round"]) == vector["proposer"]
@@ -538,7 +540,7 @@ def test_the_rules_the_file_names_are_those_of_the_module_and_each_rule_of_the_c
     assert set(transition.CONSENSUS_RULES) <= set(named)
     assert {vector.get("rule") for vector in document["blocks"]} == {None, transition.SIGNATURE_RULE}
     assert {did for vector in document["blocks"] for did in vector.get("then", {}).get("did", {}).values()} == {
-        "slashed", transition.EVIDENCE_RULE, "too_old", "not_an_offence"}
+        "reported", transition.EVIDENCE_RULE, "too_old", "not_an_offence"}
 
 
 def test_the_identities_are_those_of_the_numbers_of_the_tests(document):

@@ -114,14 +114,14 @@ def _tables() -> list:
 # What the module holds
 # ---------------------------------------------------------------------------
 
-def test_the_module_holds_the_three_schemas_and_the_two_limits_of_a_state():
+def test_the_module_holds_the_three_schemas_and_the_three_limits_of_a_state():
     assert tuple(state.SCHEMAS) == KEPT
     assert [name for name in sch.SCHEMAS if sch.SCHEMAS[name] in (sch.STATE, sch.ACCOUNT, sch.GENESIS)] == list(KEPT)
-    # The two limits of section 9.3 that bound a state, with their values.
-    assert state.LIMITS == {"validators": 1_024, "guardians": 8}
+    # The three limits of section 9.3 that bound a state, with their values.
+    assert state.LIMITS == {"validators": 1_024, "guardians": 8, "pending_slashes_per_validator": 64}
     assert all(sch.LIMITS[name] == bound == FILE["limits"][name] for name, bound in state.LIMITS.items())
-    # The seventeen tables of the chapter that describe what is kept, in the order of the section.
-    assert [table.name for table in state.TABLES] == [table.name for table in sch.CHAPTER_2] and len(state.TABLES) == 17
+    # The eighteen tables of the chapter that describe what is kept, in the order of the section.
+    assert [table.name for table in state.TABLES] == [table.name for table in sch.CHAPTER_2] and len(state.TABLES) == 18
     assert (state.PHASES["protocol"], state.PHASES["treasury"]) == (sch.PROTOCOL_PHASES, sch.TREASURY_PHASES)
     assert state.OVER == sch.OVER and state.LENGTHS == sch.PHASES and state.TRACKS == tuple(sch.PHASES)
     assert state.EMPTY_AT_FIRST == sch.EMPTY_AT_FIRST and state.ACCOUNT_TABLES == ref.ACCOUNT_MAPS
@@ -162,7 +162,7 @@ def test_its_tables_are_the_tables_of_the_reference_field_by_field():
     seen: list[str] = []
     for name in KEPT:
         _walk(sch.SCHEMAS[name], state.SCHEMAS[name], name, seen)
-    assert len(seen) == len(set(seen)) == 46
+    assert len(seen) == len(set(seen)) == 50
     assert {"state.keys[][]", "state.governance.treasury[].payload.recipients[]",
             "genesis.state.constants"} <= set(seen)
     rules = {}
@@ -171,8 +171,8 @@ def test_its_tables_are_the_tables_of_the_reference_field_by_field():
             [(name, required) for name, _, required in mine.fields], theirs.name
         assert len(_rules(mine)) == len(theirs.rules), theirs.name
         rules[theirs.name] = len(theirs.rules)
-    assert (rules["state"], rules["genesis"], rules["account"], sum(rules.values())) == (25, 6, 1, 44)
-    assert (len(state.STATE.fields), len(state.CONSTANTS.fields), len(state.STATE_PARAMETERS.fields)) == (21, 21, 9)
+    assert (rules["state"], rules["genesis"], rules["account"], sum(rules.values())) == (31, 6, 1, 52)
+    assert (len(state.STATE.fields), len(state.CONSTANTS.fields), len(state.STATE_PARAMETERS.fields)) == (24, 23, 9)
     assert all(required for _, _, required in state.STATE.fields + state.STATE_PARAMETERS.fields)
 
 
@@ -185,7 +185,7 @@ def test_the_module_reads_neither_the_reference_nor_a_file():
                 imported.setdefault(alias.name, set())
         elif isinstance(node, ast.ImportFrom):
             imported.setdefault("." * node.level + (node.module or ""), set()).update(a.name for a in node.names)
-    assert set(imported) == {"__future__", "typing", ".", ".nesting", ".schemas"}
+    assert set(imported) == {"__future__", "bisect", "typing", ".", ".nesting", ".schemas"}
     assert imported["."] == {"keys", "schemas"} and imported[".nesting"] == {"json_depth"}
     assert "open(" not in source and "import_module" not in source and "__import__" not in source
     assert "schema_reference" not in source and "schema_vectors" not in source and "profile_reference" not in source
@@ -197,7 +197,7 @@ def test_the_module_reads_neither_the_reference_nor_a_file():
 # ---------------------------------------------------------------------------
 
 def test_every_accepted_object_is_accepted_with_what_the_profile_computes_from_it(read):
-    assert Counter(record["schema"] for record, _ in read["accepted"]) == {"state": 28, "account": 3, "genesis": 6}
+    assert Counter(record["schema"] for record, _ in read["accepted"]) == {"state": 33, "account": 3, "genesis": 6}
     for record, value in read["accepted"]:
         schema, name = record["schema"], record["name"]
         assert said(schema, value) == ("accepted", ""), name
@@ -216,7 +216,7 @@ def test_every_accepted_object_is_accepted_with_what_the_profile_computes_from_i
 
 
 def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
-    assert Counter(schema for _, schema, _ in read["refused"]) == {"state": 133, "account": 5, "genesis": 31}
+    assert Counter(schema for _, schema, _ in read["refused"]) == {"state": 177, "account": 5, "genesis": 35}
     rules: Counter = Counter()
     for record, schema, value in read["refused"]:
         rule, where = said(schema, value)
@@ -225,7 +225,7 @@ def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
         rules[rule] += 1
     # Eight rules. The others are about bytes, about a signature, or about a size and a nesting no state has.
     assert set(rules) == set(schemas.RULES) - {"not_canonical", "too_deep", "too_long", "bad_signature"}
-    assert rules["inconsistent"] == 114
+    assert rules["inconsistent"] == 156
 
 
 def test_every_mutation_the_file_asks_for_gets_the_verdict_and_the_rule_of_the_reference(read):
@@ -244,7 +244,7 @@ def test_every_mutation_the_file_asks_for_gets_the_verdict_and_the_rule_of_the_r
             assert (rule == "accepted") == expected, (record["name"], change, path, rule)
             assert (rule, where) == reference(record["schema"], changed), (record["name"], change, path)
             counts[record["name"]] += 1
-    assert counts == {"state_first": 246, "state_full": 800, "account": 8, "account_contract": 12, "genesis": 260}
+    assert counts == {"state_first": 279, "state_full": 864, "account": 8, "account_contract": 12, "genesis": 293}
 
 
 def _rules_seen(read, small: int = 200_000) -> dict[tuple[str, str], int]:
@@ -266,10 +266,10 @@ def _rules_seen(read, small: int = 200_000) -> dict[tuple[str, str], int]:
 
 def test_every_rule_of_the_module_is_held_by_a_refused_vector(read):
     """A rule that ties members together is a line a state can cross
-    without any of its tables being wrong. Each of the 42 rules, taken out
+    without any of its tables being wrong. Each of the 48 rules, taken out
     of the module alone, lets through a vector the file refuses."""
     seen = _rules_seen(read)
-    assert len(seen) == 44
+    assert len(seen) == 52
     assert all(count >= 1 for count in seen.values()), {rule: count for rule, count in seen.items() if not count}
     # Every rule is back in its place.
     for record, schema, value in read["refused"]:
@@ -398,10 +398,10 @@ def test_the_root_of_a_state_is_computed_by_the_function_the_state_names(read):
     full = read["states"]["state_full"]
     as_json, as_trie = ({**full, "state_root_function": function} for function in ("json", "trie"))
     # With `json` the state is hashed as it is. With `trie` the three tables of accounts leave the object and
-    # one member stands for them: 20 members, then 18, and each object names its function.
-    assert state.hashed_state(NETWORK, as_json) == as_json and len(as_json) == 21
+    # one member stands for them: 24 members, then 22, and each object names its function.
+    assert state.hashed_state(NETWORK, as_json) == as_json and len(as_json) == 24
     hashed = state.hashed_state(NETWORK, as_trie)
-    assert len(hashed) == 19 and not set(state.ACCOUNT_TABLES) & set(hashed)
+    assert len(hashed) == 22 and not set(state.ACCOUNT_TABLES) & set(hashed)
     assert hashed == {**{name: item for name, item in as_trie.items() if name not in state.ACCOUNT_TABLES},
                       "accounts_root": state.accounts_root(NETWORK, as_trie).hex()}
     assert state.state_root(NETWORK, as_json) != state.state_root(NETWORK, as_trie)
@@ -555,7 +555,13 @@ def _backup_keys(value: dict, *levels: int) -> list:
 
 
 def _with_the_wait(value: dict, delay: int) -> dict:
-    return dict(value, constants=dict(value["constants"], backup_key_delay_blocks=delay))
+    """The state under another wait: a period of the weights is then that
+    wait and the shortest epoch, or the longest one a state can have, and a
+    delegation is held for that period and the shortest window of reports."""
+    period = min(max(2, delay + 1), 2**32 - 2)
+    return dict(value, constants=dict(value["constants"], backup_key_delay_blocks=delay, report_window_blocks=1,
+                                      epoch_blocks=1, declaration_blocks=1, weight_period_blocks=period,
+                                      delegation_unbonding_blocks=period + 1))
 
 
 def test_the_shortest_wait_a_state_can_fix_is_one_level_and_it_is_the_one_applied(read):
@@ -566,7 +572,7 @@ def test_the_shortest_wait_a_state_can_fix_is_one_level_and_it_is_the_one_applie
     level 10 is current from level 11, and under a wait of a few levels
     that many levels after 10: the function applies the wait of the state,
     however short."""
-    full = read["states"]["state_full"]
+    full = read["states"]["state_first"]
     for delay, expected in ((1, ("accepted", "")), (0, ("out_of_range", THE_WAIT))):
         changed = _with_the_wait(full, delay)
         assert said("state", changed) == expected == reference("state", changed), delay
@@ -578,10 +584,15 @@ def test_the_shortest_wait_a_state_can_fix_is_one_level_and_it_is_the_one_applie
 
 def test_the_longest_wait_a_state_can_fix_is_the_one_applied(read):
     """A period is 2^32 - 1 levels at most, and one level more is no
-    state. Under the longest wait a backup key waits that long, each
-    rotation its own: the function shortens nothing."""
-    full = read["states"]["state_full"]
-    for delay, expected in ((LONGEST_WAIT, ("accepted", "")), (LONGEST_WAIT + 1, ("out_of_range", THE_WAIT))):
+    state. A period of the weights is longer than the wait by one epoch at
+    least, and a delegation is held for a period of the weights and a window
+    of reports, which is a period too: the longest wait of a state is
+    2^32 - 3 levels. Under the longest period a backup key waits that
+    long, each rotation its own: the function shortens nothing."""
+    full = read["states"]["state_first"]
+    period = "constants.weight_period_blocks"
+    for delay, expected in ((LONGEST_WAIT - 2, ("accepted", "")), (LONGEST_WAIT - 1, ("inconsistent", period)),
+                            (LONGEST_WAIT, ("inconsistent", period)), (LONGEST_WAIT + 1, ("out_of_range", THE_WAIT))):
         changed = _with_the_wait(full, delay)
         assert said("state", changed) == expected == reference("state", changed), delay
     b0, b1, b2 = BACKUPS
@@ -629,12 +640,13 @@ def _with_real_keys(read):
     three pairs."""
     real = sv.copy(read["states"]["state_first"])
     pairs = [keys.Keypair(bytes([seed]) * 32, NETWORK) for seed in (1, 2, 3)]
-    for validator, entry, drawn, pair in zip(real["validators"], real["consensus_set"], real["draw_weights"], pairs):
+    for validator, entry, before, drawn, pair in zip(real["validators"], real["consensus_set"],
+                                                     real["previous_consensus_set"], real["draw_weights"], pairs):
         was = validator["address"]
         del real["keys"][was]
         if was in real["balances"]:
             real["balances"][pair.address] = real["balances"].pop(was)
-        validator["address"] = entry["address"] = drawn["address"] = pair.address
+        validator["address"] = entry["address"] = before["address"] = drawn["address"] = pair.address
         real["keys"][pair.address] = [{"from": 0, "public_key": keys.public_key_text(pair.public_key),
                                        "backup_key": keys.backup_key_text(pair.backup_key)}]
     assert said("state", real) == ("accepted", "") == reference("state", real)
@@ -763,9 +775,9 @@ def test_the_block_of_level_0_is_computed_from_the_genesis(read):
         genesis = read["objects"][name]
         header = state.first_header(genesis)
         assert header == sch.first_header(genesis), name
-        # The nine fields a header has without its signature: with one it would be a header, and nobody signs it.
+        # The ten fields a header has without its signature: with one it would be a header, and nobody signs it.
         assert list(header) == [field for field, _, _ in schemas.HEADER.fields if field != "signature"]
-        assert len(header) == 9
+        assert len(header) == 10
         with pytest.raises(schemas.Refused, match="missing_field at signature"):
             schemas.check("header", header, NETWORK)
         signed = {**header, "signature": sv.Vectors(NETWORK).expand({"$sig": 1})}
@@ -774,7 +786,8 @@ def test_the_block_of_level_0_is_computed_from_the_genesis(read):
         assert header == {
             "version": 1, "level": 0, "payload_round": 0, "timestamp": genesis["timestamp"],
             "parent_hash": "0" * 96, "state_root": state.state_root(NETWORK, genesis["state"]).hex(),
-            "txs_root": nothing, "witness_root": nothing, "proposer": genesis["state"]["validators"][0]["address"]}
+            "txs_root": nothing, "witness_root": nothing, "draw_salt": "0" * 32,
+            "proposer": genesis["state"]["validators"][0]["address"]}
         assert nothing == schemas.txs_root(NETWORK, []).hex() == schemas.witness_root(NETWORK, []).hex()
         assert state.first_block_hash(genesis) == schemas.block_hash(NETWORK, header) == sch.first_block_hash(genesis)
 
@@ -940,7 +953,7 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
     apart, name the same rule at the same place, or both accept."""
     rng = random.Random(20261203)
     small = [(record, value) for record, value in read["accepted"] if record["bytes"] <= 200_000]
-    assert len(small) == 35                     # all but the two that hold 1,024 validators
+    assert len(small) == 40                     # all but the two that hold 1,024 validators
     answers: Counter = Counter()
     places = set()
     for _ in range(5000):
@@ -956,7 +969,7 @@ def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
     # others, and the rules that tie members together refuse at many places. Five thousand objects since the
     # registry holds a backup key beside each public key: a change falls on the text of a key more often, and
     # reaches those rules less often.
-    assert sum(answers.values()) == 5000 and answers["accepted"] == 463
+    assert sum(answers.values()) == 5000 and answers["accepted"] == 393
     assert set(answers) == {"accepted"} | (set(schemas.RULES) - {"not_canonical", "too_deep", "too_long",
                                                                   "bad_signature"})
     assert answers["inconsistent"] >= 200 and len(places) >= 12
@@ -997,7 +1010,7 @@ def test_a_member_whose_name_is_empty_is_refused_at_the_place_the_reference_name
     # Of the 584 changed objects, 544 are refused at a place that ends with the dot of the empty name, and 38 at
     # the head of the object, whose place is the empty string; two are accepted, in the claim of an attestation,
     # which holds any member.
-    assert (compared, dotted) == (706, 664)
+    assert (compared, dotted) == (842, 798)
     first = sv.copy(read["objects"]["state_first"])
     first["balances"][""] = 1
     assert said("state", first) == reference("state", first) == ("bad_address", "balances.")
@@ -1176,7 +1189,7 @@ def test_two_things_wrong_at_once_get_the_answer_of_the_reference(read):
                 assert said("state", value) == theirs, (one["why"], other["why"])
                 compared += 1
                 answers[theirs[0]] += 1
-    assert compared == 1427 and answers["inconsistent"] > compared // 2, answers
+    assert compared == 1726 and answers["inconsistent"] > compared // 2, answers
 
 
 def test_a_state_is_a_state_of_one_network(read):

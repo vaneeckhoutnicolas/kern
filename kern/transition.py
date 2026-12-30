@@ -21,14 +21,16 @@ something: what `begin` gives keeps the block it builds, on a copy of the
 state it was given, which it does not change.
 
     apply(network_id, state, block)        the state a block leads to, when its header commits to it
-    transition(network_id, state, block)   the same without the root of the header: the eight steps
+    transition(network_id, state, block)   the same without the root of the header: the nine steps
     begin(network_id, state, proposer)     the block of the next level, built one transaction at a time
     Verifier                               what verifies the signatures of a block: the two rules apart
     apply_verified_by, transition_verified_by, begin_verified_by
                                            the same three, with a verifier the caller gives: the vectors
     charge, first_keys, rotate             what a block charges, and the keys it records
-    decide, guard, delegate, govern, attest, contract
+    decide, guard, delegate, govern, attest, contract, mature
                                            one part of a block each, on the tables it reads
+    departure_cancels(state)               what the start of an emergency cancels of what waits, on a state
+    slash_now(state, offender, offence)    a slash that does not wait, on the state of a block that is being done
     reward, tally, slash                   the arithmetic of a block
     cadence(constants, parent, header)     the rule that ties the moment of a block to that of its parent
     ahead(header, clock)                   whether a block is dated too far ahead of a clock
@@ -108,6 +110,7 @@ blocks it proposes are built here (kern.ledger).
 
 from __future__ import annotations
 
+import bisect
 import copy
 import math
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
@@ -126,8 +129,8 @@ BLOCK_RULES = ("block_too_large", "fee_under_floor", "wrong_chain", "wrong_nonce
 KEY_RULES = ("key_missing", "key_carried_again", "key_of_another", "not_a_key", "key_known")
 ROTATING_RULES = ("key_recorded", "earlier_part", "earlier_backup_key", "rotated_already", "level_out_of_range")
 GUARDIAN_RULES = ("not_a_guardian", "not_waiting", "not_the_first", "too_early", "released_twice", "unfunded")
-DELEGATING_RULES = ("no_such_validator", "own_validator", "other_validator", "stake_not_held", "no_delegation",
-                    "release_out_of_range")
+DELEGATING_RULES = ("no_such_validator", "own_validator", "other_validator", "delegation_ending", "stake_not_held",
+                    "no_delegation", "ending_already", "release_out_of_range")
 PROPOSING_RULES = ("not_by_a_validator", "known_proposal", "crossed_rates", "floor_above_its_cap", "bond_not_held",
                    "voter_not_a_validator", "unknown_proposal", "vote_not_open")
 ATTESTING_RULES = ("amount_not_held", "unknown_attestation", "not_the_issuer", "revoked_already",
@@ -136,7 +139,8 @@ CONTRACT_RULES = ("code_refused", "fields_out_of_bounds", "undeclared_field", "w
                   "invariant_refused", "not_a_contract", "payment_not_held", "wrong_parameters", "execution_refused",
                   "adds_too_much")
 SLASH_RULES = ("no_double_vote", "not_an_offence", "not_a_validator", "not_yet", "too_old", "slashed_already",
-               "not_two", "no_contradiction", "slashed_before", "not_at_once", "nothing_to_take")
+               "not_two", "no_contradiction", "slashed_before", "not_at_once", "due_out_of_range", "pending_full",
+               "nothing_to_take")
 CADENCE_RULES = ("too_soon",)
 
 # The two rules of the signatures, which no vector of the schemas names,
@@ -174,35 +178,154 @@ def _backing(tables: Mapping[str, Any], validator: str) -> int:
                        if delegation["validator"] == validator)
 
 
-def _backings(state: Mapping[str, Any]) -> list[dict]:
-    """What backs each validator now, in the order of `validators`: the
-    weights that a snapshot takes."""
-    delegated: dict[str, int] = {}
+def _weighing(state: Mapping[str, Any]) -> list[dict]:
+    """The weights at the level of a state, in the order of `validators`: the
+    stake of each validator, and what the last snapshot, the one of that
+    level when it is a boundary, counts of each delegation to it that
+    stands. A tranche weighs once it has waited (kern.state.matures_at)."""
+    constants, delegated = state["constants"], dict[str, int]()
+    snapshot = kern_state.last_snapshot(constants, state["level"])
     for delegation in state["delegations"].values():
-        delegated[delegation["validator"]] = delegated.get(delegation["validator"], 0) + delegation["amount"]
+        delegated[delegation["validator"]] = delegated.get(delegation["validator"], 0) \
+            + kern_state.counted(constants, snapshot, delegation["tranches"])
     return [{"address": validator["address"], "stake": validator["stake"] + delegated.get(validator["address"], 0)}
             for validator in state["validators"]]
 
 
 def _opened(new: dict) -> None:
     """Step 1 of a block, on the copy of the state before it: `level`
-    becomes the level of the block. When that level is a multiple of
-    `epoch_blocks`, the block takes the snapshot of an epoch, and the
-    weights that the draws of the epoch read, `draw_weights`, are taken
-    here: what backs each validator before any transaction of the block.
-    Nothing else writes them (section 9.16)."""
+    becomes the level of the block. When that level is a boundary, a
+    multiple of `weight_period_blocks`, the block takes the snapshot of the
+    weights, and what each validator weighed until here is kept as
+    `previous_consensus_set`, the weights of the period that ends. When it
+    is a multiple of `epoch_blocks`, an epoch opens, and the weights that
+    its draws read, `draw_weights`, are taken here: what weighs at that
+    level before any transaction of the block, and before what matures in
+    it. Nothing else writes the two (section 9.16)."""
     constants = new["constants"]
     new["level"] += 1
+    if new["level"] % constants["weight_period_blocks"] == 0:
+        new["previous_consensus_set"] = new["consensus_set"]
+        new["consensus_set"] = copy.deepcopy(new["consensus_set"])
     if new["level"] % constants["epoch_blocks"] == 0:
-        new["draw_weights"] = _backings(new)
+        new["draw_weights"] = _weighing(new)
 
 
-def _backed(tables: dict, validator: str) -> None:
-    """The weight of a validator in `consensus_set` comes down to what
-    backs it, at once. Nothing raises it before the next snapshot, and
+def _lightened(tables: dict, validator: str, by: int) -> None:
+    """The weight of a validator in `consensus_set` comes down at once, by
+    what it has lost of what the last snapshot counted. A weight is the
+    stake and what is left of what that snapshot counted (section 9.12), so
+    nothing else is read. Nothing raises it before the next snapshot, and
     `draw_weights` does not move."""
     weight = next(entry for entry in tables["consensus_set"] if entry["address"] == validator)
-    weight["stake"] = min(weight["stake"], _backing(tables, validator))
+    weight["stake"] -= by
+
+
+def _under(index: dict, key: Any, item: Any) -> None:
+    """Adds an item to the list that an index holds under a key."""
+    rows = index.setdefault(key, [])
+    rows.append(item)
+
+
+class _Backers:
+    """The delegations of a state by the validator they are bonded to, those
+    that stand and those that unbond, how many pending slashes each
+    validator has, and for what offences its delegations have something to
+    give. They are read off the tables the first time a block looks for one,
+    and what the block does afterwards is added: a block looks through the
+    delegations that way once at most, and through those of one validator
+    once for its reports and once for its slashes, however many reports,
+    ends and slashes it holds. This is no part of the state, which holds the
+    tables, and the root reads them."""
+
+    def __init__(self, tables: Mapping[str, Any]) -> None:
+        self.tables = tables
+        self.read = False
+        self.standing: dict[str, list[dict]] = {}
+        self.leaving: dict[str, list[dict]] = {}
+        self.ends: dict[int, list[str]] = {}
+        self.pending: Optional[dict[str, int]] = None
+        # Of each validator asked for: the oldest tranche that a slash takes something of, among the delegations that
+        # stand; then for those that unbond, their oldest ones in order, each with the last level that one of them, or
+        # of those before it, answers for.
+        self.oldest: dict[str, int] = {}
+        self.left: dict[str, tuple[list[int], list[int]]] = {}
+        # And the last level at which one of those that unbond stopped, of those whose oldest one weighed; -1 for none.
+        self.stopped: dict[str, int] = {}
+
+    def _look(self) -> None:
+        if self.read:
+            return
+        self.read = True
+        for delegator, holding in self.tables["delegations"].items():
+            _under(self.standing, holding["validator"], holding)
+            if "ends_at" in holding:
+                _under(self.ends, holding["ends_at"], delegator)
+        for holding in self.tables["delegation_unbonding"]:
+            _under(self.leaving, holding["validator"], holding)
+
+    def bonded(self, holding: dict, first: bool) -> None:
+        """A delegation the block has just made (`first`) or added to: its last tranche is of the level of the block."""
+        validator, tranche = holding["validator"], holding["tranches"][-1]
+        if self.read and first:
+            _under(self.standing, validator, holding)
+        if validator in self.oldest and _share(tranche["amount"]):
+            self.oldest[validator] = min(self.oldest[validator], tranche["level"])
+
+    def of(self, validator: str) -> tuple[Sequence[dict], Sequence[dict]]:
+        """The delegations to a validator that stand, and those that unbond."""
+        self._look()
+        return self.standing.get(validator, ()), self.leaving.get(validator, ())
+
+    def answer(self, constants: Mapping[str, int], validator: str, slash: Mapping[str, Any]) -> bool:
+        """Whether a delegation to a validator answers for an offence, of a
+        slash about to be recorded, with something that the slash takes
+        (`_bites`). When the slash holds `ended_from`, the snapshot before it
+        bites is known already: it counts no tranche of after this block."""
+        if validator not in self.oldest:
+            standing, leaving = self.of(validator)
+            oldest = lambda holding: min((tranche["level"] for tranche in holding["tranches"]     # noqa: E731
+                                          if _share(tranche["amount"])), default=INT_MAX + 1)
+            self.oldest[validator] = min(map(oldest, standing), default=INT_MAX + 1)
+            levels, until = [], list[int]()
+            for level, ended in sorted((oldest(holding), holding["unbonding_from"]) for holding in leaving):
+                levels.append(level)
+                until.append(max(ended, until[-1]) if until else ended)
+            self.left[validator] = levels, until
+            self.stopped[validator] = max((holding["unbonding_from"] for holding in leaving if any(
+                _share(tranche["amount"]) and kern_state.weighed(constants, holding, tranche)
+                for tranche in holding["tranches"])), default=-1)
+        offence, first, (levels, until) = slash["offence"], self.oldest[validator], self.left[validator]
+        before = bisect.bisect_right(levels, offence)
+        if first <= offence or before > 0 and until[before - 1] >= offence:
+            return True
+        return "ended_from" in slash and (
+            self.stopped[validator] >= slash["ended_from"]
+            or kern_state.weighs(constants, kern_state.last_snapshot(constants, slash["due"] - 1), {"level": first}))
+
+    def bitten(self, validator: str) -> None:
+        """A validator that the block has just slashed: its delegations have less to give."""
+        self.oldest.pop(validator, None)
+
+    def ending(self, level: int) -> list[str]:
+        """The delegators whose delegation ends at the level of the block, in
+        the order of their addresses. An end that this block was asked for is
+        due at a later level."""
+        self._look()
+        return sorted(self.ends.get(level, ()))
+
+    def waiting(self, validator: str) -> int:
+        """How many pending slashes a validator has."""
+        if self.pending is None:
+            self.pending = {}
+            for entry in self.tables["pending_slashes"]:
+                self.pending[entry["validator"]] = self.pending.get(entry["validator"], 0) + 1
+        return self.pending.get(validator, 0)
+
+    def reported(self, validator: str) -> None:
+        """A pending slash the block has just recorded, once `waiting` was asked."""
+        if self.pending is not None:
+            self.pending[validator] = self.pending.get(validator, 0) + 1
 
 
 # ---------------------------------------------------------------------------
@@ -625,13 +748,18 @@ def guard(before: Mapping[str, Any], operations: Sequence[Mapping[str, Any]]) ->
 # Section 9.16: what a delegation does
 # ---------------------------------------------------------------------------
 
-DELEGATING_TABLES = ("balances", "validators", "consensus_set", "delegations", "delegation_unbonding")
+DELEGATING_TABLES = ("balances", "validators", "delegations")
 
 
-def _stake(tables: dict, level: int, period: int, tx: Mapping[str, Any]) -> str:
+def _stake(tables: dict, level: int, constants: Mapping[str, int], tx: Mapping[str, Any],
+           backers: Optional[_Backers] = None) -> str:
     """A `delegate_stake` or an `undelegate_stake` on the tables of a
-    state, in the block of a level: `delegated`, `ended`, or the rule that
-    makes it fail, in which case nothing has changed."""
+    state, in the block of a level: `delegated`, `ending`, or the rule that
+    makes it fail, in which case nothing has changed. `constants` holds what
+    times an end: `backup_key_delay_blocks` and `weight_period_blocks`, by
+    which the delegation weighs until the first boundary a wait later, and
+    `delegation_unbonding_blocks`, how long it stays held after that. No
+    weight moves here."""
     sender, balances = tx["sender"], tables["balances"]
     mine = tables["delegations"].get(sender)
     if tx["kind"] == "delegate_stake":
@@ -642,9 +770,12 @@ def _stake(tables: dict, level: int, period: int, tx: Mapping[str, Any]) -> str:
             return "own_validator"
         if mine is not None and mine["validator"] != validator:
             return "other_validator"
+        if mine is not None and "ends_at" in mine:
+            return "delegation_ending"
         if balances.get(sender, 0) < amount:
             return "stake_not_held"
         _move(balances, sender, -amount)
+        first = mine is None
         if mine is None:
             mine = tables["delegations"][sender] = {"validator": validator, "amount": 0, "tranches": []}
         mine["amount"] += amount
@@ -652,32 +783,247 @@ def _stake(tables: dict, level: int, period: int, tx: Mapping[str, Any]) -> str:
             mine["tranches"][-1]["amount"] += amount    # one tranche for each level at which the sender delegated
         else:
             mine["tranches"].append({"level": level, "amount": amount})
+        if backers is not None:
+            backers.bonded(mine, first)
         return "delegated"
     if mine is None:
         return "no_delegation"
-    if level + period > INT_MAX:
+    if "ends_at" in mine:
+        return "ending_already"
+    ends_at = kern_state.matures_at(constants, level)
+    if ends_at + constants["delegation_unbonding_blocks"] > INT_MAX:
         return "release_out_of_range"
-    del tables["delegations"][sender]
-    tables["delegation_unbonding"].append({"delegator": sender, **mine, "unbonding_from": level,
-                                           "release_at": level + period})
-    _backed(tables, mine["validator"])
-    return "ended"
+    mine["ends_at"] = ends_at
+    return "ending"
 
 
 def delegate(before: Mapping[str, Any], operations: Sequence[Mapping[str, Any]]) -> dict:
-    """What the delegations of a block do, and the ends of delegations.
-    `before` holds the level of the block (`level`),
+    """What the delegations of a block do, and what asks for the end of
+    one. `before` holds the level of the block (`level`),
+    `weight_period_blocks`, `backup_key_delay_blocks`,
     `delegation_unbonding_blocks`, and the tables they read and write:
-    `balances`, `validators`, `consensus_set`, `delegations` and
-    `delegation_unbonding`. An operation is its `sender`, its `kind` and,
-    for a `delegate_stake`, its `amount` and its `params`.
+    `balances`, `validators` and `delegations`. An operation is its
+    `sender`, its `kind` and, for a `delegate_stake`, its `amount` and its
+    `params`.
 
-    Returns what each operation did, `delegated` or `ended`, or the rule
-    that makes it fail; then the tables as the operations leave them."""
+    Returns what each operation did, `delegated` or `ending`, or the rule
+    that makes it fail; then the tables as the operations leave them. A
+    delegation that ends leaves `delegations` later (`mature`)."""
     tables = copy.deepcopy({name: before[name] for name in DELEGATING_TABLES})
-    did = [_stake(tables, before["level"], before["delegation_unbonding_blocks"], operation)
-           for operation in operations]
+    did = [_stake(tables, before["level"], before, operation) for operation in operations]
     return {"did": did, **tables}
+
+
+# ---------------------------------------------------------------------------
+# Section 9.16: what matures in a block, and what is released there
+# ---------------------------------------------------------------------------
+
+MATURING_TABLES = ("balances", "validators", "consensus_set", "delegations", "delegation_unbonding",
+                   "pending_slashes")
+
+
+def _share(amount: int) -> int:
+    """What a slash takes of an amount: 30 parts in 100, rounded down."""
+    return amount * 30 // 100
+
+
+def _bites(tables: dict, backers: _Backers, offender: str, slashes: Sequence[Mapping[str, Any]], level: int,
+           constants: Mapping[str, int]) -> list[tuple[int, int]]:
+    """Slashes a validator for the offences of these slashes, one after the
+    other, in the block of `level`: for each, what is taken of its stake,
+    and of the tranches that answer for the offence, of what the one before
+    left. A tranche answers when it was bonded at the level of the offence
+    or before, in a delegation to the validator that stands, or in one that
+    unbonds and stopped weighing at that level or after. For a slash that
+    holds `ended_from`, a tranche answers too when it weighs, in a
+    delegation that stands, by the last snapshot; or when it weighed, in one
+    that stopped at `ended_from` or after.
+
+    The weight of the validator loses what is taken of its stake, and of the
+    tranches that the last snapshot counted in the delegations that stand.
+    Each tranche is read once and goes through the slashes it answers for,
+    which are independent of the other tranches: what is done is what the
+    slashes do one by one. Only the delegations to that validator are read,
+    and where the money goes is not said here."""
+    snapshot = kern_state.last_snapshot(constants, level - 1)
+    validator = next(entry for entry in tables["validators"] if entry["address"] == offender)
+    taken, cut_off = [], [0] * len(slashes)
+    for _ in slashes:
+        taken.append(_share(validator["stake"]))
+        validator["stake"] -= taken[-1]
+    weighed, levels = sum(taken), sorted({slash["offence"] for slash in slashes})
+    wide = [position for position, slash in enumerate(slashes) if "ended_from" in slash]
+    answering: dict[tuple, list[int]] = {}                           # the slashes that a tranche goes through, in order
+    standing, leaving = backers.of(offender)
+    for holdings, stands in ((standing, True), (leaving, False)):
+        for holding in holdings:
+            ended = INT_MAX if stands else holding["unbonding_from"]
+            last = bisect.bisect_right(levels, ended)
+            for tranche in holding["tranches"]:
+                had = left = tranche["amount"]
+                voted = bool(wide) and (kern_state.weighs(constants, snapshot, tranche) if stands
+                                        else kern_state.weighed(constants, holding, tranche))
+                span = bisect.bisect_left(levels, tranche["level"]), last, voted and ended
+                if span not in answering:
+                    named = set(levels[span[0]:last])
+                    answering[span] = [position for position, slash in enumerate(slashes) if slash["offence"] in named
+                                       or voted and slash.get("ended_from", INT_MAX + 1) <= ended]
+                for position in answering[span]:
+                    cut = _share(left)
+                    if cut == 0:                                     # nor do the ones after it take anything
+                        break
+                    cut_off[position] += cut
+                    left -= cut
+                if left < had:
+                    tranche["amount"] = left
+                    holding["amount"] -= had - left
+                    if stands and kern_state.weighs(constants, snapshot, tranche):
+                        weighed += had - left
+    _lightened(tables, offender, weighed)
+    backers.bitten(offender)
+    return list(zip(taken, cut_off))
+
+
+def slash_now(state: dict, offender: str, offence: int, backers: Optional[_Backers] = None) -> int:
+    """Slashes a validator at once for an offence of a level, in the block
+    that `state` is worked out for: a state on which the block is being
+    done, already of its level, which this changes. For an offence whose
+    proof no one makes with hybrid signatures alone: a slash that such
+    signatures prove waits, and goes through `pending_slashes`. No object of
+    this structure version holds such a proof.
+
+    It takes what a slash that bites takes (section 9.17), and the weight of
+    the validator comes down the same way. Nobody receives anything: all of
+    it is burned, and `total_supply` goes down by it. Gives what was
+    burned. `backers` is the index of the block, when it has one."""
+    constants, known = state["constants"], _Backers(state) if backers is None else backers
+    (taken, cut_off), = _bites(state, known, offender, [{"offence": offence}], state["level"], constants)
+    state["total_supply"] -= taken + cut_off
+    return taken + cut_off
+
+
+def _matured(tables: dict, level: int, constants: Mapping[str, int], backers: _Backers) -> dict:
+    """Step 3 of a block, once its transactions are applied: what is due at
+    its level.
+
+    First the pending slashes bite, in the order of the list, each on what
+    the one before left: a tenth of what one takes of the stake goes to its
+    reporter, and the rest is burned. Then every delegation whose `ends_at`
+    is the level of the block stops weighing, in the order of the addresses
+    of the delegators: it leaves `delegations` for the end of
+    `delegation_unbonding`, and its `release_at` is
+    `delegation_unbonding_blocks` levels later. A slash finds the delegations that stop in its block.
+
+    The weight of a validator loses what the last snapshot counted of what
+    is gone. That snapshot is the last one taken: the one of an earlier
+    level in the block that takes the next one, which it does later (step
+    9). The delegations are looked through once, however much is due, and
+    those of a validator once for all its slashes (`_bites`).
+
+    Gives what each slash did (`bitten`), what they burned together
+    (`burned`) and the delegators (`stopped`)."""
+    snapshot, bitten = kern_state.last_snapshot(constants, level - 1), []
+    due = [slash for slash in tables["pending_slashes"] if slash["due"] == level]
+    if due:
+        tables["pending_slashes"] = [slash for slash in tables["pending_slashes"] if slash["due"] != level]
+    # The slashes of one validator read nothing that those of another write: each validator takes its own together.
+    biting: dict[str, list] = {}
+    for slash in due:
+        _under(biting, slash["validator"], slash)
+    took = {validator: iter(_bites(tables, backers, validator, slashes, level, constants))
+            for validator, slashes in biting.items()}
+    for slash in due:
+        taken, cut_off = next(took[slash["validator"]])
+        _move(tables["balances"], slash["reporter"], taken // 10)
+        bitten.append({"validator": slash["validator"], "reporter": slash["reporter"], "received": taken // 10,
+                       "burned": taken - taken // 10 + cut_off})
+    stopped = backers.ending(level)
+    for delegator in stopped:
+        holding = tables["delegations"].pop(delegator)
+        del holding["ends_at"]
+        tables["delegation_unbonding"].append({
+            "delegator": delegator, **holding, "unbonding_from": level,
+            "release_at": level + constants["delegation_unbonding_blocks"]})
+        _lightened(tables, holding["validator"], kern_state.counted(constants, snapshot, holding["tranches"]))
+    return {"bitten": bitten, "burned": sum(slash["burned"] for slash in bitten), "stopped": stopped}
+
+
+def _release(tables: dict, level: int, constants: Mapping[str, int]) -> list[str]:
+    """Step 6 of a block: a delegation whose `release_at` has come returns
+    to its delegator, unless a pending slash reaches it
+    (kern.state.still_held). Gives those delegators, in the order of the
+    list.
+
+    Past its `release_at`, a delegation is looked at again at the boundaries
+    alone. What reaches it leaves the queue there, and nothing that enters
+    the queue after that level reaches it: `delegation_unbonding_blocks` is
+    longer than the window of the reports."""
+    boundary = level % constants["weight_period_blocks"] == 0
+    due = [leaving for leaving in tables["delegation_unbonding"]
+           if leaving["release_at"] == level or boundary and leaving["release_at"] < level]
+    if not due:
+        return []
+    back = [leaving for leaving, held in zip(due, kern_state.still_held(constants, tables, due)) if not held]
+    for leaving in back:
+        _move(tables["balances"], leaving["delegator"], leaving["amount"])
+    gone = {id(leaving) for leaving in back}
+    tables["delegation_unbonding"] = [leaving for leaving in tables["delegation_unbonding"] if id(leaving) not in gone]
+    return [leaving["delegator"] for leaving in back]
+
+
+def mature(before: Mapping[str, Any]) -> dict:
+    """What matures in the block of a level, and then what is released
+    there: the steps 3 and 6 of a block, on the tables that its
+    transactions left. `before` holds the level of the block (`level`),
+    `weight_period_blocks`, `backup_key_delay_blocks`,
+    `delegation_unbonding_blocks`, and the tables they read and write:
+    `balances`, `validators`, `consensus_set`, `delegations`,
+    `delegation_unbonding` and `pending_slashes`.
+
+    Returns what each slash that was due did (`bitten`): its validator, its
+    reporter, what the reporter received and what was burned; what they
+    burned together (`burned`); the delegators whose delegation stops
+    weighing (`stopped`) and those whose delegation returns (`released`),
+    each in the order in which it is done; then the tables afterwards."""
+    tables = copy.deepcopy({name: before[name] for name in MATURING_TABLES})
+    done = _matured(tables, before["level"], before, _Backers(tables))
+    released = _release(tables, before["level"], before)
+    return {**done, "released": released, **tables}
+
+
+def departure_cancels(state: Mapping[str, Any]) -> dict:
+    """What a state becomes of what hybrid signatures asked for and that
+    still waits, when an emergency starts from it (note, section 6.6): no
+    block applies this, and nothing here says when an emergency starts.
+
+    Every pending slash falls. A tranche that the last snapshot did not
+    count returns to its delegator, and a delegation that keeps none leaves
+    `delegations`. A delegation whose end is asked stands, and its end is
+    gone. A delegation that a slash held past its `release_at` returns,
+    since nothing holds it any longer: no block of an emergency has to look
+    for it. Nothing else moves, so that no weight does: what returns was
+    counted by no snapshot, and a weight is what the last one counted
+    (section 9.12). The state it is given does not change."""
+    tables = copy.deepcopy(dict(state))
+    constants, balances = tables["constants"], tables["balances"]
+    snapshot = kern_state.last_snapshot(constants, tables["level"])
+    for delegator in list(tables["delegations"]):
+        holding = tables["delegations"][delegator]
+        holding.pop("ends_at", None)
+        counts = kern_state.counted(constants, snapshot, holding["tranches"])
+        _move(balances, delegator, holding["amount"] - counts)
+        holding["amount"] = counts
+        holding["tranches"] = [tranche for tranche in holding["tranches"]
+                               if kern_state.weighs(constants, snapshot, tranche)]
+        if counts == 0:
+            del tables["delegations"][delegator]
+    tables["pending_slashes"] = []
+    for leaving in tables["delegation_unbonding"]:
+        if leaving["release_at"] <= tables["level"]:
+            _move(balances, leaving["delegator"], leaving["amount"])
+    tables["delegation_unbonding"] = [leaving for leaving in tables["delegation_unbonding"]
+                                      if leaving["release_at"] > tables["level"]]
+    return tables
 
 
 # ---------------------------------------------------------------------------
@@ -736,7 +1082,7 @@ def _govern(network_id: bytes, tables: dict, bonds: Mapping[str, Any], level: in
     elif votes[sender] != params["vote"] and not any(double["voter"] == sender and double["phase"] == phase
                                                      for double in named["double_votes"]):
         # A vote that contradicts the first one does not replace it: it is recorded, once, and can be reported.
-        named["double_votes"].append({"voter": sender, "phase": phase, "level": level, "punished": False})
+        named["double_votes"].append({"voter": sender, "phase": phase, "level": level, "reported": False})
     return "voted"
 
 
@@ -785,7 +1131,7 @@ def _attest(network_id: bytes, tables: dict, level: int, tx: Mapping[str, Any]) 
         return "revoked_already"
     if named["slashed"]:
         return "slashed_attestation"
-    named["revoked_at"] = level                         # the bond returns later, at step 4 of a block
+    named["revoked_at"] = level                         # the bond returns later, at step 5 of a block
     return "revoked"
 
 
@@ -1058,7 +1404,8 @@ YEAR_MS = 31_557_600_000                            # the milliseconds of a year
 def reward(before: Mapping[str, Any], proposer: str) -> dict:
     """The reward of a block and who receives it. `before` holds
     `total_supply`, `treasury_address`, `parameters`, `validators` and
-    `delegations` as the transactions of the block left them.
+    `delegations` once the transactions of the block are applied and what
+    matures in it is done: the reward is the step after.
 
     Returns what is staked, the rate, the reward, what each address
     receives (`credits`) and `total_supply` afterwards. The reward stops at
@@ -1107,47 +1454,29 @@ def tally(consensus_set: Sequence[Mapping[str, Any]], ballots: Mapping[str, str]
     return {"yes": yes, "no": no, "total": total, "quorum": quorum, "passes": quorum and majority}
 
 
-SLASHED_TABLES = ("validators", "consensus_set", "delegations", "delegation_unbonding", "attestations",
-                  "consensus_slashes", "protocol")
+SLASHED_TABLES = ("validators", "delegations", "delegation_unbonding", "attestations", "consensus_slashes",
+                  "pending_slashes", "protocol")
 
 
-def _slash(tables: dict, offender: str, offence: int) -> Optional[tuple[int, int]]:
-    """Slashes a validator for an offence of a level: what goes to the
-    sender of the report and what is burned, or nothing when the slash
-    would take nothing, in which case nothing has changed. A tranche
-    answers when it was bonded at the level of the offence or before, in a
-    delegation that stands or in one that ended at that level or after."""
-    validator = next(entry for entry in tables["validators"] if entry["address"] == offender)
-    taken = validator["stake"] * 30 // 100
-    exposed = [holding for holding in tables["delegations"].values() if holding["validator"] == offender]
-    exposed += [holding for holding in tables["delegation_unbonding"]
-                if holding["validator"] == offender and holding["unbonding_from"] >= offence]
-    cuts = [(holding, tranche, tranche["amount"] * 30 // 100)
-            for holding in exposed for tranche in holding["tranches"] if tranche["level"] <= offence]
-    if taken == 0 and not any(cut for _, _, cut in cuts):
-        return None
-    validator["stake"] -= taken
-    burned = taken - taken // 10
-    for holding, tranche, cut in cuts:
-        tranche["amount"] -= cut
-        holding["amount"] -= cut
-        burned += cut
-    _backed(tables, offender)
-    return taken // 10, burned
-
-
-def _report(tables: dict, protocol: Sequence[dict], level: int, period: int, operation: Mapping[str, Any],
-            signed: Optional[Callable[[Mapping[str, Any]], bool]] = None) -> Any:
+def _report(tables: dict, protocol: Sequence[dict], level: int, constants: Mapping[str, int], backers: _Backers,
+            operation: Mapping[str, Any], signed: Optional[Callable[[Mapping[str, Any]], bool]] = None) -> Any:
     """What the report of an offence does to the tables of a state, in the
     block of a level: the rule that makes it fail, the first one broken in
-    the order of the document, or what each address receives and what is
-    burned. An operation is its `sender`, its `kind` and its `params`.
+    the order of the document, or what it did, what each address receives
+    and what is burned. An operation is its `sender`, its `kind` and its
+    `params`.
+
+    A report against a validator is `reported`: a pending slash enters the
+    end of `pending_slashes`, which bites later (`mature`), and nothing is
+    taken, paid or burned here. One of two attestations is `slashed`: it
+    touches no weight, and takes from their bonds at once.
 
     `signed` says of a vote whether its validator signed it with the key
     of its level. When it is given, the two votes of a
     `slash_consensus_equivocation` are asked for it once the rules that
-    read them hold, and before anything is taken."""
+    read them hold, and before anything is written."""
     sender, kind, params = operation["sender"], operation["kind"], operation["params"]
+    window = constants["report_window_blocks"]
     credits: dict[str, int] = {}
     if kind == "slash_attestation_equivocation":
         named = (params["attestation_id_1"], params["attestation_id_2"])
@@ -1162,20 +1491,24 @@ def _report(tables: dict, protocol: Sequence[dict], level: int, period: int, ope
         if any("revoked_at" in first and first["revoked_at"] < second["issued_at"]
                for first, second in ((one, two), (two, one))):
             return "not_at_once"
-        taken = max(one["bond"], two["bond"]) * 30 // 100
+        taken = _share(max(one["bond"], two["bond"]))
         if taken == 0:
             return "nothing_to_take"
         _move(credits, one["issuer"], one["bond"] + two["bond"] - taken)        # what is left returns to the issuer
         _move(credits, sender, taken // 10)
         for attestation in (one, two):
             attestation.update(bond=0, slashed=True)
-        return credits, taken - taken // 10
+        return "slashed", credits, taken - taken // 10
     if kind == "slash_equivocation":
         doubles = [double for proposal in protocol if proposal["proposal_id"] == params["proposal_id"]
                    for double in proposal["double_votes"]
-                   if double["voter"] == params["equivocator"] and not double["punished"]]
+                   if double["voter"] == params["equivocator"] and not double["reported"]]
         if not doubles:
             return "no_double_vote"
+        # One double vote for each phase: the first that can still be reported, so that an old one hides no other.
+        doubles = [double for double in doubles if double["level"] + window >= level]
+        if not doubles:
+            return "too_old"
         offender, offence = params["equivocator"], doubles[0]["level"]
     else:
         one, two = params["msg_a"], params["msg_b"]
@@ -1188,53 +1521,67 @@ def _report(tables: dict, protocol: Sequence[dict], level: int, period: int, ope
             return "not_a_validator"
         if offence > level:
             return "not_yet"
-        if offence + period < level:
+        if offence + window < level:
             return "too_old"
         if vote in tables["consensus_slashes"]:
             return "slashed_already"
         if signed is not None and not (signed(one) and signed(two)):
             return EVIDENCE_RULE
-    outcome = _slash(tables, offender, offence)
-    if outcome is None:
+    due = kern_state.matures_at(constants, level)
+    if due > INT_MAX:
+        return "due_out_of_range"
+    places = kern_state.LIMITS["pending_slashes_per_validator"] - backers.waiting(offender)
+    if places <= 0:
+        return "pending_full"
+    entry = {"validator": offender, "offence": offence, "reporter": sender, "due": due}
+    if places <= kern_state.WIDE_PLACES:
+        entry["ended_from"] = max(level - window, 0)
+    # What a slash can take only shrinks until it bites: one that would take nothing now would take nothing then.
+    stake = next(validator["stake"] for validator in tables["validators"] if validator["address"] == offender)
+    if not _share(stake) and not backers.answer(constants, offender, entry):
         return "nothing_to_take"
     if kind == "slash_equivocation":
-        doubles[0]["punished"] = True
+        doubles[0]["reported"] = True
     else:
         tables["consensus_slashes"].append(vote)
-    _move(credits, sender, outcome[0])
-    return credits, outcome[1]
+    tables["pending_slashes"].append(entry)
+    backers.reported(offender)
+    return "reported", credits, 0
 
 
 def slash(before: Mapping[str, Any], operations: Sequence[Mapping[str, Any]]) -> dict:
     """What the reports of offences in a block do. `before` holds the level
-    of the block (`level`), `delegation_unbonding_blocks`, and the tables a
-    slash reads and writes: `validators`, `consensus_set`, `delegations`,
-    `delegation_unbonding`, `attestations`, `consensus_slashes` and, under
-    `protocol`, the proposals of the protocol track, each with its
-    `proposal_id` and its `double_votes`. An operation is its `sender`, its
-    `kind` and its `params`.
+    of the block (`level`), `report_window_blocks`,
+    `weight_period_blocks`, `backup_key_delay_blocks`, and the tables a
+    report reads and writes: `validators`, `delegations`,
+    `delegation_unbonding`, `attestations`, `consensus_slashes`,
+    `pending_slashes` and, under `protocol`, the proposals of the protocol
+    track, each with its `proposal_id` and its `double_votes`. An operation
+    is its `sender`, its `kind` and its `params`.
 
-    Returns what each operation did, `slashed` or the rule that makes it
-    fail; then what each address receives (`credits`), what was burned,
-    and the tables as the operations leave them. No signature is verified
-    here: the votes of these tables carry none."""
+    Returns what each operation did, `reported` for a validator, whose slash
+    waits, `slashed` for two attestations, or the rule that makes it fail;
+    then what each address receives (`credits`), what was burned, and the
+    tables as the operations leave them. No signature is verified here: the
+    votes of these tables carry none."""
     tables = copy.deepcopy({name: before[name] for name in SLASHED_TABLES})
+    backers = _Backers(tables)
     credits: dict[str, int] = {}
     burned, did = 0, []
     for operation in operations:
-        outcome = _report(tables, tables["protocol"], before["level"], before["delegation_unbonding_blocks"], operation)
+        outcome = _report(tables, tables["protocol"], before["level"], before, backers, operation)
         if isinstance(outcome, str):
             did.append(outcome)
             continue
-        for holder, amount in outcome[0].items():
+        for holder, amount in outcome[1].items():
             _move(credits, holder, amount)
-        burned += outcome[1]
-        did.append("slashed")
+        burned += outcome[2]
+        did.append(outcome[0])
     return {"did": did, "credits": credits, "burned": burned, **tables}
 
 
 # ---------------------------------------------------------------------------
-# Section 9.18: a whole block. The eight steps of section 9.16 on one
+# Section 9.18: a whole block. The nine steps of section 9.16 on one
 # state: the functions above do the work, and this part puts them in order.
 # ---------------------------------------------------------------------------
 
@@ -1288,17 +1635,16 @@ def _guard(state: dict, tx: Mapping[str, Any]) -> bool:
 
 
 def _operate(network_id: bytes, state: dict, tx: Mapping[str, Any], says: Says, verifier: Any,
-             known: _Known, growth: _Growth) -> bool:
+             known: _Known, growth: _Growth, backers: _Backers) -> bool:
     """The operation of a transaction that has paid, on a whole state:
     whether it succeeded. One that fails changes nothing else."""
     kind, level, constants = tx["kind"], state["level"], state["constants"]
-    period = constants["delegation_unbonding_blocks"]
     if kind == "transfer":
         return _transfer(state["balances"], tx)
     if kind in ("release_payment", "cancel_payment"):
         return _guard(state, tx)
     if kind in ("delegate_stake", "undelegate_stake"):
-        return _stake(state, level, period, tx) not in DELEGATING_RULES
+        return _stake(state, level, constants, tx, backers) not in DELEGATING_RULES
     if kind in ("governance_propose", "governance_vote"):
         return _govern(network_id, state, constants, level, tx) not in PROPOSING_RULES
     if kind in ("attest", "revoke_attestation"):
@@ -1310,12 +1656,12 @@ def _operate(network_id: bytes, state: dict, tx: Mapping[str, Any], says: Says, 
     def signed(vote: Mapping[str, Any]) -> bool:
         """A vote quoted as evidence, asked of the verifier with the key the registry held at its level."""
         return verifier.evidence(network_id, kern_state.current_key(state, vote["validator"], vote["level"]), vote)
-    outcome = _report(state, state["governance"]["protocol"], level, period, tx, signed)
+    outcome = _report(state, state["governance"]["protocol"], level, constants, backers, tx, signed)
     if isinstance(outcome, str):
         return False
-    for holder, amount in outcome[0].items():
+    for holder, amount in outcome[1].items():
         _move(state["balances"], holder, amount)
-    state["total_supply"] -= outcome[1]
+    state["total_supply"] -= outcome[2]
     return True
 
 
@@ -1324,7 +1670,7 @@ _NEXT = {("protocol", "submitted"): "exploration", ("protocol", "cooldown"): "ad
 
 
 def _move_on(state: dict) -> None:
-    """Step 6: every proposal whose phase ends at the level of the state
+    """Step 7: every proposal whose phase ends at the level of the state
     moves on. A vote is counted with the weights the state holds then, and
     the proposals it decides are settled by `decide`, in their order."""
     level, constants, balances = state["level"], state["constants"], state["balances"]
@@ -1415,7 +1761,7 @@ def _charged(network_id: bytes, new: Mapping[str, Any], tx: Mapping[str, Any], v
 
 
 def _taken(network_id: bytes, new: dict, proposer: str, tx: Mapping[str, Any], says: Says, verifier: Any,
-           known: _Known, growth: _Growth) -> bool:
+           known: _Known, growth: _Growth, backers: _Backers) -> bool:
     """A transaction that breaks no rule of what a block charges, taken by
     its block: its fee moves to the proposer, its sender takes its next
     nonce, the keys it carries are recorded from the level of the block,
@@ -1424,45 +1770,51 @@ def _taken(network_id: bytes, new: dict, proposer: str, tx: Mapping[str, Any], s
     stays in the block, having paid."""
     _pay(new["balances"], new["nonces"], proposer, tx)
     _record(new["keys"], new["level"], tx, known)
-    return _operate(network_id, new, tx, says, verifier, known, growth)
+    return _operate(network_id, new, tx, says, verifier, known, growth, backers)
 
 
-def _closed(new: dict, proposer: str, parent_hash: Optional[str]) -> None:
-    """Steps 3 to 8 of a block, once its transactions are applied: the
-    reward, the bonds and the delegations that return, the proposals that
-    move on, what leaves the state, and the snapshot at the end of an
-    epoch with the seed of its draws, the hash of the parent of the block,
-    `parent_hash` (section 9.16). Raises ValueError on a block that takes
-    the snapshot without the hash of its parent."""
+def _with_its_bit(bits: str, block_hash: str) -> str:
+    """The bits of the last blocks, 384 of them in 48 bytes, once a block
+    has written its own at the end: the last bit of its hash, and nothing
+    else of it. The bit of the oldest one goes (section 9.16, step 9)."""
+    window = 1 << 8 * keys.HASH_BYTES
+    return format((2 * int(bits, 16) + int(block_hash[-1], 16) % 2) % window, f"0{2 * keys.HASH_BYTES}x")
+
+
+def _closed(new: dict, proposer: str, parent_hash: Optional[str], backers: _Backers) -> None:
+    """Steps 3 to 9 of a block, once its transactions are applied: what
+    matures, the reward, the bonds and the delegations that return, the
+    proposals that move on, what leaves the state, the bit that the parent
+    of the block writes, by its hash, `parent_hash`, the snapshot of the
+    weights at a boundary, and at the end of an epoch the seed of its draws,
+    which is those bits (section 9.16). Raises ValueError without the hash
+    of the parent."""
     level = new["level"]
     balances, constants = new["balances"], new["constants"]
-    minted = reward(new, proposer)                                                       # step 3
+    new["total_supply"] -= _matured(new, level, constants, backers)["burned"]            # step 3
+    minted = reward(new, proposer)                                                       # step 4
     for holder, amount in minted["credits"].items():
         _move(balances, holder, amount)
     new["total_supply"] = minted["total_supply"]
-    held = constants["attestation_unbonding_blocks"]                                     # step 4
+    held = constants["attestation_unbonding_blocks"]                                     # step 5
     for attestation in new["attestations"].values():
         if "revoked_at" in attestation and attestation["revoked_at"] + held == level:
             _move(balances, attestation["issuer"], attestation["bond"])
             attestation["bond"] = 0
-    staying = []                                                                         # step 5
-    for leaving in new["delegation_unbonding"]:
-        if leaving["release_at"] == level:
-            _move(balances, leaving["delegator"], leaving["amount"])
-        else:
-            staying.append(leaving)
-    new["delegation_unbonding"] = staying
-    _move_on(new)                                                                        # step 6
-    period = constants["delegation_unbonding_blocks"]                                    # step 7
+    _release(new, level, constants)                                                      # step 6
+    _move_on(new)                                                                        # step 7
+    window = constants["report_window_blocks"]                                           # step 8
     for track in kern_state.TRACKS:
         new["governance"][track] = [proposal for proposal in new["governance"][track]
-                                    if "ended_at" not in proposal or proposal["ended_at"] + period != level]
-    new["consensus_slashes"] = [vote for vote in new["consensus_slashes"] if vote["level"] + period != level]
-    if level % constants["epoch_blocks"] == 0:                                           # step 8
-        new["consensus_set"] = _backings(new)
-        if parent_hash is None:
-            raise ValueError("the block that takes the snapshot of an epoch writes the hash of its parent")
-        new["draw_hash"] = parent_hash
+                                    if "ended_at" not in proposal or proposal["ended_at"] + window != level]
+    new["consensus_slashes"] = [vote for vote in new["consensus_slashes"] if vote["level"] + window != level]
+    if parent_hash is None:                                                              # step 9
+        raise ValueError("a block writes the last bit of the hash of its parent, and none is given")
+    new["draw_bits"] = _with_its_bit(new["draw_bits"], parent_hash)
+    if level % constants["weight_period_blocks"] == 0:
+        new["consensus_set"] = _weighing(new)
+    if level % constants["epoch_blocks"] == 0:
+        new["draw_seed"] = new["draw_bits"]
 
 
 def _form(network_id: bytes, block: Any) -> Optional[dict]:
@@ -1486,7 +1838,7 @@ def _form(network_id: bytes, block: Any) -> Optional[dict]:
 
 
 def transition(network_id: bytes, state: Mapping[str, Any], block: Mapping[str, Any], language: Any = None) -> dict:
-    """What a block does to a whole state, by the eight steps of section
+    """What a block does to a whole state, by the nine steps of section
     9.16: the state it leads to and the positions of the transactions
     whose operation failed, or the rule that makes the block invalid and
     the position of the transaction that breaks it. The root of that state
@@ -1549,17 +1901,18 @@ def transition_verified_by(verifier: Any, network_id: bytes, state: Mapping[str,
     new = copy.deepcopy(dict(state))                                                     # the one copy
     _opened(new)                                                                         # step 1
     known, growth = _Known(new["keys"]), _Growth(new["contracts"], constants["contract_bytes_per_block"])
+    backers = _Backers(new)
     failed = []
     for position, tx in enumerate(transactions):                                         # step 2
         rule = _charged(network_id, new, tx, verifier, known)
         if rule is not None:
             return {"valid": False, "rule": rule, "at": position}
-        if not _taken(network_id, new, proposer, tx, _asking(language, position), verifier, known, growth):
+        if not _taken(network_id, new, proposer, tx, _asking(language, position), verifier, known, growth, backers):
             failed.append(position)
     language.done()
     if growth.added > growth.bound:
         return {"valid": False, "rule": "contracts_grow_too_much"}
-    _closed(new, proposer, header["parent_hash"])                                        # steps 3 to 8
+    _closed(new, proposer, header["parent_hash"], backers)                               # steps 3 to 9
     return {"valid": True, "state": new, "failed": failed}
 
 
@@ -1614,7 +1967,7 @@ class Building:
         self.language = NodeInterpreter() if language is None else language
         self.state = copy.deepcopy(dict(state))                                          # the one copy
         _opened(self.state)                                                              # step 1
-        self.known = _Known(self.state["keys"])
+        self.known, self.backers = _Known(self.state["keys"]), _Backers(self.state)
         self.room = state["parameters"]["max_block_bytes"]
         # How many more creations and calls the block can hold (section 9.18).
         constants = state["constants"]
@@ -1688,7 +2041,7 @@ class Building:
         if touched is not None:
             self.executions[tx["kind"]] -= 1
         done = _taken(self.network_id, self.state, self.proposer, tx, _asking(self.language, position),
-                      self._verifier, self.known, self.growth)
+                      self._verifier, self.known, self.growth, self.backers)
         if touched is not None and self.growth.added > max(added, self.growth.bound):
             self.growth.back(touched, added)
             self._put_back(tx, before)
@@ -1721,7 +2074,7 @@ class Building:
             self.known.forgotten(tx["public_key"])
 
     def finish(self) -> dict:
-        """The block as its transactions leave it, once steps 3 to 8 are
+        """The block as its transactions leave it, once steps 3 to 9 are
         taken: the transactions it holds, in their order, the state it
         leads to, the positions of the transactions whose operation
         failed, and the root of that state, which its header commits to.
@@ -1731,7 +2084,7 @@ class Building:
             raise ValueError("a block that is finished takes no more transactions, and ends once")
         self.finished = True
         self.language.done()
-        _closed(self.state, self.proposer, self.parent_hash)                             # steps 3 to 8
+        _closed(self.state, self.proposer, self.parent_hash, self.backers)               # steps 3 to 9
         return {"transactions": list(self.transactions), "state": self.state, "failed": list(self.failed),
                 "state_root": kern_state.state_root(self.network_id, self.state).hex()}
 
@@ -1743,9 +2096,9 @@ def begin(network_id: bytes, state: Mapping[str, Any], proposer: str, language: 
     verified as `transition` verifies them, and `language` answers for the
     language as it does for `transition`. `parent_hash` is the hash of the
     block that left `state`, as the header of the block will hold it: a
-    block that takes the snapshot of an epoch writes it, the seed of the
-    draws of the next epoch (section 9.16, step 8), and `finish` raises
-    ValueError without it.
+    block writes its last bit in `draw_bits`, which the seeds of the draws
+    are taken from (section 9.16, step 9), and `finish` raises ValueError
+    without it.
 
     Raises ValueError on a proposer that is not a validator, which the
     consensus names, and on a state of the last level there is."""
@@ -1776,7 +2129,7 @@ def cadence(constants: Mapping[str, int], parent: Mapping[str, Any], header: Map
     `constants` is the table of that name of a state, which the genesis
     fixes: the one thing read in it is `min_block_seconds`. `parent` is the
     header of the block of the level before, the one whose hash is the
-    `parent_hash` of `header`: for the block of level 1, the nine fields of
+    `parent_hash` of `header`: for the block of level 1, the ten fields of
     the block of level 0 (kern.state.first_header). The rule reads no
     state, so it is checked on a whole history without applying a block."""
     if header["timestamp"] < parent["timestamp"] + constants["min_block_seconds"]:
@@ -1841,13 +2194,16 @@ CONSENSUS_RULES = ("not_this_level", "wrong_parent", "not_the_proposer", "wrong_
 def draw_entry(state: Mapping[str, Any]) -> bytes:
     """What the draw of the proposers of the level after `state` reads, its
     entry (section 9.6): the 48 bytes of the seed of the epoch the state
-    holds, `draw_hash`, the last 8 of them XORed with that level,
-    written on 8 bytes, most significant byte first. The seed is the hash
-    of the parent of the block that took the snapshot of the epoch, and the
-    same for the whole epoch (section 9.16, step 8), as the weights are
-    that the draw counts (`proposer`): the proposer of a block does not
-    choose who proposes the block after it."""
-    seed, level = bytes.fromhex(state["draw_hash"]), (state["level"] + 1).to_bytes(8, "big")
+    holds, `draw_seed`, the last 8 of them XORed with that level,
+    written on 8 bytes, most significant byte first. The seed holds one bit
+    of each of the 384 blocks before the one that ended the epoch before,
+    the latest one last, and is the same for the whole epoch (section 9.16,
+    step 9), as the weights are that the draw counts (`proposer`): the
+    proposer of a block does not choose who proposes the block after it. The
+    level is combined with the bits of the latest blocks, and is meant to
+    be: two seeds that differ by these alone name the same proposers in
+    another order."""
+    seed, level = bytes.fromhex(state["draw_seed"]), (state["level"] + 1).to_bytes(8, "big")
     return seed[:-8] + bytes(byte ^ other for byte, other in zip(seed[-8:], level))
 
 

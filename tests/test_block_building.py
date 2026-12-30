@@ -180,8 +180,8 @@ def test_every_whole_block_of_the_vectors_built_one_transaction_at_a_time_is_a_b
             assert sum(schemas.transaction_size(tx) for tx in sent[:first + 1]) > room >= \
                 sum(schemas.transaction_size(tx) for tx in sent[:first])
             seen[record["rule"]] += 1
-    assert len(FILE["transitions"]) == 53 and seen["valid"] == 35
-    assert seen == {"valid": 35, "valid, and built otherwise": 1, "wrong_level": 2,
+    assert len(FILE["transitions"]) == 58 and seen["valid"] == 40
+    assert seen == {"valid": 40, "valid, and built otherwise": 1, "wrong_level": 2,
                     "wrong_state_root": 2, "wrong_nonce": 1, "block_too_large": 1, "too large, and another rule": 2,
                     "too_many_executions": 2, "contracts_grow_too_much": 1, "key_missing": 1,
                     "key_carried_again": 1, "key_of_another": 1,
@@ -253,8 +253,9 @@ def test_blocks_drawn_at_random_built_one_transaction_at_a_time_are_blocks_apply
                     break
             if refused_at is not None:
                 # What no block holds: `transition` refuses it loudly at the same transaction, or never reaches
-                # it, a transaction before it breaking a rule.
-                assert told == "refused loudly" or stops < refused_at, drawn
+                # it, the block being of another level or too large, or a transaction before it breaking a rule.
+                assert told == "refused loudly" or told["rule"] in ("wrong_level", "block_too_large") or \
+                    stops < refused_at, drawn
                 whole["refused loudly"] += 1
                 continue
             for verdict, rule in verdicts:
@@ -337,7 +338,7 @@ def test_a_transaction_a_building_does_not_take_is_left_or_evicted_and_changes_n
         return deepcopy(value, *given)
 
     monkeypatch.setattr(transition.copy, "deepcopy", counted)
-    building = transition.begin_verified_by(sv.FILLERS, NETWORK, quick, proposer)
+    building = transition.begin_verified_by(sv.FILLERS, NETWORK, quick, proposer, parent_hash="ab" * 48)
     assert copies == [quick["level"]]
     cases = [
         (transfer(nonce=nonce + 1), (transition.LEFT, "wrong_nonce")),
@@ -363,11 +364,11 @@ def test_a_transaction_a_building_does_not_take_is_left_or_evicted_and_changes_n
     assert copies == [quick["level"]]               # no copy was made to try a transaction, nor to end the block
     assert [tx["nonce"] for tx in done["transactions"]] == [nonce, nonce + 1]
     _accepted(quick, {"version": 1, "payload_round": 0, "timestamp": 1_794_000_001, "parent_hash": "ab" * 48,
-                      "proposer": proposer, "signature": filler}, done)
+                      "draw_salt": "5a" * 16, "proposer": proposer, "signature": filler}, done)
     # A block that has no room left: what does not fit is left, and what is smaller and fits is still taken.
     small = copy.deepcopy(quick)
     small["parameters"]["max_block_bytes"] = 131_072
-    building = transition.begin_verified_by(sv.FILLERS, NETWORK, small, proposer)
+    building = transition.begin_verified_by(sv.FILLERS, NETWORK, small, proposer, parent_hash="ab" * 48)
     assert building.offer(sent("originate")) == (transition.TAKEN, None)
     held = keys.canonical_json(building.state)
     larger = sent("originate", nonce=nonce + 1)
@@ -378,7 +379,7 @@ def test_a_transaction_a_building_does_not_take_is_left_or_evicted_and_changes_n
     done = building.finish()
     assert [tx["kind"] for tx in done["transactions"]] == ["originate", "transfer"] and done["failed"] == [0]
     _accepted(small, {"version": 1, "payload_round": 0, "timestamp": 1_794_000_001, "parent_hash": "ab" * 48,
-                      "proposer": proposer, "signature": filler}, done)
+                      "draw_salt": "5a" * 16, "proposer": proposer, "signature": filler}, done)
 
 
 def test_a_transaction_of_the_treasury_is_evicted_whatever_its_nonce(read):
@@ -392,7 +393,7 @@ def test_a_transaction_of_the_treasury_is_evicted_whatever_its_nonce(read):
     quick = read["objects"]["state_quick"]
     treasury, proposer = quick["treasury_address"], quick["validators"][1]["address"]
     filler = read["vectors"].expand({"$sig": 7})
-    building = transition.begin_verified_by(sv.FILLERS, NETWORK, quick, proposer)
+    building = transition.begin_verified_by(sv.FILLERS, NETWORK, quick, proposer, parent_hash="ab" * 48)
     held = keys.canonical_json(building.state)
     at = quick["nonces"].get(treasury, 0)
     for nonce in (at, at + 1, at + 3, INT_MAX):
@@ -419,7 +420,7 @@ def test_a_building_opens_the_next_level_for_a_validator_and_ends_once(read):
     with pytest.raises(ValueError, match="last level"):
         transition.begin(NETWORK, top, quick["validators"][0]["address"])
     given = copy.deepcopy(quick)
-    building = transition.begin(NETWORK, quick, quick["validators"][0]["address"])
+    building = transition.begin(NETWORK, quick, quick["validators"][0]["address"], parent_hash="ab" * 48)
     assert building.state["level"] == quick["level"] + 1 and building.state is not quick
     done = building.finish()
     assert quick == given and done["transactions"] == [] and done["failed"] == []
@@ -443,7 +444,9 @@ def test_a_first_transaction_is_verified_with_the_key_it_carries_before_it_is_re
                            **chain_v1.carried(account))
     following = chain_v1.sent(account, "transfer", 1, recipient=pairs[1].address, amount=7)
     other = chain_v1.sent(account, "transfer", 1, signer=pairs[0], recipient=pairs[1].address, amount=7)
-    building = transition.begin(identities_v1.NETWORK, first, pairs[0].address)
+    parent = state.first_header(chain_v1.genesis(first))
+    building = transition.begin(identities_v1.NETWORK, first, pairs[0].address,
+                                parent_hash=schemas.block_hash(identities_v1.NETWORK, parent).hex())
     assert building.offer(forged) == (transition.EVICTED, "wrong_signature")
     assert account.address not in building.state["keys"] and account.address not in building.state["nonces"]
     assert building.offer(following) == (transition.LEFT, "wrong_nonce")
@@ -452,11 +455,11 @@ def test_a_first_transaction_is_verified_with_the_key_it_carries_before_it_is_re
     assert building.offer(following) == (transition.TAKEN, None)
     done = building.finish()
     assert done["transactions"] == [opening, following]
-    parent = state.first_header(chain_v1.genesis(first))
     header = {"version": 1, "level": 1, "payload_round": 0, "timestamp": parent["timestamp"] + 1,
               "parent_hash": schemas.block_hash(identities_v1.NETWORK, parent).hex(), "state_root": done["state_root"],
               "txs_root": schemas.txs_root(identities_v1.NETWORK, done["transactions"]).hex(),
               "witness_root": schemas.witness_root(identities_v1.NETWORK, done["transactions"]).hex(),
+              "draw_salt": "5a" * 16,
               "proposer": pairs[0].address}
     block = {"header": {**header, "signature": schemas.sign_header(pairs[0], header)},
              "transactions": done["transactions"]}
@@ -474,18 +477,20 @@ def test_a_building_keeps_a_copy_of_what_it_takes_and_not_the_object_of_its_call
     first = chain_v1.first_state([(pair, 10**6) for pair in pairs], {account.address: 10**9})
     offered = chain_v1.sent(account, "transfer", 0, recipient=pairs[1].address, amount=5, **chain_v1.carried(account))
     applied = copy.deepcopy(offered)
-    building = transition.begin(identities_v1.NETWORK, first, pairs[0].address)
+    parent = state.first_header(chain_v1.genesis(first))
+    building = transition.begin(identities_v1.NETWORK, first, pairs[0].address,
+                                parent_hash=schemas.block_hash(identities_v1.NETWORK, parent).hex())
     assert building.offer(offered) == (transition.TAKEN, None)
     offered["amount"] = 6
     offered["signature"] = "x"
     done = building.finish()
     assert done["transactions"] == [applied]
     assert done["state"]["balances"][pairs[1].address] == first["balances"].get(pairs[1].address, 0) + 5
-    parent = state.first_header(chain_v1.genesis(first))
     header = {"version": 1, "level": 1, "payload_round": 0, "timestamp": parent["timestamp"] + 1,
               "parent_hash": schemas.block_hash(identities_v1.NETWORK, parent).hex(), "state_root": done["state_root"],
               "txs_root": schemas.txs_root(identities_v1.NETWORK, done["transactions"]).hex(),
               "witness_root": schemas.witness_root(identities_v1.NETWORK, done["transactions"]).hex(),
+              "draw_salt": "5a" * 16,
               "proposer": pairs[0].address}
     block = {"header": {**header, "signature": schemas.sign_header(pairs[0], header)},
              "transactions": done["transactions"]}
@@ -522,7 +527,7 @@ def test_three_rules_evict_a_transaction_a_block_can_take_later():
     funding = chain_v1.sent(pairs[1], "transfer", 0, recipient=poor.address, amount=2 * chain_v1.FEE)
     early = chain_v1.sent(account, "transfer", 2, signer=newer, recipient=poor.address, amount=2 * chain_v1.FEE)
     cheap = chain_v1.sent(pairs[2], "transfer", 0, recipient=poor.address, amount=1, fee=100)
-    building = transition.begin(identities_v1.NETWORK, first, pairs[0].address)
+    building = transition.begin(identities_v1.NETWORK, first, pairs[0].address, parent_hash="ab" * 48)
     assert building.offer(opening) == (transition.TAKEN, None)
     assert building.offer(unfunded) == (transition.EVICTED, "unpaid_fee")
     assert building.offer(chain_v1.rotation(account, 1, newer)) == (transition.TAKEN, None)
@@ -599,7 +604,8 @@ def test_the_public_keys_a_block_looks_for_are_read_off_the_registry_once(read):
         return {"header": {"version": 1, "level": value["level"] + 1, "payload_round": 0,
                            "timestamp": 1_794_000_001, "parent_hash": "ab" * 48, "state_root": "00" * 48,
                            "txs_root": schemas.txs_root(NETWORK, transactions).hex(),
-                           "witness_root": schemas.witness_root(NETWORK, transactions).hex(), "proposer": proposer,
+                           "witness_root": schemas.witness_root(NETWORK, transactions).hex(),
+                           "draw_salt": "5a" * 16, "proposer": proposer,
                            "signature": filler},
                 "transactions": transactions}
 
@@ -635,7 +641,7 @@ def test_the_public_keys_a_block_looks_for_are_read_off_the_registry_once(read):
     assert answer == sch.first_keys(NETWORK, {"level": 1, "keys": dict(value["keys"])}, many[:30])
     assert reads == [len(quick["keys"])]
     # And a block built one transaction at a time.
-    building = transition.begin_verified_by(sv.FILLERS, NETWORK, value, proposer)
+    building = transition.begin_verified_by(sv.FILLERS, NETWORK, value, proposer, parent_hash="ab" * 48)
     _Registry.read.clear()
     assert [building.offer(tx) for tx in many] == [(transition.TAKEN, None)] * len(many)
     assert _Registry.read == [len(quick["keys"])]

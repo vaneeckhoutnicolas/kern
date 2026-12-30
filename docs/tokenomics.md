@@ -126,9 +126,9 @@ The validators of a network are those of its genesis, with their stakes. No tran
 
 ### 6.2 Delegation
 
-- **Weight from the next epoch.** A bond counts in the weight of its validator from the next snapshot (120 blocks at most on a devnet); a slash or the end of a delegation lowers it at once.
+- **Weight after a wait.** A bond counts in the weight of its validator after a wait, from 400 to 999 blocks on a devnet; the end of a delegation and a slash take effect after the same wait.
 - **Reward.** When the validator proposes a block, it keeps a tenth of what it receives as its commission, and the rest is shared in proportion to what backs it.
-- **Unbonding period.** 86,400 blocks on a devnet, during which the bond has no weight, earns nothing, and can still be slashed for what was signed before.
+- **Unbonding period.** 86,600 blocks on a devnet, from the block in which the bond stops weighing. It has no weight then, earns nothing, and can still be slashed for what was signed before.
 - **One validator at a time.** To change, end the delegation first; to split, use several accounts.
 
 ### 6.3 Slashing
@@ -136,7 +136,7 @@ The validators of a network are those of its genesis, with their stakes. No tran
 - **Two conflicting votes** of a validator, in the consensus or on a protocol proposal: 30% of its stake, of which a tenth goes to whoever reports and the rest is burned, and 30% of each delegation that backed it at that level, burned.
 - **Two contradictory attestations** of one issuer: 30% of the larger bond ([`attestations.md`](attestations.md)).
 
-An offence can be reported for as long as the unbonding period, and is slashed once. Two blocks proposed for one round are not slashed.
+An offence can be reported for `report_window_blocks` blocks, 86,000 on a devnet, and is slashed once. Two blocks proposed for one round are not slashed.
 
 ## 7. Governance and the treasury
 
@@ -267,4 +267,4 @@ This page is not an offer, and nothing here is advice.
 | Treasury share         | 5% of block rewards on a devnet          |
 | Slashing penalty       | 30% of the stake, and of the delegations that backed it |
 | Whoever reports        | A tenth of what is taken from the stake  |
-| Unbonding of a delegation | 86,400 blocks on a devnet             |
+| Unbonding of a delegation | 86,600 blocks on a devnet, after the wait |

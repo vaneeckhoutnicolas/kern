@@ -20,7 +20,7 @@
 
 ## Concept refresher (one paragraph)
 
-Kern uses **bonded delegation**: the amount you delegate leaves your spendable balance and is held by the protocol, for the validator you choose. No derivative token is minted. Your bond counts toward that validator's consensus weight from the next epoch, and it is slashed if the validator signs two conflicting votes. When you undelegate, the bond stays locked, and slashable for what was signed before, for the unbonding period of the network (`delegation_unbonding_blocks` in its genesis, 86,400 blocks on a devnet), then returns to your balance. When your validator proposes a block, it keeps a tenth of what it receives as its commission, and the rest is shared in proportion to what backs it. For the full rules see [staking.md](staking.md).
+Kern uses **bonded delegation**: the amount you delegate leaves your spendable balance and is held by the protocol, for the validator you choose. No derivative token is minted. Your bond counts toward that validator's consensus weight after a wait (400 to 999 blocks on a devnet), and it is slashed if the validator signs two conflicting votes. When you undelegate, the bond stops weighing after the same wait. It then stays locked, and slashable for what was signed before, for the unbonding period of the network (`delegation_unbonding_blocks` in its genesis, 86,600 blocks on a devnet), and returns to your balance. When your validator proposes a block, it keeps a tenth of what it receives as its commission, and the rest is shared in proportion to what backs it. For the full rules see [staking.md](staking.md).
 
 ---
 
@@ -149,7 +149,7 @@ python scripts/kern_wallet.py undelegate mykey.json
 python scripts/kern_wallet.py delegate mykey.json --validator <the other validator> --amount 100
 ```
 
-While you delegate to one validator, a delegation to another fails, and its fee is paid. Once the delegation has ended, other KRN of the same account can go to the new validator at once: only those that are unbonding wait.
+While you delegate to one validator, a delegation to another fails, and its fee is paid. The end you asked for comes after a wait, 400 to 999 blocks on a devnet, and until then the first delegation stands. Once the delegation has ended, other KRN of the same account can go to the new validator at once: only those that are unbonding wait.
 
 During the unbonding period your KRN earn nothing, and are still slashed if the first validator is reported for a vote it signed while they backed it.
 
@@ -161,15 +161,15 @@ During the unbonding period your KRN earn nothing, and are still slashed if the 
 python scripts/kern_wallet.py undelegate mykey.json
 ```
 
-It ends the whole delegation: there is no partial end. From the block that holds the transaction, your KRN carry no weight and earn nothing. They return to your balance by themselves in the block that ends the unbonding period, less what a slash took.
+It asks for the end of the whole delegation: there is no partial end, and an end that was asked is not taken back. Your KRN weigh and earn until that end comes, after a wait (400 to 999 blocks on a devnet), and nothing is added to the delegation meanwhile. The unbonding period starts there. They return to your balance by themselves in the block that ends it, less what a slash took. If a slash that reaches them still waits at that moment, they return once it has taken its part.
 
 ---
 
 ## Slashing risk — what you're exposed to
 
-A validator that signs two conflicting votes, in consensus or in governance, loses **30% of its stake**, and so does each delegation that backed it when it signed the second one.
+A validator that signs two conflicting votes, in consensus or in governance, loses **30% of its stake**, and so does each delegation that backed it at the level of that offence. The loss comes after the report, at the end of a wait.
 
-For example, if 1,000 KRN of yours backed the validator at that level, 300 KRN are burned. Nobody receives them. KRN you delegated after that level, or whose delegation had ended before it, are not touched. See [staking.md](staking.md) §4.
+For example, if 1,000 KRN of yours backed the validator at that level, 300 KRN are burned. Nobody receives them. KRN you delegated after that level, or whose delegation had ended before it, are not touched, with one exception: when a validator has 64 slashes waiting, the most it can have, the last two take 51% together from whoever already weighs for it when they take effect, and from whoever left it no more than `report_window_blocks` blocks before they were reported. On a devnet this can happen every 600 blocks for about a day, and take nearly everything. See [staking.md](staking.md) §4.
 
 To limit that risk:
 - Choose a validator whose operator you can identify and ask
@@ -185,8 +185,8 @@ A transaction that a node refuses costs nothing. One whose operation fails is in
 |---|---|---|
 | The wallet says that the node is on another network | The key file is for another network | Use the key file of this network, or the node of the right one |
 | The node refuses the transaction | Its answer gives the reason: the nonce, the fee, the balance | Correct what it says, then send again |
-| The fee was paid and nothing was delegated | The address is not one of a validator of the network, or is your own; you already delegate to another validator; or the balance did not hold the amount beside the fee | Check `validators`; end the first delegation; delegate less |
-| The fee was paid and nothing ended | The account has no delegation | Nothing to end |
+| The fee was paid and nothing was delegated | The address is not one of a validator of the network, or is your own; you already delegate to another validator; the end of your delegation is asked and has not come; or the balance did not hold the amount beside the fee | Check `validators`; end the first delegation; delegate less |
+| The fee was paid and nothing ended | The account has no delegation, or its end was asked already | Nothing to end |
 | The balance does not move | Your validator has not proposed since | Check that the level goes up with `head`, and that the blocks name your validator as proposer |
 
 ---

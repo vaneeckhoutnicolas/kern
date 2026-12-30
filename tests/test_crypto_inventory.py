@@ -614,8 +614,8 @@ def test_nothing_in_the_node_reads_a_block_without_its_signatures():
     verifier of a block that is built is its own, given once, and every
     function of the module that takes a verifier is private and reached
     only from the functions named for that. `begin` also takes the hash of
-    the parent of the block, which a block that takes the snapshot of an
-    epoch writes as the seed of the draws: it verifies nothing."""
+    the parent of the block, whose last bit it
+    writes for the seeds of the draws: it verifies nothing."""
     import inspect
 
     from kern import transition

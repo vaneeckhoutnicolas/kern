@@ -113,7 +113,7 @@ The treasury is an address that has no key: nothing leaves it but a payment that
 ## Votes
 
 - **Who votes.** The validators, and only them. A delegator does not vote: what is delegated weighs in the vote of the validator.
-- **The weight of a vote.** The weight of the validator in the last snapshot of the epoch ([`staking.md`](staking.md)) on the protocol track, and the square root of that weight, rounded down, on the treasury track.
+- **The weight of a vote.** The weight of the validator in the last snapshot ([`staking.md`](staking.md)) on the protocol track, and the square root of that weight, rounded down, on the treasury track.
 - **The quorum.** The `yes` and the `no` add up to a quarter of all the weights, at least. An abstention is recorded, and counts neither for the quorum nor for the majority.
 - **The majority.** On the protocol track, `yes` is four fifths of `yes` and `no`, at least. On the treasury track, `yes` is more than half: a tie fails.
 - **Voting twice.** On the protocol track the first vote of a validator in a phase counts. A different one after it is an offence, that anyone can report with a `slash_equivocation`: the validator loses 30% of its stake ([`staking.md`](staking.md), §4). On the treasury track the last vote replaces the one before.
@@ -135,7 +135,7 @@ The bond of a proposal that is activated, or of a payment that is made, returns 
 
 ## Where to read the proposals
 
-A node gives the proposals of the two tracks and the parameters on `/chain/governance` ([`api.md`](api.md)). A proposal that is over stays in the state for `delegation_unbonding_blocks` more blocks, as long as an offence can be reported on it, then leaves it. The blocks keep every transaction.
+A node gives the proposals of the two tracks and the parameters on `/chain/governance` ([`api.md`](api.md)). A proposal that is over stays in the state for `report_window_blocks` more blocks, as long as an offence can be reported on it, then leaves it. The blocks keep every transaction.
 
 ## Reference
 

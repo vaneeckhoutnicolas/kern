@@ -75,7 +75,7 @@ def _block(quick: dict, transactions: list, level: int = 0) -> dict:
     header = {"version": 1, "level": level or state["level"] + 1, "payload_round": 0, "timestamp": 1_794_000_001,
               "parent_hash": "ab" * 48, "state_root": "00" * 48,
               "txs_root": schemas.txs_root(NETWORK, transactions).hex(),
-              "witness_root": schemas.witness_root(NETWORK, transactions).hex(),
+              "witness_root": schemas.witness_root(NETWORK, transactions).hex(), "draw_salt": "5a" * 16,
               "proposer": quick["proposer"], "signature": quick["filler"]}
     return {"header": header, "transactions": transactions}
 
@@ -194,7 +194,8 @@ def test_a_transaction_not_of_its_schema_is_evicted_for_that_rule_and_the_block_
     evicted for the rule of its schema, changes nothing, and raises
     nothing; the transaction that follows is taken, and the block given
     is one `apply` accepts."""
-    building = transition.begin_verified_by(sv.FILLERS, NETWORK, quick["state"], quick["proposer"])
+    building = transition.begin_verified_by(sv.FILLERS, NETWORK, quick["state"], quick["proposer"],
+                                            parent_hash="ab" * 48)
     before = json.dumps(building.state, sort_keys=True)
     for what, tx in _malformed(quick).items():
         assert building.offer(tx) == (transition.EVICTED, _rule_of(tx)), what

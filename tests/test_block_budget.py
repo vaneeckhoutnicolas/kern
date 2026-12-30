@@ -153,7 +153,7 @@ def test_the_code_of_a_contract_is_read_once_a_block(monkeypatch):
     failed, _ = _peak(chain, block)
     assert failed == [] and len(read) == 1
     read.clear()
-    building = transition.begin(NETWORK, chain.state, identities_v1.identity(30).address)
+    building = transition.begin(NETWORK, chain.state, identities_v1.identity(30).address, parent_hash=chain.head_hash)
     assert [building.offer(tx) for tx in block["transactions"]] == [(transition.TAKEN, None)] * 4
     building.finish()
     assert len(read) == 1
@@ -201,7 +201,8 @@ def _header(chain: Ledger, validator, transactions: list) -> dict:
     header = {"version": 1, "level": 1, "payload_round": 0, "timestamp": chain_v1.MOMENT + 1,
               "parent_hash": schemas.block_hash(NETWORK, chain.head).hex(), "state_root": chain_v1.NO_ROOT,
               "txs_root": schemas.txs_root(NETWORK, transactions).hex(),
-              "witness_root": schemas.witness_root(NETWORK, transactions).hex(), "proposer": validator.address}
+              "witness_root": schemas.witness_root(NETWORK, transactions).hex(),
+              "draw_salt": "5a" * 16, "proposer": validator.address}
     return {"header": {**header, "signature": schemas.sign_header(validator, header)}, "transactions": transactions}
 
 

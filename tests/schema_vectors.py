@@ -299,7 +299,9 @@ PARAMETERS_OF_TODAY = {
 # block, and of what they add to the contracts, that no block of the vectors reaches, but those written for them
 # (`state_few_executions`, `state_narrow_blocks`, `state_small_growth`).
 CONSTANTS_OF_THE_VECTORS = {
-    "epoch_blocks": 120, "delegation_unbonding_blocks": 300, "attestation_unbonding_blocks": 150,
+    "epoch_blocks": 100, "weight_period_blocks": 500, "delegation_unbonding_blocks": 1_000,
+    "report_window_blocks": 300,
+    "attestation_unbonding_blocks": 150,
     "protocol_proposal_blocks": 100, "protocol_exploration_blocks": 100, "protocol_cooldown_blocks": 100,
     "protocol_adoption_blocks": 100, "treasury_proposal_blocks": 200, "treasury_vote_blocks": 100,
     "guardian_delay_blocks": 50, "treasury_release_blocks": 150,
@@ -392,7 +394,7 @@ DESCRIPTION = (
     "account or genesis, is the sentence of the document that the object breaks, and it breaks no other: without "
     "that sentence the object is accepted. A state comes with its `state_root`, computed by the function it names, "
     "and with the root of its accounts, `accounts_root`; `state_full` comes with its `accounts` too, as the state "
-    "trie holds them. A genesis comes with the nine fields of its block of level 0 in canonical JSON (`hashed`) and "
+    "trie holds them. A genesis comes with the ten fields of its block of level 0 in canonical JSON (`hashed`) and "
     "with the hash of that block (`block_hash`); a text of the schema `genesis` is read like any text, without a "
     "bound on its length. `charges` holds blocks of transfers: `state` gives the `chain_id`, the `parameters`, the "
     "`balances` and the `nonces` before the block, and `then` what the block leaves, with the positions of the "
@@ -417,44 +419,51 @@ DESCRIPTION = (
     "`total_supply` afterwards. `tallies` holds votes: the weights of a snapshot (`consensus_set`), the vote of each "
     "validator that voted (`ballots`) and the track; `then` gives the weights of the yes and of the no, that of all "
     "the validators, whether the vote reaches its quorum and whether it passes. `slashes` holds the reports of "
-    "offences of one block: `before` gives the level of the block, `delegation_unbonding_blocks` and the tables a "
-    "slash reads, the proposals of the protocol track (`protocol`) as their `proposal_id` and their `double_votes`, "
-    "and a vote of the consensus without its signature; an operation is its `sender`, its `kind` and its `params`; "
-    "`then` gives what each operation did (`did`: `slashed`, or the rule that makes it fail, by a key of "
-    "`slash_rules`: the first one broken, in the order of that table), what each address receives, what was burned "
-    "and the tables afterwards. Addresses, identifiers and hashes are short names in these three families. "
+    "offences of one block: `before` gives the level of the block, `report_window_blocks`, `weight_period_blocks`, "
+    "`backup_key_delay_blocks` and the tables a report reads, the proposals of the protocol track (`protocol`) as "
+    "their `proposal_id` and their `double_votes`, and a vote of the consensus without its signature; an operation is "
+    "its `sender`, its `kind` and its `params`; `then` gives what each operation did (`did`: `reported` for a slash "
+    "that waits in `pending_slashes`, `slashed` for two attestations, or the rule that makes it fail, by a key of "
+    "`slash_rules`: the first one broken, in the order of that table), what each address receives, what was burned and "
+    "the tables afterwards. `matures` holds what is due in a block once its transactions are applied: `before` gives "
+    "the level of the block, `weight_period_blocks`, `backup_key_delay_blocks`, `delegation_unbonding_blocks` and the "
+    "tables; `then` "
+    "gives what each slash that bites does, in their order (`bitten`: the validator, the reporter, what the reporter "
+    "receives and what is burned), what they burn together (`burned`), the delegators whose delegation stops "
+    "weighing (`stopped`), those whose delegation returns (`released`) and the tables afterwards. Addresses, "
+    "identifiers and hashes are short names in these four families. "
     "`transitions` holds whole blocks on whole states: `from` names the state, an accepted vector or the result of "
     "an earlier transition (`name`), and `block` is an object of the schema `block`; `then` gives the state the "
     "block leads to as the members to remove from the first state (`remove`) and the values to put in place "
     "(`set`), the positions of the transactions whose operation failed (`failed`), the root of that state "
     "(`state_root`, which is the one in the header of the block) and the pin of its canonical encoding; or `rule` "
     "names what makes the block invalid, by a key of `whole_block_rules`, of `block_rules` or of `key_rules`, and "
-    "`at` the position "
-    "of the transaction that breaks it. "
+    "`at` the position of the transaction that breaks it. "
     "`first_transactions` holds the transactions of one block as the key registry sees them: `before` gives the level"
     " of the block and `keys`; `then` gives the registry afterwards, or `rule` names, by a key of `key_rules`, the "
     "rule that makes the block invalid, the first one broken in the order of that table, and `at` the position of the"
     " transaction that breaks it. The keys of the numbers from 0 have an ECDSA part that passes the check of the "
-    "note, a point of P-384; those of -301 and -305 have one that is no point of the curve. `delegations`, `proposals` and `attestations` hold the operations of one block, for three families "
-    "of kinds: `before` gives the level of the block and the tables the operations read and write, with "
-    "`delegation_unbonding_blocks` for the first family and the two bonds for the second; an operation is its "
-    "`sender`, its `kind`, its `params` where its kind has some, its `amount` where it moves one, and its `nonce` for"
-    " an `attest`; `then` gives what each operation did (`did`: `delegated` or `ended`, `submitted` or `voted`, "
-    "`attested` or `revoked`, or the rule that makes it fail, by a key of `delegating_rules`, `proposing_rules` or "
-    "`attesting_rules`: the first one broken, in the order of its table) and the tables afterwards. Addresses are "
-    "short names in these three families, and so are the identifiers a state already holds; the identifier of a "
-    "proposal or of an attestation that an operation records is computed on the network of the file. `contracts` "
-    "holds the originations and the calls of one block, as whole transactions on addresses of the network: `before` "
-    "gives `balances` and `contracts`, and `then` what each transaction did (`originated`, `called`, or a key of "
-    "`contract_rules`) and the two tables afterwards. Neither program has an interpreter of the language: `language` "
-    "gives, under the position of each transaction that asks, what the language says of it. For an `originate`: "
-    "`declares`, the fields of its code with their types, absent when the language refuses the code; `receives`, what"
-    " the check of its invariants is given (`sender`, `amount`, `self`, `balance` and `storage`); `holds`, whether "
-    "they hold. For a `call`: `takes`, the parameters of its entry point with their types, absent when the contract "
-    "has no such entry point; `receives`, what its execution is given; `leaves`, the storage it leaves, absent when "
-    "it fails. A program builds what an execution receives and finds it equal to `receives`; a position says nothing "
-    "that is not asked, and a transaction of which nothing is asked has no position. A transition that creates or "
-    "calls a contract has its `language` too. "
+    "note, a point of P-384; those of -301 and -305 have one that is no point of the curve. `delegations`, "
+    "`proposals` and `attestations` hold the operations of one block, for three families of kinds: `before` gives "
+    "the level of the block and the tables the operations read and write, with `weight_period_blocks`, "
+    "`backup_key_delay_blocks` and `delegation_unbonding_blocks` for the first family and the two bonds for the "
+    "second; an operation is its `sender`, its `kind`, its `params` where its kind has some, its `amount` where it "
+    "moves one, and its `nonce` for an `attest`; `then` gives what each operation did (`did`: `delegated` or `ending`, "
+    "`submitted` or `voted`, `attested` or `revoked`, or the rule that makes it fail, by a key of `delegating_rules`, "
+    "`proposing_rules` or `attesting_rules`: the first one broken, in the order of its table) and the tables "
+    "afterwards. Addresses are short names in these three families, and so are the identifiers a state already holds; "
+    "the identifier of a proposal or of an attestation that an operation records is computed on the network of the "
+    "file. `contracts` holds the originations and the calls of one block, as whole transactions on addresses of the "
+    "network: `before` gives `balances` and `contracts`, and `then` what each transaction did (`originated`, `called`, "
+    "or a key of `contract_rules`) and the two tables afterwards. Neither program has an interpreter of the language: "
+    "`language` gives, under the position of each transaction that asks, what the language says of it. For an "
+    "`originate`: `declares`, the fields of its code with their types, absent when the language refuses the code; "
+    "`receives`, what the check of its invariants is given (`sender`, `amount`, `self`, `balance` and `storage`); "
+    "`holds`, whether they hold. For a `call`: `takes`, the parameters of its entry point with their types, absent "
+    "when the contract has no such entry point; `receives`, what its execution is given; `leaves`, the storage it "
+    "leaves, absent when it fails. A program builds what an execution receives and finds it equal to `receives`; a "
+    "position says nothing that is not asked, and a transaction of which nothing is asked has no position. A "
+    "transition that creates or calls a contract has its `language` too. "
     "`rotations` holds the rotations of one block as the key registry sees them: `before` gives the level of the "
     "block and `keys`, the transactions are whole `rotate_key` transactions, and `then` gives what each one did "
     "(`did`: `rotated`, or the rule that makes it fail, by a key of `rotating_rules`: the first one broken, in the "
@@ -544,6 +553,7 @@ class Builder(Vectors):
         self.rewarded: list[dict] = []
         self.tallied: list[dict] = []
         self.slashed: list[dict] = []
+        self.matured: list[dict] = []
         self.applied: list[dict] = []
         self.keyed: list[dict] = []
         self.staked: list[dict] = []
@@ -662,6 +672,7 @@ class Builder(Vectors):
     def block(self, level: int, payload_round: int, parent: str, txs: Any, sig: int) -> dict:
         header = {"version": 1, "level": level, "payload_round": payload_round, "timestamp": 1794000000 + level,
                   "parent_hash": parent, "state_root": {"$text": [48, "5a"]}, **self.roots(self.expand(txs)),
+                  "draw_salt": "5a" * 16,
                   "proposer": {"$address": 1}, "signature": {"$sig": sig}}
         return {"header": header, "transactions": txs}
 
@@ -719,10 +730,11 @@ class Builder(Vectors):
                          self.address(9): 14_000_000_000_000},
             "nonces": {}, "contracts": {},
             "keys": {self.account(100 + i): [self.key_entry(0, 100 + i)] for i in range(validators)},
-            "validators": listed, "consensus_set": copy(listed), "draw_hash": "00" * 48,
+            "validators": listed, "consensus_set": copy(listed), "previous_consensus_set": copy(listed),
+            "draw_seed": "00" * 48, "draw_bits": "00" * 48,
             "draw_weights": copy(listed),
             "delegations": {}, "delegation_unbonding": [], "attestations": {}, "consensus_slashes": [],
-            "governance": {"protocol": [], "treasury": []},
+            "pending_slashes": [], "governance": {"protocol": [], "treasury": []},
             "parameters": dict(PARAMETERS_OF_TODAY), "constants": dict(CONSTANTS_OF_THE_VECTORS),
         })
 
@@ -736,7 +748,7 @@ class Builder(Vectors):
         hex_of = lambda pair: pair * 48                                                      # noqa: E731
         listed = [{"address": a, "stake": 400_000_000}, {"address": b, "stake": 300_000_000},
                   {"address": c, "stake": 200_000_000}, {"address": q, "stake": 1}]
-        snapshot = [{"address": a, "stake": 400_000_300}, {"address": b, "stake": 299_999_999},
+        snapshot = [{"address": a, "stake": 400_000_700}, {"address": b, "stake": 300_000_000},
                     {"address": c, "stake": 200_000_000}, {"address": q, "stake": 1}]
         bond = CONSTANTS_OF_THE_VECTORS
         return self.with_supply({
@@ -757,16 +769,18 @@ class Builder(Vectors):
                 g: [self.key_entry(95, 135)],
             },
             "validators": listed, "consensus_set": snapshot,
-            "draw_hash": "5e" * 48,                       # the hash of the block of level 959, by its snapshot
-            # What stood when the block of level 960 opened: the delegation that this block ended was one of them.
-            "draw_weights": [{"address": a, "stake": 400_000_740}, *copy(listed[1:])],
+            # What each validator weighed at level 999: the delegation that the block of level 1,000 ended was counted.
+            "previous_consensus_set": [{"address": a, "stake": 400_000_740}, *copy(listed[1:])],
+            # The bits of the blocks up to level 999, which the block of level 1,000 made the seed of.
+            "draw_seed": "5e" * 48, "draw_bits": "5e" * 48,
+            "draw_weights": [{"address": a, "stake": 400_000_740}, *copy(listed[1:])],     # what stood when it opened
             "delegations": {e: {"validator": a, "amount": 700,
                                 "tranches": [{"level": 60, "amount": 300}, {"level": 90, "amount": 400}]}},
             "delegation_unbonding": [
                 {"delegator": f, "validator": b, "amount": 500, "tranches": [{"level": 100, "amount": 500}],
-                 "unbonding_from": 950, "release_at": 1250},
+                 "unbonding_from": 500, "release_at": 1500},
                 {"delegator": g, "validator": a, "amount": 40, "tranches": [{"level": 96, "amount": 40}],
-                 "unbonding_from": 960, "release_at": 1260},
+                 "unbonding_from": 1000, "release_at": 2000},
             ],
             "attestations": {
                 hex_of("a1"): {"issuer": d, "schema_id": "kyc.basic", "subject": "subject-1",
@@ -781,6 +795,10 @@ class Builder(Vectors):
             },
             "consensus_slashes": [{"validator": b, "kind": "endorse", "level": 990, "round": 0},
                                   {"validator": b, "kind": "preendorse", "level": 990, "round": 0}],
+            # The slashes of these two votes, reported at the levels 991 and 992: each bites at the first boundary that
+            # comes 400 levels later or more.
+            "pending_slashes": [{"validator": b, "offence": 990, "reporter": d, "due": 1500},
+                                {"validator": b, "offence": 990, "reporter": e, "due": 1500}],
             "governance": {
                 "protocol": [
                     {"proposal_id": hex_of("b1"), "submitter": a, "payload": {"params": {"treasury_share_ppm": 40_000}},
@@ -794,7 +812,7 @@ class Builder(Vectors):
                      "payload": {"swap": "state_root_function", "to": "json"},
                      "submitted_at": 850, "phase": "exploration",
                      "exploration_votes": {a: "yes", b: "no"}, "adoption_votes": {},
-                     "double_votes": [{"voter": b, "phase": "exploration", "level": 960, "punished": False}],
+                     "double_votes": [{"voter": b, "phase": "exploration", "level": 960, "reported": False}],
                      "bond": bond["protocol_bond"]},
                     {"proposal_id": hex_of("b3"), "submitter": a,
                      "payload": {"params": {"i_max_ppm": 70_000, "fee_floor_enabled": True}},
@@ -865,11 +883,10 @@ class Builder(Vectors):
                 **{f"keys.{e}.1.backup_key": {"$backup": 110}})
         variant("state_treasury_contract", "the treasury at the address of a contract: a contract has no key either",
                 treasury_address=contract)
-        variant("state_about_to_change", "what the block of the next level does is not done yet: a delegation that "
-                "ended 299 levels ago is still held, an attestation revoked 149 levels ago still holds its bond, a "
-                "proposal that ended 299 levels ago is still there, and so is a slashed vote 299 levels old",
-                **{"delegation_unbonding.0.unbonding_from": 701, "delegation_unbonding.0.release_at": 1001,
-                   f"attestations.{h('a2')}.revoked_at": 851, "governance.protocol.0.submitted_at": 301,
+        variant("state_about_to_change", "what the block of the next level does is not done yet: an attestation "
+                "revoked 149 levels ago still holds its bond, a proposal that ended 299 levels ago is still there, and "
+                "so is a slashed vote 299 levels old",
+                **{f"attestations.{h('a2')}.revoked_at": 851, "governance.protocol.0.submitted_at": 301,
                    "governance.protocol.0.ended_at": 701, "consensus_slashes.0.level": 701})
 
         variant("state_just_changed", "what the block of this level did is done, and is not ahead of the state: a "
@@ -877,9 +894,11 @@ class Builder(Vectors):
                 "double vote recorded at this level, a proposal submitted, one activated and one rejected at the end "
                 "of their second vote, two votes that started at it on proposals submitted at one level; a validator "
                 "that voted two ways in both phases of a proposal; and slashed votes that differ by one thing only",
-                **{f"delegations.{e}.tranches.1.level": 1000,
-                   "delegation_unbonding.0.unbonding_from": 1000, "delegation_unbonding.0.release_at": 1300,
-                   "delegation_unbonding.1.unbonding_from": 1000, "delegation_unbonding.1.release_at": 1300,
+                **{f"delegations.{e}.tranches.1.level": 1000, "consensus_set.0.stake": 400_000_300,
+                   "delegation_unbonding": sorted([
+                       {**full["delegation_unbonding"][0], "unbonding_from": 1000, "release_at": 2000},
+                       {**full["delegation_unbonding"][1], "unbonding_from": 1000, "release_at": 2000}],
+                       key=lambda leaving: leaving["delegator"]),
                    f"attestations.{h('a4')}.issued_at": 1000, f"attestations.{h('a4')}.revoked_at": 1000,
                    "consensus_slashes": [{"validator": b, "kind": "endorse", "level": 1000, "round": 0},
                                          {"validator": b, "kind": "preendorse", "level": 1000, "round": 0},
@@ -888,13 +907,75 @@ class Builder(Vectors):
                                          {"validator": b, "kind": "endorse", "level": 999, "round": 0}],
                    "governance.protocol.0.submitted_at": 600, "governance.protocol.0.ended_at": 1000,
                    "governance.protocol.0.double_votes": [
-                       {"voter": b, "phase": "exploration", "level": 750, "punished": True},
-                       {"voter": b, "phase": "adoption", "level": 950, "punished": False}],
+                       {"voter": b, "phase": "exploration", "level": 750, "reported": True},
+                       {"voter": b, "phase": "adoption", "level": 950, "reported": False}],
                    "governance.protocol.1.submitted_at": 600, "governance.protocol.1.ended_at": 1000,
                    "governance.protocol.2.double_votes.0.level": 1000,
                    "governance.protocol.3.submitted_at": 1000,
                    "governance.treasury.1.submitted_at": 800,
                    "governance.treasury.2.submitted_at": 800, "governance.treasury.2.phase": "voting"})
+
+        # What waits: slashes and ends of delegations, at both ends of what their levels can be, and as many slashes
+        # of one validator as a state can hold. The level is the last one of a period: what was asked up to level 1,100
+        # is due at the next level, and what was asked after it 500 levels later.
+        waits = self.full_state()
+        bound = LIMITS["pending_slashes_per_validator"]
+        waits.update({"level": 1499, "attestations": {}, "consensus_slashes": [],
+                      "governance": {"protocol": [], "treasury": []}})
+        waits["delegations"][e]["ends_at"] = 1500
+        waits["delegations"][d] = {"validator": b, "amount": 600, "ends_at": 2000,
+                                   "tranches": [{"level": 600, "amount": 250}, {"level": 601, "amount": 350}]}
+        waits["consensus_set"][1]["stake"] = 300_000_250
+        waits["pending_slashes"] = [
+            {"validator": b, "offence": 301, "reporter": d, "due": 1500},
+            {"validator": a, "offence": 1000, "reporter": e, "due": 1500},
+            *({"validator": b, "offence": 801 + n, "reporter": d, "due": 2000} for n in range(bound - 3)),
+            {"validator": b, "offence": 862, "reporter": d, "due": 2000, "ended_from": 862},
+            {"validator": b, "offence": 1499, "reporter": b, "due": 2000, "ended_from": 1199}]
+        self.yes("state_waiting", "state", "slashes and ends of delegations that wait, at level 1,499, the last one of "
+                 "a period of 500 levels, with a wait of 400 levels and a window of 300: a slash due at the next "
+                 "level, for the oldest offence that a report due there could find, others due a period later, the "
+                 "first of them as old as such a report could find it too, and the last for an offence of this level; "
+                 "64 pending slashes of one validator, the most there can be, the last two of which hold `ended_from`, "
+                 "for a report at the last level of a window and for one of this level; a delegation that weighs for "
+                 "the last level, and one whose end was asked later, of which the snapshot of level 1,000 counted the "
+                 "tranche of level 600 and not the one of level 601",
+                 self.with_supply(waits))
+        held = copy(waits)
+        held["constants"]["delegation_unbonding_blocks"] = 800
+        held["pending_slashes"][1]["offence"] = 500
+        held["delegation_unbonding"] = sorted([
+            {**held["delegation_unbonding"][0], "release_at": 1300},
+            {**held["delegation_unbonding"][1], "tranches": [{"level": 500, "amount": 40}], "unbonding_from": 500,
+             "release_at": 1300}], key=lambda leaving: leaving["delegator"])
+        self.yes("state_held", "state", "the same with a delegation held for the 800 levels of a period and a window, "
+                 "the least there is: two that stopped weighing at level 500 are past their `release_at`, 1,300, and "
+                 "are held by a slash that is due at the next level. The offence of one is of level 301, and the other "
+                 "one was both bonded and ended at the level of the offence, 500", self.with_supply(held))
+
+        # A slash of one of the last two places, alone since those that were before it have bitten.
+        wide = self.full_state()
+        wide.update({"level": 1999, "attestations": {}, "consensus_slashes": [],
+                     "governance": {"protocol": [], "treasury": []}})
+        wide["constants"]["delegation_unbonding_blocks"] = 800
+        wide["delegations"][d] = {"validator": b, "amount": 600,
+                                  "tranches": [{"level": 1100, "amount": 250}, {"level": 1101, "amount": 350}]}
+        wide["consensus_set"][1]["stake"] = 300_000_250
+        wide["pending_slashes"] = [{"validator": b, "offence": 1050, "reporter": d, "due": 2000, "ended_from": 1000}]
+        wide["delegation_unbonding"] = [
+            {**wide["delegation_unbonding"][0], "unbonding_from": 1000, "release_at": 1800},
+            {**wide["delegation_unbonding"][1], "unbonding_from": 1500, "release_at": 2300}]
+        self.yes("state_wide", "state", "a slash that holds `ended_from`, alone since those that were before it have "
+                 "bitten: an offence of level 1,050, reported at level 1,300. It holds a delegation past its "
+                 "`release_at`, that stopped weighing at level 1,000, before the offence, and that the snapshot of "
+                 "level 500 had counted", self.with_supply(wide))
+        early = self.first_state()
+        early.update(level=300, pending_slashes=[
+            {"validator": b, "offence": 0, "reporter": a, "due": 500, "ended_from": 0},
+            {"validator": b, "offence": 300, "reporter": a, "due": 1000, "ended_from": 0}])
+        self.yes("state_early", "state", "a state of level 300, the length of the window, in which two slashes hold an "
+                 "`ended_from` of 0: one was reported at level 100 at the latest, the other one at level 300",
+                 self.with_supply(early))
 
         # Payments: what a vote passed, and what guardians did with it. With the constants of these vectors a
         # proposal submitted at S ends its vote at S + 300; the other guardians release from S + 350 on, and
@@ -942,8 +1023,8 @@ class Builder(Vectors):
         bound["balances"] = {self.address(1): 1}
         bound["validators"] = {"$list": [LIMITS["validators"], {"address": {"$account": {"$index": 1000}},
                                                                 "stake": 1_000_000}]}
-        bound["consensus_set"] = copy(bound["validators"])
-        bound["draw_weights"] = copy(bound["validators"])
+        for weights in ("consensus_set", "previous_consensus_set", "draw_weights"):
+            bound[weights] = copy(bound["validators"])
         bound["keys"] = {"$map": [LIMITS["validators"], {"$account": {"$index": 1000}},
                                   [self.key_entry(0, {"$index": 1000})]]}
         self.yes("state_1024_validators", "state", "as many validators as a network can have, each with its key",
@@ -951,14 +1032,19 @@ class Builder(Vectors):
 
         lowest = self.first_state(validators=1)
         lowest.update({"chain_id": "k", "balances": {}})
-        lowest["validators"] = lowest["consensus_set"] = lowest["draw_weights"] = [
-            {"address": self.account(100), "stake": 1}]
+        lowest.update({name: [{"address": self.account(100), "stake": 1}]
+                       for name in ("validators", "consensus_set", "previous_consensus_set", "draw_weights")})
         lowest["parameters"] = {name: (type_.low if isinstance(type_, sch.Int) else False)
                                 for name, type_, _ in sch.STATE_PARAMETERS.fields}
         lowest["constants"] = {name: (type_.inner.low if isinstance(type_, sch.Named) else type_.low)
                                for name, type_, _ in sch.CONSTANTS.fields}
+        # A period of the weights is an epoch longer than the wait, and a delegation is held for a period and a window
+        # of reports.
+        lowest["constants"].update(weight_period_blocks=2, delegation_unbonding_blocks=3)
         self.yes("state_lowest", "state", "the lowest value of every range: one validator with a stake of 1 and no "
-                 "balance at all, periods of one block, no bond, both rates of issuance at 0",
+                 "balance at all, periods of one block, but the two blocks of a period of the weights, which is an "
+                 "epoch longer than the wait, and the three that a delegation stays held, no bond, both rates of "
+                 "issuance at 0",
                  self.with_supply(lowest))
 
         x = self.account(140)
@@ -971,6 +1057,7 @@ class Builder(Vectors):
                      x: [self.key_entry(top, 140)]},
             "validators": [{"address": self.account(100), "stake": 1}],
             "consensus_set": [{"address": self.account(100), "stake": 6}],
+            "previous_consensus_set": [{"address": self.account(100), "stake": top}],
             "draw_weights": [{"address": self.account(100), "stake": top}],
             "delegations": {x: {"validator": self.account(100), "amount": 5,
                                 "tranches": [{"level": top, "amount": 5}]}},
@@ -988,16 +1075,26 @@ class Builder(Vectors):
                                      fee_floor_base=sch.FEE_FLOOR_CAP - most * sch.LIMITS["transaction_bytes"])
         highest["constants"] = {name: (type_.inner.high if isinstance(type_, sch.Named) else type_.high)
                                 for name, type_, _ in sch.CONSTANTS.fields}
+        # A delegation stays held for the longest period there is, which a period of the weights and a window of reports
+        # fill: the window takes a third of it, and the period of the weights the two others, an epoch and a wait.
+        part = ROUND_MAX // 3
+        assert 3 * part == ROUND_MAX
+        highest["constants"].update(epoch_blocks=part, report_window_blocks=part, backup_key_delay_blocks=part,
+                                    declaration_blocks=part, weight_period_blocks=2 * part)
+        # The last snapshot counted what was bonded a wait before it.
+        counted = top - top % (2 * part) - part
+        highest["delegations"][x]["tranches"][0]["level"] = counted
         assert self.with_supply(highest)["total_supply"] == top
         self.yes("state_highest", "state", "the highest values a state can hold together: the last level there is, a "
                  "supply of 2^63 - 1 held almost whole by one account, whose nonce is the last one, a weight that is "
-                 "the stake and the delegation of its validator, a weight of the draw that nothing of the state backs "
-                 "any more, the longest periods, the largest bonds, both rates "
-                 "of issuance at 1,000,000, and a fee floor of 100 KRN for the largest transaction", highest)
+                 "the stake and the delegation of its validator, weights of the period before and of the draw that "
+                 "nothing of the state backs any more, the longest periods, but those that a delegation is held for: a "
+                 "window of reports, and a period of the weights, which is an epoch and a wait. The largest bonds, "
+                 "both rates of issuance at 1,000,000, and a fee floor of 100 KRN for the largest transaction", highest)
         staked = self.first_state(validators=1)
         staked["balances"] = {}
-        staked["validators"] = staked["consensus_set"] = staked["draw_weights"] = [
-            {"address": self.account(100), "stake": top}]
+        staked.update({name: [{"address": self.account(100), "stake": top}]
+                       for name in ("validators", "consensus_set", "previous_consensus_set", "draw_weights")})
         assert self.with_supply(staked)["total_supply"] == top
         self.yes("state_highest_stake", "state", "everything that exists is the stake of one validator: the largest "
                  "stake and the largest weight there are", staked)
@@ -1008,14 +1105,16 @@ class Builder(Vectors):
            set={f"balances.{two}": 0})
         no("out_of_range", "a nonce of 0 written out", set={f"nonces.{c}": 0})
         no("out_of_range", "a validator with a stake of 0", set={"validators.3.stake": 0})
-        no("out_of_range", "no validator", set={"validators": [], "consensus_set": [], "draw_weights": []})
+        no("out_of_range", "no validator", set={"validators": [], "consensus_set": [], "previous_consensus_set": [],
+                                                "draw_weights": []})
+        no("missing_field", "a state without the weights of the period before", remove=["previous_consensus_set"])
         no("missing_field", "a state without the weights that the draw reads", remove=["draw_weights"])
         no("out_of_range", "a tranche of 0", set={f"delegations.{e}.tranches.0.amount": 0})
         no("out_of_range", "1,025 votes on a proposal",
            set={"governance.treasury.1.votes": {"$map": [1025, {"$address": {"$index": 3000}}, "yes"]}})
         no("out_of_range", "2,049 double votes on a proposal",
            set={"governance.protocol.2.double_votes": {"$list": [2049, {"voter": b, "phase": "exploration",
-                                                                        "level": 960, "punished": False}]}})
+                                                                        "level": 960, "reported": False}]}})
         no("out_of_range", "an epoch of 0 blocks", set={"constants.epoch_blocks": 0})
         no("out_of_range", "a period of 2^32 blocks", set={"constants.treasury_vote_blocks": ROUND_MAX + 1})
         no("out_of_range", "a wait of 0 levels for a new backup key: no wait at all",
@@ -1067,20 +1166,32 @@ class Builder(Vectors):
         supply = full["total_supply"]
         rule = lambda breaks, why, **how: self.no("state_full", "inconsistent", why, breaks=breaks, **how)  # noqa: E731
         rule("`validators` holds an address once", "a validator listed twice",
-             set={"validators.2.address": a, "consensus_set.2.address": a, "draw_weights.2.address": a})
+             set={"validators.2.address": a, "consensus_set.2": {"address": a, "stake": 400_000_700},
+                  "previous_consensus_set.2.address": a, "draw_weights.2.address": a})
         rule("`validators` holds an address once", "the snapshot in another order",
-             set={"consensus_set.0": {"address": b, "stake": 299_999_999},
-                  "consensus_set.1": {"address": a, "stake": 400_000_300}})
+             set={"consensus_set.0": {"address": b, "stake": 300_000_000},
+                  "consensus_set.1": {"address": a, "stake": 400_000_700}})
         rule("`validators` holds an address once", "a snapshot that leaves a validator out", remove=["consensus_set.3"])
+        rule("`validators` holds an address once", "the weights of the period before in another order",
+             set={"previous_consensus_set.0": {"address": b, "stake": 300_000_000},
+                  "previous_consensus_set.1": {"address": a, "stake": 400_000_740}})
+        rule("`validators` holds an address once", "weights of the period before that leave a validator out",
+             remove=["previous_consensus_set.3"])
         rule("`validators` holds an address once", "the weights of the draw in another order",
              set={"draw_weights.0": {"address": b, "stake": 300_000_000},
                   "draw_weights.1": {"address": a, "stake": 400_000_740}})
         rule("`validators` holds an address once", "weights of the draw that leave a validator out",
              remove=["draw_weights.3"])
-        rule("is not above its stake", "a weight one above the stake of a validator and what is delegated to it",
-             set={"consensus_set.0.stake": 400_000_701})
-        rule("is not above its stake", "a weight that counts a delegation that is unbonding",
-             set={"consensus_set.1.stake": 300_000_001})
+        counted = lambda why, **changes: rule(                                                # noqa: E731
+            "The weight of a validator in `consensus_set` is its stake plus", why, set=changes)
+        counted("a weight one above the stake of a validator and what the last snapshot counted of the delegation to "
+                "it", **{"consensus_set.0.stake": 400_000_701})
+        counted("a weight one below", **{"consensus_set.0.stake": 400_000_699})
+        counted("a weight that counts a delegation that is unbonding", **{"consensus_set.1.stake": 300_000_500})
+        counted("a weight that leaves out a tranche bonded 400 levels before the snapshot of level 1,000, which "
+                "counted it", **{f"delegations.{e}.tranches.1.level": 600, "consensus_set.0.stake": 400_000_300})
+        counted("a weight that counts a tranche bonded one level later, which that snapshot did not count",
+                **{f"delegations.{e}.tranches.1.level": 601})
         rule("Every validator has a key", "a validator without a key", remove=[f"keys.{q}"])
         rule("An address of `contracts` is not in `keys`", "a contract at an address that has a key and has signed",
              set={f"contracts.{d}": {"code": "x", "storage": {}}})
@@ -1121,13 +1232,13 @@ class Builder(Vectors):
              "weight counts", set={f"delegations.{e}.validator": stranger, "consensus_set.0.stake": 400_000_000})
         rule("A delegation names a validator", "a validator that delegates to itself",
              set={f"delegations.{a}": {"validator": a, "amount": 1, "tranches": [{"level": 1, "amount": 1}]},
-                  "total_supply": supply + 1})
+                  "total_supply": supply + 1, "consensus_set.0.stake": 400_000_701})
         rule("A delegation names a validator", "an unbonding from an address that is not a validator",
              set={"delegation_unbonding.1.validator": stranger})
         rule("A delegation names a validator", "a validator whose delegation to itself unbonds",
              set={"delegation_unbonding.1.delegator": a})
         rule("Nothing happened after `level`", "a tranche bonded after the level of the state",
-             set={f"delegations.{e}.tranches.1.level": 1001})
+             set={f"delegations.{e}.tranches.1.level": 1001, "consensus_set.0.stake": 400_000_300})
         rule("Nothing happened after `level`", "an attestation issued after the level of the state",
              set={f"attestations.{h('a1')}.issued_at": 1001})
         rule("Nothing happened after `level`", "a proposal that ends after the level of the state",
@@ -1135,20 +1246,101 @@ class Builder(Vectors):
         rule("Nothing happened after `level`", "a double vote after the level of the state",
              set={"governance.protocol.2.double_votes.0.level": 1001})
         rule("Nothing happened after `level`", "a delegation that ended after the level of the state",
-             set={"delegation_unbonding.1.unbonding_from": 1001, "delegation_unbonding.1.release_at": 1301})
+             set={"delegation_unbonding.1.unbonding_from": 1500, "delegation_unbonding.1.release_at": 2500})
         rule("Nothing happened after `level`", "a tranche of a delegation that unbonds, bonded after the level of "
              "the state", set={"delegation_unbonding.0.tranches.0.level": 1001})
         rule("Nothing happened after `level`", "an attestation revoked after the level of the state",
              set={f"attestations.{h('a4')}.revoked_at": 1001})
         rule("Nothing happened after `level`", "a slashed vote of a level after the level of the state",
              set={"consensus_slashes.0.level": 1001})
-        rule("A delegation that is unbonding is released", "a release one level late",
-             set={"delegation_unbonding.0.release_at": 1251})
-        rule("A delegation that is unbonding is released", "a delegation that should have been released by the "
-             "block of this level", set={"delegation_unbonding.0.unbonding_from": 700,
-                                         "delegation_unbonding.0.release_at": 1000})
-        rule("A delegation that is unbonding is released", "two delegations that unbond, the later one first",
-             set={"delegation_unbonding.0.unbonding_from": 961, "delegation_unbonding.0.release_at": 1261})
+        rule("The level `unbonding_from` of a delegation", "a release one level late",
+             set={"delegation_unbonding.0.release_at": 1501})
+        rule("whose `release_at` is not above `level`", "a delegation that should have been released by the block of "
+             "this level: the two slashes of its validator that wait are for offences of after it stopped weighing",
+             set={"delegation_unbonding.0.unbonding_from": 0, "delegation_unbonding.0.release_at": 1000})
+        rule("The level `unbonding_from` of a delegation", "a delegation that stopped weighing 40 levels before a "
+             "boundary", set={"delegation_unbonding.1.unbonding_from": 960, "delegation_unbonding.1.release_at": 1960})
+        rule("The level `unbonding_from` of a delegation", "two delegations that unbond, the later one first",
+             set={"delegation_unbonding.0.unbonding_from": 1000, "delegation_unbonding.0.release_at": 2000,
+                  "delegation_unbonding.1.unbonding_from": 500, "delegation_unbonding.1.release_at": 1500})
+        first_, second_ = sorted((f, g))
+        rule("The level `unbonding_from` of a delegation", "two delegations that ended at one level, not in the order "
+             "of their delegators",
+             set={"delegation_unbonding": [
+                 {"delegator": second_, "validator": b, "amount": 500, "tranches": [{"level": 100, "amount": 500}],
+                  "unbonding_from": 1000, "release_at": 2000},
+                 {"delegator": first_, "validator": a, "amount": 40, "tranches": [{"level": 96, "amount": 40}],
+                  "unbonding_from": 1000, "release_at": 2000}]})
+        ends = lambda why, level: rule("The level `ends_at` of a delegation", why,           # noqa: E731
+                                       set={f"delegations.{e}.ends_at": level})
+        ends("a delegation that should have stopped weighing by the block of this level", 1000)
+        ends("a delegation whose end is due a boundary too late: it would have been asked at level 1,101 or later",
+             2000)
+        ends("a delegation whose end is due 400 levels ahead, between two boundaries", 1400)
+        queue = lambda why, **set_: rule("The level `due` of a pending slash", why,          # noqa: E731
+                                         set={f"pending_slashes.{path.replace('_', '.', 1)}": value
+                                              for path, value in set_.items()})
+        queue("a slash that should have bitten by the block of this level: its report is 400 levels old",
+              **{"0_due": 1000, "0_offence": 600})
+        queue("a slash due a boundary too late: it would have been reported at level 1,101 or later", **{"1_due": 2000})
+        queue("a slash due 390 levels ahead, between two boundaries", **{"0_due": 1390})
+        queue("a slash for an offence of the next level, which nobody can have reported", **{"0_offence": 1001})
+        queue("a slash for an offence of level 300: its window was over at level 600, and what was reported then has "
+              "bitten at the boundary before", **{"0_offence": 300})
+        waiting = lambda why, **set_: self.no(                                               # noqa: E731
+            "state_waiting", "inconsistent", why, breaks="The level `due` of a pending slash",
+            set={f"pending_slashes.{path.replace('_', '.', 1)}": value for path, value in set_.items()})
+        waiting("two slashes, the one that bites later first", **{"0_due": 2000, "0_offence": 1200})
+        waiting("a slash for an offence of level 1,101, due at level 1,500: its report, made there or later, is due a "
+                "period after", **{"1_offence": 1101})
+        waiting("a slash for an offence of level 800, due at level 2,000: its window was over at level 1,100, and its "
+                "report was due a period before", **{"2_offence": 800})
+        self.no("state_waiting", "inconsistent", "65 pending slashes of one validator",
+                set={"pending_slashes.65": {"validator": b, "offence": 1499, "reporter": b, "due": 2000,
+                                             "ended_from": 1199}},
+                breaks="more than 64 pending slashes")
+        held = lambda why, **set_: self.no("state_held", "inconsistent", why,                # noqa: E731
+                                           breaks="whose `release_at` is not above `level`",
+                                           set={path.replace("__", "."): value for path, value in set_.items()})
+        held("a delegation past its `release_at`, and a slash of its validator for an offence of the level after the "
+             "one at which it stopped weighing", pending_slashes__0__offence=501)
+        held("a delegation past its `release_at`, and a slash of another validator for an offence that it could have "
+             "answered for", pending_slashes__0__validator=c)
+        held("a delegation past its `release_at`, whose first tranche is of the level after the offence of the one "
+             "slash that waits", **{f"delegation_unbonding__{sorted((f, g)).index(f)}__tranches__0__level": 302})
+        places = lambda why, path, value=None: self.no(                                      # noqa: E731
+            "state_waiting", "inconsistent", why, breaks="The 63rd and the 64th pending slashes",
+            **({"remove": [path]} if value is None else {"set": {path: value}}))
+        places("the 63rd pending slash of a validator without `ended_from`", "pending_slashes.63.ended_from")
+        places("the 64th pending slash of a validator without `ended_from`", "pending_slashes.64.ended_from")
+        ended = lambda base, why, **set_: self.no(                                           # noqa: E731
+            base, "inconsistent", why, breaks="The `ended_from` of a pending slash",
+            set={f"pending_slashes.{path.replace('_', '.', 1)}": value for path, value in set_.items()})
+        ended("state_waiting", "an `ended_from` that names a report of the next level", **{"64_ended_from": 1200})
+        ended("state_waiting", "an `ended_from` that names a report made one level after the window of the offence",
+              **{"63_ended_from": 863})
+        ended("state_waiting", "an `ended_from` that names a report of level 1,100, due at the boundary before",
+              **{"63_ended_from": 800})
+        ended("state_waiting", "an `ended_from` that names a report of before the offence", **{"64_ended_from": 1198})
+        ended("state_waiting", "an `ended_from` that is the level of the report", **{"64_ended_from": 1499})
+        ended("state_early", "an `ended_from` of 1 where the report cannot be of level 301 yet", **{"1_ended_from": 1})
+        self.no("state_early", "inconsistent", "an `ended_from` of 0, in a state of level 301, for an offence of that "
+                "level: the report is of level 301, and names 1",
+                set={"level": 301, "pending_slashes.1.offence": 301}, breaks="The `ended_from` of a pending slash")
+        self.no("state_wide", "inconsistent", "a delegation past its `release_at` that stopped weighing one period "
+                "before `ended_from`", set={"delegation_unbonding.0.unbonding_from": 500,
+                                            "delegation_unbonding.0.release_at": 1300},
+                breaks="whose `release_at` is not above `level`")
+        self.no("state_wide", "inconsistent", "a delegation past its `release_at` that no snapshot had counted when it "
+                "stopped weighing: its tranche of level 101 would have weighed from that very level",
+                set={"delegation_unbonding.0.tranches.0.level": 101}, breaks="whose `release_at` is not above `level`")
+        no("missing_field", "a state without its pending slashes", remove=["pending_slashes"])
+        no("missing_field", "a pending slash that does not say who receives its tenth",
+           remove=["pending_slashes.0.reporter"])
+        no("missing_field", "a state without its window of reports", remove=["constants.report_window_blocks"])
+        no("missing_field", "a state without the period of its weights", remove=["constants.weight_period_blocks"])
+        no("unknown_field", "a double vote that says, beside whether it was reported, whether it was punished",
+           set={"governance.protocol.2.double_votes.0.punished": False})
         rule("or earlier, holds no bond", "a bond that should have returned at this level",
              set={f"attestations.{h('a2')}.revoked_at": 850})
         rule("No two slashed votes", "the same vote slashed twice",
@@ -1204,6 +1396,8 @@ class Builder(Vectors):
              set={f"governance.protocol.0.adoption_votes.{stranger}": "abstain"})
         rule("are those of a validator", "the slashed vote of an address that is not a validator",
              set={"consensus_slashes.0.validator": stranger})
+        rule("are those of a validator", "a pending slash of an address that is not a validator",
+             set={"pending_slashes.0.validator": stranger})
 
         # -- refused: a rule of one table -------------------------------------
         rule("whose levels grow", "a delegation that is not the sum of its tranches",
@@ -1236,7 +1430,7 @@ class Builder(Vectors):
               set={"governance.treasury.5.ended_at": 900})
         rule("one double vote in a phase", "two double votes of a voter in one phase",
              set={"governance.protocol.2.double_votes.1": {"voter": b, "phase": "exploration", "level": 970,
-                                                           "punished": True}})
+                                                           "reported": True}})
         rule("one double vote in a phase", "a double vote in a phase in which the voter has no vote",
              set={"governance.protocol.2.double_votes.0.phase": "adoption"})
         rule("`i_min_ppm` is not above", "the lowest rate of issuance above the highest",
@@ -1250,13 +1444,24 @@ class Builder(Vectors):
              "largest transaction if it were on", set={"parameters.fee_floor_per_byte": most + 1})
         rule("the floor of the largest transaction", "a base of the fee floor above 100 KRN",
              set={"parameters.fee_floor_base": sch.FEE_FLOOR_CAP + 1, "parameters.fee_floor_per_byte": 0})
-        rule("is not lower than `epoch_blocks`", "an unbonding shorter than an epoch",
-             set={"constants.epoch_blocks": 301})
+        rule("`weight_period_blocks` is a multiple of", "a period of the weights that is no number of epochs",
+             set={"constants.epoch_blocks": 99})
+        rule("`weight_period_blocks` is not lower than", "a period of the weights one level shorter than an epoch and "
+             "the wait of a backup key", set={"constants.backup_key_delay_blocks": 401})
+        rule("`weight_period_blocks` is not lower than", "a period of the weights one level shorter than an epoch and "
+             "the time a declaration counts", set={"constants.declaration_blocks": 401})
+        rule("`delegation_unbonding_blocks` is not lower than", "a period of the weights and a window of 1,001 levels "
+             "together, and a delegation that is held for 1,000", set={"constants.report_window_blocks": 501})
+        self.no("state_first", "inconsistent", "a delegation that is held for 799 levels, longer than a wait of 400 "
+                "and a window of 300, and than a period of 500, and one level shorter than that period and that window",
+                set={"constants.delegation_unbonding_blocks": 799},
+                breaks="`delegation_unbonding_blocks` is not lower than")
         rule("is not above `treasury_release_blocks`", "a delay for the other guardians that ends after the wait "
              "does: they could release nothing", set={"constants.guardian_delay_blocks": 151})
         self.no("state_1024_validators", "out_of_range", "1,025 validators",
                 set={"validators.1024": {"address": {"$account": 99}, "stake": 1},
                      "consensus_set.1024": {"address": {"$account": 99}, "stake": 1},
+                     "previous_consensus_set.1024": {"address": {"$account": 99}, "stake": 1},
                      "draw_weights.1024": {"address": {"$account": 99}, "stake": 1}})
 
     def accounts_and_genesis(self) -> None:
@@ -1328,13 +1533,17 @@ class Builder(Vectors):
                   "state.total_supply": supply + 1})
         rule("are empty", "a first state in which a delegation unbonds",
              set={"state.delegation_unbonding.0": {"delegator": holder, "validator": a, "amount": 1,
-                                                   "tranches": tranches, "unbonding_from": 0, "release_at": 300},
+                                                   "tranches": tranches, "unbonding_from": 0, "release_at": 1000},
                   "state.total_supply": supply + 1})
         rule("are empty", "a first state that holds an attestation",
              set={"state.attestations." + "a1" * 48: {"issuer": holder, "schema_id": "s", "subject": " ", "claim": {},
                                                       "bond": 0, "issued_at": 0, "slashed": False}})
         rule("are empty", "a first state that holds a slashed vote",
              set={"state.consensus_slashes.0": {"validator": a, "kind": "endorse", "level": 0, "round": 0}})
+        rule("are empty", "a first state that holds a pending slash",
+             set={"state.pending_slashes.0": {"validator": a, "offence": 0, "reporter": holder, "due": 500}})
+        rule("`delegation_unbonding_blocks` is not lower than", "a genesis in which a delegation is released one "
+             "level before the end of a period and a window", set={"state.constants.delegation_unbonding_blocks": 799})
         rule("are empty", "a first state that holds a protocol proposal",
              set={"state.governance.protocol.0": {
                  "proposal_id": "b1" * 48, "submitter": a, "payload": {"params": {"treasury_share_ppm": 1}},
@@ -1349,12 +1558,18 @@ class Builder(Vectors):
              set={f"state.keys.{a}.0.from": 1})
         rule("one key, current from level 0", "a validator with a second key, due at level 1",
              set={f"state.keys.{a}.1": self.key_entry(1, 190)})
-        rule("`consensus_set` is `validators`", "a snapshot that gives a validator another weight",
-             set={"state.consensus_set.0.stake": 2, "state.draw_weights.0.stake": 2})
-        rule("`draw_weights` is `consensus_set`", "weights of the draw that are not those of the snapshot",
-             set={"state.draw_weights.0.stake": 2})
-        rule("`draw_hash` of `state` is 48 bytes of zeros", "a first state that gives the first epoch another seed",
-             set={"state.draw_hash": "00" * 47 + "01"})
+        rule("The weight of a validator in `consensus_set` is", "a genesis that gives a validator another weight than "
+             "its stake",
+             set={"state.consensus_set.0.stake": 2, "state.previous_consensus_set.0.stake": 2,
+                  "state.draw_weights.0.stake": 2})
+        rule("`previous_consensus_set` and `draw_weights` are", "weights of the draw that are not those of the first "
+             "snapshot", set={"state.draw_weights.0.stake": 2})
+        rule("`previous_consensus_set` and `draw_weights` are", "weights of a period before the first one",
+             set={"state.previous_consensus_set.0.stake": 2})
+        rule("`draw_seed` of `state` is 48 bytes of zeros", "a first state that gives the first epoch another seed",
+             set={"state.draw_seed": "00" * 47 + "01"})
+        rule("`draw_bits` of `state` is 48 bytes of zeros", "a first state in which a block has written its bit",
+             set={"state.draw_bits": "00" * 47 + "01"})
         # The rules of a state are rules of a genesis.
         rule("`i_min_ppm` is not above", "a genesis whose rates of issuance are crossed",
              set={"state.parameters.i_min_ppm": 60_001})
@@ -1860,34 +2075,46 @@ class Builder(Vectors):
              True, False)
 
     def slashes(self) -> None:
-        """The reports of offences in a block: what each one takes, or the
-        rule that makes it fail. Addresses, identifiers and hashes are short
-        names: the rules only compare them."""
+        """The reports of offences in a block: what each one records or
+        takes, or the rule that makes it fail. Addresses, identifiers and
+        hashes are short names: the rules only compare them."""
         def tables(**changes: Any) -> dict:
             base = {
                 "validators": [{"address": "v", "stake": 1000}, {"address": "w", "stake": 3}],
-                "consensus_set": [{"address": "v", "stake": 1700}, {"address": "w", "stake": 3}],
                 "delegations": {"d1": {"validator": "v", "amount": 700,
                                        "tranches": [{"level": 60, "amount": 300}, {"level": 90, "amount": 400}]}},
-                "delegation_unbonding": [], "attestations": {}, "consensus_slashes": [],
+                "delegation_unbonding": [], "attestations": {}, "consensus_slashes": [], "pending_slashes": [],
                 "protocol": [{"proposal_id": "p1", "double_votes": [
-                    {"voter": "v", "phase": "exploration", "level": 960, "punished": False}]}],
+                    {"voter": "v", "phase": "exploration", "level": 960, "reported": False}]}],
             }
             return copy({**base, **changes})
 
         def slash(why: str, operations: list, did: list, credits: dict, burned: int, after: dict | None = None,
                   level: int = 1000, **before: Any) -> dict:
-            start = {"level": level, "delegation_unbonding_blocks": 300, **tables(**before)}
+            start = {"level": level, "report_window_blocks": 300, "weight_period_blocks": 500,
+                     "backup_key_delay_blocks": 400, **tables(**before)}
             result = sch.slash(start, operations)
             assert (result["did"], result["credits"], result["burned"]) == (did, credits, burned), (why, result)
             for path, value in (after or {}).items():
                 holder, step = locate(result, path)
                 assert holder[step] == value, (why, path, holder[step])
-            if "slashed" not in did:
+            if not set(did) & {"slashed", "reported"}:
                 assert {name: result[name] for name in sch.SLASHED_TABLES} == tables(**before), why
             self.slashed.append({"why": why, "before": start, "operations": operations, "then": result})
             return result
 
+        def report(why: str, operations: list, did: list, waits: list, after: dict | None = None,
+                   **before: Any) -> None:
+            """Reports against validators: what waits afterwards, beside what waited. Nothing is taken or paid."""
+            already = before.get("pending_slashes", [])
+            result = slash(why, operations, did, {}, 0, {**(after or {}), "pending_slashes": [*already, *waits]},
+                           **before)
+            start = tables(**before)
+            assert all(result[name] == start[name] for name in ("validators", "delegations", "delegation_unbonding",
+                                                                 "attestations")), why
+
+        waits = lambda offence, reporter="r", validator="v", due=1500: {                    # noqa: E731
+            "validator": validator, "offence": offence, "reporter": reporter, "due": due}
         governance = lambda sender="r", proposal="p1", voter="v": {                         # noqa: E731
             "sender": sender, "kind": "slash_equivocation", "params": {"proposal_id": proposal, "equivocator": voter}}
         ballot = lambda block, validator="v", kind="endorse", level=990, round_=0: {         # noqa: E731
@@ -1901,152 +2128,214 @@ class Builder(Vectors):
             "issuer": "i", "schema_id": "kyc.basic", "subject": "s", "claim": claim, "bond": bond,
             "issued_at": issued_at, "slashed": False, **more}
 
-        # -- a validator ----------------------------------------------------
-        slash("a double vote of level 960 on a proposal: the validator loses 300 of its stake of 1,000, of which 30 "
-              "go to the sender and 270 are burned; both tranches of its delegator were bonded before and lose 90 "
-              "and 120, which are burned; its weight comes down to what backs it now, 700 and 490",
-              [governance()], ["slashed"], {"r": 30}, 480,
-              {"validators.0.stake": 700, "consensus_set.0.stake": 1190, "delegations.d1.amount": 490,
-               "delegations.d1.tranches": [{"level": 60, "amount": 210}, {"level": 90, "amount": 280}],
-               "protocol.0.double_votes.0.punished": True})
-        slash("a tranche bonded at the level of the offence answers for it, and one bonded the level after does not",
-              [governance()], ["slashed"], {"r": 30}, 360,
-              {"delegations.d1.amount": 610,
-               "delegations.d1.tranches": [{"level": 960, "amount": 210}, {"level": 961, "amount": 400}]},
-              delegations={"d1": {"validator": "v", "amount": 700,
-                                  "tranches": [{"level": 960, "amount": 300}, {"level": 961, "amount": 400}]}})
-        slash("a delegation to another validator is not touched",
-              [governance()], ["slashed"], {"r": 30}, 270, {"delegations.d1.amount": 700, "consensus_set.0.stake": 700},
-              delegations={"d1": {"validator": "w", "amount": 700, "tranches": [{"level": 60, "amount": 700}]}})
+        # -- a double vote on a proposal --------------------------------------
+        report("a double vote of level 960 on a proposal: it is marked, and its slash waits 400 levels and then the "
+               "next boundary, the one of level 1,500. The validator "
+               "keeps its stake, its delegator the two tranches, and the sender receives nothing yet",
+               [governance()], ["reported"], [waits(960)], {"protocol.0.double_votes.0.reported": True})
+        report("the sender is the validator it reports: it will receive the tenth like anyone",
+               [governance("v")], ["reported"], [waits(960, "v")])
+        poor = [{"address": "v", "stake": 3}, {"address": "w", "stake": 3}]
+        backed = lambda *tranches: {"d1": {                                                  # noqa: E731
+            "validator": "v", "amount": sum(amount for _, amount in tranches),
+            "tranches": [{"level": level, "amount": amount} for level, amount in tranches]}}
         leaving = lambda ended, validator="v": {"delegator": "d2", "validator": validator, "amount": 100,  # noqa: E731
                                                 "tranches": [{"level": 50, "amount": 100}],
-                                                "unbonding_from": ended, "release_at": ended + 300}
-        slash("a delegation that ended at the level of the offence still answers for it: it loses 30 of 100",
-              [governance()], ["slashed"], {"r": 30}, 510, {"delegation_unbonding.0.amount": 70,
-                                                           "delegation_unbonding.0.tranches.0.amount": 70},
-              delegation_unbonding=[leaving(960)])
-        slash("a delegation that ended the level before the offence does not, and neither does one that unbonds "
-              "from another validator",
-              [governance()], ["slashed"], {"r": 30}, 480, {"delegation_unbonding.0.amount": 100,
-                                                           "delegation_unbonding.1.amount": 100},
-              delegation_unbonding=[leaving(959), leaving(970, "w")])
-        slash("a delegation that unbonds weighs nothing: the weight comes down to the stake and the delegations "
-              "that are not unbonding",
-              [governance()], ["slashed"], {"r": 30}, 300, {"consensus_set.0.stake": 700},
-              delegations={}, delegation_unbonding=[leaving(970)])
-        slash("a weight that is already under what backs the validator stays where it is: nothing raises a weight "
-              "before the next snapshot",
-              [governance()], ["slashed"], {"r": 30}, 480, {"consensus_set.0.stake": 1000},
-              consensus_set=[{"address": "v", "stake": 1000}, {"address": "w", "stake": 3}])
-        slash("the sender is the validator that is slashed: it receives the tenth like anyone",
-              [governance("v")], ["slashed"], {"v": 30}, 480)
-        slash("a stake of 34: 10 are taken, 1 goes to the sender and 9 are burned",
-              [governance()], ["slashed"], {"r": 1}, 9, {"validators.0.stake": 24},
-              validators=[{"address": "v", "stake": 34}, {"address": "w", "stake": 3}], delegations={})
-        slash("a stake of 33: 9 are taken, the tenth of the sender is rounded down to nothing, and 9 are burned",
-              [governance()], ["slashed"], {}, 9, {"validators.0.stake": 24},
-              validators=[{"address": "v", "stake": 33}, {"address": "w", "stake": 3}], delegations={})
-        slash("a stake of 3 and tranches of 3 and 2: 30 parts in 100 of each is rounded down to nothing, the slash "
-              "takes nothing, and it fails",
-              [governance()], ["nothing_to_take"], {}, 0,
-              validators=[{"address": "v", "stake": 3}, {"address": "w", "stake": 3}],
-              consensus_set=[{"address": "v", "stake": 8}, {"address": "w", "stake": 3}],
-              delegations={"d1": {"validator": "v", "amount": 5,
-                                  "tranches": [{"level": 60, "amount": 3}, {"level": 90, "amount": 2}]}})
-        slash("a stake of 3 and a tranche of 4: the stake gives nothing, the tranche gives 1, and the slash is done",
-              [governance()], ["slashed"], {}, 1, {"validators.0.stake": 3, "delegations.d1.amount": 3,
-                                                  "consensus_set.0.stake": 6,
-                                                  "protocol.0.double_votes.0.punished": True},
-              validators=[{"address": "v", "stake": 3}, {"address": "w", "stake": 3}],
-              consensus_set=[{"address": "v", "stake": 7}, {"address": "w", "stake": 3}],
-              delegations={"d1": {"validator": "v", "amount": 4, "tranches": [{"level": 60, "amount": 4}]}})
-        slash("each tranche is rounded down on its own: two tranches of 3 lose nothing, where 6 in one tranche "
-              "would lose 1",
-              [governance()], ["slashed"], {"r": 30}, 270, {"delegations.d1.amount": 6},
-              delegations={"d1": {"validator": "v", "amount": 6,
-                                  "tranches": [{"level": 60, "amount": 3}, {"level": 90, "amount": 3}]}})
-
-        # -- a double vote on a proposal --------------------------------------
-        slash("the same double vote reported twice in one block: the second report finds it punished, and fails",
-              [governance(), governance("s")], ["slashed", "no_double_vote"], {"r": 30}, 480)
-        slash("a double vote that is punished already", [governance()], ["no_double_vote"], {}, 0,
-              protocol=[{"proposal_id": "p1", "double_votes": [
-                  {"voter": "v", "phase": "exploration", "level": 960, "punished": True}]}])
-        slash("a proposal that is not in the state", [governance(proposal="p9")], ["no_double_vote"], {}, 0)
-        slash("a validator that has no double vote on the proposal", [governance(voter="w")], ["no_double_vote"],
-              {}, 0)
-        two_phases = [{"proposal_id": "p0", "double_votes": []},
-                      {"proposal_id": "p1", "double_votes": [
-                          {"voter": "w", "phase": "exploration", "level": 700, "punished": False},
-                          {"voter": "v", "phase": "exploration", "level": 50, "punished": False},
-                          {"voter": "v", "phase": "adoption", "level": 960, "punished": False}]}]
-        slash("two double votes of one validator on one proposal, one in each phase, and one report: it punishes "
-              "the first one of the list alone, an offence of level 50, before any tranche was bonded, and the "
-              "other can still be reported",
-              [governance()], ["slashed"], {"r": 30}, 270,
-              {"validators.0.stake": 700, "delegations.d1.amount": 700, "consensus_set.0.stake": 1400,
-               "protocol.1.double_votes.0.punished": False, "protocol.1.double_votes.1.punished": True,
-               "protocol.1.double_votes.2.punished": False},
-              protocol=two_phases)
-        slash("two double votes of one validator on one proposal, one in each phase: a report punishes the first "
-              "one of the list, an offence of level 50, before any tranche was bonded; a second report punishes "
-              "the other, of level 960, and takes 30 parts in 100 of what the first one left",
-              [governance(), governance("s")], ["slashed", "slashed"], {"r": 30, "s": 21}, 669,
-              {"validators.0.stake": 490, "delegations.d1.amount": 490, "consensus_set.0.stake": 980,
-               "protocol.1.double_votes.1.punished": True, "protocol.1.double_votes.2.punished": True,
-               "protocol.1.double_votes.0.punished": False},
-              protocol=two_phases)
+                                                "unbonding_from": ended, "release_at": ended + 700}
+        report("a stake of 3 and tranches of 3 and 2: 30 parts in 100 of each is rounded down to nothing, the slash "
+               "would take nothing, and the report fails",
+               [governance()], ["nothing_to_take"], [], validators=poor, delegations=backed((60, 3), (90, 2)))
+        report("a stake of 3 and a tranche of 4: the stake gives nothing, the tranche gives 1, and the slash waits",
+               [governance()], ["reported"], [waits(960)], validators=poor, delegations=backed((60, 4)))
+        report("a stake of 3 and a tranche of 4 bonded at the level of the offence: it answers for it",
+               [governance()], ["reported"], [waits(960)], validators=poor, delegations=backed((960, 4)))
+        report("the same tranche bonded the level after: nothing answers for the offence",
+               [governance()], ["nothing_to_take"], [], validators=poor, delegations=backed((961, 4)))
+        report("a stake of 3 and a delegation that stopped weighing at the level of the offence: it still answers",
+               [governance()], ["reported"], [waits(960)], validators=poor, delegations={},
+               delegation_unbonding=[leaving(960)])
+        report("a delegation that stopped weighing the level before the offence does not, and neither does one that "
+               "unbonds from another validator",
+               [governance()], ["nothing_to_take"], [], validators=poor, delegations={},
+               delegation_unbonding=[leaving(959), leaving(970, "w")])
+        report("the same double vote reported twice in one block: the second report finds it reported, and fails",
+               [governance(), governance("s")], ["reported", "no_double_vote"], [waits(960)])
+        report("a double vote that is reported already", [governance()], ["no_double_vote"], [],
+               protocol=[{"proposal_id": "p1", "double_votes": [
+                   {"voter": "v", "phase": "exploration", "level": 960, "reported": True}]}])
+        report("a proposal that is not in the state", [governance(proposal="p9")], ["no_double_vote"], [])
+        report("a validator that has no double vote on the proposal", [governance(voter="w")], ["no_double_vote"], [])
+        report("a double vote that is `report_window_blocks` levels old: the last block in which it can be reported",
+               [governance()], ["reported"], [waits(700)], {"protocol.0.double_votes.0.reported": True},
+               protocol=[{"proposal_id": "p1", "double_votes": [
+                   {"voter": "v", "phase": "exploration", "level": 700, "reported": False}]}])
+        report("a double vote one level older, on a proposal that is still in the state: too old",
+               [governance()], ["too_old"], [],
+               protocol=[{"proposal_id": "p1", "double_votes": [
+                   {"voter": "v", "phase": "exploration", "level": 699, "reported": False}]}])
+        two_phases = lambda first: [{"proposal_id": "p0", "double_votes": []},               # noqa: E731
+                                    {"proposal_id": "p1", "double_votes": [
+                                        {"voter": "w", "phase": "exploration", "level": 700, "reported": False},
+                                        {"voter": "v", "phase": "exploration", "level": first, "reported": False},
+                                        {"voter": "v", "phase": "adoption", "level": 960, "reported": False}]}]
+        report("two double votes of one validator on one proposal, one in each phase, and one report: it is the one of "
+               "the first of the list alone, an offence of level 750, and the other can still be reported",
+               [governance()], ["reported"], [waits(750)],
+               {"protocol.1.double_votes.0.reported": False, "protocol.1.double_votes.1.reported": True,
+                "protocol.1.double_votes.2.reported": False}, protocol=two_phases(750))
+        report("two double votes of one validator on one proposal, one in each phase: a report names the first one of "
+               "the list, an offence of level 750; a second report names the other, of level 960. The two slashes "
+               "wait in the order of their reports",
+               [governance(), governance("s")], ["reported", "reported"], [waits(750), waits(960, "s")],
+               {"protocol.1.double_votes.1.reported": True, "protocol.1.double_votes.2.reported": True,
+                "protocol.1.double_votes.0.reported": False}, protocol=two_phases(750))
+        report("the same two, the first one too old to be reported: it hides nothing, and a report names the second",
+               [governance(), governance("s")], ["reported", "too_old"], [waits(960)],
+               {"protocol.1.double_votes.1.reported": False, "protocol.1.double_votes.2.reported": True},
+               protocol=two_phases(699))
 
         # -- two votes of the consensus --------------------------------------
-        slash("two endorsements of one validator, at one level and one round, for two blocks: the validator is "
-              "slashed for an offence of that level, and the vote is kept so that it is punished once",
-              [consensus(ballot("h1"), ballot("h2"))], ["slashed"], {"r": 30}, 480,
-              {"consensus_slashes": [{"validator": "v", "kind": "endorse", "level": 990, "round": 0}]})
-        slash("the same two votes reported twice, the second time in the other order: one offence, punished once",
-              [consensus(ballot("h1"), ballot("h2")), consensus(ballot("h2"), ballot("h1"), "s")],
-              ["slashed", "slashed_already"], {"r": 30}, 480)
-        slash("a preendorsement and an endorsement of one level and one round are two offences: each is punished",
-              [consensus(ballot("h1"), ballot("h2")),
-               consensus(ballot("h1", kind="preendorse"), ballot("h2", kind="preendorse"))],
-              ["slashed", "slashed"], {"r": 51}, 816,
-              {"validators.0.stake": 490,
-               "consensus_slashes": [{"validator": "v", "kind": "endorse", "level": 990, "round": 0},
-                                     {"validator": "v", "kind": "preendorse", "level": 990, "round": 0}]})
-        slash("the vote that is kept already is of round 0, and these two are of round 1: another offence, punished "
-              "too, and the vote that is kept names its round",
-              [consensus(ballot("h1", round_=1), ballot("h2", round_=1))], ["slashed"], {"r": 30}, 480,
-              {"consensus_slashes": [{"validator": "v", "kind": "endorse", "level": 990, "round": 0},
-                                     {"validator": "v", "kind": "endorse", "level": 990, "round": 1}]},
-              consensus_slashes=[{"validator": "v", "kind": "endorse", "level": 990, "round": 0}])
-        slash("twice the same vote: no offence", [consensus(ballot("h1"), ballot("h1"))], ["not_an_offence"], {}, 0)
-        slash("the votes of two validators", [consensus(ballot("h1"), ballot("h2", validator="w"))],
-              ["not_an_offence"], {}, 0)
-        slash("a preendorsement and an endorsement", [consensus(ballot("h1"), ballot("h2", kind="preendorse"))],
-              ["not_an_offence"], {}, 0)
-        slash("votes of two levels", [consensus(ballot("h1"), ballot("h2", level=991))], ["not_an_offence"], {}, 0)
-        slash("votes of two rounds", [consensus(ballot("h1"), ballot("h2", round_=1))], ["not_an_offence"], {}, 0)
-        slash("two votes of an address that is not a validator",
-              [consensus(ballot("h1", validator="z"), ballot("h2", validator="z"))], ["not_a_validator"], {}, 0)
-        slash("two votes of the level after the block: nothing can be reported before it happens",
-              [consensus(ballot("h1", level=1001), ballot("h2", level=1001))], ["not_yet"], {}, 0)
-        slash("two votes of the level of the block itself: they can be reported",
-              [consensus(ballot("h1", level=1000), ballot("h2", level=1000))], ["slashed"], {"r": 30}, 480)
-        slash("two votes that are `delegation_unbonding_blocks` levels old: the last block in which they can be "
-              "reported",
-              [consensus(ballot("h1", level=700), ballot("h2", level=700))], ["slashed"], {"r": 30}, 480,
-              {"consensus_slashes": [{"validator": "v", "kind": "endorse", "level": 700, "round": 0}]})
-        slash("two votes one level older: too old", [consensus(ballot("h1", level=699), ballot("h2", level=699))],
-              ["too_old"], {}, 0)
-        slash("an operation that breaks several rules names the first one of the list: these two votes are of an "
-              "address that is not a validator, and too old",
-              [consensus(ballot("h1", validator="z", level=1), ballot("h2", validator="z", level=1))],
-              ["not_a_validator"], {}, 0)
-        slash("and these two are of an address that is not a validator, and of the level after the block",
-              [consensus(ballot("h1", validator="z", level=1001), ballot("h2", validator="z", level=1001))],
-              ["not_a_validator"], {}, 0)
-        slash("votes of a validator whose stake and delegations give nothing to take: the report fails, and the "
-              "vote is not kept",
-              [consensus(ballot("h1", validator="w"), ballot("h2", validator="w"))], ["nothing_to_take"], {}, 0)
+        report("two endorsements of one validator, at one level and one round, for two blocks: its slash waits, for an "
+               "offence of that level, and the vote is kept so that it is punished once",
+               [consensus(ballot("h1"), ballot("h2"))], ["reported"], [waits(990)],
+               {"consensus_slashes": [{"validator": "v", "kind": "endorse", "level": 990, "round": 0}]})
+        report("the same two votes reported twice, the second time in the other order: one offence, and one slash",
+               [consensus(ballot("h1"), ballot("h2")), consensus(ballot("h2"), ballot("h1"), "s")],
+               ["reported", "slashed_already"], [waits(990)])
+        report("a preendorsement and an endorsement of one level and one round are two offences: each has its slash",
+               [consensus(ballot("h1"), ballot("h2")),
+                consensus(ballot("h1", kind="preendorse"), ballot("h2", kind="preendorse"))],
+               ["reported", "reported"], [waits(990), waits(990)],
+               {"consensus_slashes": [{"validator": "v", "kind": "endorse", "level": 990, "round": 0},
+                                      {"validator": "v", "kind": "preendorse", "level": 990, "round": 0}]})
+        report("the vote that is kept already is of round 0, and these two are of round 1: another offence, reported "
+               "too, and the vote that is kept names its round",
+               [consensus(ballot("h1", round_=1), ballot("h2", round_=1))], ["reported"], [waits(990)],
+               {"consensus_slashes": [{"validator": "v", "kind": "endorse", "level": 990, "round": 0},
+                                      {"validator": "v", "kind": "endorse", "level": 990, "round": 1}]},
+               consensus_slashes=[{"validator": "v", "kind": "endorse", "level": 990, "round": 0}])
+        report("a slash enters the end of the list, behind one that bites before it",
+               [consensus(ballot("h1"), ballot("h2"))], ["reported"], [waits(990)],
+               pending_slashes=[waits(800, "s", "w", 1250)])
+        report("twice the same vote: no offence", [consensus(ballot("h1"), ballot("h1"))], ["not_an_offence"], [])
+        report("the votes of two validators", [consensus(ballot("h1"), ballot("h2", validator="w"))],
+               ["not_an_offence"], [])
+        report("a preendorsement and an endorsement", [consensus(ballot("h1"), ballot("h2", kind="preendorse"))],
+               ["not_an_offence"], [])
+        report("votes of two levels", [consensus(ballot("h1"), ballot("h2", level=991))], ["not_an_offence"], [])
+        report("votes of two rounds", [consensus(ballot("h1"), ballot("h2", round_=1))], ["not_an_offence"], [])
+        report("two votes of an address that is not a validator",
+               [consensus(ballot("h1", validator="z"), ballot("h2", validator="z"))], ["not_a_validator"], [])
+        report("two votes of the level after the block: nothing can be reported before it happens",
+               [consensus(ballot("h1", level=1001), ballot("h2", level=1001))], ["not_yet"], [])
+        report("two votes of the level of the block itself: they can be reported",
+               [consensus(ballot("h1", level=1000), ballot("h2", level=1000))], ["reported"], [waits(1000)])
+        report("two votes that are `report_window_blocks` levels old: the last block in which they can be reported",
+               [consensus(ballot("h1", level=700), ballot("h2", level=700))], ["reported"], [waits(700)],
+               {"consensus_slashes": [{"validator": "v", "kind": "endorse", "level": 700, "round": 0}]})
+        report("two votes one level older: too old", [consensus(ballot("h1", level=699), ballot("h2", level=699))],
+               ["too_old"], [])
+        report("an operation that breaks several rules names the first one of the list: these two votes are of an "
+               "address that is not a validator, and too old",
+               [consensus(ballot("h1", validator="z", level=1), ballot("h2", validator="z", level=1))],
+               ["not_a_validator"], [])
+        report("and these two are of an address that is not a validator, and of the level after the block",
+               [consensus(ballot("h1", validator="z", level=1001), ballot("h2", validator="z", level=1001))],
+               ["not_a_validator"], [])
+        report("votes of a validator whose stake and delegations give nothing to take: the report fails, and the "
+               "vote is not kept",
+               [consensus(ballot("h1", validator="w"), ballot("h2", validator="w"))], ["nothing_to_take"], [])
+
+        # -- the last levels ---------------------------------------------------
+        top = INT_MAX - INT_MAX % 500                                       # the last boundary there is
+        late = lambda level, round_=0: consensus(ballot("h1", level=level, round_=round_),      # noqa: E731
+                                                 ballot("h2", level=level, round_=round_))
+        report("an offence reported in the block of level 1,100, the last one whose slashes are due at level 1,500",
+               [late(1100)], ["reported"], [waits(1100)], level=1100)
+        report("one level later, and the slash is due a period later", [late(1101)], ["reported"],
+               [waits(1101, due=2000)], level=1101)
+        report("an offence reported at the last level at which its slash can still be due",
+               [late(top - 400)], ["reported"], [waits(top - 400, due=top)], level=top - 400)
+        report("one level later: its slash would be due above 2^63 - 1, and the report fails; a double vote on a "
+               "proposal is not marked either",
+               [late(top - 399), governance()], ["due_out_of_range", "due_out_of_range"], [],
+               {"protocol.0.double_votes.0.reported": False}, level=top - 399,
+               protocol=[{"proposal_id": "p1", "double_votes": [
+                   {"voter": "v", "phase": "exploration", "level": top - 500, "reported": False}]}])
+
+        # -- as many pending slashes as a validator can have -------------------
+        bound = LIMITS["pending_slashes_per_validator"]
+        full = [waits(700 + n, "s", due=1200) for n in range(bound)]
+        three = [{"address": "v", "stake": 1000}, {"address": "w", "stake": 3}, {"address": "x", "stake": 1000}]
+        report("a validator that has 61 pending slashes, reported three times: the first report takes its 62nd place, "
+               "and the two others the last two, and hold `ended_from`, a window before this level",
+               [consensus(ballot("h1", round_=n), ballot("h2", round_=n)) for n in range(3)], ["reported"] * 3,
+               [waits(990), {**waits(990), "ended_from": 700}, {**waits(990), "ended_from": 700}],
+               pending_slashes=full[3:])
+        report("a validator that has 63 pending slashes, reported twice: the first report takes its last place, and "
+               "the second fails and keeps nothing of its votes",
+               [consensus(ballot("h1"), ballot("h2")), consensus(ballot("h1", round_=1), ballot("h2", round_=1), "s")],
+               ["reported", "pending_full"], [{**waits(990), "ended_from": 700}],
+               {"consensus_slashes": [{"validator": "v", "kind": "endorse", "level": 990, "round": 0}]},
+               pending_slashes=full[1:])
+        report("a validator that has 64 pending slashes, and another that has none: the reports against the first "
+               "fail, a double vote on a proposal among them, which stays unreported, and the one against the second "
+               "is recorded; the same offence reported again takes no place",
+               [consensus(ballot("h1"), ballot("h2")), governance(),
+                consensus(ballot("h1", "x"), ballot("h2", "x")), consensus(ballot("h2", "x"), ballot("h1", "x"), "s")],
+               ["pending_full", "pending_full", "reported", "slashed_already"], [waits(990, validator="x")],
+               {"protocol.0.double_votes.0.reported": False,
+                "consensus_slashes": [{"validator": "x", "kind": "endorse", "level": 990, "round": 0}]},
+               validators=three, pending_slashes=full)
+        for level, ended_from in ((299, 0), (300, 0), (301, 1)):
+            report(f"the 63rd pending slash of a validator, reported at level {level}: its `ended_from` is {ended_from}"
+                   f"{', and never below 0' if level < 300 else ''}",
+                   [consensus(ballot("h1", level=290), ballot("h2", level=290))], ["reported"],
+                   [{**waits(290, due=1000), "ended_from": ended_from}], level=level,
+                   pending_slashes=[waits(200, "s", due=1000)] * (bound - 2))
+        # What a slash of one of the last two places could take is looked at with what it reaches.
+        nearly, held = full[:bound - 2], lambda level, amount=100: {"d1": {                  # noqa: E731
+            "validator": "v", "amount": amount, "tranches": [{"level": level, "amount": amount}]}}
+        since = lambda ended_from, offence, due: [{**waits(offence, due=due), "ended_from": ended_from}]   # noqa: E731
+        votes = lambda level: [consensus(ballot("h1", level=level), ballot("h2", level=level))]            # noqa: E731
+        report("the 63rd report, at level 650, for an offence of level 590, against a stake of 3: the delegation of "
+               "level 600 did not back that offence, and the snapshot of level 1,000, the last one before the slash "
+               "bites at level 1,500, will count it. The slash is recorded",
+               votes(590), ["reported"], since(350, 590, 1500), level=650, validators=poor, delegations=held(600),
+               pending_slashes=nearly)
+        report("the same with 61 pending slashes: the report takes the 62nd place, and there is nothing to take",
+               votes(590), ["nothing_to_take"], [], level=650, validators=poor, delegations=held(600),
+               pending_slashes=nearly[1:])
+        report("the 63rd report again, where the delegation is of level 601: no snapshot counts it before that slash "
+               "bites",
+               votes(590), ["nothing_to_take"], [], level=650, validators=poor, delegations=held(601),
+               pending_slashes=nearly)
+        report("and where a tranche of 3 is all that the slash would reach",
+               votes(590), ["nothing_to_take"], [], level=650, validators=poor, delegations=held(600, 3),
+               pending_slashes=nearly)
+        left = lambda level: [{"delegator": "d2", **held(level)["d1"], "unbonding_from": 1000,             # noqa: E731
+                               "release_at": 2000}]
+        report("the 63rd report, at level 1,300, for an offence of level 1,100: a delegation that weighed stopped at "
+               "level 1,000, a window before this report, and answers",
+               votes(1100), ["reported"], since(1000, 1100, 2000), level=1300, validators=poor, delegations={},
+               delegation_unbonding=left(100), pending_slashes=nearly)
+        report("the same one level later: that delegation stopped weighing too long ago",
+               votes(1100), ["nothing_to_take"], [], level=1301, validators=poor, delegations={},
+               delegation_unbonding=left(100), pending_slashes=nearly)
+        report("the same at level 1,300, where the delegation had not weighed before it stopped",
+               votes(1100), ["nothing_to_take"], [], level=1300, validators=poor, delegations={},
+               delegation_unbonding=left(101), pending_slashes=nearly)
+        report("an offence that is reported already, of a validator that has 64 pending slashes: the report fails for "
+               "the offence, which is looked at first",
+               [consensus(ballot("h1"), ballot("h2"))], ["slashed_already"], [], pending_slashes=full,
+               consensus_slashes=[{"validator": "v", "kind": "endorse", "level": 990, "round": 0}])
+        report("a validator that has 64 pending slashes and nothing left to take: its places are looked at first",
+               [consensus(ballot("h1"), ballot("h2"))], ["pending_full"], [], pending_slashes=full, validators=poor,
+               delegations={})
+        report("a slash that would be due above 2^63 - 1, of a validator that has 64 pending slashes and nothing left "
+               "to take: the level is looked at before both",
+               [late(top - 1)], ["due_out_of_range"], [], level=top - 1, validators=poor, delegations={},
+               pending_slashes=[waits(top - 10, "s", due=top) for _ in range(bound)])
 
         # -- two attestations ------------------------------------------------
         pair = {"x1": statement({"country": "BE"}, 1000), "x2": statement({"country": "FR"}, 250, 600)}
@@ -2101,15 +2390,283 @@ class Builder(Vectors):
               [contradiction("x2", "x1")], ["not_at_once"], {}, 0,
               attestations={"x1": statement(1, 100, 500, revoked_at=550), "x2": statement(2, 100, 551)})
 
+    def matures(self) -> None:
+        """What matures in the block of level 1,500, a boundary, and what is
+        released there, on the tables its transactions left. The last
+        snapshot is the one of level 1,000: with a wait of 400 levels it
+        counted the tranches of level 600 and below. What is due at level
+        1,500 was asked at the levels 601 to 1,100. Addresses are short names,
+        in their order."""
+        def tables(**changes: Any) -> dict:
+            base = {
+                "balances": {"r": 5}, "validators": [{"address": "v", "stake": 1000}, {"address": "w", "stake": 500}],
+                "consensus_set": [{"address": "v", "stake": 1700}, {"address": "w", "stake": 500}],
+                "delegations": {"d1": held((60, 300), (90, 400))}, "delegation_unbonding": [], "pending_slashes": []}
+            return copy({**base, **changes})
+
+        held = lambda *tranches, validator="v", **more: {                                    # noqa: E731
+            "validator": validator, "amount": sum(amount for _, amount in tranches),
+            "tranches": [{"level": level, "amount": amount} for level, amount in tranches], **more}
+        gone = lambda delegator, ended, *tranches, validator="v", hold=1000: {               # noqa: E731
+            "delegator": delegator, **held(*tranches, validator=validator), "unbonding_from": ended,
+            "release_at": ended + hold}
+        weighs = lambda v, w=500: [{"address": "v", "stake": v}, {"address": "w", "stake": w}]     # noqa: E731
+        due = lambda offence, reporter="r", validator="v", level=1500: {                     # noqa: E731
+            "validator": validator, "offence": offence, "reporter": reporter, "due": level}
+        bit = lambda received, burned, reporter="r", validator="v": {                        # noqa: E731
+            "validator": validator, "reporter": reporter, "received": received, "burned": burned}
+
+        def mature(why: str, bitten: list = [], stopped: list = [], released: list = [],
+                   after: dict | None = None, level: int = 1500, hold: int = 1000, **before: Any) -> None:
+            start = {"level": level, "weight_period_blocks": 500, "backup_key_delay_blocks": 400,
+                     "delegation_unbonding_blocks": hold, **tables(**before)}
+            result = sch.mature(start)
+            expected = {**tables(**before), **copy(after or {}), "bitten": bitten, "stopped": stopped,
+                        "released": released, "burned": sum(slash["burned"] for slash in bitten)}
+            assert result == expected, (why, {name: (result[name], expected[name]) for name in result
+                                              if result[name] != expected[name]})
+            # The weights of the tables are those a state could hold, before and afterwards.
+            for held_by in (start, result):
+                assert all(entry["stake"] == validator["stake"] + sch.weighed(
+                    {"constants": start, "delegations": held_by["delegations"]}, (level - 1) // 500 * 500,
+                    entry["address"]) for validator, entry in zip(held_by["validators"], held_by["consensus_set"])), why
+            self.matured.append({"why": why, "before": start, "then": result})
+
+        # -- one slash ----------------------------------------------------------
+        mature("a level that is no boundary: nothing is due there, and a slash, an end and a release of the next "
+               "boundary stay where they are", level=1499,
+               delegations={"d1": held((60, 300), (90, 400), ends_at=1500)},
+               delegation_unbonding=[gone("d2", 500, (50, 100))], pending_slashes=[due(601)])
+        mature("nothing is due at this boundary: what was asked after level 1,100 is due at the next one",
+               delegations={"d1": held((60, 300), (90, 400), ends_at=2000)},
+               delegation_unbonding=[gone("d2", 1000, (50, 100))], pending_slashes=[due(1101, level=2000)])
+        mature("a slash for an offence of level 690 bites: the validator loses 300 of its stake of 1,000, of which 30 "
+               "go to the reporter and 270 are burned; both tranches of its delegator were bonded before and lose 90 "
+               "and 120, which are burned; its weight goes down by all that is taken, 510",
+               [bit(30, 480)], after={
+                   "balances": {"r": 35}, "validators": weighs(700), "consensus_set": weighs(1190),
+                   "delegations": {"d1": held((60, 210), (90, 280))}, "pending_slashes": []},
+               pending_slashes=[due(690)])
+        mature("a tranche bonded at the level of the offence answers for it, and one bonded the level after does not. "
+               "The last snapshot counted neither: the weight goes down by what the stake loses",
+               [bit(30, 360)], after={
+                   "balances": {"r": 35}, "validators": weighs(700), "consensus_set": weighs(700),
+                   "delegations": {"d1": held((690, 210), (691, 400))}, "pending_slashes": []},
+               delegations={"d1": held((690, 300), (691, 400))}, consensus_set=weighs(1000),
+               pending_slashes=[due(690)])
+        mature("two tranches that answer, of which the last snapshot counted the one of level 600 and not the one of "
+               "level 601: the weight goes down by 300 and 90, and not by the 120 of the second",
+               [bit(30, 480)], after={
+                   "balances": {"r": 35}, "validators": weighs(700), "consensus_set": weighs(910),
+                   "delegations": {"d1": held((600, 210), (601, 280))}, "pending_slashes": []},
+               delegations={"d1": held((600, 300), (601, 400))}, consensus_set=weighs(1300),
+               pending_slashes=[due(690)])
+        mature("a delegation to another validator is not touched",
+               [bit(30, 270)], after={
+                   "balances": {"r": 35}, "validators": weighs(700), "consensus_set": weighs(700, 1200),
+                   "pending_slashes": []},
+               delegations={"d1": held((60, 700), validator="w")}, consensus_set=weighs(1000, 1200),
+               pending_slashes=[due(690)])
+        mature("a delegation that stopped weighing at the level of the offence still answers for it, and loses 30 of "
+               "100; one that stopped a period before does not, and returns whole; neither does one that unbonds from "
+               "another validator. None of them weighs, and the weight goes down by what the others lose",
+               [bit(30, 510)], after={
+                   "balances": {"r": 35, "d2": 100}, "validators": weighs(700), "consensus_set": weighs(1190),
+                   "delegations": {"d1": held((60, 210), (90, 280))}, "pending_slashes": [],
+                   "delegation_unbonding": [gone("d3", 1000, (50, 70)), gone("d4", 1000, (50, 100), validator="w")]},
+               released=["d2"], delegation_unbonding=[
+                   gone("d2", 500, (50, 100)), gone("d3", 1000, (50, 100)),
+                   gone("d4", 1000, (50, 100), validator="w")], pending_slashes=[due(1000)])
+        mature("the reporter is the validator that is slashed: it receives the tenth like anyone",
+               [bit(30, 480, "v")], after={
+                   "balances": {"r": 5, "v": 30}, "validators": weighs(700), "consensus_set": weighs(1190),
+                   "delegations": {"d1": held((60, 210), (90, 280))}, "pending_slashes": []},
+               pending_slashes=[due(690, "v")])
+        mature("a stake of 34: 10 are taken, 1 goes to the reporter and 9 are burned",
+               [bit(1, 9)], after={"balances": {"r": 6}, "validators": weighs(24), "consensus_set": weighs(24),
+                                   "pending_slashes": []},
+               validators=weighs(34), consensus_set=weighs(34), delegations={}, pending_slashes=[due(690)])
+        mature("a stake of 33: 9 are taken, the tenth of the reporter is rounded down to nothing, and 9 are burned",
+               [bit(0, 9)], after={"validators": weighs(24), "consensus_set": weighs(24), "pending_slashes": []},
+               validators=weighs(33), consensus_set=weighs(33), delegations={}, pending_slashes=[due(690)])
+        mature("a stake of 3 and tranches of 3 and 2, which slashes before this one have left: it takes nothing, "
+               "leaves the list, and changes nothing else",
+               [bit(0, 0)], after={"pending_slashes": []}, validators=weighs(3), consensus_set=weighs(8),
+               delegations={"d1": held((60, 3), (90, 2))}, pending_slashes=[due(690)])
+        mature("a stake of 3 and a tranche of 4: the stake gives nothing, and the tranche gives 1",
+               [bit(0, 1)], after={"consensus_set": weighs(6), "delegations": {"d1": held((60, 3))},
+                                   "pending_slashes": []},
+               validators=weighs(3), consensus_set=weighs(7), delegations={"d1": held((60, 4))},
+               pending_slashes=[due(690)])
+        mature("each tranche is rounded down on its own: two tranches of 3 lose nothing, where 6 in one tranche would "
+               "lose 1",
+               [bit(30, 270)], after={"balances": {"r": 35}, "validators": weighs(700), "consensus_set": weighs(706),
+                                      "pending_slashes": []},
+               delegations={"d1": held((60, 3), (90, 3))}, consensus_set=weighs(1006), pending_slashes=[due(690)])
+
+        # -- several slashes in one block ------------------------------------------
+        tranches = {"d1": held((60, 333), (350, 777))}
+        mature("two slashes of one validator bite in one block, in the order of the list: the first is for an offence "
+               "of level 500 and reaches both tranches, the second for one of level 320 and reaches the first alone. "
+               "Each takes its share of what is left, and each reporter receives the tenth of its own",
+               [bit(30, 602), bit(21, 259, "s")], after={
+                   "balances": {"r": 35, "s": 21}, "validators": weighs(490), "consensus_set": weighs(1198),
+                   "delegations": {"d1": held((60, 164), (350, 544))}, "pending_slashes": []},
+               delegations=tranches, consensus_set=weighs(2110), pending_slashes=[due(500), due(320, "s")])
+        mature("the same two in the other order: the first reporter is now the second, and receives less",
+               [bit(30, 369, "s"), bit(21, 492)], after={
+                   "balances": {"r": 26, "s": 30}, "validators": weighs(490), "consensus_set": weighs(1198),
+                   "delegations": {"d1": held((60, 164), (350, 544))}, "pending_slashes": []},
+               delegations=tranches, consensus_set=weighs(2110), pending_slashes=[due(320, "s"), due(500)])
+        mature("two slashes of two validators bite, and one that is due at the next boundary waits",
+               [bit(30, 480), bit(15, 135, "s", "w")], after={
+                   "balances": {"r": 35, "s": 15}, "validators": weighs(700, 350), "consensus_set": weighs(1190, 350),
+                   "delegations": {"d1": held((60, 210), (90, 280))}, "pending_slashes": [due(1101, level=2000)]},
+               pending_slashes=[due(690), due(695, "s", "w"), due(1101, level=2000)])
+
+        # -- delegations that stop weighing -----------------------------------------
+        mature("a delegation whose end is due at this level stops weighing: it leaves `delegations` for the end of "
+               "`delegation_unbonding`, to be released 1,000 levels later, and the weight goes down by the 700 that "
+               "the last snapshot counted of it",
+               stopped=["d1"], after={
+                   "consensus_set": weighs(1000), "delegations": {},
+                   "delegation_unbonding": [gone("d9", 1000, (10, 5)), gone("d1", 1500, (60, 300), (90, 400))]},
+               delegations={"d1": held((60, 300), (90, 400), ends_at=1500)},
+               delegation_unbonding=[gone("d9", 1000, (10, 5))])
+        mature("a delegation whose second tranche the last snapshot did not count: the weight goes down by the first",
+               stopped=["d1"], after={"consensus_set": weighs(1000), "delegations": {},
+                                      "delegation_unbonding": [gone("d1", 1500, (600, 300), (601, 400))]},
+               delegations={"d1": held((600, 300), (601, 400), ends_at=1500)}, consensus_set=weighs(1300))
+        mature("three delegations end in one block, two of them to one validator: they stop weighing in the order of "
+               "the addresses of their delegators, and one whose end is due later stays",
+               stopped=["d1", "d2", "d4"], after={
+                   "consensus_set": weighs(1010, 500), "delegations": {"d3": held((60, 10), ends_at=2000)},
+                   "delegation_unbonding": [gone("d1", 1500, (90, 2)), gone("d2", 1500, (70, 3), validator="w"),
+                                            gone("d4", 1500, (60, 1))]},
+               delegations={"d4": held((60, 1), ends_at=1500), "d2": held((70, 3), validator="w", ends_at=1500),
+                            "d3": held((60, 10), ends_at=2000), "d1": held((90, 2), ends_at=1500)},
+               consensus_set=weighs(1013, 503))
+        mature("this block takes the next snapshot once all this is done, and what is gone is still counted by the one "
+               "of level 1,000: a delegation that ends takes from the weight its tranche of level 600, and not the one "
+               "of level 1,100, whose wait is over at this level",
+               stopped=["d1"], after={
+                   "consensus_set": weighs(1000), "delegations": {},
+                   "delegation_unbonding": [gone("d1", 1500, (600, 300), (1100, 400))]},
+               delegations={"d1": held((600, 300), (1100, 400), ends_at=1500)}, consensus_set=weighs(1300))
+
+        # -- in one block, the order of the three ------------------------------------
+        mature("a slash and an end in one block: the slash finds the delegation before it stops weighing, and what "
+               "unbonds is what the slash left",
+               [bit(30, 480)], ["d1"], after={
+                   "balances": {"r": 35}, "validators": weighs(700), "consensus_set": weighs(700), "delegations": {},
+                   "delegation_unbonding": [gone("d1", 1500, (60, 210), (90, 280))], "pending_slashes": []},
+               delegations={"d1": held((60, 300), (90, 400), ends_at=1500)}, pending_slashes=[due(690)])
+        mature("a slash that bites in the block that releases a delegation that answers for it: the offence is of the "
+               "level at which the delegation stopped weighing, and was reported at the last level of its window. The "
+               "slash comes first, and 70 of 100 return",
+               [bit(30, 300)], released=["d2"], after={
+                   "balances": {"r": 35, "d2": 70}, "validators": weighs(700), "consensus_set": weighs(700),
+                   "delegation_unbonding": [], "pending_slashes": []},
+               delegations={}, delegation_unbonding=[gone("d2", 500, (50, 100))], consensus_set=weighs(1000),
+               pending_slashes=[due(500)])
+        mature("two delegations return, one of them of a delegator that has another one: a slash of their validator "
+               "does not reach them, since they stopped weighing before the offence, and takes 30 of the 100 of one "
+               "that stopped after it, and that stays held",
+               [bit(30, 510)], released=["d1", "d3"], after={
+                   "balances": {"r": 35, "d1": 40, "d3": 7}, "validators": weighs(700),
+                   "consensus_set": weighs(1190), "delegations": {"d1": held((60, 210), (90, 280))},
+                   "delegation_unbonding": [gone("d2", 1000, (50, 70))], "pending_slashes": []},
+               delegation_unbonding=[gone("d1", 500, (20, 40)), gone("d3", 500, (20, 7)), gone("d2", 1000, (50, 100))],
+               pending_slashes=[due(690)])
+
+        # -- a slash that took one of the last two places
+        two = {"delegations": {"d1": held((600, 300), (601, 400))}, "consensus_set": weighs(1300)}
+        far = lambda offence, ended_from, level=1500: {                                      # noqa: E731
+            **due(offence, level=level), "ended_from": ended_from}
+        mature("a slash that holds `ended_from`, for an offence of level 590: it takes from the tranche of level 600, "
+               "bonded after the offence, that the last snapshot counted, and not from the one of level 601",
+               [bit(30, 360)], after={
+                   "balances": {"r": 35}, "validators": weighs(700), "consensus_set": weighs(910),
+                   "delegations": {"d1": held((600, 210), (601, 400))}, "pending_slashes": []},
+               pending_slashes=[far(590, 350)], **two)
+        mature("two slashes for that offence in one block, the first without `ended_from`: it takes from the stake "
+               "alone, and the second from the stake and from that tranche",
+               [bit(30, 270), bit(21, 279)], after={
+                   "balances": {"r": 56}, "validators": weighs(490), "consensus_set": weighs(700),
+                   "delegations": {"d1": held((600, 210), (601, 400))}, "pending_slashes": []},
+               pending_slashes=[due(590), far(590, 350)], **two)
+        mature("an offence that both tranches backed: a slash that holds `ended_from` takes its share of each once",
+               [bit(30, 480)], after={
+                   "balances": {"r": 35}, "validators": weighs(700), "consensus_set": weighs(910),
+                   "delegations": {"d1": held((600, 210), (601, 280))}, "pending_slashes": []},
+               pending_slashes=[far(690, 400)], **two)
+        alone = {"delegations": {}, "consensus_set": weighs(1000)}
+        mature("a slash that holds an `ended_from` of 1,000, at level 2,000, for an offence of level 1,200. Of three "
+               "delegations that had stopped weighing before the offence, it takes from the one that stopped at level "
+               "1,000, of its tranche of level 100, that the snapshot of level 500 counted, and not of the one of "
+               "level 101; and nothing from the one that stopped at level 500, nor from the one of another validator",
+               [bit(30, 300)], after={
+                   "balances": {"r": 35}, "validators": weighs(700), "consensus_set": weighs(700),
+                   "delegation_unbonding": [gone("d2", 500, (50, 100), hold=1600),
+                                            gone("d3", 1000, (100, 70), (101, 100), hold=1600),
+                                            gone("d4", 1000, (100, 100), validator="w", hold=1600)],
+                   "pending_slashes": []},
+               level=2000, hold=1600, pending_slashes=[far(1200, 1000, 2000)], delegation_unbonding=[
+                   gone("d2", 500, (50, 100), hold=1600), gone("d3", 1000, (100, 100), (101, 100), hold=1600),
+                   gone("d4", 1000, (100, 100), validator="w", hold=1600)], **alone)
+        mature("the same with an `ended_from` of 1,001: the stake alone is left to it",
+               [bit(30, 270)], after={
+                   "balances": {"r": 35}, "validators": weighs(700), "consensus_set": weighs(700),
+                   "pending_slashes": []},
+               level=2000, hold=1600, pending_slashes=[far(1200, 1001, 2000)],
+               delegation_unbonding=[gone("d3", 1000, (100, 100), hold=1600)], **alone)
+        mature("two delegations stopped weighing at level 1,000, and their `release_at` is this level, 1,800. A slash "
+               "that holds an `ended_from` of 1,000 waits, for an offence of after it: it holds the one that had "
+               "weighed, and the other one returns",
+               released=["d3"], after={"balances": {"r": 5, "d3": 8},
+                                       "delegation_unbonding": [gone("d2", 1000, (100, 50), hold=800)]},
+               level=1800, hold=800, pending_slashes=[far(1200, 1000, 2000)], delegation_unbonding=[
+                   gone("d2", 1000, (100, 50), hold=800), gone("d3", 1000, (101, 8), hold=800)], **alone)
+
+        # -- what a slash that waits holds past its `release_at`, with the shortest hold of a period of 500 levels
+        # and a window of 300
+        late = lambda delegator, *tranches, validator="v": gone(                             # noqa: E731
+            delegator, 500, *tranches, validator=validator, hold=800)
+        none = {"delegations": {}, "consensus_set": weighs(1000)}
+        mature("three delegations stopped weighing at level 500, and their `release_at` is this level. A slash of "
+               "their validator for an offence of that level 500 bites at the next boundary: it holds the one whose "
+               "tranche is of that very level, and the other two return, the one bonded a level later and the one of "
+               "another validator",
+               released=["d3", "d4"], after={"balances": {"r": 5, "d3": 8, "d4": 9},
+                                             "delegation_unbonding": [late("d2", (500, 100))]},
+               level=1300, hold=800, pending_slashes=[due(500)], **none,
+               delegation_unbonding=[late("d2", (500, 100)), late("d3", (501, 8)), late("d4", (50, 9), validator="w")])
+        mature("between that level and the boundary: it stays held",
+               level=1499, hold=800, pending_slashes=[due(500)], **none, delegation_unbonding=[late("d2", (500, 100))])
+        mature("at the boundary the slash bites, and what it leaves of the delegation returns in the same block, 200 "
+               "levels past its `release_at`. A slash for an offence of level 501 still waits, and does not hold it",
+               [bit(30, 300)], released=["d2"], after={
+                   "balances": {"r": 35, "d2": 70}, "validators": weighs(700), "consensus_set": weighs(700),
+                   "delegation_unbonding": [], "pending_slashes": [due(501, level=2000)]},
+               hold=800, delegations={}, consensus_set=weighs(1000), delegation_unbonding=[late("d2", (50, 100))],
+               pending_slashes=[due(500), due(501, level=2000)])
+        mature("two slashes reach one delegation, and bite at two boundaries: it is held until the second",
+               [bit(30, 300)], after={
+                   "balances": {"r": 35}, "validators": weighs(700), "consensus_set": weighs(700),
+                   "delegation_unbonding": [late("d2", (50, 70))], "pending_slashes": [due(499, level=2000)]},
+               hold=800, delegations={}, consensus_set=weighs(1000), delegation_unbonding=[late("d2", (50, 100))],
+               pending_slashes=[due(500), due(499, level=2000)])
+
     # -- chapter 2: a whole block ------------------------------------------------
 
     def due_state(self) -> dict:
-        """A state of level 1,199 in which something is due at the next
-        level for every step of a block: a bond to return, a delegation to
-        release, phases that end on both tracks, a proposal and a slashed
-        vote that leave, and the snapshot of an epoch."""
+        """A state of level 1,499 in which something is due at the next
+        level for every step of a block: a delegation that stops weighing, a
+        bond to return, a delegation to release, phases that end on both
+        tracks, a proposal and a slashed vote that leave, and the snapshot
+        of a period, which counts a tranche for the first time."""
         a, b, c, q = (self.account(100 + i) for i in range(4))
-        d, e, f, g, late = (self.account(n) for n in (110, 120, 130, 135, 137))
+        d, e, f, g, late, early = (self.account(n) for n in (110, 120, 130, 135, 137, 139))
         one, two, treasury = (self.address(n) for n in (1, 2, 9))
         hex_of = lambda pair: pair * 48                                                      # noqa: E731
         bond = CONSTANTS_OF_THE_VECTORS
@@ -2128,82 +2685,92 @@ class Builder(Vectors):
                     "bond": bond["treasury_bond"]}
 
         def over(proposal: dict) -> dict:
-            """The same proposal, rejected at level 900: it holds no bond any more."""
-            return {**{name: value for name, value in proposal.items() if name != "bond"}, "ended_at": 900}
+            """The same proposal, rejected at level 1,200: it holds no bond any more."""
+            return {**{name: value for name, value in proposal.items() if name != "bond"}, "ended_at": 1200}
 
         return self.with_supply({
-            "level": 1199, "chain_id": "kern-devnet", "state_root_function": "json", "total_supply": 0,
+            "level": 1499, "chain_id": "kern-devnet", "state_root_function": "json", "total_supply": 0,
             "treasury_address": treasury, "guardians": self.guardians(),
             "balances": {a: 12_345, b: 1, d: 900_000, e: 77, f: 5_000, one: 70_000_000_000_000, two: 1,
                          treasury: 14_000_000_000_000},
-            "nonces": {a: 6, b: 3, c: 1, d: 3, e: 5, f: 2, g: 2, late: 1},
+            "nonces": {a: 6, b: 3, c: 1, d: 3, e: 5, f: 2, g: 2, late: 2, early: 2},
             "contracts": {},
             "keys": {
                 a: [self.key_entry(0, 100)], b: [self.key_entry(0, 101)],
                 c: [self.key_entry(0, 102)], q: [self.key_entry(0, 103)],
                 d: [self.key_entry(12, 110)], e: [self.key_entry(50, 120)],
                 f: [self.key_entry(90, 130)], g: [self.key_entry(95, 135)],
-                late: [self.key_entry(1150, 137)],
+                late: [self.key_entry(1100, 137)], early: [self.key_entry(981, 139)],
             },
             "validators": [{"address": a, "stake": 400_000_000}, {"address": b, "stake": 300_000_000},
                            {"address": c, "stake": 200_000_000}, {"address": q, "stake": 1}],
             "consensus_set": [{"address": a, "stake": 500_000_000}, {"address": b, "stake": 300_000_000},
                               {"address": c, "stake": 200_000_000}, {"address": q, "stake": 1}],
-            "draw_hash": "c3" * 48,                       # the hash of the block of level 1,079
-            "draw_weights": [{"address": a, "stake": 500_000_040}, {"address": b, "stake": 300_000_500},
+            # At level 999 the delegation of 40 that the block of level 1,000 ended still weighed.
+            "previous_consensus_set": [{"address": a, "stake": 500_000_040}, {"address": b, "stake": 300_000_000},
+                                       {"address": c, "stake": 200_000_000}, {"address": q, "stake": 1}],
+            "draw_seed": "c3" * 48,                       # the bits of the blocks up to level 1,399
+            "draw_bits": "96" * 48,                       # those of the blocks up to level 1,498
+            "draw_weights": [{"address": a, "stake": 500_000_000}, {"address": b, "stake": 300_000_000},
                              {"address": c, "stake": 200_000_000}, {"address": q, "stake": 1}],
             "delegations": {
                 e: {"validator": a, "amount": 100_000_000,
                     "tranches": [{"level": 60, "amount": 40_000_000}, {"level": 90, "amount": 60_000_000}]},
-                late: {"validator": c, "amount": 1_000_000_000, "tranches": [{"level": 1150, "amount": 1_000_000_000}]},
+                # The snapshot of level 1,000 counted the tranches of level 600 and below, and the one of level 1,500
+                # counts those of level 1,100 and below.
+                late: {"validator": c, "amount": 1_000_000_000,
+                       "tranches": [{"level": 1100, "amount": 600_000_000}, {"level": 1101, "amount": 400_000_000}]},
+                early: {"validator": a, "amount": 300, "tranches": [{"level": 981, "amount": 300}], "ends_at": 1500},
             },
             "delegation_unbonding": [
                 {"delegator": f, "validator": b, "amount": 500, "tranches": [{"level": 100, "amount": 500}],
-                 "unbonding_from": 900, "release_at": 1200},
+                 "unbonding_from": 500, "release_at": 1500},
                 {"delegator": g, "validator": a, "amount": 40, "tranches": [{"level": 96, "amount": 40}],
-                 "unbonding_from": 960, "release_at": 1260},
+                 "unbonding_from": 1000, "release_at": 2000},
             ],
             "attestations": {
                 hex_of("a1"): {"issuer": d, "schema_id": "kyc.basic", "subject": "subject-1",
                                "claim": {"country": "BE", "level": 2}, "bond": 1000, "issued_at": 500,
                                "slashed": False},
                 hex_of("a2"): {"issuer": d, "schema_id": "kyc.basic", "subject": "subject-2", "claim": {},
-                               "bond": 250, "issued_at": 500, "revoked_at": 1050, "slashed": False},
+                               "bond": 250, "issued_at": 500, "revoked_at": 1350, "slashed": False},
                 hex_of("a3"): {"issuer": e, "schema_id": "kyc.basic", "subject": "subject-3", "claim": {},
-                               "bond": 70, "issued_at": 300, "revoked_at": 1100, "slashed": False},
+                               "bond": 70, "issued_at": 300, "revoked_at": 1400, "slashed": False},
             },
-            "consensus_slashes": [{"validator": b, "kind": "endorse", "level": 900, "round": 0},
-                                  {"validator": b, "kind": "preendorse", "level": 990, "round": 0}],
+            "pending_slashes": [],
+            "consensus_slashes": [{"validator": b, "kind": "endorse", "level": 1200, "round": 0},
+                                  {"validator": b, "kind": "preendorse", "level": 1290, "round": 0}],
             "governance": {
                 "protocol": [
-                    over(protocol("b6", b, 700, "rejected", {a: "no", b: "abstain"}, {}, params={"fee_floor_base": 0})),
-                    protocol("b2", a, 800, "adoption", {a: "yes", b: "yes"}, {a: "yes", b: "yes", c: "abstain"},
+                    over(protocol("b6", b, 1000, "rejected", {a: "no", b: "abstain"}, {},
+                                  params={"fee_floor_base": 0})),
+                    protocol("b2", a, 1100, "adoption", {a: "yes", b: "yes"}, {a: "yes", b: "yes", c: "abstain"},
                              params={"i_max_ppm": 70_000, "treasury_share_ppm": 100_000}),
-                    protocol("b7", b, 800, "adoption", {a: "yes", b: "yes"}, {a: "yes", b: "no"},
+                    protocol("b7", b, 1100, "adoption", {a: "yes", b: "yes"}, {a: "yes", b: "no"},
                              params={"target_block_time_ms": 2_000}),
-                    protocol("b5", b, 900, "cooldown", {a: "yes", b: "yes"}, {}, params={"fee_floor_enabled": True}),
-                    protocol("b1", a, 1000, "exploration", {a: "yes", b: "yes", c: "no"}, {},
+                    protocol("b5", b, 1200, "cooldown", {a: "yes", b: "yes"}, {}, params={"fee_floor_enabled": True}),
+                    protocol("b1", a, 1300, "exploration", {a: "yes", b: "yes", c: "no"}, {},
                              params={"max_block_bytes": 2_097_152}),
-                    protocol("b3", b, 1000, "exploration", {c: "yes", b: "no"}, {}, params={"i_min_ppm": 0}),
-                    protocol("b4", a, 1100, "submitted", {}, {}, params={"fee_floor_per_byte": 3}),
+                    protocol("b3", b, 1300, "exploration", {c: "yes", b: "no"}, {}, params={"i_min_ppm": 0}),
+                    protocol("b4", a, 1400, "submitted", {}, {}, params={"fee_floor_per_byte": 3}),
                 ],
                 "treasury": [
-                    over(treasury_("c5", d, 600, "rejected", {b: "no"}, one, 1)),
-                    treasury_("c3", d, 750, "passed", {a: "yes", b: "yes"}, one, 1000,
+                    over(treasury_("c5", d, 900, "rejected", {b: "no"}, one, 1)),
+                    treasury_("c3", d, 1050, "passed", {a: "yes", b: "yes"}, one, 1000,
                               released_by=self.guardians()[1]),
-                    treasury_("c1", d, 900, "voting", {b: "yes", c: "yes", a: "no"}, one, 1000),
-                    treasury_("c2", e, 900, "voting", {a: "yes", b: "no", c: "no"}, two, 5),
-                    treasury_("c4", e, 1000, "submitted", {}, two, 6),
+                    treasury_("c1", d, 1200, "voting", {b: "yes", c: "yes", a: "no"}, one, 1000),
+                    treasury_("c2", e, 1200, "voting", {a: "yes", b: "no", c: "no"}, two, 5),
+                    treasury_("c4", e, 1300, "submitted", {}, two, 6),
                 ],
             },
             "parameters": dict(PARAMETERS_OF_TODAY), "constants": dict(CONSTANTS_OF_THE_VECTORS),
         })
 
     def transitions(self) -> None:
-        """Whole blocks on whole states: the eight steps of section 9.16,
+        """Whole blocks on whole states: the nine steps of section 9.16,
         the state each block leads to and the root its header commits to."""
         a, b, c, q = (self.account(100 + i) for i in range(4))
-        d, e, f, g, late = (self.account(n) for n in (110, 120, 130, 135, 137))
+        d, e, f, g, late, early = (self.account(n) for n in (110, 120, 130, 135, 137, 139))
         one, two, treasury = (self.address(n) for n in (1, 2, 9))
         first, second, third = self.guardians()
         hex_of = lambda pair: pair * 48                                                      # noqa: E731
@@ -2215,8 +2782,12 @@ class Builder(Vectors):
             state = self.objects[base]
             height = state["level"] + 1 if level is None else level
             header = {"version": 1, "level": height, "payload_round": 0, "timestamp": 1794000000 + height,
-                      "parent_hash": {"$text": [48, "ab"]}, "state_root": {"$text": [48, "00"]},
-                      **self.roots(self.expand(txs)), "proposer": proposer, "signature": {"$sig": 900}}
+                      # The hash of the parent ends with the bit 1 before an even level, and with the bit 0 before
+                      # an odd one, and none of its other bytes ends with the same bit.
+                      "parent_hash": {"$concat": [{"$text": [47, "ab" if height % 2 else "a4"]},
+                                                  "a4" if height % 2 else "ab"]}, "state_root": {"$text": [48, "00"]},
+                      **self.roots(self.expand(txs)), "draw_salt": "5a" * 16, "proposer": proposer,
+                      "signature": {"$sig": 900}}
             block = {"header": header, "transactions": txs}
             dictated = Dictated(answers or {})
             result = sch.transition(self.network_id, state, self.expand(block), dictated)
@@ -2270,27 +2841,36 @@ class Builder(Vectors):
         assert held(after, b) == 155_091 and held(after, treasury) - held(start, treasury) == 2 * 8_162
 
         # -- every step at once ----------------------------------------------
-        due = self.yes("state_due", "state", "a state of level 1,199 in which something is due at the next level for "
-                       "every step of a block: the bond of an attestation revoked 150 levels earlier, a delegation "
-                       "to release, phases that end on both tracks, a proposal of each track and a slashed vote "
-                       "that are 300 levels old, and the snapshot of an epoch", self.due_state())
+        due = self.yes("state_due", "state", "a state of level 1,499 in which something is due at the next level for "
+                       "every step of a block: a delegation that stops weighing, the bond of an attestation revoked "
+                       "150 levels earlier, a delegation to release, phases that end on both tracks, a proposal of "
+                       "each track and a slashed vote that are 300 levels old, and the snapshot of a period. The "
+                       "wait before a delegation weighs is of 400 levels: the snapshot of level 1,000 counted the "
+                       "tranches of level 600 and below", self.due_state())
         after = whole(
-            "the block of level 1,200 on that state. Three transfers: the second fails and has paid, and the third "
-            "sends all that its sender holds, with a fee of 0, so that the sender leaves `balances`. The reward is "
-            "counted on what the transactions left, and the delegator of the proposer has its share. The bond of "
-            "the attestation returns, and the delegation is released. On the protocol track, in the order of the "
+            "the block of level 1,500 on that state. Three transfers: the second fails and has paid, and the third "
+            "sends all that its sender holds, with a fee of 0, so that the sender leaves `balances`. A delegation "
+            "bonded at level 981 stops weighing: the last snapshot did not count it, and the weight of its validator "
+            "does not move. The reward is counted on what is left, and the delegator of the proposer has its share. "
+            "The bond of the attestation returns, and the delegation that unbonds since level 500 is released. On the "
+            "protocol track, in the order of the "
             "list: the second vote of a proposal passes with an abstention that is counted nowhere, its parameters "
             "replace those of the state and its bond returns; the second vote of another fails, where its first "
             "vote had passed, and the block time it proposed is not taken; a proposal that rested enters its "
             "second vote; a first vote passes with exactly four fifths of what was voted, by the weights of the "
             "snapshot, where the stakes alone would fail it and the weights of the moment too, and the proposal "
-            "rests; a first vote fails, where the weights of the moment would have passed it, since 1,000,000,000 "
-            "mukrn delegated after the snapshot to the validator that says yes are not in its weight yet; a "
+            "rests; a first vote fails, where all that backs the validators would have passed it, since "
+            "1,000,000,000 mukrn delegated at the levels 1,100 and 1,101 to the validator that says yes are not in its "
+            "weight yet; a "
             "proposal that waited enters its first vote. On the treasury track: a payment that nobody released is "
             "rejected and loses its `released_by`; a vote passes by the square roots of the weights, where the "
             "weights themselves would tie; a vote fails; a proposal that waited enters its vote. Four bonds are "
             "lost, half of each burned. A proposal of each track and a slashed vote leave. The snapshot is taken "
-            "again, and the late delegation now weighs",
+            "again: of the late delegation it counts the 600,000,000 of level 1,100, and not the 400,000,000 of level "
+            "1,101, one level too young. What each validator weighed before the block is kept as the weights of the "
+            "period that ends. `draw_weights` is what this snapshot counts in the state before the block, "
+            "where the delegation that stopped weighing in it still stood. The last bit of the hash of its parent "
+            "enters `draw_bits`, the oldest one leaves, and `draw_seed` becomes those bits, the seed of the next epoch",
             "state_due", a,
             [transfer(d, 3, two, 100, 1), transfer(f, 2, one, 9_999_999, 2), transfer(b, 3, two, 1, 3, fee=0)],
             name="after_due", failed=(1,))
@@ -2310,10 +2890,13 @@ class Builder(Vectors):
         assert [p["phase"] for p in after["governance"]["treasury"]] == ["rejected", "passed", "rejected", "voting"]
         assert "released_by" not in after["governance"]["treasury"][0]
         assert after["parameters"] == {**PARAMETERS_OF_TODAY, "i_max_ppm": 70_000, "treasury_share_ppm": 100_000}
-        assert after["consensus_slashes"] == [{"validator": b, "kind": "preendorse", "level": 990, "round": 0}]
-        assert [entry["stake"] for entry in after["consensus_set"]] == [500_000_000, 300_000_000, 1_200_000_000, 1]
-        assert after["draw_weights"] == after["consensus_set"] != due["draw_weights"]
-        assert len(after["delegation_unbonding"]) == 1 and after["attestations"][hex_of("a2")]["bond"] == 0
+        assert after["consensus_slashes"] == [{"validator": b, "kind": "preendorse", "level": 1290, "round": 0}]
+        assert [entry["stake"] for entry in after["consensus_set"]] == [500_000_000, 300_000_000, 800_000_000, 1]
+        assert [entry["stake"] for entry in after["draw_weights"]] == [500_000_300, 300_000_000, 800_000_000, 1]
+        assert after["previous_consensus_set"] == due["consensus_set"] != due["previous_consensus_set"]
+        assert [(leaving["delegator"], leaving["unbonding_from"], leaving["release_at"])
+                for leaving in after["delegation_unbonding"]] == [(g, 1000, 2000), (early, 1500, 2500)]
+        assert after["attestations"][hex_of("a2")]["bond"] == 0
         minted = 159_710
         assert after["total_supply"] == due["total_supply"] + minted - 110_000_000
         assert held(after, treasury) == held(due, treasury) + 7_985 + 110_000_000
@@ -2321,13 +2904,47 @@ class Builder(Vectors):
         assert held(after, a) == held(due, a) + 2_000 + 124_415 + 100_000_000
         assert held(after, d) == held(due, d) - 1_100 + 250 and held(after, f) == held(due, f) - 1_000 + 500
         assert held(after, two) == held(due, two) + 101
-        after = whole("the block of level 1,201: its reward is counted with the parameters that the block before "
-                      "activated, a highest rate of 70,000 and a treasury share of 100,000, and its proposer has a "
-                      "delegator that entered its weight with the snapshot",
+        after = whole("the block of level 1,501: its reward is counted with the parameters that the block before "
+                      "activated, a highest rate of 70,000 and a treasury share of 100,000, and the delegator of its "
+                      "proposer has its share for the two tranches, the one that weighs and the one that waits",
                       "after_due", c, [])
         assert after["total_supply"] - self.objects["after_due"]["total_supply"] == 186_328
         assert held(after, treasury) - held(self.objects["after_due"], treasury) == 18_632
         assert held(after, late) == 125_772 and held(after, c) == 41_924
+
+        # -- what matures in the very block that counts a vote and takes a snapshot
+        bitten = self.due_state()
+        bitten["pending_slashes"] = [{"validator": c, "offence": 1100, "reporter": d, "due": 1500}]
+        bitten["delegations"][e]["ends_at"] = 1500
+        bitten = self.yes("state_due_slashes", "state", "`state_due` with a slash that bites at the next level, of the "
+                          "validator that says no in the first vote of a proposal, and with one more delegation that "
+                          "stops weighing at that level", bitten)
+        after = whole(
+            "the block of level 1,500 on that state, which counts a first vote and takes a snapshot. The slash bites "
+            "first, for an offence of level 1,100: the validator loses 60,000,000 of its stake, and the delegation to "
+            "it 180,000,000 of its tranche of that level and nothing of the one of level 1,101. "
+            "Its weight comes down by the 60,000,000 alone, since the snapshot of level 1,000 counted "
+            "none of that delegation, and the snapshot of this block is not taken yet. A delegation of 100,000,000 "
+            "that this snapshot had counted stops weighing. The first vote is counted by those weights, 700,000,000 "
+            "of yes and 140,000,000 of no, and it passes: it would fail with the weight that the slash found, and "
+            "with the one that the snapshot of this block then gives, which counts what is left of the tranche of "
+            "level 1,100",
+            "state_due_slashes", b, [], name="after_due_slashes")
+        assert [p["phase"] for p in after["governance"]["protocol"]] == \
+            ["activated", "rejected", "adoption", "cooldown", "rejected", "exploration"]
+        with_no_of = lambda *weights: sch.tally(                                             # noqa: E731
+            [{"address": who, "stake": weight} for who, weight in zip((a, b, c, q), weights)], votes_of_b1, "protocol")
+        assert with_no_of(400_000_000, 300_000_000, 140_000_000, 1)["passes"]
+        assert not with_no_of(400_000_000, 300_000_000, 200_000_000, 1)["passes"]
+        assert not with_no_of(400_000_000, 300_000_000, 560_000_000, 1)["passes"]
+        assert [entry["stake"] for entry in after["validators"]] == [400_000_000, 300_000_000, 140_000_000, 1]
+        assert [entry["stake"] for entry in after["consensus_set"]] == [400_000_000, 300_000_000, 560_000_000, 1]
+        assert [entry["stake"] for entry in after["draw_weights"]] == [500_000_300, 300_000_000, 800_000_000, 1]
+        assert after["delegations"] == {late: {"validator": c, "amount": 820_000_000, "tranches": [
+            {"level": 1100, "amount": 420_000_000}, {"level": 1101, "amount": 400_000_000}]}}
+        assert [leaving["delegator"] for leaving in after["delegation_unbonding"]] == [g, *sorted((e, early))]
+        assert after["previous_consensus_set"] == bitten["consensus_set"]
+        assert after["pending_slashes"] == [] and held(after, d) == held(bitten, d) + 6_000_000 + 250
 
         # -- the function of the state root ----------------------------------
         swap = self.first_state()
@@ -2364,24 +2981,80 @@ class Builder(Vectors):
             self.tx("slash_consensus_equivocation", nonce=2, sig=3, sender=f,
                     params={"msg_a": vote("11", 801), "msg_b": vote("22", 802)}),
         ]
-        after = whole("the block of level 1,001 on `state_full`, proposed by a validator that is slashed in it. A "
-                      "double vote of level 960 is reported: its validator loses 90,000,000 of its stake, the sender "
-                      "receives 9,000,000 and the rest is burned; the delegation that ended at level 950 does not "
-                      "answer for it, and the weight of the validator comes down to its stake. A report of two "
-                      "attestations, one of which was slashed before, fails and has paid. Two endorsements of level "
-                      "995 are reported: the proposer loses 60,000,000 and the vote is kept. The reward is counted "
-                      "after that, on a supply that 135,000,000 burned mukrn have left",
+        after = whole("the block of level 1,001 on `state_full`, proposed by a validator that is reported in it. A "
+                      "double vote of level 960 is reported: it is marked, and the slash of its validator waits for "
+                      "the boundary of level 1,500, behind the two of that validator that wait already. A report of "
+                      "two attestations, one of which was slashed before, fails and has paid. Two endorsements of "
+                      "level 995 by the proposer are reported: the vote is kept, and its slash waits. No stake moves "
+                      "and no weight either, nobody receives a tenth yet, and `total_supply` goes up by the whole "
+                      "reward",
                       "state_full", c, offences, failed=(1,))
-        assert [entry["stake"] for entry in after["validators"]] == [400_000_000, 210_000_000, 140_000_000, 1]
-        assert [entry["stake"] for entry in after["consensus_set"]] == [400_000_300, 210_000_000, 140_000_000, 1]
-        assert after["draw_weights"] == full["draw_weights"]
-        assert after["governance"]["protocol"][2]["double_votes"][0]["punished"] is True
+        assert after["validators"] == full["validators"] and after["consensus_set"] == full["consensus_set"]
+        assert after["draw_weights"] == full["draw_weights"] and after["delegations"] == full["delegations"]
+        assert after["governance"]["protocol"][2]["double_votes"][0]["reported"] is True
         assert after["consensus_slashes"][-1] == {"validator": c, "kind": "endorse", "level": 995, "round": 0}
         assert after["delegation_unbonding"] == full["delegation_unbonding"]
+        assert after["pending_slashes"] == [*full["pending_slashes"],
+                                            {"validator": b, "offence": 960, "reporter": d, "due": 1500},
+                                            {"validator": c, "offence": 995, "reporter": f, "due": 1500}]
         minted = 159_707
-        assert after["total_supply"] == full["total_supply"] - 81_000_000 - 54_000_000 + minted
-        assert held(after, d) == held(full, d) - 2_000 + 9_000_000 and held(after, f) == held(full, f) - 1_000 + 6_000_000
+        assert after["total_supply"] == full["total_supply"] + minted
+        assert held(after, d) == held(full, d) - 2_000 and held(after, f) == held(full, f) - 1_000
         assert held(after, c) == 3_000 + minted - 6_388 and held(after, treasury) == held(full, treasury) + 6_388
+
+        waits = self.objects["state_waiting"]
+        late_vote = lambda block_hash, sig: {**vote(block_hash, sig), "level": 1450, "validator": b}   # noqa: E731
+        after = whole("the block of level 1,500 on `state_waiting`. Two votes of the validator that has 64 pending "
+                      "slashes are reported: there is no place for one more, and the report fails, though one of them "
+                      "leaves the list later in this block. Then two slashes bite. The first is for an offence of "
+                      "level 301: that validator loses 90,000,000 of its stake, and 150 are taken from a delegation "
+                      "that stopped weighing at level 500, but nothing from the one bonded at the levels 600 and 601. "
+                      "The second is for an offence of level 1,000: another validator loses 120,000,000 of its stake, "
+                      "a delegation that stands loses 90 and 120, and one that unbonds since level 1,000 loses 12. The "
+                      "delegation that stands then stops weighing, with the 490 that the slash left of it. The reward "
+                      "is counted after that, on a supply that what was burned has left. The delegation that unbonds "
+                      "since level 500 returns, with what the slash left. The snapshot then counts the two tranches of "
+                      "the levels 600 and 601",
+                      "state_waiting", c, [self.tx("slash_consensus_equivocation", nonce=2, sig=4, sender=f, params={
+                          "msg_a": late_vote("11", 803), "msg_b": late_vote("22", 804)})],
+                      failed=(0,))
+        assert [entry["stake"] for entry in after["validators"]] == [280_000_000, 210_000_000, 200_000_000, 1]
+        assert [entry["stake"] for entry in after["consensus_set"]] == [280_000_000, 210_000_600, 200_000_000, 1]
+        assert after["previous_consensus_set"] == waits["consensus_set"]
+        assert [entry["stake"] for entry in after["draw_weights"]] == [400_000_700, 300_000_600, 200_000_000, 1]
+        assert after["pending_slashes"] == waits["pending_slashes"][2:]
+        assert after["delegations"] == {d: waits["delegations"][d]}
+        assert after["delegation_unbonding"] == [
+            {**waits["delegation_unbonding"][1], "amount": 28, "tranches": [{"level": 96, "amount": 28}]},
+            {"delegator": e, "validator": a, "amount": 490, "unbonding_from": 1500, "release_at": 2500,
+             "tranches": [{"level": 60, "amount": 210}, {"level": 90, "amount": 280}]}]
+        burned = 81_000_000 + 150 + 108_000_000 + 210 + 12
+        minted = after["total_supply"] - waits["total_supply"] + burned
+        assert held(after, d) == held(waits, d) + 9_000_000 and held(after, e) == held(waits, e) + 12_000_000
+        assert held(after, c) + held(after, treasury) == held(waits, treasury) + 1_000 + minted
+        assert minted == 159_706 and held(after, f) == held(waits, f) - 1_000 + 350
+
+        late = self.objects["state_held"]
+        after = whole("the block of level 1,500 on `state_held`: two slashes bite, each takes from a delegation that "
+                      "it held past its `release_at`, and both return in this block with what is left of them, 350 of "
+                      "500 and 28 of 40", "state_held", c, [])
+        assert held(after, f) == held(late, f) + 350 and held(after, g) == 28 and held(late, g) == 0
+        assert after["delegation_unbonding"] == [
+            {"delegator": e, "validator": a, "amount": 490, "unbonding_from": 1500, "release_at": 2300,
+             "tranches": [{"level": 60, "amount": 210}, {"level": 90, "amount": 280}]}]
+
+        late = self.objects["state_wide"]
+        after = whole("the block of level 2,000 on `state_wide`: a slash that holds `ended_from` bites, for an offence "
+                      "of level 1,050. Beside 90,000,000 of the stake, it takes 75 of the 250 that the snapshot of "
+                      "level 1,500 counted of a delegation, bonded after the offence, and nothing of the 350 bonded a "
+                      "level later. It takes 150 of the 500 of the delegation that it held, which had stopped weighing "
+                      "before the offence, and what is left, 350, returns in this block",
+                      "state_wide", c, [])
+        assert after["delegations"][d] == {"validator": b, "amount": 525, "tranches": [
+            {"level": 1100, "amount": 175}, {"level": 1101, "amount": 350}]}
+        assert after["validators"][1]["stake"] == 210_000_000 and after["consensus_set"][1]["stake"] == 210_000_525
+        assert held(after, f) == held(late, f) + 350
+        assert after["delegation_unbonding"] == late["delegation_unbonding"][1:]
 
         # -- guardians ---------------------------------------------------------
         release = copy(self.objects["state_payments"])
@@ -2429,7 +3102,8 @@ class Builder(Vectors):
 
         # -- the end of the range ---------------------------------------------
         bound = self.first_state(validators=1)
-        bound["validators"] = bound["consensus_set"] = bound["draw_weights"] = [{"address": a, "stake": 4 * 10**18}]
+        bound.update({name: [{"address": a, "stake": 4 * 10**18}]
+                      for name in ("validators", "consensus_set", "previous_consensus_set", "draw_weights")})
         bound["balances"] = {one: top - 100 - 4 * 10**18}
         bound = self.yes("state_top", "state", "a first state whose supply is 100 mukrn under 2^63 - 1",
                          self.with_supply(bound))
@@ -2438,8 +3112,9 @@ class Builder(Vectors):
                       "100 that are left: 5 to the treasury, 95 to the proposer", "state_top", a, [],
                       name="after_top")
         assert (after["total_supply"], held(after, treasury), held(after, a)) == (top, 5, 95)
-        after = whole("the block of level 2: nothing is left to mint, and only `level` changes", "after_top", a, [])
-        assert difference(self.objects["after_top"], after) == ([], {"level": 2})
+        after = whole("the block of level 2: nothing is left to mint, and only `level` and the bit of its parent "
+                      "change", "after_top", a, [])
+        assert difference(self.objects["after_top"], after) == ([], {"level": 2, "draw_bits": "00" * 47 + "01"})
 
         tight = copy(self.objects["state_release"])
         tight["constants"]["treasury_bond"] = 10_000_001
@@ -2453,12 +3128,18 @@ class Builder(Vectors):
         after = whole("the block of level 1,001 on that state, in which the first guardian cancels a payment. Its "
                       "transaction burns half the bond, rounded down, before the reward is counted: the reward, which "
                       "would be far larger, is the 5,000,100 that are left under the bound then. A payment that "
-                      "nobody released is rejected later in the block (step 6): what its bond burns comes after the "
+                      "nobody released is rejected later in the block (step 7): what its bond burns comes after the "
                       "reward, and makes no room for it",
                       "state_tight", a, [guardian("cancel_payment", first, 3, "d7", 1)])
         assert after["total_supply"] == top - 5_000_000
         assert held(after, treasury) == held(tight, treasury) + 2 * 5_000_001 + 200_004
         assert held(after, e) == held(tight, e) + 7                                         # the delegator of a
+
+        # -- the bits of the draw ------------------------------------------------
+        for base, height, bit in (("state_full", 1001, 0), ("state_due", 1500, 1)):
+            [found] = [record for record in self.applied if record["from"] == base and "then" in record][:1]
+            bits = (2 * int(self.objects[base]["draw_bits"], 16) + bit) % 2**384
+            assert int(found["then"]["set"]["draw_bits"], 16) == bits, (base, height)
 
         # -- invalid blocks -----------------------------------------------------
         whole("a block of level 1,002 on a state of level 1,000: a block follows the state it is applied to",
@@ -2572,10 +3253,13 @@ class Builder(Vectors):
         listed = [{"address": a, "stake": 300_000_000}, {"address": b, "stake": 100_000_000},
                   {"address": c, "stake": 200_000_000}]
         state.update({
-            "guardians": guardians, "validators": listed, "consensus_set": copy(listed), "draw_weights": copy(listed),
+            "guardians": guardians, "validators": listed, "consensus_set": copy(listed),
+            "previous_consensus_set": copy(listed), "draw_weights": copy(listed),
             "balances": {a: 500_000_000, b: 1_000_000, c: 1_000_000, d: 50_000_000, e: 50_000_000, f: 20_000_000,
                          guardians[0]: 1_000_000, state["treasury_address"]: 14_000_000_000_000},
-            "constants": {**CONSTANTS_OF_THE_VECTORS, "epoch_blocks": 4, "delegation_unbonding_blocks": 8,
+            "constants": {**CONSTANTS_OF_THE_VECTORS, "epoch_blocks": 2, "weight_period_blocks": 4,
+                          "delegation_unbonding_blocks": 8, "backup_key_delay_blocks": 2, "declaration_blocks": 2,
+                          "report_window_blocks": 3,
                           "attestation_unbonding_blocks": 2, "protocol_proposal_blocks": 1,
                           "protocol_exploration_blocks": 2, "protocol_cooldown_blocks": 1,
                           "protocol_adoption_blocks": 2, "treasury_proposal_blocks": 1, "treasury_vote_blocks": 2,
@@ -2607,10 +3291,10 @@ class Builder(Vectors):
             return sent("governance_vote", account, nonce, sig,
                         params={"track": track, "proposal_id": proposal, "vote": vote})
 
-        start = self.yes("state_quick", "state", "a first state whose periods are a few blocks long: an epoch of 4 "
-                         "blocks, phases of 1 and 2 blocks, a bond of an attestation held 2 blocks. Three validators "
-                         "have their keys, and five accounts hold funds and have no key yet, the first guardian "
-                         "among them", self.quick_state())
+        start = self.yes("state_quick", "state", "a first state whose periods are a few blocks long: an epoch of 2 "
+                         "blocks, a period of the weights of 4, phases of 1 and 2 blocks, a bond of an attestation "
+                         "held 2 blocks. Three validators have their keys, and five accounts hold funds and have no "
+                         "key yet, the first guardian among them", self.quick_state())
         assert set(start["keys"]) == {a, b, c} and start["nonces"] == {} and start["level"] == 0
 
         # -- level 1: first transactions, a delegation, an attestation, a proposal, a contract
@@ -2633,7 +3317,7 @@ class Builder(Vectors):
             "account creates a contract with its first transaction and calls it with its second: the call moves "
             "7 mukrn to the contract, whose entry point keeps its `balance` in a field. The proposer is the "
             "validator of the delegation: the delegator has its share of the reward of this very block, and the "
-            "weight of the validator does not move",
+            "weight of the validator does not move: a delegation waits two levels before a snapshot can count it",
             "state_quick", a,
             [delegation, statement, proposal, creation,
              sent("call", 338, 1, 5, recipient=k, amount=7, entry="pay", params={})],
@@ -2660,7 +3344,7 @@ class Builder(Vectors):
         tid = sch.proposal_id(self.network_id, self.expand(grant)).hex()
         two = whole(
             "the block of level 2. A validator votes on the proposal, whose phase `submitted` ends at this level: "
-            "the transactions of a block come before its step 6, the vote is not open for them, and this one fails "
+            "the transactions of a block come before its step 7, the vote is not open for them, and this one fails "
             "and has paid. A call that would leave a storage the invariant refuses fails and has paid, and the "
             "storage stays. The attestation is revoked: its bond stays held. A third new account submits a "
             "treasury proposal with its first transaction. After the transactions, the protocol proposal enters "
@@ -2686,18 +3370,18 @@ class Builder(Vectors):
             [ballot(100, 1, 10, "yes", pid), ballot(101, 1, 11, "no", pid), ballot(101, 2, 12, "yes", pid)],
             name="after_quick_3")
         assert ours(three)["exploration_votes"] == {a: "yes", b: "no"}
-        assert ours(three)["double_votes"] == [{"voter": b, "phase": "exploration", "level": 3, "punished": False}]
+        assert ours(three)["double_votes"] == [{"voter": b, "phase": "exploration", "level": 3, "reported": False}]
         assert theirs(three)["phase"] == "voting"
 
         # -- level 4: a vote at the last level, a delegation in the block of a snapshot, a bond that returns
         four = whole(
-            "the block of level 4, at which the first vote ends and an epoch too. The third validator votes yes "
-            "at this last level: the transactions come before the count, and its vote makes the proposal pass, "
-            "four fifths being reached with it and not without it. The vote is counted by the weights of the "
+            "the block of level 4, at which the first vote ends and a period of the weights too. The third validator "
+            "votes yes at this last level: the transactions come before the count, and its vote makes the proposal "
+            "pass, four fifths being reached with it and not without it. The vote is counted by the weights of the "
             "snapshot of level 0. An account delegates to another validator in this block, and a validator votes "
             "on the treasury proposal. The bond of the attestation revoked two levels earlier returns. The "
-            "snapshot is then taken again: both delegations weigh from now on in `consensus_set`, and in "
-            "`draw_weights` the first one alone, which stood before the block",
+            "snapshot is then taken again, and it counts what was bonded at level 2 or before: the first delegation "
+            "weighs from now on, and the one of this block does not",
             "after_quick_3", a,
             [ballot(102, 0, 13, "yes", pid),
              sent("delegate_stake", 338, 3, 14, amount=20 * million, params={"validator": b}),
@@ -2707,37 +3391,35 @@ class Builder(Vectors):
         assert sch.tally(three["consensus_set"], ours(four)["exploration_votes"], "protocol")["passes"]
         assert not sch.tally(three["consensus_set"], ours(three)["exploration_votes"], "protocol")["passes"]
         assert four["attestations"][aid]["bond"] == 0 and held(four, d) - held(three, d) > 1_000
-        assert [entry["stake"] for entry in four["consensus_set"]] == [330 * million, 120 * million, 200 * million]
-        assert [entry["stake"] for entry in four["draw_weights"]] == [330 * million, 100 * million, 200 * million]
+        assert [entry["stake"] for entry in four["consensus_set"]] == [330 * million, 100 * million, 200 * million]
+        assert four["draw_weights"] == four["consensus_set"]
         assert three["draw_weights"] == start["draw_weights"]
         assert theirs(four)["votes"] == {a: "yes"} and theirs(four)["phase"] == "voting"
 
-        # -- level 5: the end of a delegation, a vote, the report of the double vote, a reward that is not shared
+        # -- level 5: the end of a delegation is asked, a vote, the report of the double vote
         five = whole(
-            "the block of level 5, proposed by the validator of the first delegation. That delegation ends: it "
-            "unbonds from this level, and the weight of its validator comes down at once. A validator votes on "
-            "the treasury proposal at the last level of its vote. The double vote of level 3 is reported: its "
-            "validator loses 30,000,000 of its stake, the sender of the report receives 3,000,000 and the rest is "
-            "burned; the delegation bonded to that validator at level 4, after the offence, is not touched. The "
-            "reward of the block is not shared: the proposer has no delegation any more. After the transactions, "
-            "the treasury vote passes by the square roots of the weights and the payment waits for a guardian, "
-            "and the protocol proposal, which rested one level, enters its second vote",
+            "the block of level 5, proposed by the validator of the first delegation, whose delegator asks for its "
+            "end: it waits two levels and then the boundary of level 8, and until there the delegation weighs and has "
+            "its share of the reward. "
+            "A validator votes on the treasury proposal at the last level of its vote. The double vote of level 3 is "
+            "reported: its slash waits for the same boundary, and nothing is taken yet. After the transactions, the "
+            "treasury vote passes by the square roots of the weights and the payment waits for a guardian, and the "
+            "protocol proposal, which rested one level, enters its second vote",
             "after_quick_4", a,
             [sent("undelegate_stake", 300, 3, 16), ballot(102, 1, 17, "yes", tid, "treasury"),
              sent("slash_equivocation", 300, 4, 18, params={"proposal_id": pid, "equivocator": b})],
             name="after_quick_5")
-        assert five["delegations"] == {e: {"validator": b, "amount": 20 * million,
-                                           "tranches": [{"level": 4, "amount": 20 * million}]}}
-        assert five["delegation_unbonding"] == [{"delegator": d, "validator": a, "amount": 30 * million,
-                                                 "tranches": [{"level": 1, "amount": 30 * million}],
-                                                 "unbonding_from": 5, "release_at": 13}]
-        assert [entry["stake"] for entry in five["validators"]] == [300 * million, 70 * million, 200 * million]
-        assert [entry["stake"] for entry in five["consensus_set"]] == [300 * million, 90 * million, 200 * million]
-        assert five["draw_weights"] == four["draw_weights"]
-        assert ours(five)["double_votes"][0]["punished"] is True and ours(five)["phase"] == "adoption"
-        assert held(five, d) == held(four, d) - 2_000 + 3 * million                        # no share of the reward
-        minted = five["total_supply"] - four["total_supply"] + 27 * million
-        assert held(five, a) - held(four, a) == 3_000 + minted - minted * 50_000 // million
+        assert five["delegations"] == {
+            d: {**four["delegations"][d], "ends_at": 8},
+            e: {"validator": b, "amount": 20 * million, "tranches": [{"level": 4, "amount": 20 * million}]}}
+        assert five["pending_slashes"] == [{"validator": b, "offence": 3, "reporter": d, "due": 8}]
+        assert all(five[name] == four[name] for name in ("validators", "consensus_set", "draw_weights",
+                                                         "delegation_unbonding"))
+        assert ours(five)["double_votes"][0]["reported"] is True and ours(five)["phase"] == "adoption"
+        minted = five["total_supply"] - four["total_supply"]
+        share = held(five, d) - held(four, d) + 2_000
+        assert 0 < share < minted
+        assert held(five, a) - held(four, a) == 3_000 + minted - minted * 50_000 // million - share
         assert theirs(five)["phase"] == "passed" and theirs(five)["votes"] == {a: "yes", c: "yes"}
 
         # -- level 6: the first transaction of a guardian releases the payment
@@ -2745,7 +3427,8 @@ class Builder(Vectors):
             "the block of level 6. The first guardian releases the payment with its first transaction, which "
             "carries its key: the recipient is paid, the bond returns to the submitter, who is the recipient "
             "here, and the proposal is over. A call to the contract succeeds. The proposer is the validator of "
-            "the second delegation, whose delegator has its share of the reward",
+            "the second delegation, whose delegator has its share of the reward, though no snapshot has counted it "
+            "yet",
             "after_quick_5", b,
             [sent("release_payment", 359, 0, 19, key=True, params={"proposal_id": tid}),
              sent("call", 338, 4, 20, recipient=k, amount=0, entry="add", params={"by": 3})],
@@ -2758,25 +3441,41 @@ class Builder(Vectors):
 
         # -- level 7: the second vote ends without its quorum
         seven = whole(
-            "the block of level 7, at which the second vote ends. The second delegation ends, and the weight of "
-            "its validator comes down at once; that validator then votes yes, alone: its weight is under a "
-            "quarter of all the weights, the vote does not reach its quorum, and the proposal is rejected. Half "
-            "its bond is burned and half goes to the treasury",
+            "the block of level 7, at which the second vote ends. The delegator of the second delegation asks for its "
+            "end, which is due at the boundary of level 12. The validator that is reported votes yes, alone: its "
+            "weight is under a quarter of all the weights, the vote does not reach its quorum, and the proposal is "
+            "rejected. Half its bond is burned and half goes to the treasury",
             "after_quick_6", c, [sent("undelegate_stake", 338, 5, 21), ballot(101, 3, 22, "yes", pid)],
             name="after_quick_7")
         assert (ours(seven)["phase"], ours(seven)["ended_at"], "bond" in ours(seven)) == ("rejected", 7, False)
-        assert ours(seven)["adoption_votes"] == {b: "yes"} and seven["delegations"] == {}
-        assert [entry["stake"] for entry in seven["consensus_set"]] == [300 * million, 70 * million, 200 * million]
-        assert [entry["stake"] for entry in seven["draw_weights"]] == [330 * million, 100 * million, 200 * million]
-        assert [leaving["release_at"] for leaving in seven["delegation_unbonding"]] == [13, 15]
+        assert ours(seven)["adoption_votes"] == {b: "yes"} and seven["pending_slashes"] == five["pending_slashes"]
+        assert seven["delegations"] == {d: five["delegations"][d], e: {**six["delegations"][e], "ends_at": 12}}
+        assert all(seven[name] == four[name] for name in ("validators", "consensus_set", "previous_consensus_set",
+                                                          "draw_weights", "delegation_unbonding"))
         minted = seven["total_supply"] - six["total_supply"] + 50 * million
         assert held(seven, treasury) - held(six, treasury) == 50 * million + minted * 50_000 // million
         assert seven["parameters"] == start["parameters"]                     # what it proposed is not taken
 
-        # -- level 8: the snapshot of the next epoch
-        eight = whole("the block of level 8, the second snapshot: no delegation is left, and the weights are the "
-                      "stakes, one of which the slash lowered", "after_quick_7", a, [])
-        assert eight["consensus_set"] == eight["draw_weights"] == eight["validators"]
+        # -- level 8: a slash bites, a delegation stops weighing, and the second snapshot
+        eight = whole(
+            "the block of level 8, an empty one, the second boundary after the first state. The slash that was "
+            "reported at level 5 bites: its validator loses 30,000,000 of its stake, the sender of the report receives "
+            "3,000,000 and the rest is burned; the delegation bonded to that validator at level 4, after the offence, "
+            "is not touched. The first delegation stops weighing: it unbonds from this level. The snapshot then counts "
+            "the second delegation for the first time. The weights of the period that ends are those of level 7, and "
+            "`draw_weights` counts both delegations and the whole stake, as they stood before the block",
+            "after_quick_7", a, [])
+        assert [entry["stake"] for entry in eight["validators"]] == [300 * million, 70 * million, 200 * million]
+        assert [entry["stake"] for entry in eight["consensus_set"]] == [300 * million, 90 * million, 200 * million]
+        assert [entry["stake"] for entry in eight["draw_weights"]] == [330 * million, 120 * million, 200 * million]
+        assert eight["previous_consensus_set"] == seven["consensus_set"] and eight["pending_slashes"] == []
+        assert eight["delegations"] == {e: seven["delegations"][e]}
+        assert eight["delegation_unbonding"] == [{"delegator": d, "validator": a, "amount": 30 * million,
+                                                  "tranches": [{"level": 1, "amount": 30 * million}],
+                                                  "unbonding_from": 8, "release_at": 16}]
+        assert held(eight, d) == held(seven, d) + 3 * million                # its delegation has stopped: no share
+        minted = eight["total_supply"] - seven["total_supply"] + 27 * million
+        assert held(eight, treasury) - held(seven, treasury) == minted * 50_000 // million
 
         # -- blocks that a key makes invalid
         transfer = lambda account, nonce, sig, key=None, fee=1000: {                        # noqa: E731
@@ -2870,11 +3569,13 @@ class Builder(Vectors):
 
     def shortest_in_blocks(self, whole: Callable[..., dict]) -> None:
         """Whole blocks on a state whose constants are all the lowest of
-        their ranges: a chain of six blocks from `state_quick` with the
-        constants of `state_lowest`. Every period is one block long, the
-        bond of an attestation is held no block at all, a proposal has no
-        bond, and the snapshot is taken again at every level. What is due
-        a period later is then due in the same block, or in the next one."""
+        their ranges: a chain of seven blocks from `state_quick` with the
+        constants of `state_lowest`. Every period is one block long, but the
+        one of the weights, two blocks, and the time a delegation is held,
+        three; the bond of an attestation is held no block at all, a proposal
+        has no bond, and the snapshot is taken again at every other level.
+        What is due a period later is then due in the same block, or in one
+        of the next three."""
         a, b, c = (self.account(100 + i) for i in range(3))
         d, e, f = (self.account(n) for n in (300, 338, 356))
         second, third = (self.account(n) for n in (371, 386))
@@ -2899,17 +3600,21 @@ class Builder(Vectors):
         shortest = self.quick_state()
         shortest["constants"] = dict(self.objects["state_lowest"]["constants"])
         start = self.yes("state_shortest", "state", "`state_quick` with the constants of `state_lowest`, each the "
-                         "lowest of its range: an epoch of one block, phases and periods of one block, a bond of an "
-                         "attestation that is held no block at all, and no bond for a proposal",
+                         "lowest of its range, but the two blocks of a period of the weights and the three that a "
+                         "delegation stays held: an epoch of one block, "
+                         "phases and periods of one block, a bond of an attestation that is held no block at all, and "
+                         "no bond for a proposal",
                          shortest)
         constants = start["constants"]
-        assert constants != self.objects["state_quick"]["constants"] and set(constants.values()) == {0, 1}
+        assert constants != self.objects["state_quick"]["constants"] and set(constants.values()) == {0, 1, 2, 3}
+        assert [name for name, value in constants.items() if value > 1] == \
+            ["weight_period_blocks", "delegation_unbonding_blocks"]
         assert [name for name, value in constants.items() if value == 0] == \
             ["attestation_unbonding_blocks", "protocol_bond", "treasury_bond"]
         assert {name: value for name, value in start.items() if name != "constants"} == \
             {name: value for name, value in self.objects["state_quick"].items() if name != "constants"}
 
-        # -- level 1: a bond that returns in the block of its revocation, a delegation that weighs at once
+        # -- level 1: a bond that returns in the block of its revocation, a delegation
         statement = sent("attest", 300, 0, 50, key=True, amount=1_000, params={
             "schema_id": "kyc.basic", "subject": "subject-1", "claim": {"country": "BE", "level": 2}})
         aid = sch.attestation_id(self.network_id, self.expand(statement)).hex()
@@ -2922,10 +3627,10 @@ class Builder(Vectors):
         tid = sch.proposal_id(self.network_id, self.expand(grant)).hex()
         one = whole(
             "the block of level 1 on that state. An account attests with a bond and revokes its attestation in the "
-            "same block: `attestation_unbonding_blocks` is 0, and step 4 of this very block returns the bond. "
-            "Another account delegates: the epoch is one block long, the snapshot is taken again at this level, "
-            "and the delegation weighs at once in `consensus_set`, and not in `draw_weights`, since it did not stand "
-            "before the block. A validator submits a protocol proposal and an account a treasury "
+            "same block: `attestation_unbonding_blocks` is 0, and step 6 of this very block returns the bond. "
+            "Another account delegates: the epoch is one block long and a period of the weights two, so that nothing "
+            "is counted before level 2. A validator submits a protocol proposal and an "
+            "account a treasury "
             "proposal: the bond of each is 0, and nothing leaves their balances but their fees",
             "state_shortest", a,
             [statement, sent("revoke_attestation", 300, 1, 51, params={"attestation_id": aid}),
@@ -2936,7 +3641,7 @@ class Builder(Vectors):
                                             "slashed": False}
         assert held(one, d) == held(start, d) - 2_000
         assert weights(start) == [300 * million, 100 * million, 200 * million]
-        assert weights(one) == [300 * million, 120 * million, 200 * million] and drawn(one) == weights(start)
+        assert weights(one) == drawn(one) == weights(start)
         assert (ours(one)["phase"], ours(one)["bond"], theirs(one)["phase"], theirs(one)["bond"]) == \
             ("submitted", 0, "submitted", 0)
         assert held(one, f) == held(start, f) - 1_000
@@ -2945,28 +3650,29 @@ class Builder(Vectors):
         two = whole(
             "the block of level 2. A validator votes on the protocol proposal, whose phase `submitted` ends at this "
             "level: the vote is not open for the transactions of this block, and this one fails and has paid. The "
-            "delegation ends: it unbonds from this level and is released at the next one. After the transactions "
-            "both proposals enter their vote, and the snapshot of this level no longer counts the delegation",
+            "end of the delegation is asked: it is due at level 4, the boundary after this one. After the transactions "
+            "both proposals enter "
+            "their vote, and the snapshot of this level counts the delegation for the first time",
             "after_shortest_1", b, [ballot(100, 1, 55, pid), sent("undelegate_stake", 338, 1, 56)],
             name="after_shortest_2", failed=(0,))
-        assert two["delegations"] == {} and two["delegation_unbonding"] == [
-            {"delegator": e, "validator": b, "amount": 20 * million, "tranches": [{"level": 1, "amount": 20 * million}],
-             "unbonding_from": 2, "release_at": 3}]
-        assert weights(two) == weights(start) and drawn(two) == weights(one)
+        assert two["delegations"] == {e: {**one["delegations"][e], "ends_at": 4}}
+        assert weights(two) == drawn(two) == [300 * million, 120 * million, 200 * million]
         assert held(two, a) == held(one, a) - 1_000
         assert (ours(two)["phase"], ours(two)["exploration_votes"]) == ("exploration", {})
         assert theirs(two)["phase"] == "voting"
 
-        # -- level 3: the one level of each vote, a delegation that returns
+        # -- level 3: the one level of each vote
         three = whole(
             "the block of level 3, the one level at which each vote is open. Two validators vote yes on both "
-            "proposals. The delegation that ended at the level before is released. After the transactions both "
-            "votes are counted and pass: the protocol proposal rests, and the payment waits for a guardian",
+            "proposals. Both votes are counted and pass: the protocol proposal rests, and the payment waits for a "
+            "guardian. The level opens an epoch and no period: `draw_weights` is taken again, on weights that have not "
+            "moved",
             "after_shortest_2", c,
             [ballot(100, 2, 57, pid), ballot(102, 0, 58, pid), ballot(100, 3, 59, tid, "treasury"),
              ballot(102, 1, 60, tid, "treasury")],
             name="after_shortest_3")
-        assert three["delegation_unbonding"] == [] and held(three, e) == held(two, e) + 20 * million
+        assert (three["delegations"], three["delegation_unbonding"]) == (two["delegations"], [])
+        assert weights(three) == drawn(three) == weights(two) and three["previous_consensus_set"] == start["validators"]
         assert (ours(three)["phase"], theirs(three)["phase"]) == ("cooldown", "passed")
         assert ours(three)["exploration_votes"] == theirs(three)["votes"] == {a: "yes", c: "yes"}
 
@@ -2981,11 +3687,12 @@ class Builder(Vectors):
             "`guardian_delay_blocks`, which is 1, and the payment waits `treasury_release_blocks`, which is 1 too: "
             "this level is the one level at which they can release it. Each sends its first transaction, for a fee "
             "of 0 since it holds nothing: the release of the first is recorded, and the second makes the payment. "
-            "Two endorsements of level 3 by one validator are reported: it loses 30,000,000 of its stake, and the "
-            "vote is kept. The same report again, in the same block, finds that vote and fails. Step 7 then "
-            "forgets the vote, which is `delegation_unbonding_blocks` old, one level: this block records it and "
-            "forgets it. The protocol proposal, which rested one level, enters its second vote, and the snapshot "
-            "takes the stake the slash left",
+            "Two endorsements of level 3 by one validator are reported: its slash is due at level 6, and the vote is "
+            "kept. The same report again, in the same block, finds that vote and fails. Step 9 then forgets the "
+            "vote, which is `report_window_blocks` old, one level: this block records it and forgets it. The "
+            "delegation stops weighing, two levels after it began to: it unbonds from this level and is released three "
+            "levels later. `draw_weights` still counts it, since it stood before the block. The "
+            "protocol proposal, which rested one level, enters its second vote",
             "after_shortest_3", a,
             [sent("release_payment", 371, 0, 61, key=True, fee=0, params={"proposal_id": tid}),
              sent("release_payment", 386, 0, 62, key=True, fee=0, params={"proposal_id": tid}),
@@ -2995,11 +3702,15 @@ class Builder(Vectors):
         assert "released_by" not in theirs(four) and held(four, f) == held(three, f) + 5 * million
         assert four["nonces"][second] == four["nonces"][third] == 1 and not {second, third} & set(four["balances"])
         assert [entry["from"] for address in (second, third) for entry in four["keys"][address]] == [4, 4]
-        assert [entry["stake"] for entry in four["validators"]] == [300 * million, 70 * million, 200 * million]
-        assert weights(four) == [300 * million, 70 * million, 200 * million] and four["consensus_slashes"] == []
-        assert drawn(three) == drawn(four) == weights(start)
-        assert held(four, d) == held(three, d) - 2_000 + 3 * million and ours(four)["phase"] == "adoption"
-        minted = four["total_supply"] - three["total_supply"] + 27 * million
+        assert four["validators"] == start["validators"] and four["consensus_slashes"] == []
+        assert weights(four) == weights(start) and drawn(four) == weights(three) and ours(four)["phase"] == "adoption"
+        assert four["pending_slashes"] == [{"validator": b, "offence": 3, "reporter": d, "due": 6}]
+        assert four["delegations"] == {} and four["delegation_unbonding"] == [
+            {"delegator": e, "validator": b, "amount": 20 * million, "tranches": [{"level": 1, "amount": 20 * million}],
+             "unbonding_from": 4, "release_at": 7}]
+        assert four["previous_consensus_set"] == three["consensus_set"]
+        assert held(four, d) == held(three, d) - 2_000
+        minted = four["total_supply"] - three["total_supply"]
         assert 0 < minted < 30_000 and held(four, treasury) - held(three, treasury) == \
             minted * 50_000 // million - 5 * million
 
@@ -3007,28 +3718,48 @@ class Builder(Vectors):
         five = whole(
             "the block of level 5, the one level of the second vote. Two validators vote yes. The report of level "
             "4 is sent a third time: the vote it would record was forgotten, and the offence, two levels old, is "
-            "too old to be punished; it fails and has paid. After the transactions the vote passes: the proposal "
-            "is activated and `treasury_share_ppm` takes the value it proposed. The payment made at level 4 "
+            "too old to be reported; it fails and has paid. The vote passes: the proposal is activated and "
+            "`treasury_share_ppm` takes the value it proposed. The payment made at level 4 "
             "leaves the state",
             "after_shortest_4", b, [ballot(100, 4, 65, pid), ballot(102, 2, 66, pid), report(4, 67)],
             name="after_shortest_5", failed=(2,))
         assert (ours(five)["phase"], ours(five)["ended_at"], "bond" in ours(five)) == ("activated", 5, False)
         assert five["governance"]["treasury"] == [] and held(five, d) == held(four, d) - 1_000
+        assert five["validators"] == start["validators"] and weights(five) == drawn(five) == weights(start)
+        assert all(five[name] == four[name] for name in ("pending_slashes", "delegation_unbonding"))
         assert four["parameters"] == start["parameters"]
         assert five["parameters"] == {**start["parameters"], "treasury_share_ppm": 100_000}
         # The reward of this block was shared before the vote was counted, by the share the state had then.
         minted = five["total_supply"] - four["total_supply"]
         assert held(five, treasury) - held(four, treasury) == minted * 50_000 // million
 
-        # -- level 6: the new share of the treasury, a proposal that leaves the state
-        six = whole("the block of level 6, an empty one. The reward is shared by the `treasury_share_ppm` that the "
+        # -- level 6: a slash that bites, the new share of the treasury, a proposal that leaves the state
+        six = whole("the block of level 6, an empty one. The slash bites: the validator loses 30,000,000 of its stake "
+                    "and the sender of the report receives 3,000,000. The delegation that stopped weighing at level 4, "
+                    "after the offence, answers for it a level before its release: it loses 6,000,000, and 14,000,000 "
+                    "stay held. The reward is shared by the `treasury_share_ppm` that the "
                     "block before activated, and the proposal that ended at level 5 leaves the state: both tracks "
                     "are empty again", "after_shortest_5", c, [], name="after_shortest_6")
+        assert [entry["stake"] for entry in six["validators"]] == [300 * million, 70 * million, 200 * million]
+        assert weights(six) == [300 * million, 70 * million, 200 * million] and drawn(six) == weights(start)
+        assert six["pending_slashes"] == [] and held(six, d) == held(five, d) + 3 * million
+        kept = {**five["delegation_unbonding"][0], "amount": 14 * million,
+                "tranches": [{"level": 1, "amount": 14 * million}]}
+        assert held(six, e) == held(five, e) and six["delegation_unbonding"] == [kept]
         assert six["governance"] == {"protocol": [], "treasury": []}
-        assert (six["delegations"], six["delegation_unbonding"], six["consensus_slashes"]) == ({}, [], [])
-        minted = six["total_supply"] - five["total_supply"]
+        assert (six["delegations"], six["consensus_slashes"]) == ({}, [])
+        minted = six["total_supply"] - five["total_supply"] + 27 * million + 6 * million
         assert held(six, treasury) - held(five, treasury) == minted * 100_000 // million == 2_661
         assert held(six, c) - held(five, c) == minted - 2_661
+
+        # -- level 7: the delegation returns
+        seven = whole("the block of level 7, an empty one. The delegation that stopped weighing at level 4 returns, "
+                      "with the 14,000,000 that the slash left of it: a period of two levels and a window of one have "
+                      "passed since. This block is the last one that could report an offence of level 6, the first "
+                      "level of the period after, and its transactions would come before the return",
+                      "after_shortest_6", a, [], name="after_shortest_7")
+        assert seven["delegation_unbonding"] == [] and held(seven, e) == held(six, e) + 14 * million
+        assert weights(seven) == weights(six) == drawn(seven)
 
     # -- chapter 2: what each kind of transaction does (section 9.16) -----------
 
@@ -3221,6 +3952,7 @@ class Builder(Vectors):
         def header(level: int, timestamp: int, parent_hash: Any, sig: int, payload_round: int = 0) -> dict:
             return {"version": 1, "level": level, "payload_round": payload_round, "timestamp": timestamp,
                     "parent_hash": parent_hash, "state_root": {"$text": [48, "5a"]}, **self.roots([]),
+                    "draw_salt": "5a" * 16,
                     "proposer": {"$address": 1}, "signature": {"$sig": sig}}
 
         def record(why: str, fixed: dict, before: dict, child: dict, rule: str | None, **named: Any) -> None:
@@ -3318,21 +4050,23 @@ class Builder(Vectors):
               "header_lowest", top, False, True, sch.ROUND_MAX)
 
     def delegations(self) -> None:
-        """Delegations and their ends in one block. Addresses are short
-        names: the rules only compare them."""
+        """Delegations in one block, and what asks for the end of one.
+        Addresses are short names: the rules only compare them."""
         held = {"validator": "v", "amount": 700, "tranches": [{"level": 60, "amount": 300},
                                                                 {"level": 90, "amount": 400}]}
+        ending = {**held, "ends_at": 1500}
 
         def tables(**changes: Any) -> dict:
             base = {"balances": {"d1": 1000, "d2": 50, "v": 5, "w": 2000},
                     "validators": [{"address": "v", "stake": 1000}, {"address": "w", "stake": 3}],
-                    "consensus_set": [{"address": "v", "stake": 1700}, {"address": "w", "stake": 3}],
-                    "delegations": {"d3": held}, "delegation_unbonding": []}
+                    "delegations": {"d3": held}}
             return copy({**base, **changes})
 
         def stake(why: str, operations: list, did: list, after: dict | None = None, level: int = 1000,
-                  period: int = 300, **before: Any) -> None:
-            start = {"level": level, "delegation_unbonding_blocks": period, **tables(**before)}
+                  **before: Any) -> None:
+            start = {"level": level, "weight_period_blocks": 500, "backup_key_delay_blocks": 400,
+                     "delegation_unbonding_blocks": 1_000,
+                     **tables(**before)}
             result = sch.delegate(start, operations)
             expected = {**tables(**before), **copy(after or {})}
             assert result == {"did": did, **expected}, (why, result)
@@ -3342,13 +4076,11 @@ class Builder(Vectors):
         to = lambda sender, amount, validator="v": {"sender": sender, "kind": "delegate_stake",   # noqa: E731
                                                     "amount": amount, "params": {"validator": validator}}
         end = lambda sender: {"sender": sender, "kind": "undelegate_stake"}                 # noqa: E731
-        one = lambda amount, level=1000: {"validator": "v", "amount": amount,              # noqa: E731
-                                          "tranches": [{"level": level, "amount": amount}]}
-        gone = lambda delegator, level=1000, period=300, **more: {                          # noqa: E731
-            "delegator": delegator, **{**held, **more}, "unbonding_from": level, "release_at": level + period}
+        one = lambda amount, level=1000, **more: {"validator": "v", "amount": amount,      # noqa: E731
+                                                  "tranches": [{"level": level, "amount": amount}], **more}
 
-        stake("a first delegation: the amount leaves the balance, the delegation has one tranche of the level of "
-              "the block, and the weight of the validator does not move",
+        stake("a first delegation: the amount leaves the balance, and the delegation has one tranche of the level of "
+              "the block",
               [to("d1", 400)], ["delegated"],
               {"balances": {"d1": 600, "d2": 50, "v": 5, "w": 2000}, "delegations": {"d3": held, "d1": one(400)}})
         stake("the same sender delegates twice in the block: one tranche, of the two amounts",
@@ -3372,58 +4104,42 @@ class Builder(Vectors):
               [to("d1", 400, "d3"), to("d1", 400, "nobody")], ["no_such_validator", "no_such_validator"])
         stake("a delegator of one validator delegates to another: it ends its first delegation before",
               [to("d3", 1, "w")], ["other_validator"], balances={"d3": 9, "v": 5})
-        stake("it ends it, and delegates to the other validator in the same block: the first delegation is "
-              "unbonding, and the weight of its validator came down at once",
-              [end("d3"), to("d3", 1, "w")], ["ended", "delegated"],
-              {"balances": {"d3": 8, "v": 5},
-               "consensus_set": [{"address": "v", "stake": 1000}, {"address": "w", "stake": 3}],
-               "delegations": {"d3": {"validator": "w", "amount": 1, "tranches": [{"level": 1000, "amount": 1}]}},
-               "delegation_unbonding": [gone("d3")]}, balances={"d3": 9, "v": 5})
-        stake("the same two transactions in the other order: the delegation fails, then the end succeeds",
-              [to("d3", 1, "w"), end("d3")], ["other_validator", "ended"],
-              {"consensus_set": [{"address": "v", "stake": 1000}, {"address": "w", "stake": 3}],
-               "delegations": {}, "delegation_unbonding": [gone("d3")]}, balances={"d3": 9, "v": 5})
-        stake("the end of a delegation: it leaves `delegations` and enters the end of `delegation_unbonding` with "
-              "its tranches, and the weight of its validator becomes its stake plus what is still delegated to it",
-              [end("d3")], ["ended"],
-              {"consensus_set": [{"address": "v", "stake": 1300}, {"address": "w", "stake": 3}],
-               "delegations": {"d4": one(300, 70)},
-               "delegation_unbonding": [gone("d0", 950, amount=5, tranches=[{"level": 10, "amount": 5}]), gone("d3")]},
-              delegations={"d3": held, "d4": one(300, 70)},
-              delegation_unbonding=[gone("d0", 950, amount=5, tranches=[{"level": 10, "amount": 5}])],
-              consensus_set=[{"address": "v", "stake": 2000}, {"address": "w", "stake": 3}])
-        stake("a weight that was already below does not move: the delegation that ends was bonded after the "
-              "snapshot", [end("d3")], ["ended"],
-              {"delegations": {}, "delegation_unbonding": [gone("d3")]},
-              consensus_set=[{"address": "v", "stake": 1000}, {"address": "w", "stake": 3}])
-        stake("a weight that is below what still backs the validator stays where it is: another delegation, bonded "
-              "after the snapshot too, does not enter the weight when the first one ends",
-              [end("d3")], ["ended"],
-              {"delegations": {"d4": one(300, 990)}, "delegation_unbonding": [gone("d3")]},
-              delegations={"d3": held, "d4": one(300, 990)},
-              consensus_set=[{"address": "v", "stake": 1000}, {"address": "w", "stake": 3}])
-        stake("a delegation that was made in the block ends in the block",
-              [to("d1", 400), end("d1")], ["delegated", "ended"],
+        stake("the end of a delegation is asked: it is due at the first boundary, a multiple of "
+              "`weight_period_blocks`, that is not less than `backup_key_delay_blocks` levels later, and until then "
+              "the delegation stands with its tranches",
+              [end("d3")], ["ending"], {"delegations": {"d3": {**held, "ends_at": 1500}}})
+        stake("a delegator adds to its delegation, and asks for its end in the same block: the last tranche ends with "
+              "the others",
+              [to("d3", 9), end("d3")], ["delegated", "ending"],
+              {"balances": {"v": 5}, "delegations": {"d3": {
+                  "validator": "v", "amount": 709, "ends_at": 1500,
+                  "tranches": [*held["tranches"], {"level": 1000, "amount": 9}]}}}, balances={"d3": 9, "v": 5})
+        stake("the same two transactions in the other order: nothing is added to a delegation whose end is asked",
+              [end("d3"), to("d3", 9)], ["ending", "delegation_ending"],
+              {"delegations": {"d3": {**held, "ends_at": 1500}}}, balances={"d3": 9, "v": 5})
+        stake("a delegator whose end was asked in an earlier block adds nothing, and does not delegate to another "
+              "validator until its delegation has stopped weighing",
+              [to("d3", 9), to("d3", 9, "w")], ["delegation_ending", "other_validator"],
+              balances={"d3": 9, "v": 5}, delegations={"d3": ending})
+        stake("a delegation that was made in the block, and whose end is asked in the block",
+              [to("d1", 400), end("d1")], ["delegated", "ending"],
               {"balances": {"d1": 600, "d2": 50, "v": 5, "w": 2000},
-               "delegation_unbonding": [{"delegator": "d1", **one(400), "unbonding_from": 1000, "release_at": 1300}]})
-        stake("a sender without a delegation ends nothing: one that never delegated, and one whose delegation is "
-              "unbonding already", [end("d1"), end("d0")], ["no_delegation", "no_delegation"],
-              delegation_unbonding=[gone("d0", 950)])
-        stake("the end of a delegation twice in a block: the second one finds none",
-              [end("d3"), end("d3")], ["ended", "no_delegation"],
-              {"consensus_set": [{"address": "v", "stake": 1000}, {"address": "w", "stake": 3}],
-               "delegations": {}, "delegation_unbonding": [gone("d3")]})
-        stake("a delegator delegates again to the same validator while an older delegation of its own unbonds",
-              [to("d0", 7)], ["delegated"],
-              {"balances": {"d0": 3}, "delegations": {"d3": held, "d0": one(7)}},
-              balances={"d0": 10}, delegation_unbonding=[gone("d0", 950)])
-        top = INT_MAX
-        stake("a delegation that ends at the last level at which it can still be released",
-              [end("d3")], ["ended"],
-              {"consensus_set": [{"address": "v", "stake": 1000}, {"address": "w", "stake": 3}],
-               "delegations": {}, "delegation_unbonding": [gone("d3", top - 300)]}, level=top - 300)
+               "delegations": {"d3": held, "d1": one(400, ends_at=1500)}})
+        stake("a sender without a delegation ends nothing", [end("d1")], ["no_delegation"])
+        stake("the end of a delegation asked twice in a block: the second one finds it asked, and does not move it",
+              [end("d3"), end("d3")], ["ending", "ending_already"],
+              {"delegations": {"d3": {**held, "ends_at": 1500}}})
+        stake("the end of a delegation that was asked in an earlier block",
+              [end("d3")], ["ending_already"], delegations={"d3": ending})
+        stake("an end asked at level 1,100, the last one whose ends are due at level 1,500",
+              [end("d3")], ["ending"], {"delegations": {"d3": {**held, "ends_at": 1500}}}, level=1100)
+        stake("an end asked one level later is due a period later",
+              [end("d3")], ["ending"], {"delegations": {"d3": {**held, "ends_at": 2000}}}, level=1101)
+        top = INT_MAX - INT_MAX % 500                                       # the last boundary there is
+        stake("an end asked at the last level at which what it leads to can still be released",
+              [end("d3")], ["ending"], {"delegations": {"d3": {**held, "ends_at": top - 1000}}}, level=top - 1400)
         stake("one level later: the level of its release would be above 2^63 - 1, and the end fails",
-              [end("d3")], ["release_out_of_range"], level=top - 299)
+              [end("d3")], ["release_out_of_range"], level=top - 1399)
         # -- several rules broken: the first one, in the order of the list
         stake("an unknown validator and an amount the sender does not hold: the validator is looked at first",
               [to("d2", 51, "nobody")], ["no_such_validator"])
@@ -3431,8 +4147,13 @@ class Builder(Vectors):
               [to("v", 6)], ["own_validator"], delegations={"v": {**held, "validator": "w"}})
         stake("a delegator of another validator that does not hold the amount: the other delegation comes first",
               [to("d3", 10, "w")], ["other_validator"], balances={"d3": 9, "v": 5})
+        stake("a delegator whose end is asked, and who does not hold the amount: the end comes first",
+              [to("d3", 10)], ["delegation_ending"], balances={"d3": 9, "v": 5}, delegations={"d3": ending})
         stake("a sender without a delegation at one of the last levels: the delegation is looked at first",
               [end("d1")], ["no_delegation"], level=top)
+        stake("an end that is asked already, at one of the last levels: that comes first",
+              [end("d3")], ["ending_already"], level=top - 1399,
+              delegations={"d3": {**held, "ends_at": top - 1000}})
 
     def proposals(self) -> None:
         """Proposals and votes in one block. Addresses and the identifiers
@@ -3564,7 +4285,7 @@ class Builder(Vectors):
         govern("the first vote of a validator in a phase is recorded",
                [vote("v", "yes")], ["voted"], {"governance": both([{**first, "exploration_votes": {"v": "yes"}}])})
         doubled = {**first, "exploration_votes": {"v": "yes"},
-                   "double_votes": [{"voter": "v", "phase": "exploration", "level": 1000, "punished": False}]}
+                   "double_votes": [{"voter": "v", "phase": "exploration", "level": 1000, "reported": False}]}
         govern("the same vote again changes nothing; another vote does not replace the first, and is recorded as a "
                "double vote, of the level of the block; a third one changes nothing more",
                [vote("v", "yes"), vote("v", "yes"), vote("v", "no"), vote("v", "abstain")],
@@ -3573,20 +4294,20 @@ class Builder(Vectors):
                [vote("w", "no"), vote("w", "no")], ["voted", "voted"],
                {"governance": both([{**first, "exploration_votes": {"w": "no"}}])})
         punished = {**first, "exploration_votes": {"v": "yes", "w": "no"},
-                    "double_votes": [{"voter": "v", "phase": "exploration", "level": 960, "punished": True}]}
+                    "double_votes": [{"voter": "v", "phase": "exploration", "level": 960, "reported": True}]}
         govern("a validator whose double vote of this phase was punished votes another way again: no second "
                "double vote. Another validator votes two ways: its double vote comes after the first",
                [vote("v", "no"), vote("w", "yes")], ["voted", "voted"],
                {"governance": both([{**punished, "double_votes": punished["double_votes"] + [
-                   {"voter": "w", "phase": "exploration", "level": 1000, "punished": False}]}])},
+                   {"voter": "w", "phase": "exploration", "level": 1000, "reported": False}]}])},
                governance=both([punished]))
         second = {**waiting("p1", phase="adoption"), "exploration_votes": {"v": "yes"},
-                  "double_votes": [{"voter": "v", "phase": "exploration", "level": 960, "punished": False}]}
+                  "double_votes": [{"voter": "v", "phase": "exploration", "level": 960, "reported": False}]}
         govern("the second vote of a proposal is another phase: a validator that voted two ways in the first one "
                "votes, and votes two ways again",
                [vote("v", "no"), vote("v", "yes")], ["voted", "voted"],
                {"governance": both([{**second, "adoption_votes": {"v": "no"}, "double_votes": second[
-                   "double_votes"] + [{"voter": "v", "phase": "adoption", "level": 1000, "punished": False}]}])},
+                   "double_votes"] + [{"voter": "v", "phase": "adoption", "level": 1000, "reported": False}]}])},
                governance=both([second]))
         # -- votes of the treasury track
         govern("on the treasury track a vote is recorded, and the last vote of a validator replaces its first: no "
@@ -4121,6 +4842,7 @@ class Builder(Vectors):
         self.rewards()
         self.tallies()
         self.slashes()
+        self.matures()
         self.first_transactions()
         self.rotations()
         self.delegations()
@@ -4144,9 +4866,11 @@ class Builder(Vectors):
                 "prefixes": self.prefixes, "answers": self.answers, "replies": self.replies,
                 "charges": self.charged, "decisions": self.decided, "payments": self.guarded,
                 "rewards": self.rewarded, "tallies": self.tallied, "slashes": self.slashed,
+                "matures": self.matured,
                 "first_transactions": self.keyed, "delegations": self.staked, "proposals": self.governed,
                 "attestations": self.attested, "contracts": self.contracted, "rotations": self.rotated,
-                "transitions": self.applied, "cadences": self.paced, "clocks": self.clocked,
+                "transitions": self.applied,
+                "cadences": self.paced, "clocks": self.clocked,
                 "exchanges": self.exchanged, "served": self.served}
 
     def transactions(self) -> None:
@@ -4479,15 +5203,18 @@ class Builder(Vectors):
 
     def messages_and_certificates(self) -> None:
         yes, no, limit = self.yes, self.no, LIMITS
-        value = yes("header", "header", "a header: the nine fields of the profile vectors, and the signature",
-                    {**self.frozen["kern.block"]["object"], "signature": {"$sig": 40}}, mutate=True)
+        # The header of the vectors of the note, which has its nine fields, with the one that this structure adds.
+        nine = self.frozen["kern.block"]
+        assert ref.H("kern.block", self.network_id, ref.canonical_json(nine["object"])).hex() == nine["digest"]
+        ten = {**nine["object"], "draw_salt": "0123456789abcdef" * 2}
+        value = yes("header", "header", "the nine fields of the profile vectors, `draw_salt` and the signature",
+                    {**ten, "signature": {"$sig": 40}}, mutate=True)
         self.level7 = level7 = sch.block_hash(self.network_id, value).hex()
-        assert level7 == self.frozen["kern.block"]["digest"]
         yes("header_lowest", "header", "every number at the bottom of its range",
-            {**self.frozen["kern.block"]["object"], "level": 0, "payload_round": 0, "timestamp": 0,
+            {**ten, "draw_salt": "0" * 32, "level": 0, "payload_round": 0, "timestamp": 0,
              "signature": {"$sig": 40}})
         yes("header_highest", "header", "every number at the top of its range",
-            {**self.frozen["kern.block"]["object"], "level": INT_MAX, "payload_round": ROUND_MAX, "timestamp": INT_MAX,
+            {**ten, "draw_salt": "f" * 32, "level": INT_MAX, "payload_round": ROUND_MAX, "timestamp": INT_MAX,
              "signature": {"$sig": 40}})
         no("header", "out_of_range", "another structure version", set={"version": 2})
         no("header", "out_of_range", "a structure version of 0", set={"version": 0})
@@ -4498,6 +5225,11 @@ class Builder(Vectors):
         no("header", "bad_text", "a hash of 64 characters, as today", set={"state_root": value["state_root"][:64]})
         no("header", "bad_text", "a hash of 97 characters", set={"txs_root": value["txs_root"] + "0"})
         no("header", "bad_text", "a hash with a letter after f", set={"witness_root": "g" + value["witness_root"][1:]})
+        no("header", "bad_text", "a `draw_salt` of 31 characters", set={"draw_salt": "5a" * 15 + "5"})
+        no("header", "bad_text", "a `draw_salt` of 33 characters", set={"draw_salt": "5a" * 16 + "0"})
+        no("header", "bad_text", "a `draw_salt` in capital letters", set={"draw_salt": "5A" * 16})
+        no("header", "wrong_type", "a `draw_salt` that is a number", set={"draw_salt": 0})
+        no("header", "missing_field", "a header without its `draw_salt`", remove=["draw_salt"])
         no("header", "unknown_field", "the public key of the proposer, as today", set={"proposer_pubkey": {"$key": 1}})
 
         yes("preendorse", "vote", "a pre-endorsement of that block", self.message("preendorse", 7, 0, level7, 20),

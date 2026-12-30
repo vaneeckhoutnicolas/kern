@@ -112,7 +112,7 @@ A validator signs two contradictory pre-endorsements (or endorsements) at the sa
 Anyone can report this evidence, in a `slash_consensus_equivocation` transaction. Its operation:
 
 1. Verifies the evidence: the form of the two votes, their two signatures with the key of their level, and that the offence was not punished before.
-2. Takes 30% of the stake of the offender, and 30% of each delegation to it that was bonded at the level of the offence.
+2. Takes 30% of the stake of the offender, and 30% of each delegation to it that was bonded at the level of the offence, after a wait ([staking.md](staking.md) §1).
 3. Gives a tenth of what was taken from the stake to whoever reported.
 4. Burns the rest.
 
@@ -129,7 +129,7 @@ When these assumptions hold, the protocol is live: every level finalizes within 
 
 - **Network partition (< 1/3 cut off):** the larger partition continues to finalize blocks. The smaller partition stalls. On healing, the smaller partition catches up with the chain.
 - **Network partition (≥ 1/3 cut off on both sides):** both sides stall. Neither can produce blocks. This is the BFT safety-vs-liveness trade-off: when stake is split too evenly, the protocol prioritizes safety (no conflicting blocks finalized) over liveness (some blocks finalize).
-- **Persistent byzantine behavior:** each offence that is reported lowers the weight of its validator by 30%. Nothing removes a validator from the set.
+- **Persistent byzantine behavior:** each offence that is reported lowers the weight of its validator by 30%, after a wait. Nothing removes a validator from the set.
 
 There is no separate "view change" protocol — the round timer mechanism handles it implicitly. A failing proposer causes the round to time out; the next round's proposer takes over.
 
