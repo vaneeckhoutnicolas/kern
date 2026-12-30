@@ -226,8 +226,8 @@ def test_every_whole_block_leads_where_the_file_says_with_its_signatures_verifie
                 assert position in answer["failed"] and position in trusted["failed"] and votes.asked == 0, why
             seen[did] += 1
         seen["valid"] += 1
-    assert seen == {"valid": 21, transition.SIGNATURE_RULE: 18, "slashed": 4, transition.EVIDENCE_RULE: 2,
-                    "too_old": 2}
+    assert seen == {"valid": 24, transition.SIGNATURE_RULE: 18, "slashed": 5, transition.EVIDENCE_RULE: 3,
+                    "too_old": 2, "not_an_offence": 1}
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +387,7 @@ def test_the_votes_of_another_level_on_the_hash_of_a_block_verify_on_that_hash(d
 
 def _holds_the_property(state: dict, given: dict, kept: dict) -> None:
     """What a kept certificate is (section 9.6): a certificate that holds,
-    with the four fields of the one it was made from and some of its
+    with the fields of the one it was made from and some of its
     signatures, from which no signature can be taken away without losing
     the quorum."""
     assert transition.certificate_rule(NETWORK, state, kept) is None
@@ -538,7 +538,7 @@ def test_the_rules_the_file_names_are_those_of_the_module_and_each_rule_of_the_c
     assert set(transition.CONSENSUS_RULES) <= set(named)
     assert {vector.get("rule") for vector in document["blocks"]} == {None, transition.SIGNATURE_RULE}
     assert {did for vector in document["blocks"] for did in vector.get("then", {}).get("did", {}).values()} == {
-        "slashed", transition.EVIDENCE_RULE, "too_old"}
+        "slashed", transition.EVIDENCE_RULE, "too_old", "not_an_offence"}
 
 
 def test_the_identities_are_those_of_the_numbers_of_the_tests(document):

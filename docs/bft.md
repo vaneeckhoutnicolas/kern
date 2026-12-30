@@ -68,18 +68,18 @@ Every consensus message is a small JSON object signed with the hybrid key of its
 }
 ```
 
-A `propose` message also holds `valid_round` when it proposes a block again. Each kind is signed for its own purpose, on one network. No message carries a key: the signature is verified with the key that the registry of the state holds for the validator at the level of the message. A message from an address that is not a validator is dropped on receipt.
+A `propose` message also holds `valid_round` when it proposes a block again, and so do the pre-endorsements that answer it. Each kind is signed for its own purpose, on one network. No message carries a key: the signature is verified with the key that the registry of the state holds for the validator at the level of the message. A message from an address that is not a validator is dropped on receipt.
 
 ## The quorum certificate
 
-A quorum certificate (QC) is a collection of signed messages of the same kind, level, round, and block hash, from validators whose combined weight exceeds 2/3 of the total:
+A quorum certificate (QC) is a collection of signed messages of the same kind, level, round, block hash, and valid round when they sign one, from validators whose combined weight exceeds 2/3 of the total:
 
 ```python
 {
     "kind": "endorse",        # or "preendorse"
     "level": L,
     "round": R,
-    "block_hash": hex,
+    "block_hash": hex,        # and "valid_round": the one its pre-endorsements sign, when they sign one
     "signatures": {"kn1...": "ksig1...", ...},
 }
 ```

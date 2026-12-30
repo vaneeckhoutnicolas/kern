@@ -96,7 +96,7 @@ def test_the_file_is_what_its_builder_writes():
 
 
 def test_every_accepted_object_is_accepted_and_is_the_object_the_file_pins(read):
-    assert len(read["accepted"]) == 131
+    assert len(read["accepted"]) == 137
     for record, value in read["accepted"]:
         assert sch.verdict(record["schema"], value, NETWORK) == "accepted", record["name"]
         encoding = ref.canonical_json(value)
@@ -107,7 +107,7 @@ def test_every_accepted_object_is_accepted_and_is_the_object_the_file_pins(read)
 
 
 def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
-    assert len(read["refused"]) == 427
+    assert len(read["refused"]) == 437
     for record, schema, value in read["refused"]:
         assert sch.verdict(schema, value, NETWORK) == record["rule"], record["why"]
         assert sv.pin(ref.canonical_json(value)) == {"bytes": record["bytes"], "pin": record["pin"]}, record["why"]
@@ -117,7 +117,7 @@ def test_a_refused_object_is_a_change_or_two_away_from_an_accepted_one(read):
     """So that it is refused for the reason it gives: what it is made
     from is accepted, and it differs by what its vector says."""
     edited = [record for record in FILE["refused"] if "from" in record]
-    assert len(edited) == 426
+    assert len(edited) == 436
     for record in edited:
         assert 1 <= len(record.get("remove", [])) + len(record.get("set", {})) <= 3, record["why"]
     alone = [record for record in FILE["refused"] if "from" not in record]
@@ -146,7 +146,7 @@ def test_the_four_bytes_of_a_frame_give_the_length_of_what_follows_and_are_not_c
     limit = sch.LIMITS["frame_bytes"]
     # Every accepted frame, object or text, comes with its four bytes: the length of its canonical JSON.
     frames = [record for record in FILE["accepted"] + FILE["accepted_texts"] if record["schema"] == "frame"]
-    assert len(frames) == 17 and all(len(record["prefix"]) == 8 for record in frames)
+    assert len(frames) == 20 and all(len(record["prefix"]) == 8 for record in frames)
     for record in frames:
         assert sch.announced(bytes.fromhex(record["prefix"])) == record["bytes"], record
         assert sch.frame_prefix(record["bytes"]).hex() == record["prefix"]
@@ -308,7 +308,7 @@ def test_the_document_ties_an_answer_to_its_request():
 
 
 def test_one_change_away_from_an_accepted_object_is_refused(read):
-    """The mutations the file asks for: 3,108 objects, each one change
+    """The mutations the file asks for: 3,147 objects, each one change
     away from an accepted one. All are refused but an accepted object
     without one of its optional members."""
     count = 0
@@ -321,7 +321,7 @@ def test_one_change_away_from_an_accepted_object_is_refused(read):
             answer = sch.verdict(record["schema"], changed, NETWORK)
             assert (answer == "accepted") == (expected == "accepted"), (record["name"], change, path, answer)
             count += 1
-    assert count == 3108
+    assert count == 3147
     assert f"{count:,} objects" in (test_one_change_away_from_an_accepted_object_is_refused.__doc__ or "")
     optional = {(record["name"], path) for record, _ in read["accepted"] if "mutations" in record
                 for path in record["mutations"]["optional"]}
@@ -330,6 +330,8 @@ def test_one_change_away_from_an_accepted_object_is_refused(read):
         ("propose_swap_and_parameter", "params.payload.params"),
         ("propose_treasury", "params.payload.memo"),
         ("propose_again", "valid_round"),
+        ("preendorse_again", "valid_round"),
+        ("certificate_again", "valid_round"),
         # In a state: the level at which an attestation was revoked, one of two parameters of a proposal, a memo.
         ("state_full", revoked[0]),
         ("state_full", revoked[1]),
@@ -363,7 +365,7 @@ def test_what_the_vectors_cover():
     shown = {record["rule"] for record in FILE["refused"] + FILE["refused_texts"]}
     assert shown == set(sch.RULES)
     # Most accepted objects ask for their mutations; the ones that do not are the large ones and the variants.
-    assert sum("mutations" in record for record in FILE["accepted"]) == 45
+    assert sum("mutations" in record for record in FILE["accepted"]) == 47
 
 
 # ---------------------------------------------------------------------------
@@ -534,13 +536,19 @@ def test_both_ends_of_every_range_are_reached(read):
 
 def test_a_block_and_its_certificate_always_fit_in_a_frame(read):
     """The heaviest frame that carries one block: the largest block,
-    proposed again, with a proof of as many signatures as a certificate
-    can hold."""
+    proposed again a second time, with a proof of as many signatures as a
+    certificate can hold, which sign the valid round of the first time."""
     limit, frame = sch.LIMITS, read["objects"]["frame_proposal_largest"]
-    assert sum(sch.transaction_size(tx) for tx in frame["block"]["transactions"]) == limit["block_bytes"]
-    assert len(frame["proof"]["signatures"]) == limit["certificate_signatures"]
-    assert by_name("frame_proposal_largest")["bytes"] == 13_147_205 < limit["frame_bytes"]
-    assert "13,147,205 bytes" in SECTION
+    again = read["objects"]["frame_proposal_largest_again"]
+    for one in (frame, again):
+        assert sum(sch.transaction_size(tx) for tx in one["block"]["transactions"]) == limit["block_bytes"]
+        assert len(one["proof"]["signatures"]) == limit["certificate_signatures"]
+    assert "valid_round" in again["proof"] and "valid_round" not in frame["proof"]
+    assert by_name("frame_proposal_largest")["bytes"] == 13_147_205
+    assert by_name("frame_proposal_largest_again")["bytes"] == 13_147_221 < limit["frame_bytes"]
+    assert max(record["bytes"] for record in FILE["accepted"]
+               if record["name"].startswith("frame_proposal")) == 13_147_221
+    assert "13,147,221 bytes" in SECTION and "13,147,205" not in SECTION
     # Only a reply that carries several blocks reaches the bound of a frame.
     assert by_name("frame_blocks_largest")["object"]["kind"] == "blocks"
     assert "Only a `blocks` frame can reach the bound" in SECTION
@@ -777,7 +785,7 @@ def test_every_table_of_the_document_is_the_table_of_the_reference():
 
 def test_every_rule_of_the_reference_is_a_sentence_of_the_document():
     rules = sch.rules()
-    assert sum(len(sentences) for sentences in rules.values()) == 178
+    assert sum(len(sentences) for sentences in rules.values()) == 182
     for name, sentences in rules.items():
         listed = [line[2:] for line in PARTS[name].splitlines() if line.startswith("- ")]
         assert listed[:len(sentences)] == sentences, name

@@ -221,6 +221,168 @@ def test_a_vote_ahead_verified_with_the_old_key_is_forgotten_once_its_level_name
     storage.close()
 
 
+class _Links:
+    """What a node sends its peers: to the list of all that was sent, with
+    the place of the node among the others."""
+
+    connection_count = 2
+
+    def __init__(self, sent: list, place: int = 0) -> None:
+        self.sent, self.place = sent, place
+
+    async def broadcast_consensus(self, message):
+        self.sent.append((self.place, message))
+
+    async def broadcast_tx(self, tx):
+        self.sent.append((self.place, tx))
+
+    async def broadcast_block(self, final):
+        pass
+
+
+async def _given(node, *votes):
+    """Give a node these votes, as its peers do, and let it relay them."""
+    for vote in votes:
+        await node._on_consensus_msg(vote)
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+
+def test_of_the_votes_ahead_of_a_validator_that_rotated_its_key_a_node_takes_two(tmp_path, monkeypatch):
+    """A vote of level 3 signed with the old key reaches a node before the
+    block of level 1, which holds the rotation; then twelve votes of level 3
+    for twelve other blocks, signed with the new key. The node verifies and
+    relays the first of the twelve alone, whatever its first vote is worth.
+    Once level 3 is the level in progress, what it kept of the old key is
+    forgotten, and two votes for two blocks are the report of an offence."""
+    pairs, rotating, newer, final_one, node, storage = _four_with_a_rotation(tmp_path)
+    sent: list = []
+    node.network = _Links(sent)
+    checked = []
+    real = schemas.verify_message
+
+    def counting(network_id, message, public_key):
+        checked.append(message["block_hash"])
+        return real(network_id, message, public_key)
+    many = [chain_v1.vote(rotating, "preendorse", 3, 0, f"{number:02x}" * 48, signer=newer) for number in range(12)]
+
+    async def run():
+        await _given(node, chain_v1.vote(rotating, "preendorse", 3, 0, "ab" * 48))
+        await node._on_block_msg(final_one)
+        assert node.chain.height == 1
+        sent.clear()
+        with monkeypatch.context() as patched:
+            patched.setattr(schemas, "verify_message", counting)
+            await _given(node, *many)
+        assert many[0]["block_hash"] in checked
+        assert not {vote["block_hash"] for vote in many[1:]} & set(checked)
+        assert [message for _, message in sent] == many[:1]
+
+        named = next(pair for pair in pairs if pair.address == node.chain.proposer(0))
+        two = chain_v1.block(node.chain.state, node.chain.head, named, [],
+                             signer=newer if named is rotating else None)
+        await node._on_block_msg({"block": two, "certificate": chain_v1.certificate(
+            two, pairs, signers={rotating.address: newer})})
+        assert node.chain.height == 2
+        assert node.bft.states[(3, 0)].preendorsements[rotating.address].block_hash == many[0]["block_hash"]
+        sent.clear()
+        await _given(node, *many, *many)
+    asyncio.run(run())
+    assert [message for _, message in sent if message["kind"] == "preendorse"] == many[1:2]
+    [report] = [message for _, message in sent if message["kind"] != "preendorse"]
+    assert report["kind"] == "slash_consensus_equivocation"
+    assert [report["params"][name] for name in ("msg_a", "msg_b")] == many[:2]
+    storage.close()
+
+
+def test_a_vote_ahead_of_a_validator_that_rotated_its_key_goes_once_between_the_nodes(tmp_path):
+    """Three nodes linked to each other hold a vote of level 3 signed with
+    the old key; the block of level 1, which holds the rotation, is final.
+    One vote of level 3 signed with the new key, for another block, is given
+    once to one of them: each relays it once to the two others."""
+    sent: list = []
+    nodes, stores = [], []
+    for place in range(3):
+        (tmp_path / str(place)).mkdir()
+        _pairs, rotating, newer, final_one, node, storage = _four_with_a_rotation(tmp_path / str(place))
+        node.network = _Links(sent, place)
+        nodes.append(node)
+        stores.append(storage)
+
+    async def relays() -> list:
+        """Hand each node what the others send, until nothing travels any
+        more, or forty times: who sent, in order."""
+        senders = []
+        while sent and len(senders) < 40:
+            place, message = sent.pop(0)
+            senders.append(place)
+            for other in range(3):
+                if other != place:
+                    await _given(nodes[other], message)
+        return senders
+
+    async def run():
+        await _given(nodes[0], chain_v1.vote(rotating, "preendorse", 3, 0, "ab" * 48))
+        assert sorted(await relays()) == [0, 1, 2]
+        for node in nodes:
+            await node._on_block_msg(final_one)
+        await _given(nodes[0], chain_v1.vote(rotating, "preendorse", 3, 0, "cd" * 48, signer=newer))
+        assert sorted(await relays()) == [0, 1, 2]
+        await _given(nodes[0], chain_v1.vote(rotating, "preendorse", 3, 0, "ef" * 48, signer=newer))
+        assert await relays() == []
+    asyncio.run(run())
+    for storage in stores:
+        storage.close()
+
+
+async def _final_block(node, pairs, signers, transactions=()):
+    """Give a node the next block, final, with these transactions."""
+    named = next(pair for pair in pairs if pair.address == node.chain.proposer(0))
+    block = chain_v1.block(node.chain.state, node.chain.head, named, list(transactions),
+                           signer=signers.get(named.address))
+    height = node.chain.height
+    await node._on_block_msg({"block": block, "certificate": chain_v1.certificate(block, pairs, signers=signers)})
+    assert node.chain.height == height + 1
+    await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("rotates", [False, True], ids=["the same key", "a new key at that level"])
+def test_two_votes_ahead_for_two_blocks_are_reported_once_their_level_is_in_progress(tmp_path, rotates):
+    """A validator signs two votes of level 3 for two blocks and gives them
+    to a node during level 1. A report of a level after the one of its block
+    fails: the node files none before level 3 is in progress. It then files
+    the report of these two, and the block of level 3 punishes them. When the
+    key of level 3 is a new one, those two are no votes of that level and are
+    forgotten, and two votes signed with the new key are reported."""
+    pairs, rotating, newer, final_one, node, storage = _four_with_a_rotation(tmp_path)
+    sent: list = []
+    node.network = _Links(sent)
+    signers = {rotating.address: newer} if rotates else {}
+
+    def filed() -> list:
+        return [message for _, message in sent if message["kind"] == "slash_consensus_equivocation"]
+
+    async def run():
+        early = [chain_v1.vote(rotating, "endorse", 3, 0, block_hash * 48) for block_hash in ("aa", "bb")]
+        await _given(node, *early)
+        if rotates:
+            await node._on_block_msg(final_one)
+        else:
+            await _final_block(node, pairs, {})
+        assert node.chain.height == 1 and filed() == []
+        await _final_block(node, pairs, signers)
+        await node._sync_engine_round()                    # what the consensus loop does at each tick
+        late = [chain_v1.vote(rotating, "endorse", 3, 0, block_hash * 48, signer=signers.get(rotating.address))
+                for block_hash in ("cc", "dd")]
+        await _given(node, *late)
+        [report] = filed()
+        assert [report["params"][name] for name in ("msg_a", "msg_b")] == (late if rotates else early)
+        await _final_block(node, pairs, signers, [report])
+        assert [slashed["validator"] for slashed in node.chain.state["consensus_slashes"]] == [rotating.address]
+    asyncio.run(run())
+    storage.close()
+
+
 def test_right_after_a_rotation_the_door_of_the_mempool_verifies_with_the_new_key(tmp_path):
     """The rotation in the block of level 1 makes the new key the key of
     level 2, the level of the next block, which charges what the mempool

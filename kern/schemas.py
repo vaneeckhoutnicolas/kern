@@ -378,14 +378,20 @@ def _valid_round_below_round(message: dict, network_id: bytes) -> None:
         raise Refused("inconsistent", "valid_round", "not lower than the round")
 
 
+def _no_valid_round_to_endorse(message: dict, network_id: bytes) -> None:
+    if message["kind"] == "endorse" and "valid_round" in message:
+        raise Refused("inconsistent", "valid_round", "an endorsement has none")
+
+
 VOTE = obj("vote", [
     ("kind", choice("preendorse", "endorse"), True),
     ("level", LEVEL, True),
     ("round", ROUND, True),
     ("block_hash", HASH, True),
     ("validator", address, True),
+    ("valid_round", ROUND, False),
     ("signature", signature, True),
-])
+], [_no_valid_round_to_endorse, _valid_round_below_round])
 PROPOSE = obj("propose message", [
     ("kind", choice("propose"), True),
     ("level", LEVEL, True),
@@ -400,8 +406,9 @@ CERTIFICATE = obj("certificate", [
     ("level", LEVEL, True),
     ("round", ROUND, True),
     ("block_hash", HASH, True),
+    ("valid_round", ROUND, False),
     ("signatures", map_of(address, signature, 1, LIMITS["certificate_signatures"]), True),
-])
+], [_no_valid_round_to_endorse, _valid_round_below_round])
 
 
 def signed_message(message: Mapping[str, Any]) -> bytes:
@@ -412,10 +419,10 @@ def signed_message(message: Mapping[str, Any]) -> bytes:
 
 def vote_of(certificate: Mapping[str, Any], validator: str) -> dict:
     """The vote that the signature under `validator` in a certificate is
-    the signature of: the four fields the votes share, and that address."""
-    return {"kind": certificate["kind"], "level": certificate["level"], "round": certificate["round"],
-            "block_hash": certificate["block_hash"], "validator": validator,
-            "signature": certificate["signatures"][validator]}
+    the signature of: the fields the votes share, `valid_round` among them
+    when the certificate has one, and that address."""
+    return {**{name: item for name, item in certificate.items() if name != "signatures"},
+            "validator": validator, "signature": certificate["signatures"][validator]}
 
 
 # ---------------------------------------------------------------------------

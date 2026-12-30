@@ -3,10 +3,12 @@
 """Which votes of a validator count (docs/consensus-locking.md, rule 8).
 
 A node keeps two votes of a validator at most for each round and each kind:
-the first it received, and another one, for another block. The one that is
-for the block of the proposal of the round takes the place of the other,
-and is relayed. A certificate counts of each validator the vote that is for
-its block, once. So a validator that signs for two blocks, and gives each
+the first it received, and another one, for another block or under another
+valid round. The one that is for the proposal of the round takes the place
+of the other, and is relayed: it is for its block and, if it is a
+pre-endorsement, it signs its valid round. A certificate counts of each
+validator the vote that is for its block and signs its valid round, once.
+So a validator that signs two votes, and gives each
 node the one it likes, makes no node miss a certificate that others see for
 the block of the proposal they share; and two votes that contradict each other are reported as before."""
 
@@ -239,37 +241,48 @@ def test_a_certificate_counts_a_validator_once():
 
 def test_a_second_vote_is_verified_again_with_the_key_of_its_level():
     """Votes of a level the engine had not reached: one that does not verify
-    with the key of the level goes, and the other one stays."""
+    with the key of the level goes, and the other one stays, for two blocks
+    as for one block under two valid rounds."""
     old, new = KEYS[1], identities_v1.identity(90)
-    for order in ((old, new), (new, old)):
+    for order, votes in ((order, votes) for order in ((old, new), (new, old)) for votes in (((X, -1), (Y, -1)),
+                                                                                         ((X, 0), (X, 1)))):
         engine = _engine(KEYS)
-        state = engine.states.setdefault((2, 0), engine._state(2, 0))
-        for pair, h in zip(order, (X, Y)):
-            message = ConsensusMessage(kind=PRE, level=2, round=0, block_hash=h, validator=old.address)
+        state = engine._state(2, 3)
+        for pair, (h, valid_round) in zip(order, votes):
+            message = ConsensusMessage(kind=PRE, level=2, round=3, block_hash=h, validator=old.address,
+                                       valid_round=valid_round)
             message.sign(pair)
             assert engine._record_vote(state, message)
         assert len(state.kept(PRE, old.address)) == 2
         engine.take_state({**engine.state, "level": 1})
         [left] = state.kept(PRE, old.address)
-        assert left.block_hash == (X if order[0] is old else Y) and left is state.preendorsements[old.address]
+        assert (left.block_hash, left.valid_round) == votes[order.index(old)]
+        assert left is state.preendorsements[old.address]
 
 
 # ---------------------------------------------------------------------------
 # A level where one validator of four chooses who receives what
 # ---------------------------------------------------------------------------
 
-# Two plans, by the rounds of one level. For each round: the validator that proposes, 3 being the faulty one; what
-# the faulty one proposes to each of the three others when its turn comes, as (block, valid round); and the one it
-# gives its vote for the proposal to, before the others: these receive another vote of it first, then all of them
-# receive the two. A block is named by the round and the variant of its first proposal.
+# Four plans, by the rounds of one level. For each round: the validator that proposes, 3 being the faulty one; what
+# the faulty one proposes to each of the three others when its turn comes, as (block, valid round), or nothing; and
+# the one it gives its vote for the proposal to, before the others: these receive another vote of it first, then all
+# of them receive the two. A block is named by the round and the variant of its first proposal. The other vote is for
+# a block that nobody proposed or, from "2 again" on, for the same block under another valid round.
 N = None
 PLANS = {
-    2: [(3, ("0a", "0a", "0b"), 0), (3, ("1a", "1b", "1b"), 1), (0, N, 2), (0, N, 2), (3, ("1b", 1), 0), (2, N, N),
+    "2": [(3, ("0a", "0a", "0b"), 0), (3, ("1a", "1b", "1b"), 1), (0, N, 2), (0, N, 2), (3, ("1b", 1), 0), (2, N, N),
         (2, N, 2), (1, N, 0), (2, N, 1), (2, N, 1), (2, N, 1), (0, N, 0), (1, N, N), (1, N, 1), (2, N, 1),
         (3, ("1b", 11), 0)],
-    6: [(3, ("0a", "0a", "0b"), 0), (3, ("1a", "1b", "1b"), 2), (1, N, N), (1, N, N), (0, N, 0), (2, N, 2), (1, N, N),
+    "6": [(3, ("0a", "0a", "0b"), 0), (3, ("1a", "1b", "1b"), 2), (1, N, N), (1, N, N), (0, N, 0), (2, N, 2), (1, N, N),
         (3, ("0a", 4), 0), (1, N, N), (3, ("1b", 5), 2), (1, N, N), (3, ("0a", 7), 0), (2, N, N), (1, N, N), (2, N, 1),
         (2, N, 1)],
+    "2 again": [(3, N, N), (3, ("1a", "1a", "1b"), 1), (0, N, 2), (0, N, N), (3, ("1a", 1), 0), (2, N, N), (2, N, 2),
+                (1, N, 0), (2, N, 1), (2, N, 1), (2, N, 1), (0, N, 0), (1, N, N), (1, N, 1), (2, N, 1),
+                (3, ("1a", 11), 0)],
+    "6 again": [(3, N, N), (3, ("1a", "1a", "1b"), 0), (1, N, 2), (1, N, N), (0, N, 0), (2, N, 2), (1, N, N),
+                (3, ("1a", 4), 0), (1, N, N), (3, ("2a", 5), 2), (1, N, N), (3, ("1a", 7), 0), (2, N, N), (1, N, N),
+                (2, N, 1), (2, N, 1)],
 }
 
 
@@ -277,7 +290,8 @@ class _Table:
     """Three engines, and a network that loses nothing: what one signs, and
     each vote that one wants and relays, reaches all of them in the round."""
 
-    def __init__(self) -> None:
+    def __init__(self, same_block: bool) -> None:
+        self.same_block = same_block
         self.pairs = [identities_v1.identity(200 + i) for i in range(4)]
         self.state = chain_v1.first_state([(pair, 1) for pair in self.pairs])
         self.engines = [BftEngine(network_id=NETWORK, keyring=Keyring(pair.address, [pair]), state=self.state,
@@ -289,8 +303,9 @@ class _Table:
     def h(name: str) -> str:
         return bft_sim.block_hash(1, "00" * 48, int(name[:-1]), "x", name)
 
-    def vote(self, round_: int, h: str) -> ConsensusMessage:
-        message = ConsensusMessage(kind=PRE, level=1, round=round_, block_hash=h, validator=self.pairs[3].address)
+    def vote(self, round_: int, h: str, valid_round: int) -> ConsensusMessage:
+        message = ConsensusMessage(kind=PRE, level=1, round=round_, block_hash=h, validator=self.pairs[3].address,
+                                   valid_round=valid_round)
         message.sign(self.pairs[3])
         return message
 
@@ -314,6 +329,9 @@ class _Table:
 
     def play(self, round_: int, proposer: int, given: Any, first: Optional[int]) -> None:
         said = [m for engine in self.engines for m in engine.enter_round(1, round_)]
+        if proposer == 3 and given is None:
+            self.spread(said)
+            return
         if proposer < 3:
             offers = [self.honest_proposal(proposer, round_)] * 3
         elif isinstance(given[1], int):
@@ -323,9 +341,11 @@ class _Table:
         for engine, holds, (name, valid_round, proof) in zip(self.engines, self.holds, offers):
             holds[self.h(name)] = name
             said += engine.on_proposal(1, round_, self.h(name), valid_round=valid_round, proof=proof)
-        good = self.vote(round_, self.h(offers[first if first is not None else 0][0]))
+        name, shown, _ = offers[first if first is not None else 0]
+        good = self.vote(round_, self.h(name), shown)
         if first is not None:
-            lure = self.vote(round_, "ee" * 48)
+            lure = self.vote(round_, "ee" * 48, -1) if not self.same_block else \
+                self.vote(round_, self.h(name), next(r for r in range(round_ - 1, -2, -1) if r != shown))
             for i, engine in enumerate(self.engines):
                 if i != first:
                     engine.on_message(lure)     # each has the other vote first, and nothing yet to make a certificate
@@ -337,11 +357,11 @@ class _Table:
             self.give(i, good)
             self.give(i, lure)
         votes = {m.validator: m for e in self.engines for m in e.states[(1, round_)].preendorsements.values()
-                 if m.block_hash == good.block_hash}
+                 if m.block_hash == good.block_hash and m.valid_round == shown}
         whole = QuorumCertificate(PRE, 1, round_, good.block_hash,
-                                  {v: m.signature for v, m in {**votes, good.validator: good}.items()})
+                                  {v: m.signature for v, m in {**votes, good.validator: good}.items()}, shown)
         if whole.verify(NETWORK, self.state)[0]:
-            self.certificates[(offers[first][0], round_)] = whole
+            self.certificates[(name, round_)] = whole
 
     def final(self) -> List[str]:
         return sorted({name for engine, holds in zip(self.engines, self.holds) for h, name in holds.items()
@@ -350,9 +370,10 @@ class _Table:
 
 @pytest.mark.parametrize("plan", sorted(PLANS))
 def test_a_level_ends_whatever_the_order_in_which_one_validator_gives_two_votes(plan):
-    """In the first three rounds, on a network that loses nothing. The two
-    votes of a round are evidence at every node."""
-    table, ends = _Table(), None
+    """In the first rounds, on a network that loses nothing. Two votes of a
+    round for two blocks are evidence at every node; two votes for one block
+    under two valid rounds are none in this version of the rules."""
+    table, ends = _Table(plan.endswith("again")), None
     for round_, (proposer, given, first) in enumerate(PLANS[plan]):
         table.play(round_, proposer, given, first)
         if table.final():
@@ -360,8 +381,8 @@ def test_a_level_ends_whatever_the_order_in_which_one_validator_gives_two_votes(
             break
     assert ends is not None and ends <= 3 and len(table.final()) == 1
     for engine in table.engines:
-        assert engine.pending_evidence
-        assert {ev.offender for ev in engine.pending_evidence} == {table.pairs[3].address}
+        assert bool(engine.pending_evidence) is not table.same_block
+        assert {ev.offender for ev in engine.pending_evidence} <= {table.pairs[3].address}
 
 
 @pytest.mark.parametrize("seed", range(12))

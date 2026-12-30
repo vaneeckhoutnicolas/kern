@@ -531,6 +531,41 @@ def _reported(build: Build, program: str) -> None:
            "first", vote(600, "11" * 48, newer), vote(600, "22" * 48, newer), "too_old")
 
 
+def _reported_by_go(build: Build) -> None:
+    """Sections 9.6 and 9.17: a pre-endorsement signs its valid round in a
+    report too, where the two votes of a validator enter the chain. On the
+    state of the reports above, two pre-endorsements of level 800 and round
+    3: for two blocks, the first under a valid round; for one block under
+    two valid rounds; and the first two again, the valid round taken away."""
+    program = "go"
+    validators = [build.identity(number, program) for number in VALIDATORS]
+    account, offender = build.identity(ACCOUNT, program), validators[3]
+    value = build.states["reported"]
+    root = keys.merkle_root(NETWORK, []).hex()
+    parent = {"version": 1, "level": value["level"], "payload_round": 0,
+              "timestamp": chain_v1.MOMENT + value["level"], "parent_hash": "ab" * 48,
+              "state_root": kern_state.state_root(NETWORK, value).hex(), "txs_root": root, "witness_root": root,
+              "proposer": validators[0].address}
+    proposer = _drawn(validators, value, parent)
+
+    def vote(block_hash: str, valid_round: Optional[int] = None) -> dict:
+        return chain_v1.vote(offender, "preendorse", 800, 3, block_hash, valid_round=valid_round)
+
+    def report(why: str, first: dict, second: dict, did: str) -> None:
+        tx = build.sent(account, "slash_consensus_equivocation", value["nonces"][account.address],
+                        params={"msg_a": first, "msg_b": second})
+        block = chain_v1.block(value, parent, proposer, [tx])
+        build.whole(why, program, "reported", block, after=f"reported_{len(build.file['blocks'])}", did={"0": did})
+
+    under, without = vote("11" * 48, 1), vote("22" * 48)
+    report("two pre-endorsements of level 800 for two blocks, the first of a block proposed again: it signs the valid "
+           "round 1", under, without, "slashed")
+    report("two pre-endorsements of one block under two valid rounds, 1 and 2: no offence", under,
+           vote("11" * 48, 2), "not_an_offence")
+    report("the two pre-endorsements for two blocks, the valid round of the first taken away",
+           {name: item for name, item in under.items() if name != "valid_round"}, without, "votes_not_signed")
+
+
 def _certified(build: Build, program: str, pairs: list, block: dict, signing: list, kind: str = "endorse",
                round_: int = 0) -> dict:
     return chain_v1.certificate(block, [pair for pair in pairs if pair.number in signing], kind, round_)
@@ -806,6 +841,14 @@ def _consensus_by_go(build: Build, block: dict) -> None:
            chain_v1.vote(validators[1], "endorse", 1, 0, block_hash, validators[2]))
     voting("the ECDSA part of the signature of an endorsement damaged", "wrong_message_signature",
            {**vote, "signature": build.damaged(vote["signature"], "ecdsa")})
+    again = chain_v1.vote(validators[2], "preendorse", 1, 2, block_hash, valid_round=1)
+    voting("a pre-endorsement of that block proposed again at round 2, valid since round 1: it signs that valid round",
+           None, again)
+    voting("the same pre-endorsement, its valid round taken away", "wrong_message_signature",
+           {name: item for name, item in again.items() if name != "valid_round"})
+    voting("the same pre-endorsement, with the valid round 0", "wrong_message_signature", {**again, "valid_round": 0})
+    voting("a pre-endorsement of round 2 that signs no valid round, with the valid round 1", "wrong_message_signature",
+           {**chain_v1.vote(validators[2], "preendorse", 1, 2, block_hash), "valid_round": 1})
 
     def certifying(why: str, rule: Optional[str], given: dict) -> None:
         build.judged("certificates", why, program, rule, **on, certificate=given)
@@ -844,6 +887,14 @@ def _consensus_by_go(build: Build, block: dict) -> None:
                  "signers are looked at before the quorum", program, "signer_not_a_validator",
                  ["signer_not_a_validator", "no_quorum"], {"certificate": {**every, "signatures": alone}}, **on,
                  certificate={**every, "signatures": {**alone, account.address: stranger}})
+    again = chain_v1.certificate(block, validators, "preendorse", 2, valid_round=1)
+    certifying("the pre-endorsements of the four validators at round 2, which sign the valid round 1", None, again)
+    certifying("the same certificate, its valid round taken away", "wrong_message_signature",
+               {name: item for name, item in again.items() if name != "valid_round"})
+    first = validators[0].address
+    certifying("the same certificate, one of its pre-endorsements signing the valid round 0", "wrong_message_signature",
+               {**again, "signatures": {**again["signatures"], first: chain_v1.vote(
+                   validators[0], "preendorse", 1, 2, block_hash, valid_round=0)["signature"]}})
     _kept(build, program, "the four endorsements, of the same weight", "first", every)
 
 
@@ -1068,6 +1119,7 @@ def build(floor: dict = FLOOR, programs: Optional[dict[str, Sign]] = None) -> di
           "slashing_4", _certified(made, "python", [made.identity(number, "python") for number in VALIDATORS], heavy,
                                    [0, 1, 2, 3], round_=heavy["header"]["payload_round"]))
     _consensus_by_go(made, first_by_go)
+    _reported_by_go(made)
     for program in PROGRAMS:
         _rotating_validator(made, program)
     _at_the_edge_of_64_bits(made, "python")

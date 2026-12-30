@@ -56,6 +56,10 @@ Phase E (E1, docs/consensus-locking.md): locking and valid round.
 - A locked validator pre-endorses only its locked block, or a block X
   proposed with `valid_round > locked_round` and a pre-endorsement
   certificate for X at `valid_round` (this releases the lock).
+- A pre-endorsement signs the valid round of the proposal it answers, and
+  counts for that proposal alone. A validator that endorsed a block
+  pre-endorses another one, be it locked on it since, only when that valid
+  round is above the round of the endorsement.
 - The engine tracks the most recent pre-endorsement certificate it has
   seen (`valid_round`, `valid_hash`); the proposer of a later round
   proposes that block again instead of a new one.
@@ -139,7 +143,8 @@ class ConsensusMessage:
     Phase E: a PROPOSE message is signed by the proposer of `round` and
     also covers `valid_round` when the block is proposed again: the round
     of the pre-endorsement certificate that justifies it. A new payload
-    has none, and a vote never has one (-1 here)."""
+    has none (-1 here). A pre-endorsement signs the valid round of the
+    proposal it answers, and an endorsement never has one."""
 
     kind: MsgKind
     level: int
@@ -153,7 +158,7 @@ class ConsensusMessage:
         """What the validator signs: every field of the message but its signature."""
         d: Dict[str, Any] = {"kind": self.kind.value, "level": self.level, "round": self.round,
                              "block_hash": self.block_hash, "validator": self.validator}
-        if self.kind == MsgKind.PROPOSE and self.valid_round >= 0:
+        if self.kind != MsgKind.ENDORSE and self.valid_round >= 0:
             d["valid_round"] = self.valid_round
         return d
 
@@ -214,6 +219,7 @@ class QuorumCertificate:
     round: int
     block_hash: str
     signatures: Dict[str, str]  # validator address -> signature text
+    valid_round: int = -1       # the one that every pre-endorsement of the certificate signs
 
     def to_dict(self) -> dict:
         return {
@@ -221,6 +227,7 @@ class QuorumCertificate:
             "level": self.level,
             "round": self.round,
             "block_hash": self.block_hash,
+            **({"valid_round": self.valid_round} if self.valid_round >= 0 else {}),
             "signatures": dict(self.signatures),
         }
 
@@ -233,7 +240,7 @@ class QuorumCertificate:
         except schemas.Refused as refusal:
             raise ValueError(f"certificate: {refusal}") from None
         return cls(kind=MsgKind(d["kind"]), level=d["level"], round=d["round"], block_hash=d["block_hash"],
-                   signatures=dict(d["signatures"]))
+                   signatures=dict(d["signatures"]), valid_round=d.get("valid_round", -1))
 
     def verify(self, network_id: bytes, state: Mapping[str, Any]) -> Tuple[bool, str]:
         """What the consensus checks of a certificate on the state before
@@ -254,10 +261,11 @@ class RoundState:
 
     level: int
     round: int
-    # The block of the first proposal of the round, once the node judged it
-    # (BftEngine.judged); `proposed_block_hash` is that block once the node
-    # offers it, and only then may the engine vote for it.
+    # The block of the first proposal of the round and its valid round, once
+    # the node judged it (BftEngine.judged); `proposed_block_hash` is that
+    # block once the node offers it, and only then may the engine vote for it.
     judged_block_hash: Optional[str] = None
+    judged_valid_round: int = -1
     proposed_block_hash: Optional[str] = None
     # Phase E: the signed PROPOSE message (None when the proposal was
     # handed to the engine without one, as in library use), its
@@ -267,7 +275,8 @@ class RoundState:
     proposal_valid_round: int = -1
     proposal_proof_ok: bool = False
     # The first vote received of each validator, and beside it another one of
-    # those that signed for two blocks (BftEngine._keep).
+    # those that signed two: for two blocks, or for one block under two valid
+    # rounds (BftEngine._keep).
     preendorsements: Dict[str, ConsensusMessage] = field(default_factory=dict)
     endorsements: Dict[str, ConsensusMessage] = field(default_factory=dict)
     others: Dict[Tuple[MsgKind, str], ConsensusMessage] = field(default_factory=dict)
@@ -292,18 +301,19 @@ class RoundState:
         both = (self.first(kind).get(validator), self.others.get((kind, validator)))
         return [msg for msg in both if msg is not None]
 
-    def votes_for(self, kind: MsgKind, block_hash: str) -> Dict[str, ConsensusMessage]:
-        """The votes of that kind for that block, one of each validator that
-        cast it, whatever else it signed."""
-        votes = {validator: msg for validator, msg in self.first(kind).items() if msg.block_hash == block_hash}
-        votes.update({validator: msg for (of, validator), msg in self.others.items()
-                      if of == kind and msg.block_hash == block_hash})
-        return votes
+    def votes_for(self, kind: MsgKind, block_hash: str, valid_round: int = -1) -> Dict[str, ConsensusMessage]:
+        """The votes of that kind for that block that sign that valid round,
+        one of each validator that cast it, whatever else it signed."""
+        votes = [*self.first(kind).values(), *(msg for (of, _), msg in self.others.items() if of == kind)]
+        return {msg.validator: msg for msg in votes
+                if msg.block_hash == block_hash and msg.valid_round == valid_round}
 
     def serves(self, msg: ConsensusMessage) -> bool:
         """Whether a vote is for the proposal of the round, once it is known:
-        the one comparison of a vote with a proposal."""
-        return self.judged_block_hash is not None and msg.block_hash == self.judged_block_hash
+        the one comparison of a vote with a proposal. A vote is for its
+        block, and a pre-endorsement signs its valid round."""
+        return (self.judged_block_hash is not None and msg.block_hash == self.judged_block_hash
+                and (msg.kind == MsgKind.ENDORSE or msg.valid_round == self.judged_valid_round))
 
 
 @dataclass
@@ -315,6 +325,9 @@ class LevelState:
     locked_hash: Optional[str] = None
     valid_round: int = -1
     valid_hash: Optional[str] = None
+    # The last round at which this validator endorsed each block of the level:
+    # its lock is the highest of them.
+    endorsed: Dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -385,10 +398,10 @@ class BftEngine:
     # handed to the node for on-chain submission (see take_evidence).
     pending_evidence: List["SlashingEvidence"] = field(default_factory=list)
     _evidence_keys: Set[Tuple[str, str, int, int]] = field(default_factory=set)
-    # The level of the state each kept vote was verified on, by (kind, level,
-    # round, validator, block): a vote of a level not reached yet was verified
-    # with the key the registry held then, and is verified again by `take_state`.
-    _verified_on: Dict[Tuple[str, int, int, str, str], int] = field(default_factory=dict)
+    # The level of the state each kept vote was verified on (_vote_key): a
+    # vote of a level not reached yet was verified with the key the registry
+    # held then, and is verified again by `take_state`.
+    _verified_on: Dict[Tuple[str, int, int, str, str, int], int] = field(default_factory=dict)
     # Of each validator, for a level, the highest round beyond the window at
     # which it sent a vote that verifies, and when that vote was taken
     # (take_from_afar): nothing else is kept of such a vote.
@@ -439,7 +452,9 @@ class BftEngine:
         not reached was verified with the key the registry held then. Every
         such vote kept for the level now in progress is verified again with
         the key of its level, and a vote that does not verify is forgotten,
-        with a certificate of its round that holds it."""
+        with a certificate of its round that holds it. Two votes of a
+        validator that verify, for two blocks, are then the evidence of an
+        equivocation (_equivocates)."""
         self.state = state
         level = int(state["level"]) + 1
         for (vote_level, round_), round_state in self.states.items():
@@ -448,7 +463,7 @@ class BftEngine:
             for msg in [*round_state.preendorsements.values(), *round_state.endorsements.values(),
                         *round_state.others.values()]:
                 validator = msg.validator
-                key = (msg.kind.value, vote_level, round_, validator, msg.block_hash)
+                key = self._vote_key(msg)
                 if self._verified_on.get(key, level - 1) >= level - 1:
                     continue
                 if msg.signed_by(self.network_id, state):
@@ -466,6 +481,8 @@ class BftEngine:
                     round_state.endorse_qc = None
                 LOG.warning("forgot %s of %s at L%d R%d: it does not verify with the key of its level",
                             msg.kind.value, validator, vote_level, round_)
+            for (kind, validator), second in round_state.others.items():
+                self._equivocates(round_state.first(kind)[validator], second)
 
     @property
     def validator_set(self) -> List[dict]:
@@ -509,18 +526,19 @@ class BftEngine:
         return signed * 3 > self._total_stake() * 2
 
     def _qc_for(self, kind: MsgKind, state: RoundState,
-                target: Optional[str]) -> Optional[QuorumCertificate]:
+                target: Optional[str], valid_round: int = -1) -> Optional[QuorumCertificate]:
         """Build a quorum certificate for `target` from the votes of `kind`
-        that are for that exact hash, and return it only if it verifies
-        against the validator set. Pure; never stores."""
+        that are for that exact hash and sign that valid round, and return
+        it only if it verifies against the validator set. Pure; never
+        stores."""
         if target is None:
             return None
-        votes = state.votes_for(kind, target)
+        votes = state.votes_for(kind, target, valid_round)
         if not self._has_quorum(votes, target):
             return None
         qc = QuorumCertificate(
             kind=kind, level=state.level, round=state.round, block_hash=target,
-            signatures={a: m.signature for a, m in votes.items() if m.signature is not None},
+            signatures={a: m.signature for a, m in votes.items() if m.signature is not None}, valid_round=valid_round,
         )
         ok, reason = qc.verify(self.network_id, self.state)
         if not ok:
@@ -530,29 +548,47 @@ class BftEngine:
         return qc
 
     def _build_qc(self, kind: MsgKind, state: RoundState) -> Optional[QuorumCertificate]:
-        """Certificate for the round's PROPOSED block (Phase C)."""
-        return self._qc_for(kind, state, state.proposed_block_hash)
+        """Certificate for the round's PROPOSED block (Phase C): of the
+        pre-endorsements, those that sign the valid round of the proposal."""
+        return self._qc_for(kind, state, state.proposed_block_hash,
+                            state.proposal_valid_round if kind == MsgKind.PREENDORSE else -1)
+
+    def _any_preendorse_qc(self, state: RoundState, target: Optional[str]) -> Optional[QuorumCertificate]:
+        """A pre-endorsement certificate for `target` in this round, whatever
+        valid round its votes sign: the same one for all of them."""
+        signed = {m.valid_round for m in (*state.preendorsements.values(), *state.others.values())
+                  if m.kind == MsgKind.PREENDORSE and m.block_hash == target}
+        for valid_round in sorted(signed):
+            qc = self._qc_for(MsgKind.PREENDORSE, state, target, valid_round)
+            if qc is not None:
+                return qc
+        return None
 
     def _polka(self, state: RoundState) -> Optional[QuorumCertificate]:
         """A pre-endorsement certificate for any block in this round."""
         for h in sorted({m.block_hash for m in (*state.preendorsements.values(), *state.others.values())
                          if m.kind == MsgKind.PREENDORSE}):
-            qc = self._qc_for(MsgKind.PREENDORSE, state, h)
+            qc = self._any_preendorse_qc(state, h)
             if qc is not None:
                 return qc
         return None
 
     @staticmethod
+    def _vote_key(msg: "ConsensusMessage") -> Tuple[str, int, int, str, str, int]:
+        """What names a vote among those that are kept: everything it signs."""
+        return msg.kind.value, msg.level, msg.round, msg.validator, msg.block_hash, msg.valid_round
+
+    @staticmethod
     def _useful(state: RoundState, msg: "ConsensusMessage") -> bool:
         """Whether a vote is one this engine keeps, given those it keeps of its
-        validator for that (level, round, kind): the first one, another one
-        for another block, and then the one for the block of the proposal,
-        when neither of the two is. A validator that signs for two blocks
-        gives each node the votes it likes, in the order it likes: every node
-        then counts it for the block of the proposal, once it has that vote,
-        and so sees the certificates for that block that the others see."""
+        validator for that (level, round, kind): the first one, another one,
+        for another block or under another valid round, and then the one for
+        the proposal, when neither of the two is. A validator that signs two
+        votes gives each node those it likes, in the order it likes: every
+        node then counts it for the proposal, once it has that vote, and so
+        sees the certificates for that block that the others see."""
         kept = state.kept(msg.kind, msg.validator)
-        if any(held.block_hash == msg.block_hash for held in kept):
+        if any(held.same_statement(msg) for held in kept):
             return False
         return len(kept) < 2 or (state.serves(msg) and not any(state.serves(held) for held in kept))
 
@@ -568,13 +604,29 @@ class BftEngine:
             state.others[(msg.kind, msg.validator)] = msg
             if state.serves(msg):
                 state.relayed_again.add((msg.kind, msg.validator))      # the node relays it as it comes
-        self._verified_on[(msg.kind.value, msg.level, msg.round, msg.validator, msg.block_hash)] = int(
-            self.state["level"])
+        self._verified_on[self._vote_key(msg)] = int(self.state["level"])
         return True
 
+    def _contradicts(self, state: RoundState, msg: "ConsensusMessage") -> bool:
+        """Whether a vote is the first this engine sees to be for another
+        block than the first one of its validator for that (level, round,
+        kind): the evidence of an equivocation, wanted whatever is kept. Two
+        votes for one block under two valid rounds are no such evidence.
+
+        That holds at the level in progress alone. There, every vote kept
+        verifies with the key of its level (take_state): with the first one,
+        such a vote always makes the evidence, and is wanted once. For a
+        level after it, the key the first vote was verified with may not be
+        the one of its level: the two may make no evidence, so this engine
+        wants there what it keeps, and nothing else."""
+        first = state.first(msg.kind).get(msg.validator)
+        return (msg.level == int(self.state["level"]) + 1
+                and first is not None and first.block_hash != msg.block_hash
+                and (msg.validator, msg.kind.value, msg.level, msg.round) not in self._evidence_keys)
+
     def _relay_again(self, state: RoundState) -> None:
-        """The votes for the block of the proposal, of the validators that
-        signed for another block too: each goes in `to_relay` once, as soon as
+        """The votes for the proposal, of the validators that signed another
+        one too: each goes in `to_relay` once, as soon as
         this engine holds the two votes and knows the proposal. A peer that
         received two other votes of that validator before the proposal kept
         those two, and takes this one now that the proposal went before it."""
@@ -586,13 +638,14 @@ class BftEngine:
                     state.relayed_again.add((kind, validator))
                     self.to_relay.append(msg)
 
-    def judged(self, level: int, round_: int, block_hash: str) -> None:
-        """The node judged the first proposal of that round, for that block,
-        and has relayed it. The engine votes for it when the node offers it
-        (on_proposal), and knows from here which votes are for it."""
+    def judged(self, level: int, round_: int, block_hash: str, valid_round: int = -1) -> None:
+        """The node judged the first proposal of that round, for that block
+        under that valid round, and has relayed it. The engine votes for it
+        when the node offers it (on_proposal), and knows from here which
+        votes are for it."""
         state = self._state(level, round_)
         if state.judged_block_hash is None:
-            state.judged_block_hash = block_hash
+            state.judged_block_hash, state.judged_valid_round = block_hash, valid_round
             self._relay_again(state)
 
     def take_to_relay(self) -> List["ConsensusMessage"]:
@@ -611,13 +664,23 @@ class BftEngine:
             LOG.error("EQUIVOCATION: %s %s both %s and %s at L%d R%d",
                       msg.validator, msg.kind.value, existing.block_hash[:12],
                       msg.block_hash[:12], msg.level, msg.round)
-            key = (msg.validator, msg.kind.value, msg.level, msg.round)
-            if key not in self._evidence_keys:
-                ev = SlashingEvidence(offender=msg.validator, msg_a=existing, msg_b=msg)
-                if ev.verify(self.network_id, self.state)[0]:
-                    self._evidence_keys.add(key)
-                    self.pending_evidence.append(ev)
+            self._equivocates(existing, msg)
         return stored
+
+    def _equivocates(self, first: "ConsensusMessage", second: "ConsensusMessage") -> None:
+        """Keep the evidence of two votes of a validator for two blocks, once
+        for each (validator, kind, level, round), at the level in progress.
+        For a level after it, the key of the two votes is not settled, and a
+        report in the next block would fail: a report names no level after
+        the one of its block (section 9.17). take_state brings the votes kept
+        for that level here once it is in progress."""
+        key = (first.validator, first.kind.value, first.level, first.round)
+        if first.level != int(self.state["level"]) + 1 or key in self._evidence_keys:
+            return
+        ev = SlashingEvidence(offender=first.validator, msg_a=first, msg_b=second)
+        if ev.verify(self.network_id, self.state)[0]:
+            self._evidence_keys.add(key)
+            self.pending_evidence.append(ev)
 
     def take_evidence(self) -> List["SlashingEvidence"]:
         """Hand over (and clear) the equivocation evidence gathered so far."""
@@ -651,7 +714,7 @@ class BftEngine:
             return False
         j = self.journal
         if j is not None:
-            svr = msg.valid_round if msg.kind == MsgKind.PROPOSE else -1
+            svr = msg.valid_round if msg.kind != MsgKind.ENDORSE else -1
             if j.conflicts(msg.kind.value, msg.level, msg.round, msg.block_hash,  # type: ignore[attr-defined]
                            svr):
                 LOG.error("signing journal: refusing %s at L%d R%d for %s, another "
@@ -676,6 +739,7 @@ class BftEngine:
         msg = ConsensusMessage(
             kind=kind, level=state.level, round=state.round,
             block_hash=state.proposed_block_hash, validator=own,
+            valid_round=state.proposal_valid_round if kind == MsgKind.PREENDORSE else -1,
         )
         return msg if self._sign(msg, after) else None
 
@@ -690,7 +754,8 @@ class BftEngine:
 
     def restore_lock(self, level: int, locked_round: int, locked_hash: Optional[str],
                      valid_round: int, valid_hash: Optional[str],
-                     valid_qc: Optional[dict] = None, locked_qc: Optional[dict] = None) -> bool:
+                     valid_qc: Optional[dict] = None, locked_qc: Optional[dict] = None,
+                     endorsed: Optional[Mapping[str, int]] = None) -> bool:
         """Restore a level's lock and valid state from the signing journal.
 
         Review of 3f2b200, P1: the certificate behind the valid round is
@@ -701,9 +766,12 @@ class BftEngine:
         the node can propose that block again with its proof even if no
         other process kept the certificate in memory (proposes_again). A
         certificate that does not check is ignored (the lock stays: losing
-        the proof costs liveness, never safety). Returns True if the
-        certificate of the valid round was restored."""
+        the proof costs liveness, never safety). `endorsed` is the last round
+        at which this validator endorsed each block of the level, which rule
+        2 reads. Returns True if the certificate of the valid round was
+        restored."""
         lv = self.level_state(level)
+        lv.endorsed = dict(endorsed or {})
         lv.locked_round, lv.locked_hash = locked_round, locked_hash
         lv.valid_round, lv.valid_hash = valid_round, valid_hash
         if (locked_round, locked_hash) != (valid_round, valid_hash):
@@ -732,7 +800,8 @@ class BftEngine:
         state = self._state(level, round_)
         for addr, sig in qc.signatures.items():
             self._keep(state, ConsensusMessage(kind=MsgKind.PREENDORSE, level=level, round=round_,
-                                               block_hash=block_hash, validator=addr, signature=sig))
+                                               block_hash=block_hash, validator=addr, signature=sig,
+                                               valid_round=qc.valid_round))
         return True
 
     # ---------------------------------------------------------------- rules
@@ -747,15 +816,20 @@ class BftEngine:
         if state.proposal_proof_ok:
             return True
         seen = self.states.get((state.level, vr))
-        return seen is not None and self._qc_for(
-            MsgKind.PREENDORSE, seen, state.proposed_block_hash) is not None
+        return seen is not None and self._any_preendorse_qc(seen, state.proposed_block_hash) is not None
 
     def _may_preendorse(self, state: RoundState) -> bool:
         """Rule 2: pre-endorse the proposal X of the current round if this
         validator is not locked, is locked on X, or the proposal proves a
-        pre-endorsement certificate for X more recent than the lock."""
+        pre-endorsement certificate for X more recent than the lock. And in
+        every case only if that certificate is more recent than each of its
+        endorsements of another block: one locked on X that endorsed Y
+        before does not sign for X again under a valid round of before Y."""
         x = state.proposed_block_hash
         lv = self.level_state(state.level)
+        others = [endorsed for block_hash, endorsed in lv.endorsed.items() if block_hash != x]
+        if others and not (state.proposal_valid_round > max(others) and self._proof_ok(state)):
+            return False
         if lv.locked_round < 0 or lv.locked_hash == x:
             return True
         return state.proposal_valid_round > lv.locked_round and self._proof_ok(state)
@@ -808,6 +882,7 @@ class BftEngine:
             msg = self._vote(MsgKind.ENDORSE, state, after)
             if msg is not None:
                 lv.locked_round, lv.locked_hash = after.locked_round, after.locked_hash
+                lv.endorsed[x] = state.round
                 lv.valid_round, lv.valid_hash = after.valid_round, after.valid_hash
                 state.endorsements.setdefault(msg.validator, msg)
                 state.endorsed = True
@@ -845,7 +920,7 @@ class BftEngine:
         if (proposal_msg is not None and state.proposal_msg is not None
                 and state.proposal_msg.validator == proposal_msg.validator):
             self.record_proposal_equivocation(state.proposal_msg, proposal_msg)
-        self.judged(level, round_, block_hash)
+        self.judged(level, round_, block_hash, valid_round)
         if state.proposed_block_hash is None:
             state.proposed_block_hash = block_hash
             state.proposal_msg = proposal_msg
@@ -926,9 +1001,9 @@ class BftEngine:
         engine something: a PREENDORSE or an ENDORSE of a validator of the
         set, for a level and a round inside the window, which is one this
         engine keeps (_useful): the first vote of that validator for that
-        (kind, level, round), the first one that conflicts with it, the
-        second half of an equivocation, or after two others the one for the
-        block of the proposal.
+        (kind, level, round), another one, or after two others the one for
+        the proposal; or, at the level in progress, it is the first one for
+        another block, the second half of an equivocation (_contradicts).
 
         The node asks before it checks the signature of a vote and before
         it relays it. Nothing here vouches for the vote: the answer only
@@ -941,7 +1016,7 @@ class BftEngine:
         state = self.states.get((msg.level, msg.round))
         if state is None:
             return True
-        return self._useful(state, msg)
+        return self._useful(state, msg) or self._contradicts(state, msg)
 
     def wants_from_afar(self, msg: ConsensusMessage, now: float, every: float, farthest: int) -> bool:
         """True if `msg`, a vote of the level in progress for a round beyond the
@@ -1009,7 +1084,7 @@ class BftEngine:
         """Pre-endorsement certificate for `block_hash` at (level, round),
         whether or not it was that round's proposal (a proposer's proof)."""
         state = self.states.get((level, round_))
-        return self._qc_for(MsgKind.PREENDORSE, state, block_hash) if state else None
+        return self._any_preendorse_qc(state, block_hash) if state else None
 
     def proposes_again(self, level: int, round_: int, holds: Callable[[str], bool]) -> Optional[QuorumCertificate]:
         """Rule 5: the certificate of pre-endorsements under which the

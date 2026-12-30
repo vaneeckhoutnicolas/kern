@@ -21,9 +21,10 @@ consensus message the node is ABOUT to sign:
      "valid_round", "valid_hash", "valid_qc"}
 
 The lock and valid fields are the engine's state for that level after the
-step. `signed_valid_round` is the valid_round a PROPOSE message signs (-1
-for votes): two proposals for one (level, round) that differ only there
-are still two different signed messages. `valid_qc` is the
+step. `signed_valid_round` is the valid_round a PROPOSE message or a
+PREENDORSE signs (-1 when it signs none, and for an ENDORSE): two messages
+for one (level, round) that differ only there are still two different
+signed messages. `valid_qc` is the
 pre-endorsement certificate for (valid_round, valid_hash), or null
 (review of 3f2b200, P1): without it, validators that all restart locked
 on a block could no longer propose that block again with its proof, and
@@ -34,8 +35,8 @@ lock holds the certificate of that lock.
 Format (review of 3f2b200, P2): the journal is a security boundary and
 fails closed. Every record must carry the format version `v`, the
 `network_id` of the network, in hexadecimal, and every field above with
-its type, and `signed_valid_round` must be -1 for votes and lower than
-`round` for proposals. A journal written in an older format, for another
+its type, and `signed_valid_round` must be -1 for endorsements and lower
+than `round` for proposals and pre-endorsements. A journal written in an older format, for another
 network, or with any malformed record is unreadable: the node moves it
 aside, and its validator signs nothing until its operator says from which
 level it signs (below). There is no automatic migration, because the old
@@ -123,7 +124,7 @@ import errno
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from . import nesting
@@ -154,6 +155,7 @@ class LockRecord:
     valid_qc: Optional[dict] = None   # pre-endorsement certificate for the valid round
     max_round: int = -1     # highest round in which this node signed anything
     locked_qc: Optional[dict] = None  # pre-endorsement certificate for the lock, of the endorsement that took it
+    endorsed: Dict[str, int] = field(default_factory=dict)      # the last round at which it endorsed each block
 
 
 class JournalError(Exception):
@@ -271,10 +273,10 @@ class SigningJournal:
             raise ValueError(f"record kind {rec['kind']!r} unknown")
         if not isinstance(rec["block_hash"], str) or not rec["block_hash"]:
             raise ValueError("record block_hash is not a string")
-        if rec["kind"] == "propose" and svr >= round_:
-            raise ValueError("proposal signed_valid_round not below its round")
-        if rec["kind"] != "propose" and svr != -1:
-            raise ValueError("vote with a signed_valid_round")
+        if rec["kind"] != "endorse" and svr >= round_:
+            raise ValueError("signed_valid_round not below its round")
+        if rec["kind"] == "endorse" and svr != -1:
+            raise ValueError("endorsement with a signed_valid_round")
         for k, r in (("locked_hash", lr), ("valid_hash", vr)):
             h = rec[k]
             if (r < 0) != (h is None) or (h is not None and (not isinstance(h, str) or not h)):
@@ -307,7 +309,7 @@ class SigningJournal:
     def conflicts(self, kind: str, level: int, round_: int, block_hash: str,
                   signed_valid_round: int = -1) -> bool:
         """True if this node already signed (kind, level, round) for another
-        block, or (for PROPOSE) with another valid_round. Signing the same
+        block, or (for PROPOSE and PREENDORSE) with another valid_round. Signing the same
         message again is allowed: it is the same statement, whatever the
         bytes of its signature, which are drawn at random: both parts of a
         composite signature are."""
@@ -329,7 +331,7 @@ class SigningJournal:
 
     def restore(self, level: int) -> LockRecord:
         """Lock and valid state of `level` after the last recorded step, with
-        the certificate of each. That of the valid round is in the last
+        the certificate of each, and every endorsement of the level. That of the valid round is in the last
         record, and that of the lock in the record of the endorsement that
         took it: the records after it can carry the certificate of another
         block."""
@@ -343,6 +345,8 @@ class SigningJournal:
             out.valid_hash = rec["valid_hash"]
             out.valid_qc = rec["valid_qc"]
             out.max_round = max(out.max_round, rec["round"])
+            if rec["kind"] == "endorse":
+                out.endorsed[rec["block_hash"]] = max(rec["round"], out.endorsed.get(rec["block_hash"], -1))
         for rec in self.records:
             if (rec["kind"], rec["level"], rec["round"]) == ("endorse", level, out.locked_round) \
                     and (rec["valid_round"], rec["valid_hash"]) == (out.locked_round, out.locked_hash):

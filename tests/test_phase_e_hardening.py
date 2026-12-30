@@ -138,6 +138,7 @@ def test_vote_evidence_keys_are_pruned_with_their_level():
     keys = _keys()
     e = _engine(keys)
     for level in (1, 2, 3):
+        e.take_state({**e.state, "level": level - 1})       # the evidence is made at the level in progress
         e.min_level = level
         e.on_message(_vote(keys[3], "aa" * 48, level))
         e.on_message(_vote(keys[3], "bb" * 48, level))

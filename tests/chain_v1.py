@@ -212,11 +212,15 @@ def block(state: Mapping[str, Any], parent: Mapping[str, Any], proposer: keys.Ke
 
 
 def vote(pair: keys.Keypair, kind: str, level: int, round_: int, block_hash: str,
-         signer: Optional[keys.Keypair] = None) -> dict:
+         signer: Optional[keys.Keypair] = None, valid_round: Optional[int] = None) -> dict:
     """A vote of a validator for a block (section 9.6), `preendorse` or
     `endorse`, signed in the context of its kind, by its key unless
-    another signer is given."""
-    message = {"kind": kind, "level": level, "round": round_, "block_hash": block_hash, "validator": pair.address}
+    another signer is given. `valid_round` is given when a pre-endorsement
+    answers a proposal that has one."""
+    message: dict[str, Any] = {"kind": kind, "level": level, "round": round_, "block_hash": block_hash,
+                               "validator": pair.address}
+    if valid_round is not None:
+        message["valid_round"] = valid_round
     return {**message, "signature": schemas.sign_message(signer or pair, message)}
 
 
@@ -233,17 +237,19 @@ def proposal(pair: keys.Keypair, level: int, round_: int, block_hash: str, valid
 
 
 def certificate(block: Mapping[str, Any], pairs: Sequence[keys.Keypair], kind: str = "endorse", round_: int = 0,
-                signers: Mapping[str, keys.Keypair] = {}) -> dict:
+                signers: Mapping[str, keys.Keypair] = {}, valid_round: Optional[int] = None) -> dict:
     """The certificate of these validators for a block (section 9.6): the
     votes of one kind at one round, each as the signature under the
     address of its validator. `signers` names, by address, the key that
     signs in the place of the one of a validator: the one its rotation
-    brought."""
+    brought. `valid_round` is what the pre-endorsements of a block proposed
+    again sign."""
     header = block["header"]
     block_hash = schemas.block_hash(pairs[0].network_id, header).hex()
     return {"kind": kind, "level": header["level"], "round": round_, "block_hash": block_hash,
+            **({} if valid_round is None else {"valid_round": valid_round}),
             "signatures": {pair.address: vote(pair, kind, header["level"], round_, block_hash,
-                                              signers.get(pair.address))["signature"] for pair in pairs}}
+                                              signers.get(pair.address), valid_round)["signature"] for pair in pairs}}
 
 
 def chain(levels: int, validators: int = 4, weight: int = STAKE, funded: Mapping[str, int] = {},

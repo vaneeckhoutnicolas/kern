@@ -198,12 +198,12 @@ def test_a_reply_is_filled_to_the_byte():
 
 def test_a_block_alone_always_travels(monkeypatch):
     """A block always fits in a frame (section 9.8): the heaviest frame that
-    carries one block is a `proposal` of 13,147,205 bytes in the vectors.
+    carries one block is a `proposal` of 13,147,221 bytes in the vectors.
     Two such blocks travel one answer each. Below, with the bound of an
     answer at 100,000 bytes, blocks of more than half of it travel one at
     a time, and the node that is behind asks for each next one."""
-    assert schemas.answer({1: 13_147_205, 2: 13_147_205, 3: 2_000}, 1, 3) == [1]
-    assert schemas.answer({1: 13_147_205, 2: 13_147_205, 3: 2_000}, 2, 3) == [2, 3]
+    assert schemas.answer({1: 13_147_221, 2: 13_147_221, 3: 2_000}, 1, 3) == [1]
+    assert schemas.answer({1: 13_147_221, 2: 13_147_221, 3: 2_000}, 2, 3) == [2, 3]
     monkeypatch.setitem(schemas.LIMITS, "frame_bytes", 100_000)
     blocks = [a_block(1, 60_000), a_block(2, 60_000), a_block(3, 30_000), a_block(4, 30_000), a_block(5, 30_000)]
     length, levels = asyncio.run(one_reply(Ahead(blocks), 1, 5))

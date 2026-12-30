@@ -668,8 +668,8 @@ class Builder(Vectors):
     def hash_of(self, name: str) -> str:
         return sch.block_hash(self.network_id, self.objects[name]["header"]).hex()
 
-    def certificate(self, kind: str, level: int, round_: int, hash_: str, count: int = 3) -> dict:
-        return {"kind": kind, "level": level, "round": round_, "block_hash": hash_,
+    def certificate(self, kind: str, level: int, round_: int, hash_: str, count: int = 3, **more: Any) -> dict:
+        return {"kind": kind, "level": level, "round": round_, "block_hash": hash_, **more,
                 "signatures": {"$map": [count, {"$address": {"$index": 30}}, {"$sig": {"$index": 30}}]}}
 
     def message(self, kind: str, level: int, round_: int, hash_: str, sig: int, **more: Any) -> dict:
@@ -4515,7 +4515,7 @@ class Builder(Vectors):
             no("preendorse", "out_of_range", f"a vote whose {name} is negative", set={name: -1})
         no("propose_highest_round", "out_of_range", "a proposal at round 2^32", set={"round": ROUND_MAX + 1})
         no("preendorse", "bad_text", "a proposal where a vote is expected", set={"kind": "propose"})
-        no("preendorse", "unknown_field", "a vote with a valid round", set={"valid_round": 0})
+        no("preendorse", "inconsistent", "a pre-endorsement of round 0 with a valid round", set={"valid_round": 0})
         no("preendorse", "bad_text", "a hash one character short", set={"block_hash": level7[:-1]})
         no("preendorse", "bad_address", "a validator that is not an address", set={"validator": "validator-1"})
         no("propose", "bad_text", "a vote where a proposal is expected", set={"kind": "endorse"})
@@ -4524,6 +4524,19 @@ class Builder(Vectors):
         no("propose", "out_of_range", "a valid round of -1, which is how a new payload is said today",
            set={"valid_round": -1})
 
+        yes("preendorse_again", "vote", "a pre-endorsement of a block proposed again at round 2, valid since round 1: "
+            "it signs that valid round", self.message("preendorse", 7, 2, level7, 25, valid_round=1), mutate=True)
+        yes("preendorse_highest_round", "vote", "the highest round, valid since the round before",
+            self.message("preendorse", 7, ROUND_MAX, level7, 26, valid_round=ROUND_MAX - 1))
+        no("preendorse_again", "inconsistent", "an endorsement with a valid round", set={"kind": "endorse"})
+        no("preendorse_again", "inconsistent", "a pre-endorsement whose valid round is its round",
+           set={"valid_round": 2})
+        no("preendorse_again", "inconsistent", "a pre-endorsement whose valid round is after its round",
+           set={"valid_round": 3})
+        no("preendorse_again", "out_of_range", "a pre-endorsement with a valid round of -1", set={"valid_round": -1})
+        no("preendorse_highest_round", "out_of_range", "a pre-endorsement with a valid round of 2^32",
+           set={"valid_round": ROUND_MAX + 1})
+
         yes("certificate", "certificate", "a certificate of three endorsements",
             self.certificate("endorse", 7, 0, level7), mutate=True, maps=("signatures",))
         yes("certificate_1024", "certificate", "a certificate of 1,024 pre-endorsements",
@@ -4531,6 +4544,13 @@ class Builder(Vectors):
         yes("certificate_one", "certificate", "a certificate of one signature, at the highest level and round: "
             "whether one validator holds the quorum is not a matter of form",
             self.certificate("endorse", INT_MAX, ROUND_MAX, level7, 1))
+        yes("certificate_again", "certificate", "a certificate of three pre-endorsements of a block proposed again at "
+            "round 2, which sign the valid round 1", self.certificate("preendorse", 7, 2, level7, valid_round=1),
+            mutate=True, maps=("signatures",))
+        no("certificate_again", "inconsistent", "a certificate of endorsements with a valid round",
+           set={"kind": "endorse"})
+        no("certificate_again", "inconsistent", "a certificate whose valid round is its round", set={"valid_round": 2})
+        no("certificate_again", "out_of_range", "a certificate with a valid round of -1", set={"valid_round": -1})
         no("certificate", "bad_text", "a certificate of proposals", set={"kind": "propose"})
         for name in ("level", "round"):
             no("certificate", "out_of_range", f"a certificate whose {name} is negative", set={name: -1})
@@ -4621,6 +4641,13 @@ class Builder(Vectors):
             {"kind": "proposal", "block": {"$ref": "block_round_2"},
              "proposal": self.message("propose", 8, 4, round_2, 54, valid_round=3),
              "proof": self.certificate("preendorse", 8, 3, round_2)})
+        yes("frame_proposal_twice_again", "frame", "the same payload as at round 3, proposed again at round 5 with the "
+            "certificate of round 3, whose pre-endorsements sign the valid round 1",
+            {"kind": "proposal", "block": {"$ref": "block"},
+             "proposal": self.message("propose", 8, 5, level8, 55, valid_round=3),
+             "proof": self.certificate("preendorse", 8, 3, level8, valid_round=1)})
+        yes("frame_consensus_again", "frame", "a pre-endorsement of a block proposed again",
+            {"kind": "consensus", "msg": self.message("preendorse", 8, 3, level8, 56, valid_round=1)})
         yes("frame_consensus", "frame", "a vote",
             {"kind": "consensus", "msg": self.message("endorse", 8, 0, level8, 52)}, mutate=True)
         yes("frame_block", "frame", "a final block",
@@ -4641,11 +4668,17 @@ class Builder(Vectors):
         yes("frame_blocks_none", "frame", "the answer of a node that has none of the blocks asked for",
             {"kind": "blocks", "blocks": []})
         largest = self.hash_of("block_largest")
-        yes("frame_proposal_largest", "frame", "the largest block proposed again with a proof of 1,024 signatures: "
-            "the heaviest frame that carries one block",
+        yes("frame_proposal_largest", "frame", "the largest block proposed again with a proof of 1,024 signatures, "
+            "those of its first round",
             {"kind": "proposal", "block": {"$ref": "block_largest"},
              "proposal": self.message("propose", 8, 1, largest, 53, valid_round=0),
              "proof": self.certificate("preendorse", 8, 0, largest, limit["certificate_signatures"])})
+        yes("frame_proposal_largest_again", "frame", "the largest block proposed again a second time, with a proof of "
+            "1,024 signatures of a round where it was proposed again: the heaviest frame that carries one block, at "
+            "these levels and rounds",
+            {"kind": "proposal", "block": {"$ref": "block_largest"},
+             "proposal": self.message("propose", 8, 2, largest, 57, valid_round=1),
+             "proof": self.certificate("preendorse", 8, 1, largest, limit["certificate_signatures"], valid_round=0)})
 
         no("frame_hello", "bad_text", "a kind of frame that does not exist", set={"kind": "ping"})
         no("frame_hello", "bad_text", "a network identifier of 63 characters", set={"network_id": network[:-1]})
@@ -4668,6 +4701,9 @@ class Builder(Vectors):
            set={"proposal.valid_round": 1, "proof.round": 1})
         no("frame_proposal_again_round_2", "inconsistent", "a valid round without its proof, at the payload round",
            remove=["proof"], set={"proposal.round": 2, "proposal.valid_round": 1})
+        no("frame_proposal_twice_again", "inconsistent", "a proof whose own valid round is its round",
+           set={"proof.valid_round": 3})
+        no("frame_consensus_again", "inconsistent", "an endorsement with a valid round", set={"msg.kind": "endorse"})
         no("frame_proposal", "unknown_field", "the body of a block of today", set={"block.commits": []})
         no("frame_consensus", "bad_text", "a proposal sent as a vote", set={"msg.kind": "propose"})
         no("frame_block", "missing_field", "a block sent without its certificate", remove=["certificate"])
