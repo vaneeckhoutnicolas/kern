@@ -44,11 +44,12 @@ from test_proposer_selection import (
 import chain_v1
 import identities_v1
 from kern import keys, ledger, schemas, transition
-from kern.bft import ConsensusMessage, Keyring, MsgKind
+from kern.bft import ConsensusMessage, Keyring, MsgKind, SlashingEvidence
 from kern.consensus import BakerConfig
 from kern.ledger import DROP, MAX_NONCE_AHEAD, MAX_PROPOSED_BLOCK_BYTES, TAKE, WAIT, Waiting
 from kern.node import Node
 from kern.rpc import build_app
+from kern import state as kern_state
 from kern import storage as kern_storage
 from kern.storage import MAX_MEMPOOL_PER_SENDER, Storage
 
@@ -685,4 +686,115 @@ def test_reports_that_wait_in_the_engine_are_filed_together_when_all_can_be_paid
     node.chain.state["balances"][pairs[0].address] = 2_000
     node._submit_evidence()
     assert sorted(tx["nonce"] for tx in _filed(storage)) == [0, 1] and node.bft.pending_evidence == []
+    storage.close()
+
+
+QUEUE = kern_state.LIMITS["pending_slashes_per_validator"]
+
+
+def _waiting_slashes(node, offender, count):
+    """`count` slashes of `offender` wait in the state of the node."""
+    node.chain.state["pending_slashes"] = [
+        {"validator": offender.address, "offence": 0, "reporter": offender.address, "due": 10_000}] * count
+
+
+def _evidence(offender, count, level=1):
+    """What an engine keeps of a validator that voted twice at `count` rounds of a level."""
+    votes = [[ConsensusMessage(kind=MsgKind.ENDORSE, level=level, round=number, block_hash=block * 48,
+                               validator=offender.address) for block in ("aa", "bb")] for number in range(count)]
+    for vote in (vote for pair in votes for vote in pair):
+        vote.sign(offender)
+    return [SlashingEvidence(offender=offender.address, msg_a=one, msg_b=two) for one, two in votes]
+
+
+def test_no_report_is_filed_against_a_validator_that_has_no_place_left_for_a_slash(tmp_path):
+    """The chain takes such a report and it fails, `pending_full`: the
+    honest validator would pay for nothing, once for each offence. The
+    evidence waits in the engine, and holds back no report of another."""
+    node, storage, pairs = _validator_node(tmp_path, liquid=1_000)               # it can pay for one report
+    _waiting_slashes(node, pairs[2], QUEUE)
+    _two_votes(node, pairs[2])
+    assert storage.mempool_size() == 0 and [ev.offender for ev in node.bft.pending_evidence] == [pairs[2].address]
+    _two_votes(node, pairs[3])
+    assert [tx["params"]["msg_a"]["validator"] for tx in _filed(storage)] == [pairs[3].address]
+    assert [ev.offender for ev in node.bft.pending_evidence] == [pairs[2].address]
+    # A slash has bitten: there is a place, and the report is filed once it can be paid.
+    _waiting_slashes(node, pairs[2], QUEUE - 1)
+    node.chain.state["balances"][pairs[0].address] = 2_000
+    node._submit_evidence()
+    assert [tx["params"]["msg_a"]["validator"] for tx in _filed(storage)] == [pairs[3].address, pairs[2].address]
+    assert node.bft.pending_evidence == []
+    storage.close()
+
+
+def test_the_reports_of_the_validator_that_wait_here_count_among_the_places(tmp_path):
+    node, storage, pairs = _validator_node(tmp_path, liquid=100_000)
+    _waiting_slashes(node, pairs[2], QUEUE - 3)
+    node.bft.pending_evidence = _evidence(pairs[2], 2)
+    node._submit_evidence()
+    assert storage.mempool_size() == 2 and node.bft.pending_evidence == []
+    node.bft.pending_evidence = _evidence(pairs[2], 5)[2:]
+    node._submit_evidence()
+    assert [tx["params"]["msg_a"]["round"] for tx in _filed(storage)] == [0, 1, 2]
+    assert [ev.msg_a.round for ev in node.bft.pending_evidence] == [3, 4]
+    # The chain has slashed two of them, on the report of another: these take their places in the state, not twice.
+    votes = [tx["params"]["msg_a"] for tx in _filed(storage)][:2]
+    node.chain.state["consensus_slashes"] = [
+        {name: vote[name] for name in ("validator", "kind", "level", "round")} for vote in votes]
+    _waiting_slashes(node, pairs[2], QUEUE - 3)
+    node._submit_evidence()
+    assert [tx["params"]["msg_a"]["round"] for tx in _filed(storage)] == [0, 1, 2, 3, 4]
+    assert node.bft.pending_evidence == []
+    storage.close()
+
+
+def test_the_report_of_another_validator_takes_no_place_before_its_block(tmp_path):
+    """It may never enter one: the places are those of the state, and of
+    the reports of this validator."""
+    node, storage, pairs = _validator_node(tmp_path, liquid=100_000)
+    _waiting_slashes(node, pairs[2], QUEUE - 1)
+    [evidence] = _evidence(pairs[2], 1)
+    storage.add_to_mempool(Waiting.of(NETWORK, {
+        **node._report(evidence.msg_a, evidence.msg_b, 0), "sender": pairs[1].address,
+        "signature": evidence.msg_a.signature}))
+    node.bft.pending_evidence = [evidence]
+    node._submit_evidence()
+    assert [tx["sender"] for tx in _filed(storage)] == [pairs[1].address, pairs[0].address]
+    storage.close()
+
+
+def test_a_report_that_waits_is_read_once_however_many_votes_come(tmp_path, monkeypatch):
+    """While evidence waits, each vote received looks at the places again."""
+    node, storage, pairs = _validator_node(tmp_path, liquid=100_000)
+    _waiting_slashes(node, pairs[2], QUEUE - 3)
+    node.bft.pending_evidence = _evidence(pairs[2], 5)
+    node._submit_evidence()
+    assert storage.mempool_size() == 3 and len(node.bft.pending_evidence) == 2
+    read, text = [], storage.get_from_mempool
+    monkeypatch.setattr(storage, "get_from_mempool", lambda tx_hash: read.append(tx_hash) or text(tx_hash))
+    for _ in range(4):
+        node._submit_evidence()
+    assert len(read) == len(set(read)) == 3 and len(node.bft.pending_evidence) == 2
+    storage.close()
+
+
+def test_the_evidence_that_waits_for_a_place_is_bounded_and_ends_with_its_window(tmp_path):
+    """The latest of each validator, as many as it has places: a report of
+    an older one would be the first that comes too late."""
+    node, storage, pairs = _validator_node(tmp_path, liquid=100_000)
+    _waiting_slashes(node, pairs[3], QUEUE)
+    node.chain.state["pending_slashes"] = node.chain.state["pending_slashes"] + [
+        {**slash, "validator": pairs[2].address} for slash in node.chain.state["pending_slashes"]]
+    node.bft.pending_evidence = _evidence(pairs[3], 2) + _evidence(pairs[2], QUEUE + 6)
+    node._submit_evidence()
+    assert storage.mempool_size() == 0
+    assert [ev.offender for ev in node.bft.pending_evidence[:2]] == [pairs[3].address] * 2     # a bound for each
+    assert [ev.msg_a.round for ev in node.bft.pending_evidence[2:]] == list(range(6, QUEUE + 6))
+    last = 1 + node.chain.state["constants"]["report_window_blocks"]             # the last block that takes them
+    node.chain.state["level"] = last - 1
+    node._submit_evidence()
+    assert len(node.bft.pending_evidence) == QUEUE + 2
+    node.chain.state["level"] = last
+    node._submit_evidence()
+    assert node.bft.pending_evidence == [] and storage.mempool_size() == 0
     storage.close()

@@ -49,6 +49,7 @@ import signal
 import sqlite3
 import sys
 import time
+from collections import Counter
 from functools import lru_cache
 from typing import Any, Callable, Coroutine, Dict, Iterator, List, Mapping, NamedTuple, Optional, Set, Tuple, TypeVar
 
@@ -57,7 +58,7 @@ from aiohttp import web
 from . import failpoints, keyfile, keys, schemas, transition
 from . import state as kern_state
 from .bft import (BftEngine, ConsensusMessage, Keyring, MAX_ROUND_DISTANCE, MsgKind,
-                  QuorumCertificate)
+                  QuorumCertificate, SlashingEvidence)
 from .consensus import BakerConfig, DEFAULT_BLOCK_TIME_S, HeadWatch, moment, round_reached, round_timeout
 from .ledger import (AHEAD, DROP, Clock, GenesisRefused, Ledger, Refused as BlockRefused, Waiting, door,
                      mempool_pass, proof_rule, read_genesis, verdict, wall_clock)
@@ -799,6 +800,10 @@ class Node:
         # once the clock has caught up.
         self._ahead_kept: Dict[str, dict] = {}
         self._relayed_conflicts: Set[Tuple[int, int]] = set()
+        # The offence that each report of this validator that waits in the
+        # mempool is about, or None for another transaction, by its
+        # identifier (_evidence_with_a_place).
+        self._reported: Dict[str, Optional[Tuple[str, str, int, int]]] = {}
         # (level, round) the engine was last told about.
         self._engine_pos: Tuple[int, int] = (-1, -1)
         # Advisory dedup sets (see MAX_SEEN_ENTRIES note above).
@@ -1738,7 +1743,8 @@ class Node:
         pair = self.baker.keyring.at(state, state["level"] + 1)
         if pair is None:
             return
-        reports = [self._report(ev.msg_a, ev.msg_b, 0) for ev in self.bft.pending_evidence]
+        ready = self._evidence_with_a_place()
+        reports = [self._report(ev.msg_a, ev.msg_b, 0) for ev in ready]
         # A report pays its fee like any transaction, and a transaction whose
         # sender cannot pay is taken by no mempool and removed by every
         # proposer. A validator that cannot pay for its reports, after what
@@ -1748,9 +1754,9 @@ class Node:
         owed = self.storage.waiting_fees(address) + sum(report["fee"] for report in reports)
         if held < owed:
             return
-        taken = self.bft.take_evidence()
-        REGISTRY.counter("kern_consensus_vote_equivocations_total").inc(len(taken))
-        for ev in taken:
+        self.bft.pending_evidence = self.bft.pending_evidence[len(ready):]
+        REGISTRY.counter("kern_consensus_vote_equivocations_total").inc(len(ready))
+        for ev in ready:
             try:
                 # Phase D: several reports can be filed before any of them
                 # is included; each needs its own nonce. It is the first one
@@ -1776,6 +1782,48 @@ class Node:
                     asyncio.create_task(self.network.broadcast_tx(tx))
             except Exception:
                 LOG.exception("could not submit slashing evidence against %s", ev.offender)
+
+    def _evidence_with_a_place(self) -> List[SlashingEvidence]:
+        """The evidence of the engine that a report can be filed of now. A
+        validator has a bounded number of slashes that wait (section 9.12):
+        the chain takes a report beyond them, which fails, `pending_full`,
+        and is paid. The reports of this validator that wait here take their
+        places too, except those of an offence that is slashed already, which
+        fail. The rest stays in the engine: of each validator the latest, as
+        much as it has places. What no block takes any more, its window over,
+        leaves it. This runs at each vote received: a report is read once."""
+        assert self.bft is not None and self.baker is not None
+        state, places = self.chain.state, kern_state.LIMITS["pending_slashes_per_validator"]
+        held = [ev for ev in self.bft.pending_evidence
+                if ev.msg_a.level + state["constants"]["report_window_blocks"] > state["level"]]
+        taken = Counter(slash["validator"] for slash in state["pending_slashes"])
+        if any(taken[ev.offender] < places for ev in held):
+            slashed = {(vote["validator"], vote["kind"], vote["level"], vote["round"])
+                       for vote in state["consensus_slashes"]}
+            read, self._reported = self._reported, {}
+            for row in self.storage.waiting_of(self.baker.address):
+                if row.kind not in ("slash_consensus_equivocation", ""):
+                    continue
+                if row.hash_hex not in read:
+                    tx = row.transaction(self.network_id)
+                    vote = tx["params"]["msg_a"] if tx and tx["kind"] == "slash_consensus_equivocation" else None
+                    read[row.hash_hex] = vote and (vote["validator"], vote["kind"], vote["level"], vote["round"])
+                offence = self._reported[row.hash_hex] = read[row.hash_hex]
+                if offence is not None and offence not in slashed:
+                    taken[offence[0]] += 1
+        ready = []
+        for ev in held:
+            if taken[ev.offender] < places:
+                taken[ev.offender] += 1
+                ready.append(ev)
+        later: Counter[str] = Counter()
+        kept = []
+        for ev in reversed([ev for ev in held if ev not in ready]):
+            later[ev.offender] += 1
+            if later[ev.offender] <= places:
+                kept.append(ev)
+        self.bft.pending_evidence = ready + kept[::-1]
+        return ready
 
     def _report(self, vote_a: ConsensusMessage, vote_b: ConsensusMessage, nonce: int) -> dict:
         """The report of two votes of one validator that contradict each

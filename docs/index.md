@@ -71,7 +71,7 @@ This documentation follows the code of this repository, a release candidate. No 
 - ✅ Two-track governance, treasury with guardians, slashing of double votes
 - ✅ Bonded delegation, adaptive issuance
 - ✅ Outside the blocks, Mini-EVM with fraud-proof bisection (one program at a time: [what it executes](api-stability.md#28-kvm-evm-rollup-opcode-set), and [its gas](api-stability.md#29-gas-pricing)) and BN254 pairing, through `py_ecc`
-- ✅ 5342 tests passing, none skipped
+- ✅ 5347 tests passing, none skipped
 
 What remains before mainnet (Midgard):
 
@@ -99,7 +99,7 @@ git clone https://github.com/vaneeckhoutnicolas/kern.git
 cd kern
 pip install -e ".[dev]"
 pytest tests/
-# 5342 passed in several minutes
+# 5347 passed in several minutes
 ```
 
 For a multi-node devnet:

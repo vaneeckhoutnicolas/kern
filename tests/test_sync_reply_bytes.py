@@ -307,7 +307,9 @@ def test_a_real_chain_is_caught_up_over_several_replies(tmp_path, monkeypatch):
     built.storage.close()
     texts = {level: keys.canonical_json(final) for level, final in built.finals.items()}
     sizes = {level: len(text) for level, text in texts.items()}
-    monkeypatch.setitem(schemas.LIMITS, "frame_bytes", 4 * max(sizes.values()))
+    # Room for three blocks and a half: two blocks differ by a few bytes, the
+    # lengths of their signatures, and with room for four a draw decided.
+    monkeypatch.setitem(schemas.LIMITS, "frame_bytes", 7 * max(sizes.values()) // 2)
     assert sum(sizes.values()) > 2 * schemas.LIMITS["frame_bytes"]
     late = Ledger(built.genesis)
     served = []

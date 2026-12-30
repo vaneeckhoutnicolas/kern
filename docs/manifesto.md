@@ -45,7 +45,7 @@ The third option is what I call **institutional legibility**.
 
 It means: the rules that an institution must follow — whether regulatory, procedural, or evidentiary — are encoded as protocol-enforced invariants that regulators, auditors, and counterparties can read directly, without trusting any intermediary.
 
-When an STO contract is deployed on Kern, the regulator does not need to wait for an annual audit report. They open the explorer. They read the invariants. They see the compliance state, live.
+When an STO contract is deployed on Kern, the rules it holds are on the chain, and any node gives them. A regulator can read them without asking anyone. That replaces neither an audit nor its judgment.
 
 When an oracle posts a value on Kern, that posting carries a slashable bond. If the oracle equivocates, anyone can submit evidence and earn 10% of the slashed amount. The reliability of the data is not a vendor promise; it is a cryptoeconomic property.
 
