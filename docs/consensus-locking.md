@@ -191,7 +191,7 @@ Since the review of 6f4fc9d, the same holds at genesis. A validator without a jo
 
 ### 9.3 Proposal equivocation
 
-Two PROPOSAL messages signed by the same proposer for the same (level, round) and different blocks are detected by the engine and kept, both messages, as verifiable evidence, in the same way as vote equivocation evidence. Slashing them is a later step. Safety never depends on this: the two-thirds threshold and the lock rules are enough.
+Two PROPOSAL messages signed by the same proposer for the same (level, round) and different blocks are detected by the engine and kept, both messages, as verifiable evidence, in the same way as vote equivocation evidence. This version does not slash them. The report of structure version 1 takes two votes and refuses two proposals, so slashing them needs a later structure version. Safety never depends on this: two contrary proposals never make two blocks final.
 
 Condition before making proposal equivocation slashable (review of 7e005a6). Today the evidence lives in `BftEngine.proposal_evidence`, in memory only, capped at `MAX_PROPOSAL_EVIDENCE` (256) with the oldest dropped first, and not in the signing journal. That is consistent while it is not slashable. Once it is, both become holes: an offence seen before a crash, or pushed out by a burst of later evidence, could no longer be punished. The slashing design must therefore first make the evidence durable (written and synced before it is relied on, kept until it is reported in a block or becomes older than the unbonding period, after which the chain refuses consensus evidence, see [staking.md](staking.md)), and bound it per offender and per level rather than by a global count that a burst can flush.
 

@@ -24,7 +24,7 @@ This document is the canonical checklist for everything that must be complete be
 |---|---|---|
 | The node runs on structure version 1 ([api-stability.md](api-stability.md), section 9) | Founder | ✅ |
 | Review of the implementation by a cryptographer | Foundation | 🔵 |
-| 5342 tests passing, none skipped | Founder | ✅ |
+| 5347 tests passing, none skipped | Founder | ✅ |
 | Real BN254 pairing via py_ecc functional | Founder | ✅ |
 | Every Python file carries SPDX-License-Identifier: Apache-2.0 | Founder | ✅ |
 | Every Python file credits Nicolas Van Eeckhout (founder) | Founder | ✅ |

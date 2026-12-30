@@ -174,6 +174,14 @@ waiting, keeps the evidence and files it when it can. It keeps it too when
 the mempool has no room for the report: a mempool without room says
 nothing against a transaction.
 
+And it keeps it when the validator the evidence is against has no place
+left for a slash. 64 slashes of one validator wait at most
+([api-stability.md](api-stability.md), section 9.12), and a report beyond
+them fails in its block and pays its fee. The reports that this validator
+already has waiting in the mempool of its node count among the 64. What
+waits for a place is bounded, the latest 64 of each validator, and leaves
+when the window in which a block takes a report of it is over.
+
 ## Scope and limitations
 
 This is a **first line of defence**, not a complete anti-DoS posture:

@@ -88,7 +88,7 @@ The genesis distribution is specified: **100 000 000 KRN** genesis supply, broad
 
 ## What's in this repository
 
-This is a **working reference implementation** in Python: **about 24 000 lines of code and 80 000 of tests, ~70 markdown specifications, 5342 tests passing.**
+This is a **working reference implementation** in Python: **about 24 000 lines of code and 80 000 of tests, ~70 markdown specifications, 5347 tests passing.**
 
 ```
 kern/
@@ -142,7 +142,7 @@ kern/
 │   ├── generate_keys.py
 │   ├── kern_wallet.py
 │   └── devnet.py               # The Docker devnet in one command
-├── tests/                      # 5342 tests, none skipped
+├── tests/                      # 5347 tests, none skipped
 ├── docker/
 ├── genesis.json                # Table of the planned distribution, 100M KRN; no node starts from it
 └── genesis_vesting.json        # Off-chain vesting schedules
@@ -212,7 +212,7 @@ Run the test suite:
 
 ```bash
 pytest tests/
-# 5342 passed in several minutes (the multi-process consensus tests start real nodes)
+# 5347 passed in several minutes (the multi-process consensus tests start real nodes)
 ```
 
 ### A multi-node devnet in one command (Docker)

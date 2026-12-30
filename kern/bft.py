@@ -395,7 +395,8 @@ class BftEngine:
     # Phase E: lock and valid state, per level.
     levels: Dict[int, LevelState] = field(default_factory=dict)
     # Phase C: equivocation evidence observed by this engine, not yet
-    # handed to the node for on-chain submission (see take_evidence).
+    # handed to the node for on-chain submission: the node files what it can
+    # and leaves the rest here (kern.node, _submit_evidence).
     pending_evidence: List["SlashingEvidence"] = field(default_factory=list)
     _evidence_keys: Set[Tuple[str, str, int, int]] = field(default_factory=set)
     # The level of the state each kept vote was verified on (_vote_key): a
