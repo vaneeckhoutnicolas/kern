@@ -58,7 +58,7 @@ from . import failpoints, keyfile, keys, schemas, transition
 from . import state as kern_state
 from .bft import (BftEngine, ConsensusMessage, Keyring, MAX_ROUND_DISTANCE, MsgKind,
                   QuorumCertificate)
-from .consensus import BakerConfig, DEFAULT_BLOCK_TIME_S, HeadWatch, moment, round_timeout
+from .consensus import BakerConfig, DEFAULT_BLOCK_TIME_S, HeadWatch, moment, round_reached, round_timeout
 from .ledger import (AHEAD, DROP, Clock, GenesisRefused, Ledger, Refused as BlockRefused, Waiting, door,
                      mempool_pass, proof_rule, read_genesis, verdict, wall_clock)
 from .network import Network, StoredTexts
@@ -1500,7 +1500,7 @@ class Node:
         else:
             skip = self.bft.round_to_skip_to(self.chain.height + 1)
             if skip is not None:
-                LOG.info("more than a third of the stake is at round %d: "
+                LOG.info("more than a third of the stake is at round %d or later: "
                          "moving there", skip)
                 await self._set_round(skip)
         await self._sync_engine_round()
@@ -1651,7 +1651,18 @@ class Node:
         return {"block": block, "proposal": proposal.to_dict(),
                 **({"proof": proof.to_dict()} if proof is not None else {})}
 
+    def _send_again(self) -> None:
+        """Send the peers once more the votes that the engine says
+        (BftEngine.to_relay), after the proposal they are for, which this
+        node has sent or relayed: what goes to a peer keeps its order."""
+        assert self.bft is not None
+        votes = self.bft.take_to_relay()
+        if self.network:
+            for vote in votes:
+                asyncio.create_task(self.network.broadcast_consensus(vote.to_dict()))
+
     async def _emit_consensus(self, msgs: List[ConsensusMessage]) -> None:
+        self._send_again()
         for m in msgs:
             if self.stopping:
                 return                  # a vote signed before the node stopped is in its journal, and stays there
@@ -1687,9 +1698,10 @@ class Node:
         if from_wire and self.network:
             # Relay it for mesh propagation: the first vote of a validator
             # for this (kind, level, round), or the first one that conflicts
-            # with it, so every node holds the evidence. The engine wants
-            # nothing more from that validator there, so nothing more of it
-            # is relayed.
+            # with it, so every node holds the evidence, or after them the
+            # one for the block of the proposal, so every node counts it.
+            # The engine wants nothing more from that validator there, so
+            # nothing more of it is relayed.
             asyncio.create_task(self.network.broadcast_consensus(msg.to_dict()))
         self._submit_evidence()
         await self._emit_consensus(out)
@@ -1950,6 +1962,9 @@ class Node:
         self._trim(self._seen_proposals)
         if self.network:
             asyncio.create_task(self.network.broadcast_proposal(envelope))
+        if self.bft is not None:
+            self.bft.judged(level, r, h)        # the votes for it are told from the others from here
+            self._send_again()
         # A valid proposal of a later round is kept as the first of its round and judged, and moves no
         # validator there: a validator moves to a later round by its timeout, or by the votes of that round
         # that weigh more than a third, each validator counted once (`round_to_skip_to`), and votes for the
@@ -2001,11 +2016,33 @@ class Node:
         # rotation in a block this node does not hold yet may have recorded
         # another key: only at the level after the head is the key settled,
         # and a signature that does not hold the fault of the frame.
-        if self.bft is None or not self.bft.wants(msg):
+        if self.bft is None:
             return False
+        if not self.bft.wants(msg):
+            return await self._take_vote_from_afar(msg)
         if not msg.signed_by(self.network_id, self.chain.state):
             return msg.level == self.chain.height + 1
         await self._ingest_consensus(msg, from_wire=True)
+        return False
+
+    async def _take_vote_from_afar(self, msg: ConsensusMessage) -> bool:
+        """A vote for a round beyond the window: the engine keeps its round
+        alone, to know where the validators are when this node was away
+        (BftEngine.round_to_skip_to). One of each validator is looked at in
+        the base duration of a round, and relayed; and none for a round that
+        the timeouts of the level cannot have reached since the date of the
+        block before, and the window. Returns whether its signature does not
+        hold."""
+        assert self.bft is not None
+        now, base = time.monotonic(), self._base_timeout()
+        farthest = round_reached(base, self.clock() - int(self.chain.head["timestamp"])) + MAX_ROUND_DISTANCE
+        if self.stopping or not self.bft.wants_from_afar(msg, now, base, farthest):
+            return False
+        if not msg.signed_by(self.network_id, self.chain.state):
+            return True
+        self.bft.take_from_afar(msg, now)
+        if self.network:
+            asyncio.create_task(self.network.broadcast_consensus(msg.to_dict()))
         return False
 
     async def _on_block_msg(self, frame: dict) -> None:

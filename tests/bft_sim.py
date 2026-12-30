@@ -9,7 +9,8 @@ honest simulated node follows the rules of `kern.node.Node` (Phase E):
 - every level starts at round 0; a round timer of `timeout(r) = base +
   r * base / 2` moves the node to the next round; the node also moves to
   a later round when validators holding more than a third of the stake
-  already vote there; a valid proposal of a later round is kept and
+  already vote there or later, in a round beyond its window too, no
+  farther than the timeouts reach since the level began; a valid proposal of a later round is kept and
   judged, and moves it to no round;
 - the proposer of a round is the validator the draw names on the entry of
   the level, the seed of the epoch with that level
@@ -42,7 +43,14 @@ the level before it.
 Adversaries: a byzantine node can be "silent" (sends nothing) or
 "equivocate": as proposer it sends two different payloads to the two
 halves of the network, and it pre-endorses and endorses every block it
-hears of, in every round, ignoring all lock rules.
+hears of, in every round, ignoring all lock rules. One that "chooses" does
+the same, and signs in each round for one or two blocks that nobody
+proposed too: it gives each node the votes it likes, one node the vote for
+the block it heard of and the others another one first.
+
+With `relays`, a node relays each vote its engine wants, once, and sends
+again those its engine says, as `kern.node.Node` does. Without it, a vote
+goes from its validator to each node and no further.
 
 A node can crash and restart: while it is down it receives nothing; on
 restart its engine is rebuilt from scratch and restored from its signing
@@ -67,8 +75,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import chain_v1
 import identities_v1
 from kern import keys, transition
-from kern.bft import BftEngine, ConsensusMessage, Keyring, MsgKind, QuorumCertificate
-from kern.consensus import round_timeout
+from kern.bft import MAX_ROUND_DISTANCE, BftEngine, ConsensusMessage, Keyring, MsgKind, QuorumCertificate
+from kern.consensus import round_reached, round_timeout
 from kern.signing_journal import SigningJournal
 
 NETWORK = identities_v1.NETWORK
@@ -187,6 +195,9 @@ class SimNode:
 
     # ------------------------------------------------------------- outbound
     def _emit(self, msgs: List[ConsensusMessage]) -> None:
+        for m in self.engine.take_to_relay():
+            if self.sim.relays:
+                self.sim.broadcast(self.idx, m)
         for m in msgs:
             self.sim.broadcast(self.idx, m)
             self._ingest(m)
@@ -252,6 +263,18 @@ class SimNode:
         elif isinstance(payload, Decided):
             self._on_decided(payload)
         elif isinstance(payload, ConsensusMessage):
+            farthest = round_reached(self.sim.timeout, now - self.sim.began[self.level]) + MAX_ROUND_DISTANCE \
+                if self.level in self.sim.began else 0
+            if self.engine.wants_from_afar(payload, now, self.sim.timeout, farthest):
+                if payload.signed_by(NETWORK, self.state):
+                    self.engine.take_from_afar(payload, now)
+                    if self.sim.relays:
+                        self.sim.broadcast(self.idx, payload)
+                return
+            if self.sim.relays:
+                if self.done or not self.engine.wants(payload):
+                    return
+                self.sim.broadcast(self.idx, payload)
             self._ingest(payload)
 
     def _valid_proposal(self, p: Proposal) -> bool:
@@ -319,6 +342,7 @@ class SimNode:
         if rebroadcast:
             self.sim.broadcast(self.idx, d)
         self.level += 1
+        self.sim.began.setdefault(self.level, self.sim.now)
         self.parent = d.block_hash
         self.pending, self.kept = {}, {}
         self.engine.prune_below(self.level)
@@ -344,6 +368,7 @@ class ByzantineNode(SimNode):
         super().__init__(*args, **kwargs)
         self.voted: Set[Tuple[str, int, int, str]] = set()
         self.heard: Dict[Tuple[int, int], Set[str]] = {}
+        self.voted_for: Set[Tuple[int, int, str]] = set()
 
     def _sign_vote(self, kind: MsgKind, level: int, round_: int, h: str) -> None:
         key = (kind.value, level, round_, h)
@@ -354,7 +379,30 @@ class ByzantineNode(SimNode):
         m.sign(self.kp)
         self.sim.broadcast(self.idx, m)
 
+    def _give_each_what_it_likes(self, level: int, round_: int, h: str) -> None:
+        if (level, round_, h) in self.voted_for:
+            return
+        self.voted_for.add((level, round_, h))
+        draw = self.sim.draw
+        for kind in (MsgKind.PREENDORSE, MsgKind.ENDORSE):
+            blocks = [h] + [block_hash(level, h, round_, self.kp.address, salt) for salt in "xy"[:draw.randint(1, 2)]]
+            votes = [ConsensusMessage(kind=kind, level=level, round=round_, block_hash=b, validator=self.kp.address)
+                     for b in blocks]
+            for m in votes:
+                m.sign(self.kp)
+            alone = draw.choice([n.idx for n in self.sim.honest]) if draw.random() < 0.8 else None
+            for dst in range(len(self.sim.nodes)):
+                if dst == self.idx:
+                    continue
+                given = votes[:1] if dst == alone else votes[1:] if alone is not None else \
+                    draw.sample(votes, draw.randint(0, len(votes)))
+                for m in given:
+                    self.sim.send(self.idx, dst, m)
+
     def _vote_for_everything(self, level: int, round_: int, h: str) -> None:
+        if self.mode == "chooses":
+            self._give_each_what_it_likes(level, round_, h)
+            return
         self.heard.setdefault((level, round_), set()).add(h)
         self._sign_vote(MsgKind.PREENDORSE, level, round_, h)
         self._sign_vote(MsgKind.ENDORSE, level, round_, h)
@@ -404,10 +452,13 @@ class Simulation:
                  stakes: Optional[List[int]] = None, timeout: float = 1.0,
                  tick: float = 0.05, level: int = 1, levels: int = 1, seed_base: int = 0x70,
                  byzantine: Optional[Dict[int, str]] = None,
-                 journal_dir: Optional[str] = None):
+                 journal_dir: Optional[str] = None, relays: bool = False, draw: int = 0):
+        self.relays = relays
+        self.draw = random.Random(draw)         # what a byzantine node that chooses draws
         self.first_level = level
         self.last_level = level + levels - 1
         self.level = level
+        self.began = {level: 0.0}               # when the block before each level was final: its date, for the nodes
         self.timeout = timeout
         self.tick_every = tick
         self.policy = policy or fixed_delay()

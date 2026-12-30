@@ -46,7 +46,7 @@ python3 -c "from cryptography.hazmat.backends.openssl.backend import backend; pr
 
 ```bash
 pytest tests/ -v
-# Expected: 5178 passed, none skipped — record exact counts in your audit notes
+# Expected: 5224 passed, none skipped — record exact counts in your audit notes
 # Record the test run time and resource usage too
 
 python -c "import kern; print(kern.__file__)"

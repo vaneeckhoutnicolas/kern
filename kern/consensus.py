@@ -33,6 +33,7 @@ of its proposer, which the validators vote for.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
@@ -56,6 +57,18 @@ def rounds_seconds(base: float, first: int, last: int) -> float:
     included, each as long as `round_timeout` says."""
     count = last - first + 1
     return count * base + (first + last) * count * base / 4
+
+
+def round_reached(base: float, elapsed: float) -> int:
+    """The round a level is in after `elapsed` seconds when every round of it
+    ends by its timeout, the first one, 0, lasting `base` seconds: the
+    highest one whose earlier rounds last no more than that together."""
+    if elapsed < base:
+        return 0
+    round_ = max(0, int((math.sqrt(9 + 16 * elapsed / base) - 3) / 2) - 1)
+    while rounds_seconds(base, 0, round_) <= elapsed:
+        round_ += 1
+    return round_
 
 
 def dated_late(constants: Mapping[str, int], header: Mapping[str, Any], round_: int, clock: int, elapsed: float,
