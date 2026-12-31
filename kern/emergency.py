@@ -731,9 +731,10 @@ def next_record(state: Mapping[str, Any]) -> dict:
     crisis. The table of backup keys stays: what a key has authorized, and
     which key a withdrawal named, hold in every crisis. `state` is in the
     exit from its last emergency: raises ValueError otherwise."""
-    last, exited = state["regimes"][-2:] if len(state["regimes"]) > 1 else ({}, {})
-    if exited.get("regime") != continuity.EXIT:
+    regimes = state["regimes"]
+    if len(regimes) < 2 or regimes[-1]["regime"] != continuity.EXIT:
         raise ValueError("a record follows the exit from an emergency")
+    last = regimes[-2]
     return {**first_record(), "crisis": last["crisis"] + 1, "checkpoint": last["first_block"],
             "backup_keys": copy.deepcopy(state["emergency"]["backup_keys"])}
 
