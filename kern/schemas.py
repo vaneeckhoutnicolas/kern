@@ -16,6 +16,9 @@ canonical JSON: this module says whether it is of its schema and, when it
 is not, which rule refuses it and where. It also computes what the profile
 derives from an object: what is signed, identifiers, hashes, the two roots
 of a block, and the three addresses the Mini-EVM derives (note, section 8).
+A block may also carry objects of an emergency, under a third root: their
+forms are those of kern.emergency, which this module reads only while it
+judges such a block (section 9.7).
 
     check(schema, value, network_id)     raises Refused unless the value is an object of the schema
     receive(schema, data, network_id)    the same for bytes received from outside, which it decodes
@@ -206,12 +209,35 @@ def address(value: Any, network_id: bytes) -> None:
         raise Refused("bad_address", detail=str(exc)) from None
 
 
-def key(value: Any, network_id: bytes) -> None:
-    written = _text(value)                           # a refusal of its own, not a ValueError to translate
-    try:
-        keys.public_key_from_text(written)
-    except ValueError as exc:
-        raise Refused("bad_key", detail=str(exc)) from None
+def _of_the_table(rule: str, scheme_of: Callable[[str], keys.Scheme], read: Callable[[keys.Scheme, str], bytes],
+                  families: Sequence[str]) -> Check:
+    """The one text form of a key or of a signature, by the table of the
+    schemes of the profile (kern.keys.SCHEMES): the prefix names a scheme
+    of one of `families`, and that scheme reads the text."""
+    def check(value: Any, network_id: bytes) -> None:
+        written = _text(value)                       # a refusal of its own, not a ValueError to translate
+        try:
+            scheme = scheme_of(written)
+            if scheme.family not in families:
+                raise ValueError(f"a text of scheme {scheme.number}, which has no place here")
+            read(scheme, written)
+        except ValueError as exc:
+            raise Refused(rule, detail=str(exc)) from None
+    return check
+
+
+# A key and a signature of the scheme of every day: those of what normal operation signs and carries.
+key = _of_the_table("bad_key", keys.scheme_of_key, lambda scheme, text: scheme.key_from_text(text), (keys.EVERYDAY,))
+# A public key of any scheme: what the key registry holds (section 9.14).
+scheme_key = _of_the_table("bad_key", keys.scheme_of_key, lambda scheme, text: scheme.key_from_text(text),
+                           (keys.EVERYDAY, keys.HASH))
+signature = _of_the_table("bad_signature", keys.scheme_of_signature,
+                          lambda scheme, text: scheme.signature_from_text(text), (keys.EVERYDAY,))
+# A key and a signature of a scheme built on hash functions alone, 2 or 3: those that an emergency signs with
+# (section 9.33).
+hash_key = _of_the_table("bad_key", keys.scheme_of_key, lambda scheme, text: scheme.key_from_text(text), (keys.HASH,))
+hash_signature = _of_the_table("bad_signature", keys.scheme_of_signature,
+                               lambda scheme, text: scheme.signature_from_text(text), (keys.HASH,))
 
 
 def backup_key(value: Any, network_id: bytes) -> None:
@@ -222,14 +248,6 @@ def backup_key(value: Any, network_id: bytes) -> None:
         keys.backup_key_from_text(written)
     except ValueError as exc:
         raise Refused("bad_key", detail=str(exc)) from None
-
-
-def signature(value: Any, network_id: bytes) -> None:
-    written = _text(value)                           # a refusal of its own, not a ValueError to translate
-    try:
-        keys.signature_from_text(written)
-    except ValueError as exc:
-        raise Refused("bad_signature", detail=str(exc)) from None
 
 
 def list_of(item: Check, low: int, high: Optional[int]) -> Check:
@@ -523,23 +541,27 @@ def _both_keys_or_neither(tx: dict, network_id: bytes) -> None:
         raise Refused("inconsistent", detail="public_key and backup_key go together")
 
 
-def _transaction_of(kind: str) -> Check:
+def transaction_of(kind: str, kinds: Mapping[str, Sequence[tuple[str, Check]]], signed: Check,
+                   rules: Sequence[Rule] = ()) -> Check:
+    """The form of a transaction of a kind: the common fields, those that
+    `kinds` gives to it, and its signatures, each of the form `signed`."""
     fields: list[Field] = [
-        ("kind", choice(*KINDS), True),
+        ("kind", choice(*kinds), True),
         ("sender", address, True),
         ("nonce", NONCE, True),
         ("fee", AMOUNT, True),
         ("gas_limit", GAS, True),
         ("chain_id", CHAIN, True),
     ]
-    fields += [(name, type_, True) for name, type_ in KINDS[kind]]
-    fields += [("signature", signature, True), ("public_key", key, False), ("backup_key", backup_key, False)]
+    fields += [(name, type_, True) for name, type_ in kinds[kind]]
+    fields += [("signature", signed, True), ("public_key", key, False), ("backup_key", backup_key, False)]
     if kind == "rotate_key":
-        fields.append(("second_signature", signature, True))
-    return obj("transaction", fields, [_transaction_size, _both_keys_or_neither])
+        fields.append(("second_signature", signed, True))
+    return obj("transaction", fields, [_transaction_size, _both_keys_or_neither, *rules])
 
 
-_TRANSACTION_BY_KIND = variants("transaction", "kind", {kind: _transaction_of(kind) for kind in KINDS})
+_TRANSACTION_BY_KIND = variants("transaction", "kind",
+                                {kind: transaction_of(kind, KINDS, signature) for kind in KINDS})
 
 
 def TRANSACTION(value: Any, network_id: bytes) -> None:
@@ -611,6 +633,7 @@ HEADER = obj("header", [
     ("witness_root", HASH, True),
     ("draw_salt", DRAW_SALT, True),
     ("proposer", address, True),
+    ("emergency_root", HASH, False),
     ("signature", signature, True),
 ])
 
@@ -633,7 +656,7 @@ def witness_root(network_id: bytes, transactions: Sequence[Mapping[str, Any]]) -
     return keys.merkle_root(network_id, [witness_leaf(network_id, tx) for tx in transactions])
 
 
-def _block_size(block: dict, network_id: bytes) -> None:
+def weighed(block: dict, network_id: bytes) -> None:
     size = sum(transaction_size(tx) for tx in block["transactions"])
     if size > LIMITS["block_bytes"]:
         raise Refused("too_long", "transactions", f"transactions of {size} bytes")
@@ -646,8 +669,39 @@ def _roots(block: dict, network_id: bytes) -> None:
         raise Refused("inconsistent", "header.witness_root", "not the root of the witness leaves")
 
 
-BLOCK = obj("block", [("header", HEADER, True), ("transactions", list_of(TRANSACTION, 0, None), True)],
-            [_block_size, _roots])
+def _object_of_an_emergency(value: Any, network_id: bytes) -> None:
+    """A declaration, a withdrawal or a pair of declarations of one backup
+    key (sections 9.25 and 9.26): the objects of an emergency that a block
+    carries, each judged by its own form."""
+    from . import emergency                     # built on the types of this module, it is read once both are
+    emergency.IN_A_BLOCK(value, network_id)
+
+
+def emergency_root(network_id: bytes, objects: Sequence[Mapping[str, Any]]) -> bytes:
+    """The root of the objects of an emergency a block carries: a tree of
+    section 4.4 of the note over the canonical JSON of each, in their order."""
+    return keys.merkle_root(network_id, [keys.canonical_json(item) for item in objects])
+
+
+def emergency_together(block: dict, network_id: bytes) -> None:
+    if ("emergency" in block) != ("emergency_root" in block["header"]):
+        raise Refused("inconsistent", "header.emergency_root", "with the objects of an emergency, and only then")
+    if "emergency" in block and block["header"]["emergency_root"] != emergency_root(network_id,
+                                                                                   block["emergency"]).hex():
+        raise Refused("inconsistent", "header.emergency_root", "not the root of the objects of an emergency")
+
+
+def weighed_with_emergency(block: dict, network_id: bytes) -> None:
+    if "emergency" in block:
+        size = sum(transaction_size(tx) for tx in block["transactions"])
+        size += sum(len(keys.canonical_json(item)) for item in block["emergency"])
+        if size > LIMITS["block_bytes"]:
+            raise Refused("too_long", "emergency", f"transactions and objects of an emergency of {size} bytes")
+
+
+BLOCK = obj("block", [("header", HEADER, True), ("transactions", list_of(TRANSACTION, 0, None), True),
+                      ("emergency", list_of(_object_of_an_emergency, 1, None), False)],
+            [weighed, _roots, emergency_together, weighed_with_emergency])
 
 
 def _certificate_of(pair: dict, network_id: bytes) -> None:
@@ -997,15 +1051,18 @@ def sign_transaction(keypair: keys.Keypair, tx: Mapping[str, Any], purpose: str 
     return keys.signature_text(keypair.sign(signed_transaction(tx), purpose))
 
 
+# Each verification reads the scheme of the signature in its text (kern.keys.SCHEMES), and a key of another scheme
+# verifies nothing.
+
 def verify_transaction(network_id: bytes, tx: Mapping[str, Any], public_key: bytes) -> bool:
-    return keys.verify(public_key, signed_transaction(tx), keys.signature_from_text(tx["signature"]),
-                       "kern.tx", network_id)
+    return keys.verify_text(public_key, signed_transaction(tx), tx["signature"], "kern.tx", network_id)
 
 
 def verify_rotation(network_id: bytes, tx: Mapping[str, Any]) -> bool:
     """Whether the new key of a `rotate_key` signed it, in the context `kern.rotate`."""
-    return keys.verify(keys.public_key_from_text(tx["params"]["new_public_key"]), signed_transaction(tx),
-                       keys.signature_from_text(tx["second_signature"]), "kern.rotate", network_id)
+    scheme, new_key = keys.key_of_text(tx["params"]["new_public_key"])
+    return (keys.scheme_of_signature(tx["second_signature"]).number == scheme
+            and keys.verify_text(new_key, signed_transaction(tx), tx["second_signature"], "kern.rotate", network_id))
 
 
 def sign_message(keypair: keys.Keypair, message: Mapping[str, Any]) -> str:
@@ -1013,8 +1070,8 @@ def sign_message(keypair: keys.Keypair, message: Mapping[str, Any]) -> str:
 
 
 def verify_message(network_id: bytes, message: Mapping[str, Any], public_key: bytes) -> bool:
-    return keys.verify(public_key, signed_message(message), keys.signature_from_text(message["signature"]),
-                       PURPOSES[message["kind"]], network_id)
+    return keys.verify_text(public_key, signed_message(message), message["signature"], PURPOSES[message["kind"]],
+                            network_id)
 
 
 def sign_header(keypair: keys.Keypair, header: Mapping[str, Any]) -> str:
@@ -1022,8 +1079,7 @@ def sign_header(keypair: keys.Keypair, header: Mapping[str, Any]) -> str:
 
 
 def verify_header(network_id: bytes, header: Mapping[str, Any], public_key: bytes) -> bool:
-    return keys.verify(public_key, signed_header(header), keys.signature_from_text(header["signature"]),
-                       "kern.header", network_id)
+    return keys.verify_text(public_key, signed_header(header), header["signature"], "kern.header", network_id)
 
 
 def sign_batch(keypair: keys.Keypair, batch: Mapping[str, Any]) -> str:
@@ -1035,8 +1091,7 @@ def sign_batch(keypair: keys.Keypair, batch: Mapping[str, Any]) -> str:
 def verify_batch(network_id: bytes, batch: Mapping[str, Any], public_key: bytes) -> bool:
     """Whether a batch is signed by the key that is given: the one the
     registry holds for its `sequencer`, which a batch never carries."""
-    return keys.verify(public_key, signed_batch(batch), keys.signature_from_text(batch["signature"]),
-                       "kern.batch", network_id)
+    return keys.verify_text(public_key, signed_batch(batch), batch["signature"], "kern.batch", network_id)
 
 
 # ---------------------------------------------------------------------------

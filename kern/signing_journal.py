@@ -476,17 +476,19 @@ class SigningJournal:
     # ------------------------------------------------------------- compaction
 
     def compact(self, below_level: int) -> None:
-        """Drop the records and kept blocks of the levels below the highest
-        level this journal signed at under `below_level` (all of them
-        already finalized). The records of that level stay, with its kept
-        blocks: the journal never forgets the last level it signed at
-        (lowest_level). Where nothing was signed under `below_level`, the
-        kept blocks under it go, and no record does. Each new file replaces
-        the old one atomically."""
+        """Drop the records of the levels below the highest level this
+        journal signed at under `below_level`, and the kept blocks of every
+        level under `below_level` but that one (all of them already
+        finalized). The records of that level stay, with its kept blocks:
+        the journal never forgets the last level it signed at
+        (lowest_level). The levels between the two hold no record, only the
+        blocks proposed to a validator that signed none of them. Each new
+        file replaces the old one atomically."""
+        finished = below_level
         signed = [r["level"] for r in self.records if r["level"] < below_level]
         if signed:
             below_level = max(signed)
-        keep_blocks = [r for r in self.block_records if r["level"] >= below_level]
+        keep_blocks = [r for r in self.block_records if r["level"] >= finished or r["level"] == below_level]
         if len(keep_blocks) != len(self.block_records):
             self._rewrite(keep_blocks, self.blocks_path)
             self.block_records = keep_blocks

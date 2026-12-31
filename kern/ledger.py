@@ -12,7 +12,7 @@ kern.transition; what is here is what a node does around those rules.
     read_genesis(data)              the genesis of a file, read as a text received from outside
     Ledger(genesis)                 the chain of a genesis, from the block of level 0
     Ledger.judge, Ledger.append     a final block: its form, `final_block_rule`, the clock, then `apply`
-    Ledger.proposal_rule            a proposed block: its form, `header_rule`, `cadence`, the clock, then `apply`
+    Ledger.proposal_rule            a proposed block: its form, `header_rule`, `cadence_of`, the clock, then `apply`
     Ledger.build                    the block of the next level, built one transaction at a time
     verdict, door                   what a block built on a state can do with a transaction, and what a
                                     mempool takes
@@ -45,7 +45,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Optional, Union
 
-from . import keys, schemas, transition
+from . import continuity, emergency, keys, schemas, transition
 from . import state as kern_state
 
 Clock = Callable[[], int]
@@ -137,8 +137,12 @@ class Ledger:
         self.state: Mapping[str, Any] = genesis["state"] if state is None else state
         self.limit = kept
         self._kept: "OrderedDict[str, Mapping[str, Any]]" = OrderedDict()
-        # The public keys of the registry of `state`, once one was asked for (knows_key).
+        # The public keys of the registry of `state` that signed what recorded them, once one was asked for
+        # (knows_key).
         self._known_keys: Optional[set[str]] = None
+        # The signatures of declarations and of withdrawals this chain has verified: a block that carries one of
+        # them again has it verified no more (kern.emergency.remembering).
+        self._verified = emergency.Verified()
         # How many times this chain asked `apply` for a block: once for each block it validated, and again for
         # a block whose state it had forgotten.
         self.applied = 0
@@ -169,17 +173,23 @@ class Ledger:
 
     def earliest(self) -> int:
         """The earliest moment the block of the next level may be dated:
-        the moment of the head and `min_block_seconds` (section 9.7)."""
-        return int(self.head["timestamp"]) + int(self.state["constants"]["min_block_seconds"])
+        the moment of the head and the interval of the regime of that level
+        (section 9.7)."""
+        return int(self.head["timestamp"]) + transition.interval_of(self._regime(), self.state["constants"])
+
+    def _regime(self) -> str:
+        """The regime of the next level (section 9.12)."""
+        return continuity.regime_at(self.state, self.height + 1)
 
     def knows_key(self, public_key: str) -> bool:
         """Whether an account has had this public key, given by its text:
         whether the registry of the state at the head holds it, an earlier
-        key of an account included. The registry is gone through once, the
-        first time a key is asked for, and what each block records is added
-        when it is appended."""
+        key of an account included, among the keys that signed what recorded
+        them (_proved_keys). The registry is gone through once, the first
+        time a key is asked for, and what each block records is added when
+        it is appended."""
         if self._known_keys is None:
-            self._known_keys = {entry["public_key"] for entries in self.state["keys"].values() for entry in entries}
+            self._known_keys = _proved_keys(self.state, self.state["keys"])
         return public_key in self._known_keys
 
     # -- the states kept ------------------------------------------------------
@@ -204,7 +214,8 @@ class Ledger:
         if held is not None:
             self._kept.move_to_end(block_hash)
             return None, held, -1
-        answer = transition.apply(self.network_id, self.state, block)
+        with emergency.remembering(self._verified):
+            answer = transition.apply(self.network_id, self.state, block)
         self.applied += 1
         if not answer["valid"]:
             return answer["rule"], None, answer.get("at", -1)
@@ -212,6 +223,36 @@ class Ledger:
         return None, answer["state"], -1
 
     # -- a block proposed, a block final --------------------------------------
+
+    def lifted(self, block: Mapping[str, Any]) -> transition.Lifted:
+        """The validators whose hybrid signature counts for a block of the
+        next level though a declaration of them stands, since it carries
+        their withdrawals (section 9.6, kern.transition.lifted_by). Nothing
+        is verified when no declaration of theirs stands: the withdrawals
+        then change nothing of whose signature counts."""
+        level = self.height + 1
+        holders = {item["validator"] for item in block.get("emergency", ()) if item["kind"] == "withdrawal"}
+        if all(transition.signing_key(self.state, holder, level) is not None for holder in holders):
+            return transition.NOBODY
+        with emergency.remembering(self._verified):
+            return transition.lifted_by(self.network_id, self.state, block)
+
+    def _counts_for(self, block: Mapping[str, Any], holder: str) -> bool:
+        """Whether the hybrid signature of a validator, which verifies,
+        counts for a block of the next level: no declaration of it stands,
+        or the block carries its withdrawal. This is asked once the
+        signature verifies, as `final_block_rule` does: the withdrawals of
+        a block that its validator did not sign are not verified."""
+        return (transition.signing_key(self.state, holder, self.height + 1) is not None
+                or holder in self.lifted(block).validators)
+
+    def propose_rule(self, message: Mapping[str, Any], block: Mapping[str, Any]) -> Optional[str]:
+        """What the consensus checks of the propose message of a block for
+        the next level (kern.transition.propose_rule), the block at hand."""
+        holder = message["validator"]
+        rule = transition.propose_rule(self.network_id, self.state, self.head, message,
+                                       transition.Lifted(message["block_hash"], frozenset((holder,))))
+        return rule or (None if self._counts_for(block, holder) else "wrong_message_signature")
 
     def proposal_rule(self, block: Mapping[str, Any], clock: int) -> Optional[str]:
         """Why this node does not vote for a block proposed for the next
@@ -221,15 +262,18 @@ class Ledger:
         state, which is kept. A block dated more than ten seconds ahead of
         `clock` is answered AHEAD: it is not invalid, and the node looks at
         it again once its clock has caught up. What is checked of the
-        message that proposes it and of the proof it travels with is the
-        caller's (`propose_rule`, `proof_rule`)."""
+        message that proposes it and of the proof it travels with is asked
+        apart (`propose_rule`, `proof_rule`)."""
         try:
             schemas.check("block", block, self.network_id)
         except schemas.Refused as refusal:
             return refusal.rule
-        header = block["header"]
-        rule = (transition.header_rule(self.network_id, self.state, self.head, header)
-                or transition.cadence(self.state["constants"], self.head, header))
+        header, holder = block["header"], block["header"]["proposer"]
+        rule = transition.header_rule(self.network_id, self.state, self.head, header,
+                                      transition.Lifted(self.block_hash(header), frozenset((holder,))))
+        if rule is None and not self._counts_for(block, holder):
+            rule = "wrong_header_signature"             # a declaration of its proposer stands: not withdrawn here
+        rule = rule or transition.cadence_of(self._regime(), self.state["constants"], self.head, header)
         if rule is not None:
             return rule
         if transition.ahead(header, clock):
@@ -247,7 +291,8 @@ class Ledger:
             schemas.check("final block", final_block, self.network_id)
         except schemas.Refused as refusal:
             return refusal.rule
-        rule = transition.final_block_rule(self.network_id, self.state, self.head, final_block)
+        with emergency.remembering(self._verified):
+            rule = transition.final_block_rule(self.network_id, self.state, self.head, final_block)
         if rule is not None:
             return rule
         if transition.ahead(final_block["block"]["header"], clock):
@@ -271,8 +316,7 @@ class Ledger:
         self.head, self.state = block["header"], after
         if self._known_keys is not None:
             # A block records keys of the senders of its transactions, and of nobody else.
-            for sender in {tx["sender"] for tx in block["transactions"]}:
-                self._known_keys.update(entry["public_key"] for entry in after["keys"].get(sender, ()))
+            self._known_keys |= _proved_keys(after, {tx["sender"] for tx in block["transactions"]})
         level = self.height
         for block_hash in [held for held, state in self._kept.items() if state["level"] <= level]:
             del self._kept[block_hash]
@@ -396,7 +440,7 @@ class Refused(ValueError):
 # ---------------------------------------------------------------------------
 
 def proof_rule(network_id: bytes, state: Mapping[str, Any], message: Mapping[str, Any],
-               proof: Mapping[str, Any]) -> Optional[str]:
+               proof: Mapping[str, Any], lifted: transition.Lifted = transition.NOBODY) -> Optional[str]:
     """Why a certificate is not the proof of the valid round of a propose
     message, or nothing (section 9.6): it is the certificate of the
     pre-endorsements of the block the message proposes, at the level of
@@ -404,11 +448,13 @@ def proof_rule(network_id: bytes, state: Mapping[str, Any], message: Mapping[str
     that block (`certificate_rule`). The form of a frame ties the proof to
     its block as well (section 9.8); it is asked here again, before any
     signature is verified, so that a certificate of another block, of
-    another round or of endorsements is never taken for the proof."""
+    another round or of endorsements is never taken for the proof.
+    `lifted` says for whom the withdrawals of that block count
+    (Ledger.lifted)."""
     if (proof["kind"] != "preendorse" or proof["level"] != message["level"]
             or proof["round"] != message.get("valid_round") or proof["block_hash"] != message["block_hash"]):
         return "not_the_certificate_of_the_block"
-    return transition.certificate_rule(network_id, state, proof)
+    return transition.certificate_rule(network_id, state, proof, lifted)
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +480,23 @@ MAX_NONCE_AHEAD = 256                   # how far above the nonce of its account
 MAX_PROPOSED_BLOCK_BYTES = schemas.LIMITS["block_bytes"]
 
 TAKE, WAIT, DROP = "take", "wait", "drop"
+
+
+# Why the door does not take a transaction whose signature counts for nothing though the registry holds the key that
+# made it: a declaration of its sender stands (section 9.14). A block refuses it by the same name. No signature is
+# verified to say so, and who brings it may be honest: a node that has not the block of the declaration yet takes it.
+NOT_COUNTED = "wrong_signature: no signature of the sender counts at the next level"
+
+
+def _proved_keys(state: Mapping[str, Any], holders: Iterable[str]) -> set[str]:
+    """The public keys, by their text, that the registry of a state holds
+    for these addresses and that signed what recorded them
+    (kern.state.proved): the keys no other account may carry (section
+    9.14). One that a declaration or a rescue names is not among them:
+    whoever saw it could have named it first."""
+    departed = continuity.departures(state)
+    return {entry["public_key"] for holder in holders for entry in state["keys"].get(holder, ())
+            if kern_state.proved(entry, departed)}
 
 
 def verdict(state: Mapping[str, Any], sender: str, nonce: int, fee: int, size: int) -> tuple[str, str]:
@@ -482,15 +545,17 @@ def door(network_id: bytes, state: Mapping[str, Any], tx: Any,
     2. Its chain: the `chain_id` of the state.
     3. Its four facts (`verdict`): what no block built on the head could
        charge is refused, and what waits for its nonce is taken.
-    4. Its keys and its signature, with the key of its sender at the level
-       after the head (section 9.14). A sender that has no key there
-       carries its two keys, whose hash is its address, in its first
-       transaction, the one of the nonce its account is at, and no account
-       has had that public key (`known`, which looks for its text; without
-       it the registry is gone through). A later transaction of such a
-       sender, which carries none, is verified with the key its first
-       transaction carries while that one waits in the mempool (`carried`),
-       and refused otherwise. The second signature of a `rotate_key` is
+    4. Its keys and its signature, with the key of its sender that counts
+       at the level after the head (section 9.14,
+       kern.transition.sender_key): none does while a declaration of the
+       sender stands, and the answer is then NOT_COUNTED. A sender that
+       has no key there carries its two keys, whose hash is its address,
+       in its first transaction, the one of the nonce its account is at,
+       and no account has had that public key, which signed what recorded
+       it (`known`, which looks for its text; without it the registry is
+       gone through). A later transaction of such a sender, which carries
+       none, is verified with the key its first transaction carries while
+       that one waits in the mempool (`carried`), and refused otherwise. The second signature of a `rotate_key` is
        verified with the key it brings."""
     try:
         schemas.check("transaction", tx, network_id)
@@ -501,10 +566,9 @@ def door(network_id: bytes, state: Mapping[str, Any], tx: Any,
     judged, reason = verdict(state, tx["sender"], tx["nonce"], tx["fee"], schemas.transaction_size(tx))
     if judged == DROP:
         return reason
-    key = kern_state.current_key(state, tx["sender"], state["level"] + 1)
-    account = state["nonces"].get(tx["sender"], 0)
+    account, recorded = state["nonces"].get(tx["sender"], 0), tx["sender"] in state["keys"]
     if "public_key" in tx:
-        if key is not None:
+        if recorded:
             return "key_carried_again: the sender has a key, and a transaction of it carries none"
         if tx["nonce"] != account:
             return (f"key_carried_again: nonce {tx['nonce']} is ahead of the account, at {account}, whose transaction "
@@ -514,15 +578,14 @@ def door(network_id: bytes, state: Mapping[str, Any], tx: Any,
             return "key_of_another: the keys it carries are not those of its sender"
         if not keys.public_key_is_valid(public):
             return "not_a_key: the key it carries verifies no signature"
-        if known is None:
-            had = any(entry["public_key"] == tx["public_key"]
-                      for entries in state["keys"].values() for entry in entries)
-        else:
-            had = known(tx["public_key"])
+        had = tx["public_key"] in _proved_keys(state, state["keys"]) if known is None else known(tx["public_key"])
         if had:
             return "key_known: another account has had the public key it carries"
-        key = public
-    elif key is None:
+    if recorded or "public_key" in tx:
+        key = transition.sender_key(state, state["level"] + 1, tx)
+        if key is None:
+            return NOT_COUNTED
+    else:
         key = carried(tx["sender"]) if tx["nonce"] != account else None
         if key is None:
             return "key_missing: the sender has no key, and its transaction carries none"

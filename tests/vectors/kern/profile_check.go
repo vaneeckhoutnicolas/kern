@@ -8,7 +8,10 @@
 // p384_edge_cases.json, and every answer of precompile_0x01.json, two files
 // it reads next to the first, verifies the composite signatures of
 // composite_signatures.json, those made in Python and those it made itself,
-// refuses what must be refused, and fails on the first difference.
+// refuses what must be refused, and fails on the first difference. The
+// objects of an emergency in profile.json it reads with tables of its own,
+// written from docs/api-stability.md, and verifies their signatures with its
+// own verification of SLH-DSA.
 //
 //	go run profile_check.go profile.json ed25519_edge_cases.json composite_signatures.json
 //
@@ -17,7 +20,9 @@
 // the same verdicts: RFC 10073 for the combination Kern uses, NIST and
 // Project Wycheproof for ML-DSA-65, Project Wycheproof for ECDSA on P-384
 // with SHA-384 under the rule of section 2.6, and for Ed25519 under the
-// rule of section 2.5.
+// rule of section 2.5; and NIST for SLH-DSA, the keys, the verdicts and the
+// signatures of its two parameter sets of Kern, with the key generation and
+// the verification of this program.
 //
 //	go run profile_check.go -official ..
 //
@@ -72,6 +77,7 @@ import (
 	"crypto/sha256"
 	"crypto/sha3"
 	"crypto/sha512"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -284,9 +290,9 @@ func derive(seed, network []byte, component string) []byte {
 // The backup key of an identity and its keys of an emergency are public
 // keys of SLH-DSA. The standard library has no SLH-DSA: what follows is
 // slh_keygen_internal (FIPS 205, algorithm 18) for the two parameter sets
-// Kern uses, and nothing else of the standard. It signs nothing and
-// verifies nothing. With -official it rebuilds the keys of NIST that the
-// repository keeps.
+// Kern uses. It signs nothing; the verification of the standard is written
+// at the end of this program. With -official it rebuilds the keys of NIST
+// that the repository keeps.
 
 // What the key generation needs of a parameter set: n, the bytes of a hash
 // value and of each of the three values a key is built from; d, the layers
@@ -442,11 +448,16 @@ func addressFromHash(network, digest []byte) string {
 	return base58(join(body, h("kern.checksum", network, body)[:4]))
 }
 
-// accountAddress is the address of an account: the hash of the scheme
-// number, the public key and the backup key, in that order. It commits to
-// both keys.
+// accountAddress is the address of an account of scheme 1.
 func accountAddress(network, publicKey, backupKey []byte) (string, []byte) {
-	digest := h("kern.addr", network, join([]byte{0x01}, publicKey, backupKey))
+	return addressOfPair(network, 0x01, publicKey, backupKey)
+}
+
+// addressOfPair is the address of an account: the hash of the scheme number
+// of its first pair of keys, 1 or 2, of the public key and of the backup
+// key, in that order. It commits to both keys.
+func addressOfPair(network []byte, scheme byte, publicKey, backupKey []byte) (string, []byte) {
+	digest := h("kern.addr", network, join([]byte{scheme}, publicKey, backupKey))
 	return addressFromHash(network, digest), digest
 }
 
@@ -1005,10 +1016,18 @@ func isFramed(signature []byte) bool {
 		signature[mldsaSignatureSize] == 0x30 && int(signature[mldsaSignatureSize+1]) == len(signature)-mldsaSignatureSize-2
 }
 
-// The seven purposes of a hybrid key, then the two of a backup key: a
-// hybrid key signs in none of the last two.
+// The seven purposes of a hybrid key, which are those of an emergency key
+// too; then those of a backup key and of nothing else, a rescue, a
+// declaration and the proof that the key is held; then those that the
+// emergency key of scheme 3 of a validator alone signs in, the withdrawal of
+// a declaration and a vote for the exit.
 var purposes = []string{"kern.tx", "kern.header", "kern.propose", "kern.preendorse", "kern.endorse", "kern.batch", "kern.rotate"}
-var backupPurposes = []string{"kern.rescue", "kern.emergency"}
+var backupPurposes = []string{"kern.rescue", "kern.emergency", "kern.possess"}
+var validatorPurposes = []string{"kern.withdraw", "kern.exit"}
+
+// every is the twelve purposes, in the order of the vectors.
+var every = append(append([]string{}, purposes...), "kern.rescue", "kern.emergency", "kern.withdraw", "kern.exit",
+	"kern.possess")
 
 func signingContext(purpose string, network []byte) []byte {
 	return join([]byte(purpose), []byte{0}, network)
@@ -1310,6 +1329,7 @@ func checkOfficial(dir string) {
 	}
 	check("NIST: two groups of 10 keys, for SLH-DSA-SHAKE-192s and SLH-DSA-SHAKE-192f",
 		len(slhKeyGen.TestGroups) == 2 && slhKeys["SLH-DSA-SHAKE-192s"] == 10 && slhKeys["SLH-DSA-SHAKE-192f"] == 10)
+	checkSlhVerification(load)
 
 	var sigVer struct {
 		TestGroups []struct {
@@ -1708,6 +1728,30 @@ func aKey(v any) string {
 	return ""
 }
 
+// schemeOf is the number of the scheme that the text of a public key names,
+// with its bytes: 2,049 for scheme 1, 48 for schemes 2 and 3; 0 for a text
+// that is none.
+func schemeOf(text string) (int, []byte) {
+	for scheme, prefix := range []string{"kpk1.", "kpk2.", "kpk3."} {
+		if data, err := decodeText(prefix, []int{publicKeySize, 48, 48}[scheme], text); err == nil {
+			return scheme + 1, data
+		}
+	}
+	return 0, nil
+}
+
+// aSchemeKey is the text form of a public key of any scheme.
+func aSchemeKey(v any) string {
+	s, ok := v.(string)
+	if !ok {
+		return "wrong_type"
+	}
+	if scheme, _ := schemeOf(s); scheme == 0 {
+		return "bad_key"
+	}
+	return ""
+}
+
 // aBackupKey is the text form of a backup key: 48 bytes, and any 48 bytes
 // are one (note, section 4.5, rule 4).
 func aBackupKey(v any) string {
@@ -2032,7 +2076,11 @@ var kinds = map[string]map[string]schema{
 		"new_backup_key": required(aBackupKey)})},
 }
 
-func aTransaction(v any) string {
+func aTransaction(v any) string { return transactionOf(v, kinds, aSignature) }
+
+// transactionOf is the form of a transaction whose kinds are those of a
+// table, each signature of it being of one form.
+func transactionOf(v any, kinds map[string]map[string]schema, signed schema) string {
 	tx, ok := v.(map[string]any)
 	if !ok {
 		return "wrong_type"
@@ -2060,13 +2108,13 @@ func aTransaction(v any) string {
 	fields := map[string]field{
 		"kind": required(oneOf(name)), "sender": required(anAddress), "nonce": required(integer(0, maxInt)),
 		"fee": required(anAmount), "gas_limit": required(integer(0, maxInt)), "chain_id": required(aChain),
-		"signature": required(aSignature), "public_key": optional(aKey), "backup_key": optional(aBackupKey),
+		"signature": required(signed), "public_key": optional(aKey), "backup_key": optional(aBackupKey),
 	}
 	for member, is := range own {
 		fields[member] = required(is)
 	}
 	if name == "rotate_key" {
-		fields["second_signature"] = required(aSignature)
+		fields["second_signature"] = required(signed)
 	}
 	return object(fields, bothKeysOrNeither)(v)
 }
@@ -2124,15 +2172,67 @@ var aHeader = object(map[string]field{
 	"version": required(integer(1, 1)), "level": required(aLevel), "payload_round": required(aRound),
 	"timestamp": required(integer(0, maxInt)), "parent_hash": required(aHash), "state_root": required(aHash),
 	"txs_root": required(aHash), "witness_root": required(aHash), "draw_salt": required(hexOf(32)), "proposer": required(anAddress),
-	"signature": required(aSignature),
+	"emergency_root": optional(aHash), "signature": required(aSignature),
 })
 
 func blockHash(header map[string]any) string {
 	return hex.EncodeToString(h("kern.block", schemaNetwork, without(header, "signature")))
 }
 
+// anObjectOfAnEmergency is what a block of normal operation carries of an
+// emergency (section 9.7): a declaration, a withdrawal or a pair of
+// declarations, by its kind, each of its own form.
+func anObjectOfAnEmergency(v any) string {
+	o, ok := v.(map[string]any)
+	if !ok {
+		return "wrong_type"
+	}
+	kind, present := o["kind"]
+	if !present {
+		return "missing_field"
+	}
+	switch kind {
+	case "declaration":
+		return aDeclaration(v)
+	case "withdrawal":
+		return aWithdrawal(v)
+	case "declaration_pair":
+		return aDeclarationPair(v)
+	}
+	if _, isText := kind.(string); !isText {
+		return "wrong_type"
+	}
+	return "bad_text"
+}
+
+// emergencyCarried is the rule of the objects of an emergency of a block:
+// they go with the root of its header, which is the root of their
+// canonical JSON in their order, and they share the size of the block.
+func emergencyCarried(o map[string]any, header map[string]any, size int) string {
+	objects, carried := o["emergency"]
+	if _, rooted := header["emergency_root"]; rooted != carried {
+		return "inconsistent"
+	}
+	if !carried {
+		return ""
+	}
+	var leaves [][]byte
+	for _, item := range objects.([]any) {
+		encoding, _ := canonicalJSON(item)
+		leaves, size = append(leaves, encoding), size+len(encoding)
+	}
+	if hex.EncodeToString(merkleRoot(schemaNetwork, leaves)) != header["emergency_root"] {
+		return "inconsistent"
+	}
+	if size > maxBlockBytes {
+		return "too_long"
+	}
+	return ""
+}
+
 var aBlock = object(map[string]field{
 	"header": required(aHeader), "transactions": required(listOf(aTransaction, 0, -1)),
+	"emergency": optional(listOf(anObjectOfAnEmergency, 1, -1)),
 }, func(o map[string]any) string {
 	header := o["header"].(map[string]any)
 	var ids, leaves [][]byte
@@ -2148,7 +2248,7 @@ var aBlock = object(map[string]field{
 	if size > maxBlockBytes {
 		return "too_long"
 	}
-	return ""
+	return emergencyCarried(o, header, size)
 })
 
 // certifies is the rule of a block and the certificate that makes it final.
@@ -2468,8 +2568,11 @@ var (
 
 var aContract = ruled(map[string]field{"code": required(aCode), "storage": required(someFields)})
 
-var aKeyEntry = ruled(map[string]field{"from": required(aLevel), "public_key": required(aKey),
-	"backup_key": required(aBackupKey)})
+var aKeyEntry = ruled(map[string]field{"from": required(aLevel), "public_key": required(aSchemeKey),
+	"backup_key": optional(aBackupKey)},
+	rule("An entry without `backup_key` holds a key of scheme 2 or 3.", func(entry map[string]any) bool {
+		return hasMember(entry, "backup_key") || schemeOfEntry(entry) != 1
+	}))
 
 var aValidator = ruled(map[string]field{"address": required(anAddress), "stake": required(aPositive)})
 
@@ -2526,7 +2629,7 @@ var aPendingSlash = ruled(map[string]field{
 })
 
 // The phases of each track before a proposal is over, with the constant
-// that gives the length of each, and the two phases in which it is over.
+// that gives the length of each, and the three phases in which it is over.
 var (
 	phasesOf = map[string][][2]string{
 		"protocol": {{"submitted", "protocol_proposal_blocks"}, {"exploration", "protocol_exploration_blocks"},
@@ -2534,19 +2637,25 @@ var (
 		"treasury": {{"submitted", "treasury_proposal_blocks"}, {"voting", "treasury_vote_blocks"},
 			{"passed", "treasury_release_blocks"}},
 	}
-	overIn = map[string][2]string{"protocol": {"activated", "rejected"}, "treasury": {"executed", "rejected"}}
+	overIn = map[string][3]string{"protocol": {"activated", "rejected", "closed"},
+		"treasury": {"executed", "rejected", "closed"}}
 	tracks = []string{"treasury", "protocol"}
 )
 
 func isOver(track string, proposal map[string]any) bool {
-	return textAt(proposal, "phase") == overIn[track][0] || textAt(proposal, "phase") == overIn[track][1]
+	for _, phase := range overIn[track] {
+		if textAt(proposal, "phase") == phase {
+			return true
+		}
+	}
+	return false
 }
 
 // overOrBonded: a proposal that is over says since when and holds nothing;
 // one that is not holds its bond and has no end.
 func overOrBonded(track string) sentence {
-	return rule(fmt.Sprintf("`ended_at` is present exactly when `phase` is `%s` or `%s`, and `bond` exactly when it is not.",
-		overIn[track][0], overIn[track][1]), func(o map[string]any) bool {
+	return rule(fmt.Sprintf("`ended_at` is present exactly when `phase` is `%s`, `%s` or `%s`, and `bond` exactly "+
+		"when it is not.", overIn[track][0], overIn[track][1], overIn[track][2]), func(o map[string]any) bool {
 		over := isOver(track, o)
 		return hasMember(o, "ended_at") == over && hasMember(o, "bond") != over
 	})
@@ -2555,7 +2664,8 @@ func overOrBonded(track string) sentence {
 var aProtocolProposal = ruled(map[string]field{
 	"proposal_id": required(aHash), "submitter": required(anAddress), "payload": required(aProtocolPayload),
 	"submitted_at": required(aLevel), "ended_at": optional(aLevel), "bond": optional(anAmount),
-	"phase":             required(oneOf("submitted", "exploration", "cooldown", "adoption", "activated", "rejected")),
+	"phase": required(oneOf("submitted", "exploration", "cooldown", "adoption", "activated", "rejected",
+		"closed")),
 	"exploration_votes": required(someBallots), "adoption_votes": required(someBallots),
 	"double_votes": required(someOf(aDoubleVote, 0, 2*maxValidators)),
 },
@@ -2575,8 +2685,8 @@ var aProtocolProposal = ruled(map[string]field{
 var aTreasuryProposal = ruled(map[string]field{
 	"proposal_id": required(aHash), "submitter": required(anAddress), "payload": required(aTreasuryPayload),
 	"submitted_at": required(aLevel), "ended_at": optional(aLevel), "bond": optional(anAmount),
-	"phase": required(oneOf("submitted", "voting", "passed", "executed", "rejected")), "votes": required(someBallots),
-	"released_by": optional(anAddress),
+	"phase": required(oneOf("submitted", "voting", "passed", "executed", "rejected", "closed")),
+	"votes": required(someBallots), "released_by": optional(anAddress),
 },
 	// A guardian other than the first has released a payment that still waits, and no other proposal.
 	rule("`released_by` is present only when `phase` is `passed`.", func(o map[string]any) bool {
@@ -2640,7 +2750,10 @@ var theConstants = ruled(map[string]field{
 	// The most creations and the most calls of a contract a block holds: 1 at least.
 	"creations_per_block": required(integer(1, maxRound)), "calls_per_block": required(integer(1, maxRound)),
 	// The most bytes the creations and the calls of a block add to the contracts of a state: 1 at least.
-	"contract_bytes_per_block": required(integer(1, maxRound)),
+	"contract_bytes_per_block":    required(integer(1, maxRound)),
+	"emergency_min_block_seconds": required(integer(1, maxRound)),
+	// The rescue of an account: what it costs, and how many a block holds.
+	"rescue_fee": required(integer(1, maxInt)), "rescues_per_block": required(integer(1, maxRound)),
 },
 	// Past the delay the other guardians can release a payment: the delay ends with the wait at the latest.
 	rule("`guardian_delay_blocks` is not above `treasury_release_blocks`.", func(o map[string]any) bool {
@@ -2711,7 +2824,13 @@ func validatorsOf(state map[string]any) map[string]bool {
 }
 
 func keyBytes(entry any) []byte {
-	return bytesOf(entry.(map[string]any), "public_key", "kpk1.", publicKeySize)
+	_, key := schemeOf(textAt(entry.(map[string]any), "public_key"))
+	return key
+}
+
+func schemeOfEntry(entry any) int {
+	scheme, _ := schemeOf(textAt(entry.(map[string]any), "public_key"))
+	return scheme
 }
 
 func backupBytes(entry any) []byte {
@@ -2781,6 +2900,34 @@ func weightsOf(tables, constants map[string]any, snapshot uint64) map[string]*bi
 	return weights
 }
 
+// A regime of the history of a state, and the status of a scheme.
+var aRegime = ruled(map[string]field{
+	"regime": required(oneOf("normal", "emergency", "exit")), "level": required(aLevel),
+	"crisis": required(integer(0, 1<<32-1)), "first_block": optional(aHash),
+})
+var aSchemeStatus = ruled(map[string]field{
+	"scheme": required(integer(1, 255)), "status": required(oneOf("active", "emergency_only", "retired")),
+	"retired_at": optional(aLevel),
+})
+
+// departuresOf are the levels at which an emergency of the history started.
+func departuresOf(state map[string]any) []int64 {
+	started := []int64{}
+	for _, entry := range objectsOf(listAt(state, "regimes")) {
+		if entry["regime"] == "emergency" {
+			started = append(started, number(entry["level"]))
+		}
+	}
+	return started
+}
+
+// firstSchemes is the status of the schemes before any emergency.
+func firstSchemes() []any {
+	return []any{map[string]any{"scheme": json.Number("1"), "status": "active"},
+		map[string]any{"scheme": json.Number("2"), "status": "emergency_only"},
+		map[string]any{"scheme": json.Number("3"), "status": "emergency_only"}}
+}
+
 var aState = ruled(map[string]field{
 	"level": required(aLevel), "chain_id": required(aChain), "state_root_function": required(oneOf("json", "trie")),
 	"total_supply": required(anAmount), "treasury_address": required(anAddress),
@@ -2799,7 +2946,82 @@ var aState = ruled(map[string]field{
 	"consensus_slashes":      required(someOf(aSlashedVote, 0, -1)), "governance": required(theGovernance),
 	"pending_slashes": required(someOf(aPendingSlash, 0, -1)),
 	"parameters":      required(theParameters), "constants": required(theConstants),
+	"emergency": required(aRecord), "regimes": required(someOf(aRegime, 1, 3073)),
+	"schemes": required(someOf(aSchemeStatus, 3, 3)),
 },
+	// The regimes and the schemes.
+	rule("An entry of `keys` of scheme 1 is `from` the level of the first `emergency` of `regimes` at most, or is the "+
+		"first of its address, followed by one of scheme 2 at the next level; and one of scheme 2 or 3 is `from` a level "+
+		"above that of the first `emergency`: of scheme 3 for a validator, and of scheme 2 for any other address.",
+		func(s map[string]any) bool {
+			started, listed := departuresOf(s), validatorsOf(s)
+			for address, entries := range mapAt(s, "keys") {
+				held := objectsOf(entries.([]any))
+				for i, entry := range held {
+					from, scheme := number(entry["from"]), schemeOfEntry(entry)
+					if i == 0 && scheme == 1 && len(held) > 1 && schemeOfEntry(held[1]) == 2 && number(held[1]["from"]) == from+1 {
+						continue // a rescue recorded the two: the address commits to its first pair
+					}
+					switch {
+					case scheme == 1 && len(started) > 0 && from > started[0]:
+						return false
+					case scheme != 1 && (len(started) == 0 || from <= started[0] || listed[address] != (scheme == 3)):
+						return false
+					}
+				}
+			}
+			return true
+		}),
+	rule("Each of `declarations` of `emergency` has a `signed` line of its `level` and its `backup_key` in the "+
+		"`backup_keys` of its address there. Each of `withdrawals` has a `named` line of its `level` and its "+
+		"`new_backup_key`, and a `signed` line of its `backup_key` of that `level` or of one below.",
+		func(s map[string]any) bool { return tracesHaveLines(mapAt(s, "emergency")) }),
+	rule("The `crisis` of `emergency` is the one of the last of `regimes`, plus 1 when that regime is `normal`.",
+		func(s map[string]any) bool {
+			history := objectsOf(listAt(s, "regimes"))
+			last := history[len(history)-1]
+			due := number(last["crisis"])
+			if last["regime"] == "normal" {
+				due++
+			}
+			return number(mapAt(s, "emergency")["crisis"]) == due
+		}),
+	rule("`schemes` holds schemes 1, 2 and 3, in this order. Before the first `emergency` of `regimes`, scheme 1 is "+
+		"`active` and schemes 2 and 3 are `emergency_only`; from it on, scheme 1 is `retired` at its level and schemes 2 "+
+		"and 3 are `active`.", func(s map[string]any) bool {
+		due := firstSchemes()
+		if started := departuresOf(s); len(started) > 0 {
+			due = []any{map[string]any{"scheme": json.Number("1"), "status": "retired",
+				"retired_at": json.Number(strconv.FormatInt(started[0], 10))},
+				map[string]any{"scheme": json.Number("2"), "status": "active"},
+				map[string]any{"scheme": json.Number("3"), "status": "active"}}
+		}
+		return sameValue(s["schemes"], due)
+	}),
+	rule("`first_block` is present in an `emergency` whose `level` is below the `level` of the state, and in no other "+
+		"regime.", func(s map[string]any) bool {
+		for _, entry := range objectsOf(listAt(s, "regimes")) {
+			below := entry["regime"] == "emergency" && number(entry["level"]) < number(s["level"])
+			if hasMember(entry, "first_block") != below {
+				return false
+			}
+		}
+		return true
+	}),
+	rule("The first of `regimes` is `normal`, of level 0 and of crisis 0. After it, an `emergency` follows a `normal` "+
+		"and is of the next crisis, an `exit` follows an `emergency` and a `normal` an `exit`, of the same crisis; their "+
+		"levels grow, and none is above `level`.", func(s map[string]any) bool {
+		// The place of an entry gives its regime, and its crisis: a cycle is three entries.
+		for i, entry := range objectsOf(listAt(s, "regimes")) {
+			level := number(entry["level"])
+			if entry["regime"] != []string{"normal", "emergency", "exit"}[i%3] || number(entry["crisis"]) != int64((i+2)/3) ||
+				level > number(s["level"]) || i == 0 && level != 0 ||
+				i > 0 && level <= number(listAt(s, "regimes")[i-1].(map[string]any)["level"]) {
+				return false
+			}
+		}
+		return true
+	}),
 	// Votes.
 	// A double vote has no check of its own here: its voter has a vote in the same phase.
 	rule("A vote, a slashed vote and a pending slash are those of a validator.", func(s map[string]any) bool {
@@ -2835,12 +3057,13 @@ var aState = ruled(map[string]field{
 		}),
 	// A vote rejects a treasury proposal at the level at which it ends. A payment that passed ends later: a
 	// guardian releases or cancels it in a block that follows, or its wait ends.
-	rule("A protocol proposal that is over ended when a vote did: at the end of `adoption` if it is activated, of "+
-		"`exploration` or of `adoption` if it is rejected. A treasury proposal that is over ended at the end of "+
-		"`voting` or while it waited: after the end of `voting` if it is executed, and not after the end of `passed`.",
+	rule("A protocol proposal that is `activated` or `rejected` ended when a vote did: at the end of `adoption` if it "+
+		"is activated, of `exploration` or of `adoption` if it is rejected. A treasury proposal that is `executed` or "+
+		"`rejected` ended at the end of `voting` or while it waited: after the end of `voting` if it is executed, and "+
+		"not after the end of `passed`.",
 		func(s map[string]any) bool {
 			for _, p := range proposalsOf(s) {
-				if !isOver(p.track, p.proposal) || !hasMember(p.proposal, "ended_at") {
+				if !isOver(p.track, p.proposal) || !hasMember(p.proposal, "ended_at") || p.proposal["phase"] == "closed" {
 					continue
 				}
 				ends, ended := endsOf(p.track, p.proposal, mapAt(s, "constants")), levelAt(p.proposal, "ended_at")
@@ -2857,6 +3080,42 @@ var aState = ruled(map[string]field{
 			}
 			return true
 		}),
+	rule("Each slashed vote is of a level above that of the last `emergency` of `regimes`, when there is one.",
+		func(s map[string]any) bool {
+			for _, vote := range objectsOf(listAt(s, "consensus_slashes")) {
+				if started := departuresOf(s); len(started) > 0 && number(vote["level"]) <= started[len(started)-1] {
+					return false
+				}
+			}
+			return true
+		}),
+	// A first emergency block closes what waits for a decision, and nothing is submitted in an emergency.
+	rule("A proposal that is `closed` ended at the level of an `emergency` of `regimes`, above `submitted_at` and not "+
+		"above the end of its last phase.", func(s map[string]any) bool {
+		started := map[int64]bool{}
+		for _, level := range departuresOf(s) {
+			started[level] = true
+		}
+		for _, p := range proposalsOf(s) {
+			if p.proposal["phase"] != "closed" || !hasMember(p.proposal, "ended_at") {
+				continue
+			}
+			ends, last := endsOf(p.track, p.proposal, mapAt(s, "constants")), phasesOf[p.track][len(phasesOf[p.track])-1][0]
+			ended := levelAt(p.proposal, "ended_at")
+			if !started[int64(ended)] || ended <= levelAt(p.proposal, "submitted_at") || ended > ends[last] {
+				return false
+			}
+		}
+		return true
+	}),
+	rule("Every proposal is over when the last of `regimes` is `emergency`.", func(s map[string]any) bool {
+		for _, p := range proposalsOf(s) {
+			if lastRegime(s) == "emergency" && !isOver(p.track, p.proposal) {
+				return false
+			}
+		}
+		return true
+	}),
 	// Payments that wait.
 	rule("When `released_by` is present, the end of `voting` plus `guardian_delay_blocks` is not above `level`.",
 		func(s map[string]any) bool {
@@ -3053,8 +3312,19 @@ var aState = ruled(map[string]field{
 		return true
 	}),
 	rule("Nothing happened after `level`: the level of a tranche, `unbonding_from`, `issued_at`, `revoked_at`, the level "+
-		"of a slashed vote, `ended_at` and the level of a double vote are not above it.", func(s map[string]any) bool {
+		"of a slashed vote, `ended_at`, the level of a double vote and the levels that `emergency` keeps of declarations, "+
+		"of withdrawals, of backup keys and of punished votes are not above it.", func(s map[string]any) bool {
 		var levels []any
+		for _, offence := range objectsOf(listAt(mapAt(s, "emergency"), "punished")) {
+			levels = append(levels, offence["level"])
+		}
+		for _, member := range []string{"declarations", "withdrawals", "backup_keys"} {
+			for _, entries := range mapAt(mapAt(s, "emergency"), member) {
+				for _, entry := range objectsOf(entries.([]any)) {
+					levels = append(levels, entry["level"])
+				}
+			}
+		}
 		tranches := func(holding map[string]any) {
 			for _, tranche := range objectsOf(listAt(holding, "tranches")) {
 				levels = append(levels, tranche["level"])
@@ -3107,19 +3377,46 @@ var aState = ruled(map[string]field{
 		func(s map[string]any) bool { return everythingIn(s).Cmp(amountAt(s, "total_supply")) == 0 }),
 	// Keys.
 	// A backup key is held to no address: only the address that had it may not have it again.
-	rule("A public key stands once in `keys`, and no key of an address has the ML-DSA part or the ECDSA part of an "+
-		"earlier key of that address. No address has the same backup key twice; two addresses may have the same one.",
+	rule("A public key stands once among the entries of an address, and once among all those of `keys` that have a "+
+		"`backup_key`, but for those of scheme 1 `from` a level above that of the first `emergency` of `regimes`. No key "+
+		"of an address has the ML-DSA part or the ECDSA part of an earlier key of that address. No address has the same "+
+		"backup key twice; two addresses may have the same one. "+
+		"No entry of `keys` of an address has a backup key that `backup_keys` of `emergency` holds for that address with a "+
+		"`level` below its `from`.",
 		func(s map[string]any) bool {
-			recorded := map[string]bool{}
-			for _, entries := range mapAt(s, "keys") {
+			recorded, started := map[string]bool{}, departuresOf(s)
+			for address, entries := range mapAt(s, "keys") {
 				first, second, backups := map[string]bool{}, map[string]bool{}, map[string]bool{}
+				mine := map[string]bool{}
 				for _, entry := range entries.([]any) {
-					key, backup := keyBytes(entry), string(backupBytes(entry))
-					mldsaPart, ecdsaPart := string(key[:mldsaPublicKeySize]), string(key[mldsaPublicKeySize:])
-					if recorded[string(key)] || first[mldsaPart] || second[ecdsaPart] || backups[backup] {
+					// A key of scheme 1 has two parts, a key of scheme 2 or 3 none; the text names the scheme.
+					key, text := keyBytes(entry), textAt(entry.(map[string]any), "public_key")
+					signed := signedItsEntry(entry.(map[string]any), started)
+					if mine[text] || signed && recorded[text] {
 						return false
 					}
-					recorded[string(key)], first[mldsaPart], second[ecdsaPart], backups[backup] = true, true, true, true
+					mine[text], recorded[text] = true, recorded[text] || signed
+					if schemeOfEntry(entry) == 1 {
+						mldsaPart, ecdsaPart := string(key[:mldsaPublicKeySize]), string(key[mldsaPublicKeySize:])
+						if first[mldsaPart] || second[ecdsaPart] {
+							return false
+						}
+						first[mldsaPart], second[ecdsaPart] = true, true
+					}
+					if !hasMember(entry.(map[string]any), "backup_key") {
+						continue
+					}
+					backup := string(backupBytes(entry))
+					if backups[backup] {
+						return false
+					}
+					for _, line := range linesOf(mapAt(s, "emergency"), address) {
+						if string(backupBytes(line)) == backup &&
+							levelAt(line, "level") < levelAt(entry.(map[string]any), "from") {
+							return false
+						}
+					}
+					backups[backup] = true
 				}
 			}
 			return true
@@ -3127,7 +3424,11 @@ var aState = ruled(map[string]field{
 	rule("The first pair of keys of an address is the pair whose hash is that address.", func(s map[string]any) bool {
 		for address, entries := range mapAt(s, "keys") {
 			first := entries.([]any)[0]
-			if hashed, _ := accountAddress(schemaNetwork, keyBytes(first), backupBytes(first)); hashed != address {
+			scheme := schemeOfEntry(first)
+			if scheme == 3 || !hasMember(first.(map[string]any), "backup_key") {
+				return false
+			}
+			if hashed, _ := addressOfPair(schemaNetwork, byte(scheme), keyBytes(first), backupBytes(first)); hashed != address {
 				return false
 			}
 		}
@@ -3279,7 +3580,20 @@ var theGenesis = ruled(map[string]field{
 			len(listAt(state, "delegation_unbonding"))+len(mapAt(state, "attestations"))+
 			len(listAt(state, "consensus_slashes"))+len(listAt(state, "pending_slashes"))+len(proposalsOf(state)) == 0
 	}),
+	rule("`emergency` is the record before the first crisis: crisis 1, no checkpoint before it, and nothing "+
+		"declared, withdrawn, silenced or punished.", func(g map[string]any) bool {
+		return sameValue(mapAt(g, "state")["emergency"], firstRecord())
+	}),
 	rule("The `level` of `state` is 0.", func(g map[string]any) bool { return number(mapAt(g, "state")["level"]) == 0 }))
+
+// firstRecord is what a state retains of an emergency before its first
+// crisis, the record a genesis holds (section 9.15): no checkpoint stands
+// before it, as the block of level 0 names no parent.
+func firstRecord() map[string]any {
+	return map[string]any{"crisis": json.Number("1"), "checkpoint": strings.Repeat("0", 96),
+		"declarations": map[string]any{}, "withdrawals": map[string]any{}, "backup_keys": map[string]any{},
+		"silenced": []any{}, "punished": []any{}}
+}
 
 // aGenesis is read on the network it names: that identifier is in the
 // checksum of every address of its state, whatever network the reader
@@ -3688,13 +4002,33 @@ var slashRules = []string{"no_double_vote", "not_an_offence", "not_a_validator",
 var slashedTables = []string{"validators", "delegations", "delegation_unbonding", "attestations", "consensus_slashes",
 	"pending_slashes", "protocol"}
 
+// departureRule is the rule of the two reports whose proof is the state,
+// once an emergency has started: it is looked at after the rules of the
+// report itself, and before the two that several reports share.
+const departureRule = "before_a_departure"
+
 func firstBroken(breaks map[string]bool) string {
 	for _, name := range slashRules {
+		if name == "due_out_of_range" && breaks[departureRule] { // before the rules that several reports share
+			return departureRule
+		}
 		if breaks[name] {
 			return name
 		}
 	}
 	return ""
+}
+
+// lastDeparture is the level of the last first emergency block, 0 when the
+// history has none or is not given.
+func lastDeparture(tables map[string]any) uint64 {
+	last := uint64(0)
+	if _, given := tables["regimes"]; given {
+		for _, level := range departuresOf(tables) {
+			last = uint64(level)
+		}
+	}
+	return last
 }
 
 // thirtyIn100 is the share a slash takes of a stake, of a tranche or of a bond.
@@ -3756,6 +4090,40 @@ func cutsOf(tables, constants, slash map[string]any) (map[string]any, *big.Int, 
 	return validator, thirtyIn100(amountAt(validator, "stake")), cuts
 }
 
+// biteOf takes from the stake and the tranches what a slash takes, and gives
+// what it took of the stake, and all that it took.
+func biteOf(tables, constants, slash map[string]any) (*big.Int, *big.Int) {
+	validator, taken, cuts := cutsOf(tables, constants, slash)
+	validator["stake"] = asNumber(new(big.Int).Sub(amountAt(validator, "stake"), taken))
+	gone := new(big.Int).Set(taken)
+	for _, c := range cuts {
+		c.tranche["amount"] = asNumber(new(big.Int).Sub(amountAt(c.tranche, "amount"), c.amount))
+		c.holding["amount"] = asNumber(new(big.Int).Sub(amountAt(c.holding, "amount"), c.amount))
+		gone.Add(gone, c.amount)
+	}
+	return taken, gone
+}
+
+// recount counts the weights again in the block of a level, on what is left
+// of what the last snapshot counted, the one taken before that block.
+func recount(tables, constants map[string]any, level uint64) {
+	weights := weightsOf(tables, constants, lastSnapshot(constants, level-1))
+	for _, weighed := range objectsOf(listAt(tables, "consensus_set")) {
+		weighed["stake"] = asNumber(weights[textAt(weighed, "address")])
+	}
+}
+
+// slashNow slashes a validator at once, in the block that a state is worked
+// out for, for an offence of a level that no hybrid signature proves. Nobody
+// reported it to be paid: all that it takes is burned.
+func slashNow(state map[string]any, offender string, offence uint64) {
+	constants := mapAt(state, "constants")
+	_, gone := biteOf(state, constants, map[string]any{"validator": offender, "offence": levelOf(offence)})
+	recount(state, constants, levelAt(state, "level"))
+	supply := amountAt(state, "total_supply")
+	state["total_supply"] = asNumber(supply.Sub(supply, gone))
+}
+
 // matureAt does what is due in the block of a level, once its transactions
 // are applied: the slashes that wait for that level bite, in the order of
 // their list, then the delegations whose end is due stop weighing, in the
@@ -3770,15 +4138,9 @@ func matureAt(tables, constants map[string]any, book credits, level uint64) ([]a
 			waiting = append(waiting, slash)
 			continue
 		}
-		validator, taken, cuts := cutsOf(tables, constants, slash)
-		validator["stake"] = asNumber(new(big.Int).Sub(amountAt(validator, "stake"), taken))
+		taken, gone := biteOf(tables, constants, slash)
 		tenth := over(taken, big.NewInt(10))
-		gone := new(big.Int).Sub(taken, tenth)
-		for _, c := range cuts {
-			c.tranche["amount"] = asNumber(new(big.Int).Sub(amountAt(c.tranche, "amount"), c.amount))
-			c.holding["amount"] = asNumber(new(big.Int).Sub(amountAt(c.holding, "amount"), c.amount))
-			gone.Add(gone, c.amount)
-		}
+		gone.Sub(gone, tenth)
 		book.add(textAt(slash, "reporter"), tenth)
 		burned.Add(burned, gone)
 		bitten = append(bitten, map[string]any{"validator": slash["validator"], "reporter": slash["reporter"],
@@ -3799,10 +4161,7 @@ func matureAt(tables, constants map[string]any, book credits, level uint64) ([]a
 			"release_at": levelOf(level + levelAt(constants, "delegation_unbonding_blocks"))})
 	}
 	if len(bitten)+len(stopped) > 0 {
-		weights := weightsOf(tables, constants, lastSnapshot(constants, level-1))
-		for _, weighed := range objectsOf(listAt(tables, "consensus_set")) {
-			weighed["stake"] = asNumber(weights[textAt(weighed, "address")])
-		}
+		recount(tables, constants, level)
 	}
 	return bitten, burned, stopped
 }
@@ -3898,6 +4257,8 @@ func reportOffence(tables map[string]any, protocol []any, level uint64, constant
 			textAt(one, "subject") != textAt(two, "subject") || bytes.Equal(claimOne, claimTwo)
 		breaks["slashed_before"] = one["slashed"] == true || two["slashed"] == true
 		breaks["not_at_once"] = before(one, two) || before(two, one)
+		started := lastDeparture(tables)
+		breaks[departureRule] = levelAt(one, "issued_at") < started || levelAt(two, "issued_at") < started
 		breaks["nothing_to_take"] = taken.Sign() == 0
 		if broken := firstBroken(breaks); broken != "" {
 			return broken, nil, nil
@@ -3911,6 +4272,7 @@ func reportOffence(tables map[string]any, protocol []any, level uint64, constant
 		}
 		return "slashed", paid, new(big.Int).Sub(taken, toSender)
 	}
+	started := lastDeparture(tables)
 	var offender string
 	var offence uint64
 	var mark func()
@@ -3931,6 +4293,7 @@ func reportOffence(tables map[string]any, protocol []any, level uint64, constant
 				if !breaks["too_old"] {
 					offender, offence = textAt(double, "voter"), levelAt(double, "level")
 					mark = func() { double["reported"] = true }
+					breaks[departureRule] = offence < started
 				}
 			}
 		}
@@ -3990,6 +4353,9 @@ func slashBlock(before map[string]any, operations []any) map[string]any {
 	for _, name := range slashedTables {
 		tables[name] = deepCopy(before[name])
 	}
+	if history, given := before["regimes"]; given {
+		tables["regimes"] = history
+	}
 	did, paid, burned := []any{}, credits{}, new(big.Int)
 	for _, operation := range objectsOf(operations) {
 		outcome, received, gone := reportOffence(tables, listAt(tables, "protocol"), levelAt(before, "level"),
@@ -4003,6 +4369,7 @@ func slashBlock(before map[string]any, operations []any) map[string]any {
 		}
 		burned.Add(burned, gone)
 	}
+	delete(tables, "regimes")
 	tables["did"], tables["credits"], tables["burned"] = did, paid.written(), asNumber(burned)
 	return tables
 }
@@ -4066,12 +4433,48 @@ func (c credits) balances() map[string]any {
 	return out
 }
 
+// signedItsEntry is whether the key of an entry of the registry signed what
+// recorded it, in a genesis, a first transaction or a rotation (section
+// 9.14). An entry without a backup key was opened by a declaration or by a
+// rescue; and a hybrid key `from` a level above the first emergency block
+// was carried by a rescue, which the backup key alone signs. `started` are
+// the levels of the first emergency blocks.
+func signedItsEntry(entry map[string]any, started []int64) bool {
+	return hasMember(entry, "backup_key") &&
+		(len(started) == 0 || schemeOfEntry(entry) != 1 || number(entry["from"]) <= started[0])
+}
+
+// heldAgainst is whether a key that signs what records it for an address is
+// refused: the address has had it, or another one has recorded it the same
+// way. A key that nothing proves another address to hold keeps nobody out.
+func heldAgainst(keys map[string]any, holder string, text any, started []int64) bool {
+	for address, entries := range keys {
+		for _, entry := range objectsOf(entries.([]any)) {
+			if entry["public_key"] == text && (address == holder || signedItsEntry(entry, started)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasHad is whether an address has a public key among its own.
+func hasHad(keys map[string]any, holder, text string) bool {
+	for _, entry := range objectsOf(listAt(keys, holder)) {
+		if entry["public_key"] == text {
+			return true
+		}
+	}
+	return false
+}
+
 // keyRule looks at the two keys a transaction carries, on the registry as
 // the transactions before it left it. It gives the rule the transaction
 // breaks, or records the keys it carries from the level of the block. The
-// address of the sender is the hash of the pair; what no address may have
-// had is the public key alone.
-func keyRule(keys map[string]any, level uint64, tx map[string]any) string {
+// address of the sender is the hash of the pair; what no other address may
+// have recorded is the public key alone, and not for a rescue, which that
+// key does not sign.
+func keyRule(keys map[string]any, level uint64, tx map[string]any, started []int64) string {
 	sender := textAt(tx, "sender")
 	_, hasOne := keys[sender]
 	if !hasMember(tx, "public_key") {
@@ -4084,13 +4487,7 @@ func keyRule(keys map[string]any, level uint64, tx map[string]any) string {
 	hashed, _ := accountAddress(schemaNetwork, carried, backup)
 	breaks := map[string]bool{"key_carried_again": hasOne, "key_of_another": hashed != sender,
 		"not_a_key": !p384PublicKeyIsValid(carried[mldsaPublicKeySize:])}
-	for _, entries := range keys {
-		for _, entry := range entries.([]any) {
-			if bytes.Equal(keyBytes(entry), carried) {
-				breaks["key_known"] = true
-			}
-		}
-	}
+	breaks["key_known"] = tx["kind"] != "rescue_key" && heldAgainst(keys, sender, tx["public_key"], started)
 	if rule := firstOf(keyRules, breaks); rule != "" {
 		return rule
 	}
@@ -4104,7 +4501,7 @@ func keyRule(keys map[string]any, level uint64, tx map[string]any) string {
 func keysBlock(before map[string]any, transactions []any) (map[string]any, string, int) {
 	keys := deepCopy(before["keys"]).(map[string]any)
 	for i, tx := range objectsOf(transactions) {
-		if rule := keyRule(keys, levelAt(before, "level"), tx); rule != "" {
+		if rule := keyRule(keys, levelAt(before, "level"), tx, departuresOf(before)); rule != "" {
 			return nil, rule, i
 		}
 	}
@@ -4114,11 +4511,13 @@ func keysBlock(before map[string]any, transactions []any) (map[string]any, strin
 // rotateOperation applies a rotate_key to the key registry, in the block of
 // a level: the two new keys are recorded for its sender with the level that
 // follows, or a rule is broken and nothing is recorded. The level is looked
-// at first, then the keys the sender has had, then every key of the
-// registry; what is broken is named in the order of the document. No
+// at first, then the keys the sender has had, then those of the registry
+// that signed what recorded them; what is broken is named in the order of the document. No
 // signature is verified: a new key that is no key of anything, whose second
-// signature could not verify, is not a case these vectors hold.
-func rotateOperation(keys map[string]any, level uint64, tx map[string]any) string {
+// signature could not verify, is not a case these vectors hold. `record` is
+// the record of an emergency of the state, or nil: a backup key that its
+// table holds for the sender is one the sender has had.
+func rotateOperation(keys map[string]any, level uint64, tx, record map[string]any, started []int64) string {
 	sender, params := textAt(tx, "sender"), mapAt(tx, "params")
 	mine, _ := keys[sender].([]any)
 	if len(mine) == 0 {
@@ -4133,20 +4532,20 @@ func rotateOperation(keys map[string]any, level uint64, tx map[string]any) strin
 		"rotated_already": levelAt(mine[len(mine)-1].(map[string]any), "from") > level}
 	for _, entry := range mine {
 		had := keyBytes(entry)
-		if bytes.Equal(had[:mldsaPublicKeySize], fresh[:mldsaPublicKeySize]) || bytes.Equal(had[mldsaPublicKeySize:], fresh[mldsaPublicKeySize:]) {
+		if schemeOfEntry(entry) == 1 && (bytes.Equal(had[:mldsaPublicKeySize], fresh[:mldsaPublicKeySize]) ||
+			bytes.Equal(had[mldsaPublicKeySize:], fresh[mldsaPublicKeySize:])) {
 			breaks["earlier_part"] = true
 		}
-		if bytes.Equal(backupBytes(entry), backup) {
+		if hasMember(entry.(map[string]any), "backup_key") && bytes.Equal(backupBytes(entry), backup) {
 			breaks["earlier_backup_key"] = true
 		}
 	}
-	for _, entries := range keys {
-		for _, entry := range entries.([]any) {
-			if bytes.Equal(keyBytes(entry), fresh) {
-				breaks["key_recorded"] = true // the key of an address, this one or another, now or before
-			}
+	for _, line := range linesOf(record, sender) {
+		if bytes.Equal(backupBytes(line), backup) {
+			breaks["earlier_backup_key"] = true
 		}
 	}
+	breaks["key_recorded"] = heldAgainst(keys, sender, params["new_public_key"], started)
 	if rule := firstOf(rotatingRules, breaks); rule != "" {
 		return rule
 	}
@@ -4160,7 +4559,8 @@ func rotateOperation(keys map[string]any, level uint64, tx map[string]any) strin
 func rotationsBlock(before map[string]any, transactions []any) (map[string]any, []any) {
 	keys, did := deepCopy(before["keys"]).(map[string]any), []any{}
 	for _, tx := range objectsOf(transactions) {
-		did = append(did, rotateOperation(keys, levelAt(before, "level"), tx))
+		did = append(did, rotateOperation(keys, levelAt(before, "level"), tx, mapAt(before, "emergency"),
+			departuresOf(before)))
 	}
 	return keys, did
 }
@@ -4487,38 +4887,202 @@ func operateBlock(before map[string]any, operations []any, tables []string, lang
 
 // ------------------------------------------------- the key of an address at a level
 
-// currentKey is the key of an address at a level (section 9.14): the last
-// entry of the registry whose `from` is not above that level, or nil when
-// the address has none then. A signature made for a level is verified with
-// the key that was current at that level.
-func currentKey(state map[string]any, address string, level uint64) []byte {
-	var key []byte
+// currentText is the text of the key of an address at a level (section
+// 9.14), or none: that of the last entry of the registry whose `from` is
+// not above that level. A signature made for a level is verified with the
+// key that was current at that level.
+func currentText(state map[string]any, address string, level uint64) string {
+	text := ""
 	for _, entry := range objectsOf(listAt(mapAt(state, "keys"), address)) {
-		if levelAt(entry, "from") > level {
-			break
+		if levelAt(entry, "from") <= level {
+			text = textAt(entry, "public_key")
 		}
-		key = keyBytes(entry)
 	}
-	return key
+	return text
 }
 
-// currentBackupKey is the backup key of an address at a level (note,
-// section 6.4): the first entry of an address gives its own from its
-// `from`, and a later one, which a rotation recorded, only
-// backup_key_delay_blocks levels after its `from`; until then the one
-// before counts. Two numbers of 63 bits at most: their sum fits 64 bits.
+// standingLevels are the levels of the block that included each declaration
+// of a validator, in the crisis of a record, and of the block that included
+// its withdrawal, or the last level there is for one that stands.
+func standingLevels(record map[string]any, holder string) [][2]uint64 {
+	out := [][2]uint64{}
+	if record == nil {
+		return out
+	}
+	for _, item := range objectsOf(listAt(mapAt(record, "declarations"), holder)) {
+		declaration, window := mapAt(item, "declaration"), [2]uint64{levelAt(item, "level"), maxInt}
+		if number(declaration["crisis"]) != number(record["crisis"]) {
+			continue
+		}
+		for _, w := range objectsOf(listAt(mapAt(record, "withdrawals"), holder)) {
+			if number(w["crisis"]) == number(declaration["crisis"]) && number(w["sequence"]) == number(declaration["sequence"]) {
+				window[1] = levelAt(w, "level")
+			}
+		}
+		out = append(out, window)
+	}
+	return out
+}
+
+// declaredIn is whether a declaration of a validator stands for the
+// transactions of the block of a level (section 9.14): from those of the
+// block that includes it to those of the block of its withdrawal.
+func declaredIn(record map[string]any, holder string, level uint64) bool {
+	for _, window := range standingLevels(record, holder) {
+		if window[0] <= level && level <= window[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// declaredAt is whether a declaration of a validator stands at a level: from
+// the level after the block that included it to the block that included its
+// withdrawal, for a declaration of the crisis of the record (section 9.14).
+func declaredAt(state map[string]any, holder string, level uint64) bool {
+	record := mapAt(state, "emergency")
+	for _, item := range objectsOf(listAt(mapAt(record, "declarations"), holder)) {
+		declaration, stands := mapAt(item, "declaration"), levelAt(item, "level") < level
+		stands = stands && number(declaration["crisis"]) == number(record["crisis"])
+		for _, w := range objectsOf(listAt(mapAt(record, "withdrawals"), holder)) {
+			if number(w["crisis"]) == number(declaration["crisis"]) &&
+				number(w["sequence"]) == number(declaration["sequence"]) && levelAt(w, "level") < level {
+				stands = false
+			}
+		}
+		if stands {
+			return true
+		}
+	}
+	return false
+}
+
+// schemeSigns is whether a scheme signs for an address at a level (section
+// 9.14): scheme 1 below the level of its retirement, and from the first
+// departure on scheme 3 for a validator and scheme 2 for any other address.
+func schemeSigns(state map[string]any, holder string, scheme int, level uint64) bool {
+	started := departuresOf(state)
+	if len(started) == 0 || int64(level) < started[0] {
+		return scheme == 1
+	}
+	return scheme == map[bool]int{true: 3, false: 2}[validatorsOf(state)[holder]]
+}
+
+// lifting is the validators whose hybrid signature counts for one block, by
+// its hash, though a declaration of them stands on the state before it: the
+// block carries their withdrawals (sections 9.6 and 9.14).
+type lifting struct {
+	block   string
+	holders map[string]bool
+}
+
+// liftedBy reads them in a block of the level after the state. The header
+// commits to the objects, each withdrawal is of another validator, and each
+// one breaks no rule of a withdrawal on that state; or it is nobody.
+func liftedBy(state, block map[string]any) lifting {
+	header, level := mapAt(block, "header"), levelAt(state, "level")+1
+	found := lifting{blockHash(header), map[string]bool{}}
+	if !hasMember(block, "emergency") || levelAt(header, "level") != level {
+		return found
+	}
+	carried, leaves := listAt(block, "emergency"), [][]byte{}
+	withdrawals, holders := []map[string]any{}, map[string]bool{}
+	for _, object := range objectsOf(carried) {
+		encoding, _ := canonicalJSON(object)
+		leaves = append(leaves, encoding)
+		if object["kind"] == "withdrawal" {
+			withdrawals = append(withdrawals, object)
+			holders[textAt(object, "validator")] = true
+		}
+	}
+	if header["emergency_root"] != hex.EncodeToString(merkleRoot(schemaNetwork, leaves)) ||
+		len(holders) != len(withdrawals) {
+		return found
+	}
+	for _, withdrawal := range withdrawals {
+		if emergencyWithdrawalRule(state, mapAt(state, "emergency"), withdrawal, int64(level)) != "" {
+			return found
+		}
+	}
+	found.holders = holders
+	return found
+}
+
+// forBlock is whether a signature of an address for a block is one of them.
+func (l lifting) forBlock(holder, block string) bool { return l.block == block && l.holders[holder] }
+
+// withdrawnAt is whether the block of a level included the withdrawal of a
+// declaration of a validator: its votes of that level counted.
+func withdrawnAt(record map[string]any, holder string, level uint64) bool {
+	for _, window := range standingLevels(record, holder) {
+		if window[1] == level {
+			return true
+		}
+	}
+	return false
+}
+
+// signingKey is the text of the key a signature of an address at a level
+// verifies with, read by a block of another level or of that one; or none.
+// One that is lifted counts although a declaration of its validator stands.
+func signingKey(state map[string]any, holder string, level, authorizesAt uint64, lifted bool) string {
+	text := currentText(state, holder, level)
+	scheme, _ := schemeOf(text)
+	if scheme == 0 || !schemeSigns(state, holder, scheme, level) || !schemeSigns(state, holder, scheme, authorizesAt) ||
+		scheme == 1 && !lifted && declaredAt(state, holder, level) ||
+		scheme == 3 && silencedIn(mapAt(state, "emergency"), holder) {
+		return ""
+	}
+	return text
+}
+
+// textVerifies says whether the text of a signature verifies on bytes with
+// a key given as a text, by the scheme that the key names.
+func textVerifies(key string, message []byte, text any, purpose string) bool {
+	scheme, public := schemeOf(key)
+	if scheme == 1 {
+		return verifies(public, message, text, purpose)
+	}
+	written, isText := text.(string)
+	return scheme != 0 && isText && hashVerifies(key, written, message, purpose, schemaNetwork)
+}
+
+// waitedFor is the scheme of every day whose key authorized the rotation that
+// recorded an entry of a registry, that of the entry before it, or 0: the
+// backup key of an entry waits when there is one, and only then. A first
+// entry replaces nothing, an entry without a backup key was opened by one,
+// and no emergency retires a key built on hash functions alone (section 9.14).
+func waitedFor(entries []map[string]any, position int) int {
+	if position == 0 || !hasMember(entries[position], "backup_key") {
+		return 0
+	}
+	if scheme, _ := schemeOf(textAt(entries[position-1], "public_key")); scheme == 1 {
+		return scheme
+	}
+	return 0
+}
+
+// currentBackupKey is the backup key of an address at a level (section
+// 9.14): an entry gives its own from its `from`, or backup_key_delay_blocks
+// levels after it when a key of every day authorized its rotation; the last
+// recorded of those is the one, and one without a backup key leaves none.
+// Two numbers of 63 bits at most: their sum fits 64 bits.
 func currentBackupKey(state map[string]any, address string, level uint64) []byte {
 	delay := levelAt(mapAt(state, "constants"), "backup_key_delay_blocks")
 	var key []byte
-	for position, entry := range objectsOf(listAt(mapAt(state, "keys"), address)) {
+	entries := objectsOf(listAt(mapAt(state, "keys"), address))
+	for position, entry := range entries {
 		from := levelAt(entry, "from")
-		if position > 0 {
+		if waitedFor(entries, position) != 0 {
 			from += delay
 		}
 		if from > level {
-			break
+			continue
 		}
-		key = backupBytes(entry)
+		key = nil
+		if hasMember(entry, "backup_key") {
+			key = backupBytes(entry)
+		}
 	}
 	return key
 }
@@ -4547,25 +5111,174 @@ func verifies(key, message []byte, text any, purpose string) bool {
 // the new key, in the context kern.rotate. Both sign the transaction
 // without its witness.
 func transactionSigned(state map[string]any, level uint64, tx map[string]any) bool {
-	key := bytesOf(tx, "public_key", "kpk1.", publicKeySize)
-	if key == nil {
-		key = currentKey(state, textAt(tx, "sender"), level)
-	}
-	message := without(tx, witnessFields...)
-	if !verifies(key, message, tx["signature"], "kern.tx") {
+	sender, key := textAt(tx, "sender"), textAt(tx, "public_key")
+	if key == "" {
+		key = signingKey(state, sender, level, level, false)
+		// A declaration that this block includes stands for its transactions already.
+		if scheme, _ := schemeOf(key); scheme == 1 && declaredIn(mapAt(state, "emergency"), sender, level) {
+			return false
+		}
+	} else if scheme, _ := schemeOf(key); !schemeSigns(state, sender, scheme, level) {
 		return false
 	}
-	fresh := bytesOf(mapAt(tx, "params"), "new_public_key", "kpk1.", publicKeySize)
-	return textAt(tx, "kind") != "rotate_key" || verifies(fresh, message, tx["second_signature"], "kern.rotate")
+	message := without(tx, witnessFields...)
+	if !textVerifies(key, message, tx["signature"], "kern.tx") {
+		return false
+	}
+	if textAt(tx, "kind") != "rotate_key" {
+		return true
+	}
+	// The second signature is by the new key, whose scheme signs for the sender.
+	fresh := textAt(mapAt(tx, "params"), "new_public_key")
+	scheme, _ := schemeOf(fresh)
+	return schemeSigns(state, sender, scheme, level) && textVerifies(fresh, message, tx["second_signature"], "kern.rotate")
 }
 
 // messageSigned says whether a vote or a propose message is signed by its
 // validator: its signature verifies, in the context of its kind, with the
 // key of that address at the level of the message. A report asks it of the
-// two votes it quotes, and the consensus of every message it judges.
-func messageSigned(state, message map[string]any) bool {
-	return verifies(currentKey(state, textAt(message, "validator"), levelAt(message, "level")),
-		without(message, "signature"), message["signature"], messagePurposes[textAt(message, "kind")])
+// two votes it quotes, and the consensus of every message it judges, with the
+// validators that the block it names lifts.
+func messageSigned(state, message map[string]any, by lifting) bool {
+	return messageSignedFor(state, message, levelAt(message, "level"),
+		by.forBlock(textAt(message, "validator"), textAt(message, "block_hash")))
+}
+
+// messageSignedFor says the same of a message that a block of another level
+// reads: a vote that a report quotes.
+func messageSignedFor(state, message map[string]any, authorizesAt uint64, lifted bool) bool {
+	key := signingKey(state, textAt(message, "validator"), levelAt(message, "level"), authorizesAt, lifted)
+	return textVerifies(key, without(message, "signature"), message["signature"],
+		messagePurposes[textAt(message, "kind")])
+}
+
+// takeObjects is the first step of a block for the objects of an emergency it
+// carries (section 9.16): each is judged on the state as those before it left
+// it, at the level of the block, and recorded; or the rule that the first one
+// that breaks one breaks, and its place among the objects. The state is
+// changed in place.
+func takeObjects(state map[string]any, objects []any, level uint64) (string, int) {
+	record := mapAt(state, "emergency")
+	for place, object := range objectsOf(objects) {
+		rule, at := "", int64(level)
+		switch object["kind"] {
+		case "declaration":
+			holder, late := textAt(object, "validator"), lastRegime(state) != "normal"
+			if late {
+				rule = lateDeclarationRule(state, record, object, level)
+			} else {
+				rule = emergencyDeclarationRule(state, record, object, at)
+			}
+			if rule == "" {
+				signer := emergencyBackupKey(state, record, holder, at)
+				if late {
+					rule = lateEntry(state, holder, textAt(object, "emergency_key"), level)
+				}
+				if rule == "" {
+					if hasMember(object, "withdrawal") {
+						recordWithdrawal(record, mapAt(object, "withdrawal"), level, signer)
+						signer = textAt(mapAt(object, "withdrawal"), "new_backup_key")
+					}
+					recordDeclaration(record, object, level, signer)
+				}
+			}
+		case "withdrawal":
+			holder := textAt(object, "validator")
+			if rule = emergencyWithdrawalRule(state, record, object, at); rule == "" {
+				recordWithdrawal(record, object, level, emergencyBackupKey(state, record, holder, at))
+			}
+		case "declaration_pair":
+			first := mapAt(object, "first")
+			if rule = emergencyPairRule(state, record, object, at); rule == "" {
+				record["silenced"] = append(listAt(record, "silenced"),
+					map[string]any{"validator": first["validator"], "crisis": first["crisis"]})
+				slashNow(state, textAt(first, "validator"), level)
+			}
+		case "emergency_evidence":
+			if rule = emergencyEvidenceRule(state, record, object, level); rule == "" {
+				vote, offence := mapAt(object, "vote_a"), map[string]any{}
+				for _, name := range []string{"validator", "kind", "crisis", "level", "round"} {
+					if hasMember(vote, name) {
+						offence[name] = vote[name]
+					}
+				}
+				record["punished"] = append(listAt(record, "punished"), offence)
+				at := lastDeparture(state) // where a vote of the instance stands: at the first emergency block
+				if hasMember(vote, "level") {
+					at = levelAt(vote, "level")
+				}
+				slashNow(state, textAt(vote, "validator"), at)
+			}
+		default:
+			panic("an object of an emergency of no kind that a block carries")
+		}
+		if rule != "" {
+			return rule, place
+		}
+	}
+	return "", -1
+}
+
+// lateEntry records, for a validator that declares in a block of an
+// emergency, the emergency key it names, from the level after the block:
+// a key that this validator has had is refused.
+func lateEntry(state map[string]any, holder, key string, level uint64) string {
+	keys := mapAt(state, "keys")
+	if hasHad(keys, holder, key) {
+		return "known_emergency_key"
+	}
+	if level < math.MaxInt64 {
+		keys[holder] = append(listAt(keys, holder), map[string]any{"from": levelOf(level + 1), "public_key": key})
+	}
+	return ""
+}
+
+// writeLine adds a line to the table of backup keys of an address in a
+// record: at 256 lines, the oldest one leaves.
+func writeLine(record map[string]any, holder string, level uint64, key, role string) {
+	table := mapAt(record, "backup_keys")
+	lines := append(listAt(table, holder), map[string]any{"level": levelOf(level), "backup_key": key, "role": role})
+	if len(lines) > 256 {
+		lines = lines[len(lines)-256:]
+	}
+	table[holder] = lines
+}
+
+// recordDeclaration keeps a declaration that a block of a level included,
+// with the backup key that signed it; one that is there already changes
+// nothing.
+func recordDeclaration(record, declaration map[string]any, level uint64, key string) {
+	declarations, holder := mapAt(record, "declarations"), textAt(declaration, "validator")
+	for _, entry := range objectsOf(listAt(declarations, holder)) {
+		if bytes.Equal(without(mapAt(entry, "declaration"), "signature"), without(declaration, "signature", "withdrawal")) {
+			return
+		}
+	}
+	kept := deepCopy(declaration).(map[string]any)
+	delete(kept, "withdrawal") // it is recorded apart
+	declarations[holder] = append(listAt(declarations, holder), map[string]any{"level": levelOf(level),
+		"backup_key": key, "declaration": kept})
+	writeLine(record, holder, level, key, "signed")
+}
+
+// recordWithdrawal keeps a withdrawal that a block of a level included: the
+// declaration withdrawn loses its signature, and the lines of the key that
+// signed it, unless it has one, and of the key named are written.
+func recordWithdrawal(record, withdrawal map[string]any, level uint64, key string) {
+	holder, named := textAt(withdrawal, "validator"), textAt(withdrawal, "new_backup_key")
+	for _, entry := range objectsOf(listAt(mapAt(record, "declarations"), holder)) {
+		if d := mapAt(entry, "declaration"); number(d["sequence"]) == number(withdrawal["sequence"]) {
+			delete(d, "signature")
+		}
+	}
+	withdrawals := mapAt(record, "withdrawals")
+	withdrawals[holder] = append(listAt(withdrawals, holder), map[string]any{"level": levelOf(level),
+		"crisis": withdrawal["crisis"], "sequence": withdrawal["sequence"], "backup_key": key,
+		"emergency_key": mapAt(withdrawal, "declaration")["emergency_key"], "new_backup_key": named})
+	if !hasSigned(record, holder, key) {
+		writeLine(record, holder, level, key, "signed")
+	}
+	writeLine(record, holder, level, named, "named")
 }
 
 // verifying is what applyBlock is given to verify the signatures of a block:
@@ -4595,6 +5308,215 @@ func weightOf(value any) int64 {
 
 // ------------------------------------------------- a whole block
 
+// itsBond ends a proposal at a level: one that is over holds no bond, and
+// says since when. It gives the bond it held.
+func itsBond(proposal map[string]any, level any) *big.Int {
+	bond := amountAt(proposal, "bond")
+	delete(proposal, "bond")
+	delete(proposal, "released_by")
+	proposal["ended_at"] = level
+	return bond
+}
+
+// openWeights is what step 1 of a block does to the weights of the state
+// before it, whose level is already that of the block: at a boundary, but for
+// an emergency, what each validator weighed at the last level of the period
+// that ends, and at the start of an epoch the weights of its draws, what
+// weighs before anything of the block.
+func openWeights(after map[string]any) {
+	constants, level := mapAt(after, "constants"), levelAt(after, "level")
+	snapshot := lastSnapshot(constants, level)
+	if snapshot == level && lastRegime(after) != "emergency" {
+		after["previous_consensus_set"] = deepCopy(after["consensus_set"])
+	}
+	if level%levelAt(constants, "epoch_blocks") == 0 {
+		after["draw_weights"] = weighingAt(after, snapshot)
+	}
+}
+
+// closeBlock does steps 3 to 9 of a block on the state its transactions
+// left, whose balances are in the book.
+func closeBlock(after, header map[string]any, book credits, supply *big.Int) {
+	level, proposer := levelAt(header, "level"), textAt(header, "proposer")
+	constants, parameters := mapAt(after, "constants"), mapAt(after, "parameters")
+	treasury, governance := textAt(after, "treasury_address"), mapAt(after, "governance")
+	window, snapshot := levelAt(constants, "report_window_blocks"), lastSnapshot(constants, level)
+	_, burned, _ := matureAt(after, constants, book, level) // step 3
+	supply.Sub(supply, burned)
+	after["total_supply"] = asNumber(supply) // step 4
+	minted := rewardOf(after, proposer)
+	for address, amount := range mapAt(minted, "credits") {
+		book.add(address, big.NewInt(number(amount)))
+	}
+	supply = amountAt(minted, "total_supply")
+	for _, raw := range mapAt(after, "attestations") { // step 5
+		attestation := raw.(map[string]any)
+		if hasMember(attestation, "revoked_at") &&
+			levelAt(attestation, "revoked_at")+levelAt(constants, "attestation_unbonding_blocks") == level {
+			book.add(textAt(attestation, "issuer"), amountAt(attestation, "bond"))
+			attestation["bond"] = json.Number("0")
+		}
+	}
+	releaseAt(after, constants, book, level) // step 6
+	decided := map[string][]map[string]any{} // step 7
+	entries := map[string][]any{"protocol": {}, "treasury": {}}
+	for _, track := range []string{"protocol", "treasury"} {
+		for _, proposal := range objectsOf(listAt(governance, track)) {
+			phase := textAt(proposal, "phase")
+			if isOver(track, proposal) || endsOf(track, proposal, constants)[phase] != level {
+				continue
+			}
+			votes := "votes"
+			if track == "protocol" {
+				votes = phase + "_votes"
+			}
+			counted := phase == "exploration" || phase == "adoption" || phase == "voting"
+			passes := counted && tallyOf(listAt(after, "consensus_set"), mapAt(proposal, votes), track)["passes"] == true
+			switch {
+			case phase == "submitted" && track == "protocol":
+				proposal["phase"] = "exploration"
+			case phase == "submitted":
+				proposal["phase"] = "voting"
+			case phase == "cooldown":
+				proposal["phase"] = "adoption"
+			case phase == "exploration" && passes:
+				proposal["phase"] = "cooldown"
+			default: // a vote that decides, or a wait that ends
+				decided[track] = append(decided[track], proposal)
+				entry := map[string]any{"phase": phase, "payload": proposal["payload"]}
+				if counted {
+					entry["passes"] = passes
+				}
+				entries[track] = append(entries[track], entry)
+			}
+		}
+	}
+	settled := decideAll(map[string]any{"parameters": parameters, "state_root_function": after["state_root_function"],
+		"treasury": asNumber(book.held(treasury)), "protocol_bond": constants["protocol_bond"],
+		"treasury_bond": constants["treasury_bond"]}, entries["protocol"], entries["treasury"])
+	after["parameters"], after["state_root_function"] = settled["parameters"], settled["state_root_function"]
+	book.add(treasury, new(big.Int).Sub(amountAt(settled, "treasury_holds"), book.held(treasury)))
+	supply.Sub(supply, amountAt(settled, "burned"))
+	for _, track := range []string{"protocol", "treasury"} {
+		for i, proposal := range decided[track] {
+			proposal["phase"] = listAt(settled, track)[i]
+			if proposal["phase"] == "passed" {
+				continue // it waits for a guardian, and its bond stays held
+			}
+			if bond := itsBond(proposal, header["level"]); proposal["phase"] == "activated" {
+				book.add(textAt(proposal, "submitter"), bond)
+			}
+		}
+	}
+	for _, track := range []string{"protocol", "treasury"} { // step 8
+		staying := []any{}
+		for _, proposal := range objectsOf(listAt(governance, track)) {
+			if !hasMember(proposal, "ended_at") || levelAt(proposal, "ended_at")+window != level {
+				staying = append(staying, proposal)
+			}
+		}
+		governance[track] = staying
+	}
+	recent := []any{}
+	for _, vote := range objectsOf(listAt(after, "consensus_slashes")) {
+		if levelAt(vote, "level")+window != level {
+			recent = append(recent, vote)
+		}
+	}
+	after["consensus_slashes"] = recent
+	after["draw_bits"] = withItsBit(unhex(textAt(after, "draw_bits")), unhex(textAt(header, "parent_hash"))) // step 9
+	if snapshot == level && lastRegime(after) != "emergency" {
+		after["consensus_set"] = weighingAt(after, level)
+	}
+	if level%levelAt(constants, "epoch_blocks") == 0 {
+		after["draw_seed"] = after["draw_bits"] // the seed of the draws of the next epoch
+	}
+	balances := map[string]any{}
+	for address, balance := range book {
+		if balance.Sign() != 0 { // a balance of zero is not written
+			balances[address] = asNumber(balance)
+		}
+	}
+	after["balances"], after["total_supply"] = balances, asNumber(supply)
+}
+
+// The rules of a rescue of its own, in the order in which they are looked
+// at: after the chain, the nonce and the keys that the transaction carries,
+// and before its signature.
+var rescueRules = []string{"rescue_of_a_validator", "rescue_not_needed", "no_key_for_a_rescue", "rescue_key_recorded",
+	"rescue_out_of_range", "wrong_rescue_fee", "too_many_rescues"}
+
+// rescued takes a rescue on the state of its block, whose balances are in
+// the book: the rule it breaks, or nothing once it is done. `taken` counts
+// the rescues that the block has taken.
+func rescued(state map[string]any, book credits, supply *big.Int, level uint64, tx map[string]any,
+	taken *int64, verify bool) string {
+	holder, fee, constants := textAt(tx, "sender"), amountAt(tx, "fee"), mapAt(state, "constants")
+	keys, nonces, minimum := mapAt(state, "keys"), mapAt(state, "nonces"), amountAt(constants, "rescue_fee")
+	sent := uint64(0)
+	if nonce, known := nonces[holder]; known {
+		sent = uint64(number(nonce))
+	}
+	if tx["chain_id"] != state["chain_id"] {
+		return "wrong_chain"
+	}
+	if levelAt(tx, "nonce") != sent || sent == maxInt {
+		return "wrong_nonce"
+	}
+	if validatorsOf(state)[holder] {
+		return "rescue_of_a_validator"
+	}
+	// Read before the pair that is carried is recorded, which signs nothing either.
+	signs := signingKey(state, holder, level, level, false) != ""
+	if rule := keyRule(keys, level, tx, departuresOf(state)); rule != "" { // it records the pair that is carried
+		return rule
+	}
+	if signs {
+		return "rescue_not_needed"
+	}
+	key, named := emergencyBackupKey(state, mapAt(state, "emergency"), holder, int64(level)),
+		textAt(mapAt(tx, "params"), "emergency_key")
+	held := objectsOf(listAt(keys, holder))
+	if key == "" || levelAt(held[len(held)-1], "from") > level { // the backup key has signed, in this block or before
+		return "no_key_for_a_rescue"
+	}
+	if hasHad(keys, holder, named) {
+		return "rescue_key_recorded"
+	}
+	delegated := new(big.Int)
+	if delegation, given := mapAt(state, "delegations")[holder].(map[string]any); given {
+		delegated = amountAt(delegation, "amount")
+	}
+	price := minimum // what the block takes: nothing from an account whose delegation in force is of the price
+	if delegated.Cmp(minimum) >= 0 {
+		price = new(big.Int)
+	}
+	switch {
+	case level == math.MaxInt64:
+		return "rescue_out_of_range"
+	case fee.Cmp(minimum) != 0:
+		return "wrong_rescue_fee"
+	case book.held(holder).Cmp(price) < 0:
+		return "unpaid_fee"
+	case *taken >= number(constants["rescues_per_block"]):
+		return "too_many_rescues"
+	case verify && !hashVerifies(key, textAt(tx, "signature"), without(tx, witnessFields...), "kern.rescue",
+		schemaNetwork):
+		return "wrong_signature"
+	}
+	*taken++
+	book.add(holder, new(big.Int).Neg(price)) // burned: nobody receives it
+	supply.Sub(supply, price)
+	nonces[holder] = levelOf(sent + 1)
+	keys[holder] = append(listAt(keys, holder), map[string]any{"from": levelOf(level + 1), "public_key": named})
+	return ""
+}
+
+// stopped are the kinds of transactions that a block of an emergency does
+// not hold: what they change waits for the exit.
+var stopped = map[string]bool{"delegate_stake": true, "undelegate_stake": true, "governance_propose": true,
+	"governance_vote": true, "release_payment": true, "cancel_payment": true, "rotate_key": true}
+
 // applyBlock takes a whole state through a block, by the nine steps of
 // section 9.16, and gives the state the block leads to and the positions of
 // the transactions whose operation failed; or the rule that makes the block
@@ -4613,9 +5535,16 @@ func applyBlock(state, block map[string]any, language *spoken,
 	if level != levelAt(state, "level")+1 {
 		return nil, nil, "wrong_level", -1
 	}
-	// The rules on the block as a whole that its transactions alone tell come before any of them is looked at, in the
-	// order of section 9.18: the size of the block, then its creations and its calls, counted by their kind.
-	size := 0
+	// The rules on the block as a whole that its transactions and its objects alone tell come before any of them is looked
+	// at, in the order of section 9.18: the size of the block, then its creations and its calls, counted by their kind.
+	carried, size := []any{}, 0
+	if hasMember(block, "emergency") {
+		carried = listAt(block, "emergency")
+	}
+	for _, object := range carried {
+		encoding, _ := canonicalJSON(object)
+		size += len(encoding)
+	}
 	for _, raw := range transactions {
 		size += transactionSize(raw.(map[string]any))
 	}
@@ -4633,16 +5562,16 @@ func applyBlock(state, block map[string]any, language *spoken,
 	}
 	after := deepCopy(state).(map[string]any)
 	after["level"] = header["level"] // step 1
+	openWeights(after)
+	history := objectsOf(listAt(after, "regimes"))
+	if last := history[len(history)-1]; last["regime"] == "emergency" && !hasMember(last, "first_block") {
+		last["first_block"] = header["parent_hash"] // the block after a first emergency block names it
+	}
+	if rule, place := takeObjects(after, carried, level); rule != "" {
+		return nil, nil, rule, place
+	}
 	constants, parameters, nonces := mapAt(after, "constants"), mapAt(after, "parameters"), mapAt(after, "nonces")
 	treasury, governance := textAt(after, "treasury_address"), mapAt(after, "governance")
-	window := levelAt(constants, "report_window_blocks")
-	opens, snapshot := level%levelAt(constants, "epoch_blocks") == 0, lastSnapshot(constants, level)
-	if snapshot == level { // what each validator weighed at the last level of the period that ends
-		after["previous_consensus_set"] = deepCopy(state["consensus_set"])
-	}
-	if opens { // the weights of the draws of the epoch: what weighs before the first transaction of the block
-		after["draw_weights"] = weighingAt(state, snapshot)
-	}
 	supply := amountAt(after, "total_supply")
 	book := credits{} // what every address holds
 	for address, balance := range mapAt(after, "balances") {
@@ -4663,23 +5592,28 @@ func applyBlock(state, block map[string]any, language *spoken,
 		supply.Sub(supply, half)
 		book.add(treasury, new(big.Int).Sub(bond, half))
 	}
-	end := func(proposal map[string]any) *big.Int { // a proposal that is over holds no bond, and says since when
-		bond := amountAt(proposal, "bond")
-		delete(proposal, "bond")
-		delete(proposal, "released_by")
-		proposal["ended_at"] = header["level"]
-		return bond
-	}
-	failed := []any{}
+	failed, rescues := []any{}, int64(0)
 	for i, raw := range transactions { // step 2
 		tx := raw.(map[string]any)
 		sender, fee := textAt(tx, "sender"), amountAt(tx, "fee")
+		if textAt(tx, "kind") == "rescue_key" {
+			rule := "not_in_this_regime"
+			if len(departuresOf(after)) > 0 {
+				rule = rescued(after, book, supply, level, tx, &rescues, verified != nil)
+			}
+			if rule != "" {
+				return nil, nil, rule, i
+			}
+			continue
+		}
 		floor := number(parameters["fee_floor_base"]) + number(parameters["fee_floor_per_byte"])*int64(transactionSize(tx))
 		taken := uint64(0)
 		if nonce, sent := nonces[sender]; sent {
 			taken = uint64(number(nonce))
 		}
 		switch {
+		case lastRegime(after) == "emergency" && stopped[textAt(tx, "kind")]:
+			return nil, nil, "not_in_this_regime", i
 		case sender == treasury:
 			return nil, nil, "sent_by_treasury", i
 		case textAt(tx, "chain_id") != textAt(after, "chain_id"):
@@ -4691,7 +5625,7 @@ func applyBlock(state, block map[string]any, language *spoken,
 		case holds(sender).Cmp(fee) < 0:
 			return nil, nil, "unpaid_fee", i
 		}
-		if rule := keyRule(mapAt(after, "keys"), level, tx); rule != "" {
+		if rule := keyRule(mapAt(after, "keys"), level, tx, departuresOf(after)); rule != "" {
 			return nil, nil, rule, i // the key a first transaction carries, or lacks
 		}
 		if verified != nil && !transactionSigned(after, level, tx) {
@@ -4737,13 +5671,13 @@ func applyBlock(state, block map[string]any, language *spoken,
 			case "recorded":
 				payment["released_by"], done = sender, true
 			case "cancelled":
-				lose(end(payment))
+				lose(itsBond(payment, header["level"]))
 				payment["phase"], done = "rejected", true
 			case "paid":
 				for _, recipient := range objectsOf(listAt(mapAt(payment, "payload"), "recipients")) {
 					pay(treasury, textAt(recipient, "address"), amountAt(recipient, "amount"))
 				}
-				book.add(textAt(payment, "submitter"), end(payment))
+				book.add(textAt(payment, "submitter"), itsBond(payment, header["level"]))
 				payment["phase"], done = "executed", true
 			}
 		case "delegate_stake", "undelegate_stake":
@@ -4756,11 +5690,15 @@ func applyBlock(state, block map[string]any, language *spoken,
 			bound := number(constants["contract_bytes_per_block"])
 			done = !has(contractRules, contractOperation(after, book, bound, tx, language, i))
 		case "rotate_key":
-			done = !has(rotatingRules, rotateOperation(mapAt(after, "keys"), level, tx))
+			done = !has(rotatingRules, rotateOperation(mapAt(after, "keys"), level, tx, mapAt(after, "emergency"),
+				departuresOf(after)))
 		default:
 			var signed func(vote map[string]any) bool
 			if verified != nil {
-				signed = func(vote map[string]any) bool { return messageSigned(after, vote) }
+				signed = func(vote map[string]any) bool {
+					return messageSignedFor(after, vote, level,
+						withdrawnAt(mapAt(after, "emergency"), textAt(vote, "validator"), levelAt(vote, "level")))
+				}
 			}
 			outcome, received, burned := reportOffence(after, listAt(governance, "protocol"), level, constants, tx, signed)
 			if verified != nil && textAt(tx, "kind") == "slash_consensus_equivocation" {
@@ -4784,102 +5722,7 @@ func applyBlock(state, block map[string]any, language *spoken,
 	if !validatorsOf(after)[proposer] {
 		panic("the proposer of a whole block of the vectors is a validator")
 	}
-	_, burned, _ := matureAt(after, constants, book, level) // step 3
-	supply.Sub(supply, burned)
-	after["total_supply"] = asNumber(supply) // step 4
-	minted := rewardOf(after, proposer)
-	for address, amount := range mapAt(minted, "credits") {
-		book.add(address, big.NewInt(number(amount)))
-	}
-	supply = amountAt(minted, "total_supply")
-	for _, raw := range mapAt(after, "attestations") { // step 5
-		attestation := raw.(map[string]any)
-		if hasMember(attestation, "revoked_at") && levelAt(attestation, "revoked_at")+levelAt(constants, "attestation_unbonding_blocks") == level {
-			book.add(textAt(attestation, "issuer"), amountAt(attestation, "bond"))
-			attestation["bond"] = json.Number("0")
-		}
-	}
-	releaseAt(after, constants, book, level) // step 6
-	decided := map[string][]map[string]any{} // step 7
-	entries := map[string][]any{"protocol": {}, "treasury": {}}
-	for _, track := range []string{"protocol", "treasury"} {
-		for _, proposal := range objectsOf(listAt(governance, track)) {
-			phase := textAt(proposal, "phase")
-			if isOver(track, proposal) || endsOf(track, proposal, constants)[phase] != level {
-				continue
-			}
-			votes := "votes"
-			if track == "protocol" {
-				votes = phase + "_votes"
-			}
-			counted := phase == "exploration" || phase == "adoption" || phase == "voting"
-			passes := counted && tallyOf(listAt(after, "consensus_set"), mapAt(proposal, votes), track)["passes"] == true
-			switch {
-			case phase == "submitted" && track == "protocol":
-				proposal["phase"] = "exploration"
-			case phase == "submitted":
-				proposal["phase"] = "voting"
-			case phase == "cooldown":
-				proposal["phase"] = "adoption"
-			case phase == "exploration" && passes:
-				proposal["phase"] = "cooldown"
-			default: // a vote that decides, or a wait that ends
-				decided[track] = append(decided[track], proposal)
-				entry := map[string]any{"phase": phase, "payload": proposal["payload"]}
-				if counted {
-					entry["passes"] = passes
-				}
-				entries[track] = append(entries[track], entry)
-			}
-		}
-	}
-	settled := decideAll(map[string]any{"parameters": parameters, "state_root_function": after["state_root_function"],
-		"treasury": asNumber(holds(treasury)), "protocol_bond": constants["protocol_bond"],
-		"treasury_bond": constants["treasury_bond"]}, entries["protocol"], entries["treasury"])
-	after["parameters"], after["state_root_function"] = settled["parameters"], settled["state_root_function"]
-	book.add(treasury, new(big.Int).Sub(amountAt(settled, "treasury_holds"), holds(treasury)))
-	supply.Sub(supply, amountAt(settled, "burned"))
-	for _, track := range []string{"protocol", "treasury"} {
-		for i, proposal := range decided[track] {
-			proposal["phase"] = listAt(settled, track)[i]
-			if proposal["phase"] == "passed" {
-				continue // it waits for a guardian, and its bond stays held
-			}
-			if bond := end(proposal); proposal["phase"] == "activated" {
-				book.add(textAt(proposal, "submitter"), bond)
-			}
-		}
-	}
-	for _, track := range []string{"protocol", "treasury"} { // step 8
-		staying := []any{}
-		for _, proposal := range objectsOf(listAt(governance, track)) {
-			if !hasMember(proposal, "ended_at") || levelAt(proposal, "ended_at")+window != level {
-				staying = append(staying, proposal)
-			}
-		}
-		governance[track] = staying
-	}
-	recent := []any{}
-	for _, vote := range objectsOf(listAt(after, "consensus_slashes")) {
-		if levelAt(vote, "level")+window != level {
-			recent = append(recent, vote)
-		}
-	}
-	after["consensus_slashes"] = recent
-	after["draw_bits"] = withItsBit(unhex(textAt(after, "draw_bits")), unhex(textAt(header, "parent_hash"))) // step 9
-	if snapshot == level {
-		after["consensus_set"] = weighingAt(after, level)
-	}
-	if opens {
-		after["draw_seed"] = after["draw_bits"] // the seed of the draws of the next epoch
-	}
-	balances := map[string]any{}
-	for address, balance := range book {
-		if balance.Sign() != 0 { // a balance of zero is not written
-			balances[address] = asNumber(balance)
-		}
-	}
-	after["balances"], after["total_supply"] = balances, asNumber(supply)
+	closeBlock(after, header, book, supply) // steps 3 to 9
 	return after, failed, "", -1
 }
 
@@ -4894,7 +5737,113 @@ func weighingAt(state map[string]any, level uint64) []any {
 	return weighing
 }
 
+// ------------------------------------------------- the first emergency block
+
+// cancelled gives a state without what hybrid signatures asked for and that
+// still waits in it (section 9.35): no pending slash, no end of a delegation,
+// no tranche that the last snapshot did not count, and no delegation that a
+// slash held past its release.
+func cancelled(state map[string]any) map[string]any {
+	after := deepCopy(state).(map[string]any)
+	constants, level, balances := mapAt(after, "constants"), levelAt(after, "level"), credits{}
+	for address, balance := range mapAt(after, "balances") {
+		balances.add(address, big.NewInt(number(balance)))
+	}
+	after["pending_slashes"] = []any{}
+	delegations := mapAt(after, "delegations")
+	for delegator, raw := range delegations {
+		delegation, kept, counts := raw.(map[string]any), []any{}, new(big.Int)
+		delete(delegation, "ends_at")
+		for _, tranche := range objectsOf(listAt(delegation, "tranches")) {
+			if hasWaited(constants, tranche, lastSnapshot(constants, level)) {
+				kept = append(kept, tranche)
+				counts.Add(counts, amountAt(tranche, "amount"))
+				continue
+			}
+			balances.add(delegator, amountAt(tranche, "amount"))
+		}
+		if delegation["tranches"], delegation["amount"] = kept, asNumber(counts); len(kept) == 0 {
+			delete(delegations, delegator)
+		}
+	}
+	leaving := []any{}
+	for _, holding := range objectsOf(listAt(after, "delegation_unbonding")) {
+		if levelAt(holding, "release_at") > level {
+			leaving = append(leaving, holding)
+			continue
+		}
+		balances.add(textAt(holding, "delegator"), amountAt(holding, "amount"))
+	}
+	after["delegation_unbonding"] = leaving
+	written := map[string]any{}
+	for address, balance := range balances {
+		if balance.Sign() != 0 {
+			written[address] = asNumber(balance)
+		}
+	}
+	after["balances"] = written
+	return after
+}
+
+// departureOf gives the state that a first emergency block leads to from
+// the state after P (section 9.35). It judges nothing: firstBlockRule and
+// finalFirstBlockRule do. The key that signed a declaration of D is read as
+// they read it, on the state after P.
+func departureOf(state, block map[string]any) map[string]any {
+	header, record := mapAt(block, "header"), mapAt(state, "emergency")
+	after, level := cancelled(state), levelAt(header, "level")
+	after["level"] = header["level"]
+	for _, declaration := range objectsOf(listAt(block, "declarations")) {
+		holder := textAt(declaration, "validator")
+		signer := emergencyBackupKey(state, record, holder, levelOfD(state, record, declaration))
+		if hasMember(declaration, "withdrawal") {
+			withdrawal := mapAt(declaration, "withdrawal")
+			recordWithdrawal(mapAt(after, "emergency"), withdrawal, level, signer)
+			signer = textAt(withdrawal, "new_backup_key")
+		}
+		recordDeclaration(mapAt(after, "emergency"), declaration, level, signer)
+		if keys := mapAt(after, "keys"); level < math.MaxInt64 {
+			keys[holder] = append(listAt(keys, holder),
+				map[string]any{"from": levelOf(level + 1), "public_key": declaration["emergency_key"]})
+		}
+	}
+	after["regimes"] = append(listAt(after, "regimes"),
+		map[string]any{"regime": "emergency", "level": header["level"], "crisis": record["crisis"]})
+	for i, status := range objectsOf(listAt(after, "schemes")) {
+		switch {
+		case i > 0:
+			status["status"] = "active"
+		case status["status"] == "active":
+			status["status"], status["retired_at"] = "retired", header["level"]
+		}
+	}
+	book := credits{}
+	for address, balance := range mapAt(after, "balances") {
+		book.add(address, big.NewInt(number(balance)))
+	}
+	for _, p := range proposalsOf(after) {
+		if !isOver(p.track, p.proposal) { // no vote decides it any more: its bond returns whole
+			p.proposal["phase"] = "closed"
+			book.add(textAt(p.proposal, "submitter"), itsBond(p.proposal, header["level"]))
+		}
+	}
+	after["consensus_slashes"] = []any{} // no report of two hybrid votes takes any more
+	closeBlock(after, header, book, amountAt(after, "total_supply"))
+	zeros := strings.Repeat("0", 96)
+	after["draw_seed"], after["draw_bits"], after["draw_weights"] = zeros, zeros, deepCopy(after["consensus_set"])
+	return after
+}
+
 // ------------------------------------------------- the moment of a block
+
+// cadenceOf is cadenceRule with the interval of a regime: that of an
+// emergency and of the exit from one is a constant of its own.
+func cadenceOf(regime any, constants, parent, header map[string]any) string {
+	if regime != "normal" {
+		constants = map[string]any{"min_block_seconds": constants["emergency_min_block_seconds"]}
+	}
+	return cadenceRule(constants, parent, header)
+}
 
 // cadenceRule gives the rule a block breaks by its moment, or the empty
 // string: its timestamp is at least that of its parent plus the constant
@@ -5007,7 +5956,18 @@ func holdsQuorum(state map[string]any, signers []string) bool {
 // `payload_round` at that level on the seed of the epoch, then its signature
 // in the context kern.header, with the key of the proposer at the level of
 // the header.
-func headerRule(state, parent, header map[string]any) string {
+func headerRule(state, parent, header map[string]any, by lifting) string {
+	if rule := headerButItsSignature(state, parent, header); rule != "" {
+		return rule
+	}
+	if !headerSigned(state, header, by.forBlock(textAt(header, "proposer"), blockHash(header))) {
+		return "wrong_header_signature"
+	}
+	return ""
+}
+
+// headerButItsSignature is what headerRule asks before the signature.
+func headerButItsSignature(state, parent, header map[string]any) string {
 	if levelAt(header, "level") != levelAt(state, "level")+1 {
 		return "not_this_level"
 	}
@@ -5019,17 +5979,21 @@ func headerRule(state, parent, header map[string]any) string {
 	if textAt(header, "proposer") != proposerOf(state, entry, uint32(levelAt(header, "payload_round"))) {
 		return "not_the_proposer"
 	}
-	if !verifies(currentKey(state, textAt(header, "proposer"), levelAt(header, "level")), without(header, "signature"),
-		header["signature"], "kern.header") {
-		return "wrong_header_signature"
-	}
 	return ""
+}
+
+// headerSigned says whether the header verifies with the key of its proposer, whose hybrid signature counts
+// though a declaration of it stands when lifted is true.
+func headerSigned(state, header map[string]any, lifted bool) bool {
+	proposedAt := levelAt(header, "level")
+	key := signingKey(state, textAt(header, "proposer"), proposedAt, proposedAt, lifted)
+	return textVerifies(key, without(header, "signature"), header["signature"], "kern.header")
 }
 
 // proposeRule is what the consensus checks of a propose message: the level
 // after the state, the validator the draw names for its round at that level
 // on the seed of the epoch, then its signature. The parent is not read.
-func proposeRule(state, parent, message map[string]any) string {
+func proposeRule(state, parent, message map[string]any, by lifting) string {
 	if levelAt(message, "level") != levelAt(state, "level")+1 {
 		return "not_this_level"
 	}
@@ -5037,7 +6001,7 @@ func proposeRule(state, parent, message map[string]any) string {
 	if textAt(message, "validator") != proposerOf(state, entry, uint32(levelAt(message, "round"))) {
 		return "not_the_proposer"
 	}
-	if !messageSigned(state, message) {
+	if !messageSigned(state, message, by) {
 		return "wrong_message_signature"
 	}
 	return ""
@@ -5046,13 +6010,13 @@ func proposeRule(state, parent, message map[string]any) string {
 // voteRule is what the consensus checks of a vote: the level after the
 // state, a signer of the snapshot, then its signature. Which block it is for
 // is not looked at.
-func voteRule(state, vote map[string]any) string {
+func voteRule(state, vote map[string]any, by lifting) string {
 	switch {
 	case levelAt(vote, "level") != levelAt(state, "level")+1:
 		return "not_this_level"
 	case !isValidator(state, textAt(vote, "validator")):
 		return "signer_not_a_validator"
-	case !messageSigned(state, vote):
+	case !messageSigned(state, vote, by):
 		return "wrong_message_signature"
 	}
 	return ""
@@ -5062,12 +6026,19 @@ func voteRule(state, vote map[string]any) string {
 // after the state, every signer a validator, the quorum, which costs no
 // verification, then every signature, each that of the vote made of the four
 // fields of the certificate and of its address.
-func certificateRule(state, certificate map[string]any) string {
+func certificateRule(state, certificate map[string]any, by lifting) string {
+	if rule := certificateButItsSignatures(state, certificate); rule != "" {
+		return rule
+	}
+	return certificateSigned(state, certificate, by)
+}
+
+// certificateButItsSignatures is what certificateRule asks before the signatures.
+func certificateButItsSignatures(state, certificate map[string]any) string {
 	if levelAt(certificate, "level") != levelAt(state, "level")+1 {
 		return "not_this_level"
 	}
-	signatures := mapAt(certificate, "signatures")
-	signers := sortedNames(signatures)
+	signers := sortedNames(mapAt(certificate, "signatures"))
 	for _, address := range signers {
 		if !isValidator(state, address) {
 			return "signer_not_a_validator"
@@ -5076,14 +6047,20 @@ func certificateRule(state, certificate map[string]any) string {
 	if !holdsQuorum(state, signers) {
 		return "no_quorum"
 	}
-	for _, address := range signers {
+	return ""
+}
+
+// certificateSigned says whether every signature of a certificate verifies, by the name of the rule or an empty text.
+func certificateSigned(state, certificate map[string]any, by lifting) string {
+	signatures := mapAt(certificate, "signatures")
+	for _, address := range sortedNames(signatures) {
 		vote := map[string]any{"kind": certificate["kind"], "level": certificate["level"],
 			"round": certificate["round"], "block_hash": certificate["block_hash"], "validator": address,
 			"signature": signatures[address]}
 		if hasMember(certificate, "valid_round") {
 			vote["valid_round"] = certificate["valid_round"]
 		}
-		if !messageSigned(state, vote) {
+		if !messageSigned(state, vote, by) {
 			return "wrong_message_signature"
 		}
 	}
@@ -5093,8 +6070,11 @@ func certificateRule(state, certificate map[string]any) string {
 // finalBlockRule judges a block and the certificate that makes it final in
 // one go, before the block is applied: first that the certificate is the one
 // of this block, an endorsement of its level, at its payload round or after
-// it, of its hash; then the header, its moment, and the certificate, each on
-// the state before the block.
+// it, of its hash; then what costs no signature of the header, of its moment
+// and of the certificate, each on the state before the block; then the
+// signature of the header and those of the certificate, with the validators
+// that the block lifts: they are read only if a declaration of the proposer,
+// or of a signer, stands, and once the hybrid signature of the header holds.
 func finalBlockRule(state, parent, finalBlock map[string]any) string {
 	header, certificate := mapAt(mapAt(finalBlock, "block"), "header"), mapAt(finalBlock, "certificate")
 	if textAt(certificate, "kind") != "endorse" || levelAt(certificate, "level") != levelAt(header, "level") ||
@@ -5102,13 +6082,32 @@ func finalBlockRule(state, parent, finalBlock map[string]any) string {
 		textAt(certificate, "block_hash") != blockHash(header) {
 		return "not_the_certificate_of_the_block"
 	}
-	if rule := headerRule(state, parent, header); rule != "" {
+	// What costs no signature, then the header as if its withdrawals were valid, and only then the withdrawals.
+	if rule := headerButItsSignature(state, parent, header); rule != "" {
 		return rule
 	}
-	if rule := cadenceRule(mapAt(state, "constants"), parent, header); rule != "" {
+	if rule := cadenceOf(lastRegime(state), mapAt(state, "constants"), parent, header); rule != "" {
 		return rule
 	}
-	return certificateRule(state, certificate)
+	if rule := certificateButItsSignatures(state, certificate); rule != "" {
+		return rule
+	}
+	if !headerSigned(state, header, true) {
+		return "wrong_header_signature"
+	}
+	proposer := textAt(header, "proposer")
+	by, silent := lifting{}, declaredAt(state, proposer, levelAt(header, "level"))
+	for signer := range mapAt(certificate, "signatures") {
+		silent = silent || declaredAt(state, signer, levelAt(header, "level"))
+	}
+	if silent {
+		by = liftedBy(state, mapAt(finalBlock, "block"))
+	}
+	if signingKey(state, proposer, levelAt(header, "level"), levelAt(header, "level"),
+		by.forBlock(proposer, blockHash(header))) == "" {
+		return "wrong_header_signature"
+	}
+	return certificateSigned(state, certificate, by)
 }
 
 // ------------------------------------------------- one request at a time
@@ -5375,6 +6374,15 @@ func (s *schemaVectors) directive(name string, argument any, index int64) any {
 		return addressFromHash(schemaNetwork, fillerOf("address", count(argument), 48))
 	case "$backup":
 		return textOf("kbk1.", fillerOf("backup key", count(argument), backupKeySize))
+	case "$hash_key":
+		parts := argument.([]any)
+		scheme := count(parts[0])
+		return textOf(fmt.Sprintf("kpk%d.", scheme), fillerOf(fmt.Sprintf("key of scheme %d,", scheme), count(parts[1]), 48))
+	case "$account_of_scheme_2":
+		n := count(argument)
+		address, _ := addressOfPair(schemaNetwork, 0x02, fillerOf("key of scheme 2,", n, 48),
+			fillerOf("backup key", n, backupKeySize))
+		return address
 	case "$account":
 		n := count(argument)
 		address, _ := accountAddress(schemaNetwork, fillerKey(n), fillerOf("backup key", n, backupKeySize))
@@ -5755,8 +6763,9 @@ func checkSchemas(path string) {
 			Ballots  json.RawMessage `json:"ballots"`
 			Then     json.RawMessage `json:"then"`
 		} `json:"tallies"`
-		SlashRules map[string]string `json:"slash_rules"`
-		Slashes    []struct {
+		SlashRules     map[string]string `json:"slash_rules"`
+		DepartureRules map[string]string `json:"departure_rules"`
+		Slashes        []struct {
 			Why        string          `json:"why"`
 			Before     json.RawMessage `json:"before"`
 			Operations json.RawMessage `json:"operations"`
@@ -5798,7 +6807,16 @@ func checkSchemas(path string) {
 			Then         json.RawMessage `json:"then"`
 		} `json:"rotations"`
 		CadenceRules map[string]string `json:"cadence_rules"`
-		Cadences     []struct {
+		PassageRules map[string]string `json:"passage_rules"`
+		Passages     []struct {
+			Why    string          `json:"why"`
+			From   string          `json:"from"`
+			Cycles int             `json:"cycles"`
+			Asks   json.RawMessage `json:"asks"`
+			Line   *string         `json:"line"`
+			Rule   *string         `json:"rule"`
+		} `json:"passages"`
+		Cadences []struct {
 			Why       string          `json:"why"`
 			Constants json.RawMessage `json:"constants"`
 			Genesis   string          `json:"genesis"`
@@ -5832,6 +6850,44 @@ func checkSchemas(path string) {
 				Pin       string          `json:"pin"`
 			} `json:"then"`
 		} `json:"transitions"`
+		Departures []struct {
+			Why   string          `json:"why"`
+			Name  string          `json:"name"`
+			From  string          `json:"from"`
+			Block json.RawMessage `json:"block"`
+			Then  struct {
+				Remove []string        `json:"remove"`
+				Set    json.RawMessage `json:"set"`
+				Bytes  int             `json:"bytes"`
+				Pin    string          `json:"pin"`
+			} `json:"then"`
+		} `json:"departures"`
+		RescueRules     map[string]string `json:"rescue_rules"`
+		RegimeRules     map[string]string `json:"regime_rules"`
+		EmergencyBlocks []struct {
+			Why   string          `json:"why"`
+			Name  string          `json:"name"`
+			From  string          `json:"from"`
+			Block json.RawMessage `json:"block"`
+			Rule  string          `json:"rule"`
+			At    *int            `json:"at"`
+			Then  *struct {
+				Failed    json.RawMessage `json:"failed"`
+				Remove    []string        `json:"remove"`
+				Set       json.RawMessage `json:"set"`
+				StateRoot string          `json:"state_root"`
+				Bytes     int             `json:"bytes"`
+				Pin       string          `json:"pin"`
+			} `json:"then"`
+		} `json:"emergency_blocks"`
+		RegimeCadences []struct {
+			Why       string          `json:"why"`
+			Regime    string          `json:"regime"`
+			Constants json.RawMessage `json:"constants"`
+			Parent    int64           `json:"parent"`
+			Timestamp int64           `json:"timestamp"`
+			Rule      string          `json:"rule"`
+		} `json:"regime_cadences"`
 		Exchanges []struct {
 			Why      string          `json:"why"`
 			Steps    json.RawMessage `json:"steps"`
@@ -6058,6 +7114,8 @@ func checkSchemas(path string) {
 		theirs, _ := canonicalJSON(mustParse(v.Then))
 		check("vote, "+v.Why, bytes.Equal(mine, theirs) && has(tracks, v.Track))
 	}
+	check("the rule of a report across a departure",
+		fmt.Sprint(sortedNames(asAny(file.DepartureRules))) == "["+departureRule+"]")
 	check("the rules of a slash are those of this program", fmt.Sprint(sortedNames(asAny(file.SlashRules))) == fmt.Sprint(sortedCopy(slashRules)))
 	for _, v := range file.Slashes {
 		mine, _ := canonicalJSON(slashBlock(mustParse(v.Before).(map[string]any), mustParse(v.Operations).([]any)))
@@ -6190,8 +7248,87 @@ func checkSchemas(path string) {
 			vectors.objects[v.Name] = after
 		}
 	}
+	for _, v := range file.Departures {
+		state, known := vectors.objects[v.From].(map[string]any)
+		check("departure, "+v.Why+": the state after P", known)
+		block := vectors.expand(mustParse(v.Block), 0).(map[string]any)
+		check("departure, "+v.Why+": a first emergency block", aFirstBlock(block) == "")
+		expected := any(state)
+		for _, path := range v.Then.Remove {
+			expected = drop(expected, path)
+		}
+		values := vectors.expand(mustParse(v.Then.Set), 0).(map[string]any)
+		for _, path := range sortedNames(values) {
+			expected = put(expected, path, values[path])
+		}
+		after := departureOf(state, block)
+		mine, _ := canonicalJSON(after)
+		theirs, _ := canonicalJSON(expected)
+		check("departure, "+v.Why+": the state it leads to", bytes.Equal(mine, theirs) && len(mine) == v.Then.Bytes &&
+			pinOf(mine) == v.Then.Pin)
+		verdict, breaks := judge("state", after)
+		check("departure, "+v.Why+": a state that keeps every rule", verdict == "" && len(breaks) == 0)
+		if v.Name != "" {
+			vectors.objects[v.Name] = after
+		}
+	}
+	check("the rules of a rescue are those of this program", named(file.RescueRules, rescueRules))
+	check("the rule of a regime", fmt.Sprint(sortedNames(asAny(file.RegimeRules))) == "[not_in_this_regime]")
+	for _, v := range file.EmergencyBlocks {
+		state, known := vectors.objects[v.From].(map[string]any)
+		block := vectors.expand(mustParse(v.Block), 0).(map[string]any)
+		check("block of an emergency, "+v.Why+": its form and its state", known && anEmergencyBlock(block) == "")
+		after, failed, rule, at := applyBlock(state, block, speaking(map[string]any{}), nil)
+		check("block of an emergency, "+v.Why+": "+rule+", expected "+v.Rule, rule == v.Rule && (rule == "" ||
+			rule == "not_in_this_regime" || has(rescueRules, rule) || has(blockRules, rule) || has(keyRules, rule)))
+		if rule != "" {
+			check("block of an emergency, "+v.Why+": the transaction that breaks the rule",
+				v.At != nil && *v.At == at && v.Then == nil)
+			continue
+		}
+		expected := any(state)
+		for _, path := range v.Then.Remove {
+			expected = drop(expected, path)
+		}
+		values := vectors.expand(mustParse(v.Then.Set), 0).(map[string]any)
+		for _, path := range sortedNames(values) {
+			expected = put(expected, path, values[path])
+		}
+		mine, _ := canonicalJSON(after)
+		theirs, _ := canonicalJSON(expected)
+		check("block of an emergency, "+v.Why+": the state it leads to", bytes.Equal(mine, theirs) &&
+			len(mine) == v.Then.Bytes && pinOf(mine) == v.Then.Pin)
+		verdict, breaks := judge("state", after)
+		check("block of an emergency, "+v.Why+": a state that keeps every rule", verdict == "" && len(breaks) == 0)
+		root := hex.EncodeToString(h("kern.state", schemaNetwork, hashedState(schemaNetwork, after)))
+		check("block of an emergency, "+v.Why+": its root",
+			root == v.Then.StateRoot && root == textAt(mapAt(block, "header"), "state_root"))
+		mine, _ = canonicalJSON(failed)
+		theirs, _ = canonicalJSON(mustParse(v.Then.Failed))
+		check("block of an emergency, "+v.Why+": the operations that failed", bytes.Equal(mine, theirs))
+		if v.Name != "" {
+			vectors.objects[v.Name] = after
+		}
+	}
+	for _, v := range file.RegimeCadences {
+		at := func(moment int64) map[string]any {
+			return map[string]any{"timestamp": json.Number(strconv.FormatInt(moment, 10))}
+		}
+		rule := cadenceOf(v.Regime, mustParse(v.Constants).(map[string]any), at(v.Parent), at(v.Timestamp))
+		check("moment, "+v.Why, rule == v.Rule)
+	}
 	cadenceRules := []string{"too_soon"}
 	check("the rules of the moment of a block are those of this program", named(file.CadenceRules, cadenceRules))
+	check("the rules of a passage", strings.Join(sortedCopy(passageRules), " ") ==
+		strings.Join(sortedNames(asAny(file.PassageRules)), " "))
+	for _, v := range file.Passages {
+		state := vectors.objects[v.From].(map[string]any)
+		if v.Cycles > 0 {
+			state = withMember(state, "regimes", wholeCycles(v.Cycles))
+		}
+		line, rule := admittedPassage(state, mustParse(v.Asks).(map[string]any))
+		check("a passage: "+v.Why, line == orNothing(v.Line) && rule == orNothing(v.Rule))
+	}
 	for _, v := range file.Cadences {
 		header := vectors.expand(mustParse(v.Header), 0).(map[string]any)
 		form, _ := judge("header", header)
@@ -6246,11 +7383,12 @@ func checkSchemas(path string) {
 		fmt.Printf("schemas: %d objects accepted, %d refused, %d texts, %d objects one change away, %d prefixes, %d answers and %d replies, as the Python reference\n",
 			len(file.Accepted), len(file.Refused), len(file.AcceptedTexts)+len(file.RefusedTexts), derived,
 			len(file.Prefixes), len(file.Answers), len(file.Replies))
-		fmt.Printf("what is kept: %d sentences each broken alone, %d blocks charged, %d decisions, %d blocks of guardians, %d blocks with their parents, %d blocks on a clock, %d exchanges and %d connections served, as the Python reference\n",
+		fmt.Printf("what is kept: %d sentences each broken alone, %d blocks charged, %d decisions, %d blocks of guardians, %d blocks with their parents, %d blocks on a clock, %d exchanges, %d connections served and %d passages asked of the table, as the Python reference\n",
 			len(sentences), len(file.Charges), len(file.Decisions), len(file.Payments), len(file.Cadences), len(file.Clocks),
-			len(file.Exchanges), len(file.Served))
-		fmt.Printf("the arithmetic of a block: %d rewards, %d votes, %d blocks of reports, %d of what matures and %d whole blocks, as the Python reference\n",
-			len(file.Rewards), len(file.Tallies), len(file.Slashes), len(file.Matures), len(file.Transitions))
+			len(file.Exchanges), len(file.Served), len(file.Passages))
+		fmt.Printf("the arithmetic of a block: %d rewards, %d votes, %d blocks of reports, %d of what matures, %d whole blocks, %d first emergency blocks and %d of those that follow, as the Python reference\n",
+			len(file.Rewards), len(file.Tallies), len(file.Slashes), len(file.Matures), len(file.Transitions), len(file.Departures),
+			len(file.EmergencyBlocks))
 		fmt.Printf("what each kind of transaction does: %d blocks of first transactions, %d of rotations, %d of delegations, %d of proposals and votes, %d of attestations and %d of contracts, as the Python reference\n",
 			len(file.FirstTransactions), len(file.Rotations), len(file.Delegations), len(file.Proposals), len(file.Attestations),
 			len(file.Contracts))
@@ -6304,6 +7442,13 @@ func signRequests() {
 	}
 }
 
+// objectRules are the rules of section 9.31 that an object of an emergency
+// can break in a block: the last one in a block of an emergency alone.
+var objectRules = []string{"outside_the_validators", "not_this_crisis", "after_the_exit", "silenced", "wrong_sequence",
+	"no_backup_key", "backup_key_spent", "declared_already", "wrong_backup_signature", "in_emergency",
+	"withdrawals_full", "withdrawn_already", "known_backup_key", "wrong_withdrawal_signature", "not_its_backup_key",
+	"silenced_already", "known_emergency_key"}
+
 // signedFamilies are the lists of signed.json that hold vectors, in the
 // order the file gives them.
 var signedFamilies = []string{"blocks", "headers", "proposals", "votes", "certificates", "final_blocks", "state_before",
@@ -6329,6 +7474,36 @@ func valueAt(v any, path string) any {
 	return v
 }
 
+// withItsTexts is a value of signed.json with its long texts in their
+// places: the file holds a long text that it repeats, a key or a signature,
+// once, in the list `texts`, and names it by `@` and its place there. A place
+// the list does not have is a mistake of the file.
+func withItsTexts(v any, texts []any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		whole := map[string]any{}
+		for name, item := range t {
+			whole[name] = withItsTexts(item, texts)
+		}
+		return whole
+	case []any:
+		whole := make([]any, len(t))
+		for i, item := range t {
+			whole[i] = withItsTexts(item, texts)
+		}
+		return whole
+	case string:
+		if strings.HasPrefix(t, "@") {
+			place, err := strconv.Atoi(t[1:])
+			if err != nil || place < 0 || place >= len(texts) {
+				panic("a text that the file does not hold: " + t)
+			}
+			return texts[place]
+		}
+	}
+	return v
+}
+
 // checkSigned reads signed.json and computes every verdict again with the
 // tables of this program, every signature verified with the key of its
 // level, then checks every signature of the file against its record.
@@ -6337,7 +7512,8 @@ func checkSigned(path string) {
 	if err != nil {
 		panic(err)
 	}
-	file := mustParse(raw).(map[string]any)
+	short := mustParse(raw).(map[string]any)
+	file := withItsTexts(short, listAt(short, "texts")).(map[string]any)
 	schemaNetwork = unhex(textAt(file, "network_id"))
 	other := unhex(textAt(file, "other_network_id"))
 	check("signed: another network", len(other) == 32 && !bytes.Equal(other, schemaNetwork))
@@ -6387,12 +7563,35 @@ func checkSigned(path string) {
 	blockRulesHere := append([]string{"wrong_level", "too_many_executions", "contracts_grow_too_much",
 		"wrong_state_root", "block_too_large",
 		"fee_under_floor", "wrong_chain", "wrong_nonce", "unpaid_fee", "sent_by_treasury", "wrong_signature"},
-		keyRules...)
+		append(append([]string{}, objectRules...), keyRules...)...)
 	for _, v := range objectsOf(listAt(file, "blocks")) {
 		why := "signed, whole block, " + textAt(v, "why")
 		before, block := stateOf(textAt(v, "from")), mapAt(v, "block")
+		// The schema of the block: that of normal operation where the vector names none, that of an emergency, or
+		// none at all, for a transaction that no schema holds.
+		schema := any("block")
+		if hasMember(v, "form") {
+			schema = v["form"]
+		}
 		form, _ := judge("block", block)
-		check(why+": a block", form == "")
+		check(why+": a block of its form alone", (form == "") == (schema == "block") &&
+			(emergencySchemas["emergency block"](block) == "") == (schema == "emergency block"))
+		// A block has the schema of its regime. One that has another, or none, is invalid for the rule that this schema
+		// names, before anything else is looked at.
+		if mine := map[bool]string{true: "block", false: "emergency block"}[lastRegime(before) == "normal"]; schema != any(mine) {
+			rule, place := form, int64(-1)
+			if mine != "block" {
+				rule = emergencySchemas[mine](block)
+			}
+			if hasMember(v, "at") {
+				place = number(v["at"])
+				kind := map[bool]func(any) string{true: aTransaction, false: anEmergencyTransaction}[mine == "block"]
+				check(why+": the transaction that has not the schema of its regime", mine != "block" &&
+					kind(listAt(block, "transactions")[place]) == rule)
+			}
+			check(why+": "+rule+", expected "+expected(v), rule != "" && rule == expected(v) && !hasMember(v, "then") && !hasMember(v, "object"))
+			continue
+		}
 		verified := &verifying{reports: map[string]any{}}
 		after, failed, rule, at := applyBlock(before, block, speaking(map[string]any{}), verified)
 		root := ""
@@ -6405,7 +7604,12 @@ func checkSigned(path string) {
 		check(why+": "+rule+", expected "+expected(v), rule == expected(v))
 		named(why, rule, blockRulesHere...)
 		if rule != "" {
-			check(why+": the transaction that breaks the rule", v["at"] != nil && int(number(v["at"])) == at)
+			place := v["at"]
+			if hasMember(v, "object") {
+				place = v["object"]
+			}
+			check(why+": the transaction or the object that breaks the rule", place != nil && int(number(place)) == at &&
+				hasMember(v, "at") != hasMember(v, "object") && hasMember(v, "object") == has(objectRules, rule))
 			check(why+": an invalid block leads to no state", !hasMember(v, "then"))
 			// One change away from a valid block: read without its signatures, it breaks no rule.
 			_, _, unsigned, _ := applyBlock(before, block, speaking(map[string]any{}), nil)
@@ -6431,12 +7635,22 @@ func checkSigned(path string) {
 			named(why, outcome.(string), append([]string{"reported", "votes_not_signed"}, slashRules...)...)
 		}
 	}
+	// blockOf is what the block a vector is judged with lifts, a whole block of
+	// the file on the same state, by its place in `blocks`; or nobody.
+	blockOf := func(why string, v map[string]any) lifting {
+		if !hasMember(v, "with_block") {
+			return lifting{}
+		}
+		whole := objectsOf(listAt(file, "blocks"))[number(v["with_block"])]
+		check(why+": the state of its block", whole["from"] == v["state"])
+		return liftedBy(stateOf(textAt(v, "state")), mapAt(whole, "block"))
+	}
 	for _, v := range objectsOf(listAt(file, "headers")) {
 		why := "signed, header, " + textAt(v, "why")
 		header := mapAt(v, "header")
 		form, _ := judge("header", header)
 		check(why+": a header", form == "")
-		rule := headerRule(stateOf(textAt(v, "state")), parentOf(why, v), header)
+		rule := headerRule(stateOf(textAt(v, "state")), parentOf(why, v), header, blockOf(why, v))
 		check(why+": "+rule+", expected "+expected(v), rule == expected(v))
 		named(why, rule, consensusRules...)
 		twice(why, v, rule)
@@ -6446,7 +7660,7 @@ func checkSigned(path string) {
 		message := mapAt(v, "message")
 		form, _ := judge("propose message", message)
 		check(why+": a propose message", form == "")
-		rule := proposeRule(stateOf(textAt(v, "state")), parentOf(why, v), message)
+		rule := proposeRule(stateOf(textAt(v, "state")), parentOf(why, v), message, blockOf(why, v))
 		check(why+": "+rule+", expected "+expected(v), rule == expected(v))
 		named(why, rule, consensusRules...)
 		twice(why, v, rule)
@@ -6456,7 +7670,7 @@ func checkSigned(path string) {
 		vote := mapAt(v, "vote")
 		form, _ := judge("vote", vote)
 		check(why+": a vote", form == "")
-		rule := voteRule(stateOf(textAt(v, "state")), vote)
+		rule := voteRule(stateOf(textAt(v, "state")), vote, blockOf(why, v))
 		check(why+": "+rule+", expected "+expected(v), rule == expected(v))
 		named(why, rule, consensusRules...)
 		twice(why, v, rule)
@@ -6466,7 +7680,7 @@ func checkSigned(path string) {
 		certificate := mapAt(v, "certificate")
 		form, _ := judge("certificate", certificate)
 		check(why+": a certificate", form == "")
-		rule := certificateRule(stateOf(textAt(v, "state")), certificate)
+		rule := certificateRule(stateOf(textAt(v, "state")), certificate, blockOf(why, v))
 		check(why+": "+rule+", expected "+expected(v), rule == expected(v))
 		named(why, rule, consensusRules...)
 		twice(why, v, rule)
@@ -6499,7 +7713,7 @@ func checkSigned(path string) {
 		check(why+": a certificate of that block", textAt(certificate, "kind") == "endorse" &&
 			textAt(certificate, "block_hash") == blockHash(header) &&
 			levelAt(certificate, "level") == levelAt(header, "level"))
-		rule := certificateRule(before, certificate)
+		rule := certificateRule(before, certificate, lifting{})
 		check(why+": "+rule+", expected "+expected(v), rule == expected(v))
 		holdsAfter := holdsQuorum(after, sortedNames(mapAt(certificate, "signatures")))
 		check(why+": what the weights of the state after it say, the other reading",
@@ -6508,8 +7722,8 @@ func checkSigned(path string) {
 	for _, v := range objectsOf(listAt(file, "kept")) {
 		why := "signed, kept certificate, " + textAt(v, "why")
 		state, given, kept := stateOf(textAt(v, "state")), mapAt(v, "certificate"), mapAt(v, "kept")
-		check(why+": the certificate it is made from holds", certificateRule(state, given) == "")
-		check(why+": a certificate that holds", certificateRule(state, kept) == "")
+		check(why+": the certificate it is made from holds", certificateRule(state, given, lifting{}) == "")
+		check(why+": a certificate that holds", certificateRule(state, kept, lifting{}) == "")
 		fields := len(kept) == 5
 		for _, name := range []string{"kind", "level", "round", "block_hash"} {
 			mine, _ := canonicalJSON(kept[name])
@@ -6552,17 +7766,18 @@ func checkSigned(path string) {
 		check(fmt.Sprintf("signed, backup key of %s at level %d", textAt(v, "address"), levelAt(v, "level")),
 			written == textAt(v, "backup_key") && (key == nil) == (v["backup_key"] == nil))
 	}
-	// A rollup batch (section 9.20) is verified with the key the registry of a state holds for its sequencer at
-	// the level of the vector, in the context kern.batch: a batch carries no key. What is signed, and what is
-	// hashed, is the batch without its signature.
+	// A rollup batch (section 9.20) is verified with the key a signature of its sequencer verifies with at the
+	// level of the vector, on a state, in the context kern.batch: a batch carries no key. What is signed, and
+	// what is hashed, is the batch without its signature.
 	for _, v := range objectsOf(listAt(file, "batches")) {
 		why := "signed, rollup batch, " + textAt(v, "why")
 		batch := mapAt(v, "batch")
 		form, _ := judge("rollup batch", batch)
 		check(why+": a rollup batch", form == "")
 		check(why+": its hash", same(h("kern.batch", schemaNetwork, without(batch, "signature")), textAt(v, "hash")))
-		key := currentKey(stateOf(textAt(v, "state")), textAt(batch, "sequencer"), levelAt(v, "level"))
-		valid := verifies(key, without(batch, "signature"), batch["signature"], "kern.batch")
+		at := levelAt(v, "level")
+		key := signingKey(stateOf(textAt(v, "state")), textAt(batch, "sequencer"), at, at, false)
+		valid := textVerifies(key, without(batch, "signature"), batch["signature"], "kern.batch")
 		check(fmt.Sprintf("%s: signed by its sequencer %t, expected %t", why, valid, v["valid"] == true),
 			valid == (v["valid"] == true))
 	}
@@ -6953,8 +8168,8 @@ func main() {
 		check("composite public key", same(compositeDigest[:], d.CompositeDigest) && same(public[mldsaPublicKeySize:], d.ECDSAKey))
 		check("address of the derived key", address == d.Address)
 	}
-	every := append(append([]string{}, purposes...), backupPurposes...)
-	check("nine contexts: seven of a hybrid key, then two of a backup key", len(v.Contexts) == len(every))
+	check("twelve contexts: seven of a hybrid key, three of a backup key, two of the key of a validator",
+		len(v.Contexts) == len(every))
 	for i, c := range v.Contexts {
 		check("context "+c.Purpose, i < len(every) && c.Purpose == every[i] && same(signingContext(c.Purpose, network), c.Context))
 	}
@@ -7037,6 +8252,8 @@ func main() {
 		}
 	}
 	check("text forms are in the vectors", len(v.TextForms.Accepted) > 0 && len(v.TextForms.Refused) > 0)
+	verified, changed, verdicts := checkEmergency(raw, network, other)
+	exitVerified, signingCases := checkExit(raw, network, other)
 
 	raw, err = os.ReadFile(os.Args[2])
 	if err != nil {
@@ -7199,9 +8416,1894 @@ func main() {
 		len(p384Edge.Cases), p384Valid, p384RFC-p384Valid, p384Rules)
 	fmt.Printf("%d composite signatures made in Python and %d made in Go verified, %d invalid cases refused\n",
 		len(s.Python), len(s.Go), len(s.Invalid))
+	fmt.Printf("an emergency: %d signatures and objects verified with SLH-DSA, %d changed signatures refused, "+
+		"%d verdicts of a form and of a state\n", verified, changed, verdicts)
+	fmt.Printf("an exit: %d signatures verified in their purpose alone or refused in every one, %d keys of a level\n",
+		exitVerified, signingCases)
 	if failures > 0 {
 		fmt.Println(failures, "differences")
 		os.Exit(1)
 	}
 	fmt.Println("same values as the Python reference")
+}
+
+// ---------------------------------------------------------------- the verification of FIPS 205
+//
+// slh_verify, the pure mode with a context, and slh_verify_internal under it
+// (FIPS 205, algorithms 20 and 24), for the two parameter sets of Kern,
+// written with the standard library: the digest of the message by SHAKE256,
+// cut into the indices of the FORS trees and of the hypertree, the public key
+// of FORS drawn from its signature, then each layer of the hypertree, each
+// WOTS+ public key drawn from its signature and each XMSS tree climbed by
+// its path, up to the root of the public key. It signs nothing. With
+// -official it reaches the verdicts of NIST and verifies its signatures; the
+// signatures of the objects of an emergency are verified with it as well.
+
+// What a verification needs of a parameter set, beside n, d and hp: h, the
+// height of the hypertree; a, the height of one of the k trees of FORS; m,
+// the bytes of the digest of a message.
+type slhVerifySet struct{ n, h, d, hp, a, k, m int }
+
+var slhVerifySets = map[string]slhVerifySet{
+	"SLH-DSA-SHAKE-192s": {24, 63, 7, 9, 14, 17, 39},
+	"SLH-DSA-SHAKE-192f": {24, 66, 22, 3, 8, 33, 42},
+}
+
+// The two types of an address that only a verification uses.
+const (
+	slhForsTree  = 3
+	slhForsRoots = 4
+)
+
+// slhSignatureSize is the size of a signature of a set: the randomizer, the
+// k trees of FORS with their paths, the hypertree.
+func slhSignatureSize(set slhVerifySet) int {
+	return (1 + set.k*(1+set.a) + set.h + set.d*(2*set.n+3)) * set.n
+}
+
+// slhAddress is the 32 bytes of an address: its layer, its tree on 12 bytes,
+// of which the first 4 are zero here since a tree of the hypertree is below
+// 2^64, its type, and its three last words.
+func slhAddress(layer int, tree uint64, kind int, keypair, third, fourth uint32) []byte {
+	address := slhWord(layer)
+	address = append(address, 0, 0, 0, 0)
+	address = binary.BigEndian.AppendUint64(address, tree)
+	address = append(address, slhWord(kind)...)
+	address = binary.BigEndian.AppendUint32(address, keypair)
+	address = binary.BigEndian.AppendUint32(address, third)
+	return binary.BigEndian.AppendUint32(address, fourth)
+}
+
+// slhBase2b is base_2b: the first `count` numbers of b bits that the bytes
+// hold, the most significant first.
+func slhBase2b(data []byte, b, count int) []uint32 {
+	out := make([]uint32, count)
+	in, bits, total := 0, 0, uint64(0)
+	for i := range out {
+		for bits < b {
+			total = total<<8 | uint64(data[in])
+			in++
+			bits += 8
+		}
+		bits -= b
+		out[i] = uint32(total>>uint(bits)) & (1<<uint(b) - 1)
+	}
+	return out
+}
+
+// slhWotsFromSignature is wots_pkFromSig: each chain is walked from its
+// value in the signature to its end, as far as the digit of the message
+// leaves; the ends are compressed to one hash value.
+func slhWotsFromSignature(n int, signature, message, pkSeed []byte, layer int, tree uint64, keypair uint32) []byte {
+	digits := slhBase2b(message, 4, 2*n)
+	checksum := uint32(0)
+	for _, digit := range digits {
+		checksum += 15 - digit
+	}
+	checksum <<= 4 // the 12 bits of three digits of base 16, on two bytes
+	digits = append(digits, slhBase2b(binary.BigEndian.AppendUint16(nil, uint16(checksum)), 4, 3)...)
+	ends := make([]byte, 0, len(digits)*n)
+	for chain, digit := range digits {
+		value := signature[chain*n : (chain+1)*n]
+		for position := digit; position < 15; position++ {
+			value = slhShake(n, pkSeed, slhAddress(layer, tree, slhWotsHash, keypair, uint32(chain), position), value)
+		}
+		ends = append(ends, value...)
+	}
+	return slhShake(n, pkSeed, slhAddress(layer, tree, slhWotsPK, keypair, 0, 0), ends)
+}
+
+// slhClimb is the path of one tree from a leaf to its root: at each height
+// the node is hashed with its neighbour, on the side the index gives.
+func slhClimb(n, height int, node []byte, leaf uint32, path, pkSeed []byte, layer int, tree uint64, kind int,
+	keypair uint32) []byte {
+	index := leaf
+	for level := 0; level < height; level++ {
+		neighbour := path[level*n : (level+1)*n]
+		address := slhAddress(layer, tree, kind, keypair, uint32(level+1), index/2)
+		if index%2 == 0 {
+			node = slhShake(n, pkSeed, address, node, neighbour)
+		} else {
+			node = slhShake(n, pkSeed, address, neighbour, node)
+		}
+		index /= 2
+	}
+	return node
+}
+
+// slhVerifyInternal is slh_verify_internal: whether a signature is the one
+// of a message under a public key. A signature or a key of another length,
+// or an unknown set, is refused.
+func slhVerifyInternal(name string, message, signature, public []byte) bool {
+	set, known := slhVerifySets[name]
+	if !known || len(signature) != slhSignatureSize(set) || len(public) != 2*set.n {
+		return false
+	}
+	n, a, k, hp := set.n, set.a, set.k, set.hp
+	pkSeed, pkRoot := public[:n], public[n:]
+	randomizer := signature[:n]
+	digest := make([]byte, set.m)
+	hash := sha3.NewSHAKE256()
+	hash.Write(randomizer)
+	hash.Write(pkSeed)
+	hash.Write(pkRoot)
+	hash.Write(message)
+	hash.Read(digest)
+	first, second, third := (k*a+7)/8, (set.h-hp+7)/8, (hp+7)/8
+	var tree uint64
+	for _, b := range digest[first : first+second] {
+		tree = tree<<8 | uint64(b)
+	}
+	tree &= 1<<uint(set.h-hp) - 1
+	var leaf uint32
+	for _, b := range digest[first+second : first+second+third] {
+		leaf = leaf<<8 | uint32(b)
+	}
+	leaf &= 1<<uint(hp) - 1
+	// FORS: k trees of height a, each a secret value and its path.
+	indices := slhBase2b(digest[:first], a, k)
+	roots := make([]byte, 0, k*n)
+	fors := signature[n : (1+k*(1+a))*n]
+	for i, index := range indices {
+		part := fors[i*(1+a)*n : (i+1)*(1+a)*n]
+		offset := uint32(i) << uint(a)
+		node := slhShake(n, pkSeed, slhAddress(0, tree, slhForsTree, leaf, 0, offset+index), part[:n])
+		position := offset + index
+		for level := 0; level < a; level++ {
+			neighbour := part[(1+level)*n : (2+level)*n]
+			address := slhAddress(0, tree, slhForsTree, leaf, uint32(level+1), position/2)
+			if position%2 == 0 {
+				node = slhShake(n, pkSeed, address, node, neighbour)
+			} else {
+				node = slhShake(n, pkSeed, address, neighbour, node)
+			}
+			position /= 2
+		}
+		roots = append(roots, node...)
+	}
+	node := slhShake(n, pkSeed, slhAddress(0, tree, slhForsRoots, leaf, 0, 0), roots)
+	// The hypertree: d layers of XMSS trees of height hp, from the bottom.
+	layerBytes := (2*n + 3 + hp) * n
+	hypertree := signature[(1+k*(1+a))*n:]
+	for layer := 0; layer < set.d; layer++ {
+		part := hypertree[layer*layerBytes : (layer+1)*layerBytes]
+		wots := slhWotsFromSignature(n, part[:(2*n+3)*n], node, pkSeed, layer, tree, leaf)
+		node = slhClimb(n, hp, wots, leaf, part[(2*n+3)*n:], pkSeed, layer, tree, slhTree, 0)
+		leaf = uint32(tree & (1<<uint(hp) - 1))
+		tree >>= uint(hp)
+	}
+	return bytes.Equal(node, pkRoot)
+}
+
+// slhVerify is slh_verify, the pure mode: a byte 0, the length of the
+// context, the context and the message are what the internal function is
+// given. A context of more than 255 bytes is refused.
+func slhVerify(name string, message, context, signature, public []byte) bool {
+	if len(context) > 255 {
+		return false
+	}
+	return slhVerifyInternal(name, join([]byte{0, byte(len(context))}, context, message), signature, public)
+}
+
+// checkSlhVerification runs the verdicts of NIST for the two sets of Kern, in
+// both interfaces, and verifies every signature NIST made for them: the files
+// are extracts, the test groups of these two sets.
+func checkSlhVerification(load func(name string, into any)) {
+	type slhTest struct {
+		TcID       int    `json:"tcId"`
+		TestPassed bool   `json:"testPassed"`
+		SK         string `json:"sk"`
+		PK         string `json:"pk"`
+		Message    string `json:"message"`
+		Context    string `json:"context"`
+		Signature  string `json:"signature"`
+		Reason     string `json:"reason"`
+	}
+	type slhFile struct {
+		TestGroups []struct {
+			ParameterSet       string    `json:"parameterSet"`
+			SignatureInterface string    `json:"signatureInterface"`
+			PreHash            string    `json:"preHash"`
+			Tests              []slhTest `json:"tests"`
+		} `json:"testGroups"`
+	}
+	verdict := func(name, face string, t slhTest, context []byte) bool {
+		if face == "external" {
+			return slhVerify(name, unhex(t.Message), context, unhex(t.Signature), unhex(t.PK))
+		}
+		return slhVerifyInternal(name, unhex(t.Message), unhex(t.Signature), unhex(t.PK))
+	}
+	var sigVer slhFile
+	load("nist-acvp/SLH-DSA-sigVer-FIPS205.json", &sigVer)
+	verdicts := map[string]int{}
+	for _, g := range sigVer.TestGroups {
+		external := g.SignatureInterface == "external"
+		check(fmt.Sprintf("NIST SLH-DSA verification: %s, %s", g.ParameterSet, g.SignatureInterface),
+			(external && g.PreHash == "pure" || !external && g.PreHash == "none") && len(g.Tests) == 14)
+		for _, t := range g.Tests {
+			check(fmt.Sprintf("NIST SLH-DSA verification %d, %s", t.TcID, t.Reason),
+				verdict(g.ParameterSet, g.SignatureInterface, t, unhex(t.Context)) == t.TestPassed)
+			verdicts[fmt.Sprint(t.TestPassed, " ", t.Reason)]++
+		}
+	}
+	eight := len(sigVer.TestGroups) == 4
+	for _, kind := range []string{"true valid signature and message - signature should verify successfully",
+		"false modified message", "false modified signature - R", "false modified signature - SIGFORS",
+		"false modified signature - SIGHT", "false invalid signature - too small",
+		"false invalid signature - too large"} {
+		eight = eight && verdicts[kind] == 8
+	}
+	check("NIST: four groups of 14 verdicts, 8 valid and 48 refused, eight of each kind of change", eight)
+	var sigGen slhFile
+	load("nist-acvp/SLH-DSA-sigGen-FIPS205.json", &sigGen)
+	verified := 0
+	for _, g := range sigGen.TestGroups {
+		for _, t := range g.Tests {
+			context := unhex(t.Context)
+			ok := len(unhex(t.SK)) == 96 && bytes.Equal(unhex(t.SK)[48:], unhex(t.PK)) &&
+				verdict(g.ParameterSet, g.SignatureInterface, t, context)
+			// And it verifies in no other way: under a context of one more byte, or through the other interface.
+			message, signature, public := unhex(t.Message), unhex(t.Signature), unhex(t.PK)
+			if g.SignatureInterface == "external" {
+				longer := append(append([]byte{}, context...), 0)
+				ok = ok && (len(context) == 255 || !slhVerify(g.ParameterSet, message, longer, signature, public)) &&
+					!slhVerifyInternal(g.ParameterSet, message, signature, public)
+			} else {
+				ok = ok && !slhVerify(g.ParameterSet, message, nil, signature, public)
+			}
+			check(fmt.Sprintf("NIST SLH-DSA signature %d verifies, and in no other way", t.TcID), ok)
+			verified++
+		}
+	}
+	check("NIST: eight groups of 7 signatures, 56 in all", len(sigGen.TestGroups) == 8 && verified == 56)
+	fmt.Printf("NIST: %d SLH-DSA verdicts reached and %d SLH-DSA signatures verified, "+
+		"with the verification of this program\n", len(sigVer.TestGroups)*14, verified)
+}
+
+// ---------------------------------------------------------------- the objects of an emergency
+//
+// The member "emergency" of profile.json (docs/api-stability.md, sections
+// 9.24 to 9.33), read with the tables of this program, written from the
+// document: the text forms of an emergency, every signature verified in its
+// context alone with the verification above, the signatures drawn at random
+// and their changes, every object of its schema with what it signs, the
+// roots, the hash and the short fingerprint of the first emergency block,
+// the proposers of the instance, the forms that are refused, and the rules
+// of a state on the objects judged.
+
+var (
+	aCrisis   = integer(1, 1<<32-1)
+	aSequence = integer(0, 1<<32-1)
+)
+
+// aHashText is the text form of a key or a signature of FIPS 205: one
+// prefix, one size, one text per value.
+func aHashText(prefix string, size int, rule string) schema {
+	return func(v any) string {
+		s, ok := v.(string)
+		if !ok {
+			return "wrong_type"
+		}
+		if _, err := decodeText(prefix, size, s); err != nil {
+			return rule
+		}
+		return ""
+	}
+}
+
+var (
+	aValidatorEmergencyKey = aHashText("kpk3.", 48, "bad_key")
+	aHashSignature         = aHashText("ksig2.", 16224, "bad_signature")
+	aValidatorSignature    = aHashText("ksig3.", 35664, "bad_signature")
+)
+
+var anAnchor = object(map[string]field{"level": required(aLevel), "round": required(aRound),
+	"block_hash": required(aHash)})
+
+var aDeclaration = object(map[string]field{
+	"kind": required(oneOf("declaration")), "validator": required(anAddress), "crisis": required(aCrisis),
+	"sequence": required(aSequence), "anchor": required(anAnchor), "emergency_key": required(aValidatorEmergencyKey),
+	"signature": required(aHashSignature),
+})
+
+// aBareDeclaration is a declaration without its signature.
+var aBareDeclaration = object(map[string]field{
+	"kind": required(oneOf("declaration")), "validator": required(anAddress), "crisis": required(aCrisis),
+	"sequence": required(aSequence), "anchor": required(anAnchor), "emergency_key": required(aValidatorEmergencyKey),
+})
+
+func sameValue(a, b any) bool {
+	x, errX := canonicalJSON(a)
+	y, errY := canonicalJSON(b)
+	return errX == nil && errY == nil && bytes.Equal(x, y)
+}
+
+var aWithdrawal = object(map[string]field{
+	"kind": required(oneOf("withdrawal")), "validator": required(anAddress), "crisis": required(aCrisis),
+	"sequence": required(aSequence), "new_backup_key": required(aBackupKey), "declaration": required(aDeclaration),
+	"signature": required(aValidatorSignature),
+}, func(o map[string]any) string {
+	declaration := o["declaration"].(map[string]any)
+	for _, name := range []string{"validator", "crisis", "sequence"} {
+		if !sameValue(declaration[name], o[name]) {
+			return "inconsistent"
+		}
+	}
+	return ""
+})
+
+// aJoinedDeclaration is a declaration as a D holds it and as an evidence
+// carries it: with the withdrawal that names the key which signs it, when
+// the state after P does not hold that withdrawal.
+var aJoinedDeclaration = object(map[string]field{
+	"kind": required(oneOf("declaration")), "validator": required(anAddress), "crisis": required(aCrisis),
+	"sequence": required(aSequence), "anchor": required(anAnchor), "emergency_key": required(aValidatorEmergencyKey),
+	"signature": required(aHashSignature), "withdrawal": optional(aWithdrawal),
+}, func(o map[string]any) string {
+	if hasMember(o, "withdrawal") && mapAt(o, "withdrawal")["validator"] != o["validator"] {
+		return "inconsistent"
+	}
+	return ""
+})
+
+var aDeclarationPair = object(map[string]field{
+	"kind": required(oneOf("declaration_pair")), "backup_key": required(aBackupKey),
+	"first": required(aDeclaration), "second": required(aDeclaration),
+}, func(o map[string]any) string {
+	first, second := o["first"].(map[string]any), o["second"].(map[string]any)
+	if first["validator"] != second["validator"] ||
+		bytes.Compare(without(first, "signature"), without(second, "signature")) >= 0 {
+		return "inconsistent"
+	}
+	return ""
+})
+
+var anInstanceVote = object(map[string]field{
+	"kind": required(oneOf("preendorse", "endorse")), "crisis": required(aCrisis), "round": required(aRound),
+	"block_hash": required(aHash), "validator": required(anAddress), "valid_round": optional(aRound),
+	"signature": required(aValidatorSignature),
+}, validRound)
+
+var anInstanceProposal = object(map[string]field{
+	"kind": required(oneOf("propose")), "crisis": required(aCrisis), "round": required(aRound),
+	"block_hash": required(aHash), "validator": required(anAddress), "valid_round": optional(aRound),
+	"signature": required(aValidatorSignature),
+}, validRound)
+
+var anInstanceCertificate = object(map[string]field{
+	"kind": required(oneOf("preendorse", "endorse")), "crisis": required(aCrisis), "round": required(aRound),
+	"block_hash": required(aHash), "valid_round": optional(aRound),
+	"signatures": required(mapOf(anAddress, aValidatorSignature, 1, 1024)),
+}, validRound)
+
+var aHeaderBody = object(map[string]field{
+	"version": required(integer(1, 1)), "level": required(aLevel), "payload_round": required(aRound),
+	"timestamp": required(integer(0, maxInt)), "parent_hash": required(aHash), "state_root": required(aHash),
+	"txs_root": required(aHash), "witness_root": required(aHash), "draw_salt": required(hexOf(32)),
+	"proposer":       required(anAddress),
+	"emergency_root": optional(aHash),
+})
+
+var aWeightsReference = object(map[string]field{"levels": required(listOf(aLevel, 1, 64)), "root": required(aHash)},
+	func(o map[string]any) string {
+		levels := o["levels"].([]any)
+		for i := 1; i < len(levels); i++ {
+			if number(levels[i]) <= number(levels[i-1]) {
+				return "inconsistent"
+			}
+		}
+		return ""
+	})
+
+var aFirstHeader = object(map[string]field{
+	"version": required(integer(1, 1)), "profile": required(integer(8, 8)), "network_id": required(hexOf(64)),
+	"crisis": required(aCrisis), "previous_checkpoint": required(aHash), "level": required(integer(1, maxInt)),
+	"payload_round": required(aRound), "timestamp": required(integer(0, maxInt)), "parent_hash": required(aHash),
+	"state_root": required(aHash), "declarations_root": required(aHash), "headers_root": required(aHash),
+	"weights": required(aWeightsReference), "proposer": required(anAddress), "signature": required(aValidatorSignature),
+}, func(o map[string]any) string {
+	if o["network_id"] != hex.EncodeToString(schemaNetwork) {
+		return "inconsistent"
+	}
+	return ""
+})
+
+// rootOf is the root of section 4.4 over the canonical JSON of each object.
+func rootOf(objects []any) string {
+	items := make([][]byte, len(objects))
+	for i, item := range objects {
+		encoding, err := canonicalJSON(item)
+		if err != nil {
+			panic(err)
+		}
+		items[i] = encoding
+	}
+	return hex.EncodeToString(merkleRoot(schemaNetwork, items))
+}
+
+var aFirstBlock = object(map[string]field{
+	"header": required(aFirstHeader), "declarations": required(listOf(aJoinedDeclaration, 1, 1024)),
+	"headers": required(listOf(aHeaderBody, 0, 16384)),
+}, func(o map[string]any) string {
+	header, declarations, headers := o["header"].(map[string]any), o["declarations"].([]any), o["headers"].([]any)
+	for i, item := range declarations {
+		declaration := item.(map[string]any)
+		if !sameValue(declaration["crisis"], header["crisis"]) {
+			return "inconsistent"
+		}
+		if i > 0 && declarations[i-1].(map[string]any)["validator"].(string) >= declaration["validator"].(string) {
+			return "inconsistent"
+		}
+	}
+	for i := 1; i < len(headers); i++ {
+		before, after := headers[i-1].(map[string]any), headers[i].(map[string]any)
+		if number(before["level"]) > number(after["level"]) ||
+			number(before["level"]) == number(after["level"]) && blockHash(before) >= blockHash(after) {
+			return "inconsistent"
+		}
+	}
+	if header["declarations_root"] != rootOf(declarations) || header["headers_root"] != rootOf(headers) {
+		return "inconsistent"
+	}
+	return ""
+})
+
+// certifies is whether a certificate of the instance is the one of a first
+// emergency block: endorsements, of its crisis and its hash, at its payload
+// round or after it.
+func certifiesFirst(certificate, header map[string]any) bool {
+	return certificate["kind"] == "endorse" && sameValue(certificate["crisis"], header["crisis"]) &&
+		number(certificate["round"]) >= number(header["payload_round"]) &&
+		certificate["block_hash"] == blockHash(header)
+}
+
+var aFinalFirstBlock = object(map[string]field{"block": required(aFirstBlock),
+	"certificate": required(anInstanceCertificate)}, func(o map[string]any) string {
+	header := o["block"].(map[string]any)["header"].(map[string]any)
+	if !certifiesFirst(o["certificate"].(map[string]any), header) {
+		return "inconsistent"
+	}
+	return ""
+})
+
+// aVoteOfAnEmergency is a vote of the instance, or a vote of a block of an
+// emergency after the first when it names a level (section 9.33).
+func aVoteOfAnEmergency(v any) string {
+	if o, ok := v.(map[string]any); ok && hasMember(o, "level") {
+		return anEmergencyVote(v)
+	}
+	return anInstanceVote(v)
+}
+
+var anEmergencyEvidence = object(map[string]field{
+	"kind": required(oneOf("emergency_evidence")), "vote_a": required(aVoteOfAnEmergency),
+	"vote_b": required(aVoteOfAnEmergency),
+}, func(o map[string]any) string {
+	a, b := o["vote_a"].(map[string]any), o["vote_b"].(map[string]any)
+	ofABlock := hasMember(a, "level")
+	if ofABlock != hasMember(b, "level") {
+		return "inconsistent"
+	}
+	shared := []string{"validator", "kind", "crisis", "round"}
+	if ofABlock {
+		shared[2] = "level"
+	}
+	for _, name := range shared {
+		if !sameValue(a[name], b[name]) {
+			return "inconsistent"
+		}
+	}
+	if a["block_hash"].(string) >= b["block_hash"].(string) {
+		return "inconsistent"
+	}
+	return ""
+})
+
+var anIncludedDeclaration = object(map[string]field{"level": required(aLevel), "backup_key": required(aBackupKey),
+	"declaration": required(aKeptDeclaration)})
+
+// aKeptDeclaration is a declaration as the record keeps it: its signature
+// leaves with the withdrawal that withdraws it, which aRecord looks at.
+func aKeptDeclaration(v any) string {
+	d, isObject := v.(map[string]any)
+	if isObject && !hasMember(d, "signature") {
+		return aBareDeclaration(v)
+	}
+	return aDeclaration(v)
+}
+
+var anIncludedWithdrawal = object(map[string]field{"level": required(aLevel), "crisis": required(aCrisis),
+	"sequence": required(aSequence), "backup_key": required(aBackupKey),
+	"emergency_key": required(aValidatorEmergencyKey), "new_backup_key": required(aBackupKey)})
+var aBackupKeyLine = object(map[string]field{"level": required(aLevel), "backup_key": required(aBackupKey),
+	"role": required(oneOf("signed", "named"))})
+var aSilence = object(map[string]field{"validator": required(anAddress), "crisis": required(aCrisis)})
+var anOffence = object(map[string]field{"validator": required(anAddress),
+	"kind": required(oneOf("preendorse", "endorse")), "crisis": optional(aCrisis), "level": optional(aLevel),
+	"round": required(aRound)}, func(o map[string]any) string {
+	if hasMember(o, "crisis") == hasMember(o, "level") {
+		return "inconsistent"
+	}
+	return ""
+})
+
+var aRecord = object(map[string]field{
+	"crisis": required(aCrisis), "checkpoint": required(aHash),
+	"declarations": required(mapOf(anAddress, listOf(anIncludedDeclaration, 1, 65), 0, 1024)),
+	"withdrawals":  required(mapOf(anAddress, listOf(anIncludedWithdrawal, 1, 64), 0, 1024)),
+	"backup_keys":  required(mapOf(anAddress, listOf(aBackupKeyLine, 1, 256), 0, 1024)),
+	"silenced":     required(listOf(aSilence, 0, 1024)),
+	"punished":     required(listOf(anOffence, 0, 16384)),
+}, func(o map[string]any) string {
+	for holder, entries := range o["declarations"].(map[string]any) {
+		for _, entry := range entries.([]any) {
+			if entry.(map[string]any)["declaration"].(map[string]any)["validator"] != holder {
+				return "inconsistent"
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for _, item := range o["silenced"].([]any) {
+		silence := item.(map[string]any)
+		kept := fmt.Sprintf("%s %s", silence["validator"], silence["crisis"])
+		if seen[kept] {
+			return "inconsistent"
+		}
+		seen[kept] = true
+	}
+	if !tracesHold(o) || !numbersHold(o) {
+		return "inconsistent"
+	}
+	return ""
+})
+
+// linesOf are the lines of the table of backup keys of an address in a
+// record: the keys that signed a declaration a block took, and those that a
+// withdrawal named, in the order of the blocks that wrote them, in every
+// crisis.
+func linesOf(record map[string]any, holder string) []map[string]any {
+	table, _ := record["backup_keys"].(map[string]any)
+	lines, _ := table[holder].([]any)
+	return objectsOf(lines)
+}
+
+// tracesHold is what the traces of a record, its declarations and its
+// withdrawals, and its table of backup keys hold: the traces are of the
+// crisis of the record; a declaration has its signature until it is
+// withdrawn, and one at most of a validator stands; the lines of an address
+// are in the order of their blocks, the key that signed before the key named.
+func tracesHold(record map[string]any) bool {
+	for holder := range record["backup_keys"].(map[string]any) {
+		lines := linesOf(record, holder)
+		named, closed := false, false // whether the level has its named line, and the line that comes after it
+		for i := 1; i < len(lines); i++ {
+			before, after := lines[i-1], lines[i]
+			if number(after["level"]) > number(before["level"]) {
+				named, closed = false, false
+				continue
+			}
+			named = named || before["role"] == "named"
+			switch {
+			case number(after["level"]) < number(before["level"]) || closed:
+				return false
+			case after["role"] == "named" && named, after["role"] == "signed" && !named:
+				return false
+			case after["role"] == "signed" && after["backup_key"] != before["backup_key"]:
+				return false
+			}
+			closed = after["role"] == "signed"
+		}
+	}
+	withdrawn := map[string]bool{}
+	for holder, entries := range record["withdrawals"].(map[string]any) {
+		for _, w := range objectsOf(entries.([]any)) {
+			withdrawn[holder+" "+fmt.Sprint(w["sequence"])] = true
+			if number(w["crisis"]) != number(record["crisis"]) {
+				return false
+			}
+		}
+	}
+	for holder, entries := range record["declarations"].(map[string]any) {
+		standing := 0
+		for _, entry := range objectsOf(entries.([]any)) {
+			d := entry["declaration"].(map[string]any)
+			if hasMember(d, "signature") {
+				standing++
+			}
+			if number(d["crisis"]) != number(record["crisis"]) || standing > 1 ||
+				hasMember(d, "signature") == withdrawn[holder+" "+fmt.Sprint(d["sequence"])] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// numbersHold is what the declarations and the withdrawals of a validator say
+// of their numbers: the withdrawals are those of 0, 1, 2 and so on, at levels
+// that grow; the declarations are of numbers that grow, each at a level that
+// is not below the withdrawal of the number before it nor above its own.
+func numbersHold(record map[string]any) bool {
+	closed := map[string][]int64{}
+	for holder, entries := range record["withdrawals"].(map[string]any) {
+		for i, w := range objectsOf(entries.([]any)) {
+			level := number(w["level"])
+			if number(w["sequence"]) != int64(i) || i > 0 && level <= closed[holder][i-1] {
+				return false
+			}
+			closed[holder] = append(closed[holder], level)
+		}
+	}
+	for holder, entries := range record["declarations"].(map[string]any) {
+		last := int64(-1)
+		for _, entry := range objectsOf(entries.([]any)) {
+			n, level := number(entry["declaration"].(map[string]any)["sequence"]), number(entry["level"])
+			known := int64(len(closed[holder]))
+			if n <= last || n > known || n > 0 && level < closed[holder][n-1] || n < known && level > closed[holder][n] {
+				return false
+			}
+			last = n
+		}
+	}
+	return true
+}
+
+// tracesHaveLines is whether each trace of a record has its lines in the
+// table of backup keys (section 9.12): what the rules of the keys read there
+// is what the declarations and the withdrawals of the crisis did.
+func tracesHaveLines(record map[string]any) bool {
+	written := func(holder string, role string, key any, holds func(level int64) bool) bool {
+		for _, line := range linesOf(record, holder) {
+			if line["role"] == role && line["backup_key"] == key && holds(number(line["level"])) {
+				return true
+			}
+		}
+		return false
+	}
+	for holder, entries := range record["declarations"].(map[string]any) {
+		for _, entry := range objectsOf(entries.([]any)) {
+			at := number(entry["level"])
+			if !written(holder, "signed", entry["backup_key"], func(level int64) bool { return level == at }) {
+				return false
+			}
+		}
+	}
+	for holder, entries := range record["withdrawals"].(map[string]any) {
+		for _, w := range objectsOf(entries.([]any)) {
+			at := number(w["level"])
+			if !written(holder, "signed", w["backup_key"], func(level int64) bool { return level <= at }) ||
+				!written(holder, "named", w["new_backup_key"], func(level int64) bool { return level == at }) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// oneOfTwoTexts is the form of a key or of a signature of scheme 2 or of
+// scheme 3, by its prefix.
+func oneOfTwoTexts(second, third schema, prefix string) schema {
+	return func(v any) string {
+		if written, isText := v.(string); isText && strings.HasPrefix(written, prefix) {
+			return third(v)
+		}
+		return second(v)
+	}
+}
+
+var (
+	anEmergencyKey       = oneOfTwoTexts(aHashText("kpk2.", 48, "bad_key"), aValidatorEmergencyKey, "kpk3.")
+	anEmergencySignature = oneOfTwoTexts(aHashSignature, aValidatorSignature, "ksig3.")
+)
+
+// emergencyKinds are the kinds of a transaction that a key of an emergency
+// signs: those of normal operation, whose rotation goes to a key of scheme
+// 2 or 3.
+var emergencyKinds = func() map[string]map[string]schema {
+	out := map[string]map[string]schema{}
+	for name, fields := range kinds {
+		out[name] = fields
+	}
+	out["rescue_key"] = map[string]schema{"params": object(map[string]field{
+		"emergency_key": required(aHashText("kpk2.", 48, "bad_key"))})}
+	out["rotate_key"] = map[string]schema{"params": object(map[string]field{"new_public_key": required(anEmergencyKey),
+		"new_backup_key": required(aBackupKey)})}
+	return out
+}()
+
+func anEmergencyTransaction(v any) string {
+	if broken := transactionOf(v, emergencyKinds, anEmergencySignature); broken != "" {
+		return broken
+	}
+	tx := v.(map[string]any)
+	if tx["kind"] == "rescue_key" && !strings.HasPrefix(textAt(tx, "signature"), "ksig2.") {
+		return "bad_signature" // a backup key signs it
+	}
+	if tx["kind"] != "rotate_key" {
+		return ""
+	}
+	scheme := textAt(mapAt(tx, "params"), "new_public_key")[3]
+	if textAt(tx, "signature")[4] != scheme || textAt(tx, "second_signature")[4] != scheme {
+		return "inconsistent"
+	}
+	return ""
+}
+
+// inAnEmergencyBlock is an object that a block of an emergency carries
+// beside its transactions, by its kind: a withdrawal comes joined to a
+// declaration, and never alone.
+func inAnEmergencyBlock(v any) string {
+	o, isObject := v.(map[string]any)
+	switch {
+	case !isObject:
+		return "wrong_type"
+	case o["kind"] == "declaration":
+		return aJoinedDeclaration(v)
+	case o["kind"] == "declaration_pair":
+		return aDeclarationPair(v)
+	case o["kind"] == "emergency_evidence":
+		return anEmergencyEvidence(v)
+	case o["kind"] == nil:
+		return "missing_field"
+	}
+	if _, isText := o["kind"].(string); !isText {
+		return "wrong_type"
+	}
+	return "bad_text"
+}
+
+var anEmergencyBlock = object(map[string]field{
+	"header": required(anEmergencyHeader), "transactions": required(listOf(anEmergencyTransaction, 0, -1)),
+	"emergency": optional(listOf(inAnEmergencyBlock, 1, -1)),
+}, func(o map[string]any) string {
+	header := mapAt(o, "header")
+	var ids, leaves [][]byte
+	size := 0
+	for _, tx := range objectsOf(listAt(o, "transactions")) {
+		ids, leaves = append(ids, transactionID(tx)), append(leaves, emergencyWitnessLeaf(tx))
+		size += transactionSize(tx)
+	}
+	if hex.EncodeToString(merkleRoot(schemaNetwork, leaves)) != header["witness_root"] ||
+		hex.EncodeToString(merkleRoot(schemaNetwork, ids)) != header["txs_root"] {
+		return "inconsistent"
+	}
+	if size > maxBlockBytes {
+		return "too_long"
+	}
+	accused := map[string]bool{}
+	if hasMember(o, "emergency") {
+		for _, item := range objectsOf(listAt(o, "emergency")) {
+			if item["kind"] != "emergency_evidence" {
+				continue
+			}
+			holder := textAt(mapAt(item, "vote_a"), "validator")
+			if accused[holder] {
+				return "inconsistent"
+			}
+			accused[holder] = true
+		}
+	}
+	return emergencyCarried(o, header, size)
+})
+
+// emergencyWitnessLeaf is the witness leaf of a transaction that a key of
+// FIPS 205 signs in an emergency (section 9.33): bit 0 of the flags says
+// that it carries the two keys of its sender, bit 2 that its signature is
+// one of SLH-DSA-SHAKE-192s, bit 3 one of SLH-DSA-SHAKE-192f.
+func emergencyWitnessLeaf(tx map[string]any) []byte {
+	written := tx["signature"].(string)
+	flags, prefix, size := byte(4), "ksig2.", 16224
+	if strings.HasPrefix(written, "ksig3.") {
+		flags, prefix, size = 8, "ksig3.", 35664
+	}
+	signature, err := decodeText(prefix, size, written)
+	if err != nil {
+		panic(err)
+	}
+	publicKey := bytesOf(tx, "public_key", "kpk1.", publicKeySize)
+	if publicKey != nil {
+		flags |= 1
+	}
+	second := bytesOf(tx, "second_signature", prefix, size)
+	if second != nil {
+		flags |= 2
+	}
+	return h("kern.witness", schemaNetwork, join(transactionID(tx), []byte{flags}, publicKey,
+		bytesOf(tx, "backup_key", "kbk1.", backupKeySize), signature, second))
+}
+
+// The header, the proposals, the votes and the certificates of a block of an
+// emergency after the first (section 9.33): the members of sections 9.6 and
+// 9.7, with a signature of scheme 3.
+var anEmergencyHeader = object(map[string]field{
+	"version": required(integer(1, 1)), "level": required(aLevel), "payload_round": required(aRound),
+	"timestamp": required(integer(0, maxInt)), "parent_hash": required(aHash), "state_root": required(aHash),
+	"txs_root": required(aHash), "witness_root": required(aHash), "draw_salt": required(hexOf(32)),
+	"proposer":       required(anAddress),
+	"emergency_root": optional(aHash), "signature": required(aValidatorSignature),
+})
+
+var anEmergencyProposal = object(map[string]field{
+	"kind": required(oneOf("propose")), "level": required(aLevel), "round": required(aRound),
+	"block_hash": required(aHash), "validator": required(anAddress), "valid_round": optional(aRound),
+	"signature": required(aValidatorSignature),
+}, validRound)
+
+var anEmergencyVote = object(map[string]field{
+	"kind": required(oneOf("preendorse", "endorse")), "level": required(aLevel), "round": required(aRound),
+	"block_hash": required(aHash), "validator": required(anAddress), "valid_round": optional(aRound),
+	"signature": required(aValidatorSignature),
+}, validRound)
+
+var anEmergencyCertificate = object(map[string]field{
+	"kind": required(oneOf("preendorse", "endorse")), "level": required(aLevel), "round": required(aRound),
+	"block_hash": required(aHash), "valid_round": optional(aRound),
+	"signatures": required(mapOf(anAddress, aValidatorSignature, 1, 1024)),
+}, validRound)
+
+var emergencySchemas = map[string]schema{
+	"declaration": aDeclaration, "withdrawal": aWithdrawal, "declaration pair": aDeclarationPair,
+	"instance vote": anInstanceVote, "instance propose message": anInstanceProposal,
+	"instance certificate": anInstanceCertificate, "emergency evidence": anEmergencyEvidence,
+	"first emergency header": aFirstHeader, "first emergency block": aFirstBlock,
+	"final first emergency block": aFinalFirstBlock, "emergency record": aRecord,
+	"emergency header": anEmergencyHeader, "emergency propose message": anEmergencyProposal,
+	"emergency vote": anEmergencyVote, "emergency certificate": anEmergencyCertificate,
+	"emergency transaction": anEmergencyTransaction, "emergency block": anEmergencyBlock,
+}
+
+// What each kind of signed object is signed in, and what it leaves out of what it signs.
+var emergencyPurposes = map[string]string{"declaration": "kern.emergency", "withdrawal": "kern.withdraw",
+	"propose": "kern.propose", "preendorse": "kern.preendorse", "endorse": "kern.endorse", "header": "kern.header"}
+
+// hashVerifies verifies a signature of FIPS 205 written as a text, with a
+// key written as a text, for a purpose: the parameter set is the one the
+// prefix of the key says, and a key of an emergency signs in its purposes
+// alone, a backup key in its own.
+func hashVerifies(key, signature string, message []byte, purpose string, network []byte) bool {
+	var name, sigPrefix string
+	var allowed []string
+	switch {
+	case strings.HasPrefix(key, "kbk1."):
+		name, sigPrefix, allowed = "SLH-DSA-SHAKE-192s", "ksig2.", backupPurposes
+	case strings.HasPrefix(key, "kpk2."):
+		name, sigPrefix, allowed = "SLH-DSA-SHAKE-192s", "ksig2.", purposes
+	case strings.HasPrefix(key, "kpk3."):
+		name, sigPrefix, allowed = "SLH-DSA-SHAKE-192f", "ksig3.", append(append([]string{}, purposes...),
+			validatorPurposes...)
+	default:
+		return false
+	}
+	public, err := decodeText(key[:5], 48, key)
+	if err != nil || !has(allowed, purpose) {
+		return false
+	}
+	size := map[string]int{"ksig2.": 16224, "ksig3.": 35664}[sigPrefix]
+	raw, err := decodeText(sigPrefix, size, signature)
+	return err == nil && slhVerify(name, message, signingContext(purpose, network), raw, public)
+}
+
+// resolved is a value of the vectors with each text "@name" replaced by
+// the object of that name, itself resolved.
+func resolved(v any, objects map[string]any) any {
+	switch t := v.(type) {
+	case string:
+		if strings.HasPrefix(t, "@") {
+			return resolved(objects[t[1:]].(map[string]any)["object"], objects)
+		}
+		return t
+	case []any:
+		out := make([]any, len(t))
+		for i, item := range t {
+			out[i] = resolved(item, objects)
+		}
+		return out
+	case map[string]any:
+		out := map[string]any{}
+		for name, item := range t {
+			out[name] = resolved(item, objects)
+		}
+		return out
+	}
+	return v
+}
+
+// madeOf is the object of a case: its object, with each of its changes.
+func madeOf(c map[string]any, objects map[string]any) any {
+	value := resolved(c["object"], objects)
+	for _, item := range c["changes"].([]any) {
+		change := item.(map[string]any)
+		at := change["at"].([]any)
+		place := value.(map[string]any)
+		for _, step := range at[:len(at)-1] {
+			place = place[step.(string)].(map[string]any)
+		}
+		last := at[len(at)-1].(string)
+		if gone, _ := change["gone"].(bool); gone {
+			delete(place, last)
+		} else {
+			place[last] = resolved(change["value"], objects)
+		}
+	}
+	return value
+}
+
+// withRegistry is a state where the key registry of each address given is
+// the one given, the state of a case of `judged`.
+func withRegistry(state map[string]any, given map[string]any) map[string]any {
+	registry := map[string]any{}
+	for holder, entries := range state["keys"].(map[string]any) {
+		registry[holder] = entries
+	}
+	for holder, entries := range given {
+		registry[holder] = entries
+	}
+	return withMember(state, "keys", registry)
+}
+
+// withMember is a state with a value in place of one of its members.
+func withMember(state map[string]any, member string, given any) map[string]any {
+	out := map[string]any{}
+	for name, value := range state {
+		out[name] = value
+	}
+	out[member] = given
+	return out
+}
+
+// The rules of a state, written from section 9.31.
+
+func validatorsAt(state map[string]any) map[string]bool {
+	out := map[string]bool{}
+	for _, entry := range state["validators"].([]any) {
+		out[entry.(map[string]any)["address"].(string)] = true
+	}
+	return out
+}
+
+// silencedIn is whether a pair has silenced a validator in the crisis of
+// the record: a silence holds for the crisis of its pair alone.
+func silencedIn(record map[string]any, holder string) bool {
+	for _, item := range record["silenced"].([]any) {
+		silence := item.(map[string]any)
+		if silence["validator"] == holder && number(silence["crisis"]) == number(record["crisis"]) {
+			return true
+		}
+	}
+	return false
+}
+
+func listedIn(list any, name string) bool {
+	for _, item := range list.([]any) {
+		if item == name {
+			return true
+		}
+	}
+	return false
+}
+
+// countingKey is a key that can count for an address, from a level, and the
+// moment it was recorded, the level of a block and its step: the first step,
+// 0, for a key that a withdrawal names; for an entry of the registry, 1, the
+// transactions of the block before its `from`. The first entry of an address,
+// which its block or the genesis records with its own level, is given the
+// same moment as the others: it comes before what the address records after
+// it. No two keys of a record have one moment (section 9.31). A wait that
+// ends above the highest level there is still fits 64 bits without a sign.
+type countingKey struct {
+	start uint64
+	block int64
+	step  int
+	key   string
+}
+
+// after is whether a key was recorded after another one.
+func (k countingKey) after(other countingKey) bool {
+	return k.block > other.block || k.block == other.block && k.step > other.step
+}
+
+// countingKeys are the keys that can count for an address: the keys of the
+// registry, from the end of their wait for those that wait, but a key that
+// waited when the scheme which authorized it was retired, or in a block that
+// took a declaration of the address; and the keys that withdrawals named,
+// from the level after their block. The table of the record says both, in
+// every crisis. An entry without a backup key counts as the others do, with
+// no key.
+func countingKeys(state, record map[string]any, holder string) []countingKey {
+	delay := uint64(number(state["constants"].(map[string]any)["backup_key_delay_blocks"]))
+	out := []countingKey{}
+	declaredAfter := []uint64{}
+	for _, line := range linesOf(record, holder) {
+		if line["role"] == "signed" {
+			declaredAfter = append(declaredAfter, uint64(number(line["level"]))+1)
+		}
+	}
+	registry, _ := state["keys"].(map[string]any)[holder].([]any)
+	entries := objectsOf(registry)
+	for position, entry := range entries {
+		from, start := uint64(number(entry["from"])), uint64(number(entry["from"]))
+		killed := false
+		if scheme := waitedFor(entries, position); scheme != 0 {
+			start += delay
+			cuts := declaredAfter
+			for _, status := range objectsOf(state["schemes"].([]any)) {
+				if number(status["scheme"]) == int64(scheme) && status["status"] == "retired" {
+					cuts = append(cuts[:len(cuts):len(cuts)], uint64(number(status["retired_at"])))
+				}
+			}
+			for _, cut := range cuts {
+				killed = killed || from <= cut && cut <= start
+			}
+		}
+		if !killed {
+			key, _ := entry["backup_key"].(string)
+			out = append(out, countingKey{start, int64(from) - 1, 1, key})
+		}
+	}
+	for _, line := range linesOf(record, holder) {
+		if level := number(line["level"]); line["role"] == "named" {
+			out = append(out, countingKey{uint64(level) + 1, level, 0, line["backup_key"].(string)})
+		}
+	}
+	return out
+}
+
+// emergencyBackupKey is the backup key of an address at a level: of the keys
+// that count at that level, the one recorded last, or none, as when the
+// entry recorded last has no backup key.
+func emergencyBackupKey(state, record map[string]any, holder string, level int64) string {
+	best, found := countingKey{}, false
+	for _, c := range countingKeys(state, record, holder) {
+		if c.start <= uint64(level) && (!found || c.after(best)) {
+			best, found = c, true
+		}
+	}
+	return best.key
+}
+
+func withdrawnIn(record map[string]any, holder string, crisis int64) int64 {
+	count := int64(0)
+	withdrawals, _ := record["withdrawals"].(map[string]any)[holder].([]any)
+	for _, item := range withdrawals {
+		if number(item.(map[string]any)["crisis"]) == crisis {
+			count++
+		}
+	}
+	return count
+}
+
+// hadBackupKey is whether a backup key has counted for an address at a
+// level at most `level`: one of the keys that can count, from that level
+// or before, or one that has signed.
+func hadBackupKey(state, record map[string]any, holder, key string, level int64) bool {
+	if hasSigned(record, holder, key) {
+		return true
+	}
+	for _, c := range countingKeys(state, record, holder) {
+		if c.start <= uint64(level) && c.key == key {
+			return true
+		}
+	}
+	return false
+}
+
+// hasSigned is whether a backup key signed a declaration of an address that
+// a block took, in any crisis: it authorizes nothing new.
+func hasSigned(record map[string]any, holder, key string) bool {
+	for _, line := range linesOf(record, holder) {
+		if line["role"] == "signed" && line["backup_key"] == key {
+			return true
+		}
+	}
+	return false
+}
+
+// lastRegime is the regime a state is in.
+func lastRegime(state map[string]any) any {
+	history := objectsOf(state["regimes"].([]any))
+	return history[len(history)-1]["regime"]
+}
+
+func emergencyDeclarationRule(state, record, d map[string]any, level int64) string {
+	return declarationSignedBy(state, record, d, func() string {
+		return emergencyBackupKey(state, record, d["validator"].(string), level)
+	})
+}
+
+// entryOfDRule judges an entry of D on the state after P: the withdrawal
+// joined to it first, then the declaration, on a record in which the
+// withdrawal is recorded, with the backup key that the withdrawal names. It
+// gives the rule that is broken, and the member of the entry.
+func entryOfDRule(state, record, entry map[string]any) (string, string) {
+	return declarationWithItsWithdrawalRule(state, record, entry, levelOfD(state, record, entry),
+		levelAt(state, "level")+1)
+}
+
+// lateDeclarationRule judges a declaration in the block of a level, of an
+// emergency after its first block (section 9.36): that of a validator whose
+// last key of the registry is an emergency key is refused, then the rules are
+// those of an entry of D.
+func lateDeclarationRule(state, record, entry map[string]any, level uint64) string {
+	entries := objectsOf(listAt(mapAt(state, "keys"), textAt(entry, "validator")))
+	if lastRegime(state) == "emergency" && len(entries) > 0 &&
+		strings.HasPrefix(textAt(entries[len(entries)-1], "public_key"), "kpk3.") {
+		return "declared_already"
+	}
+	broken, _ := declarationWithItsWithdrawalRule(state, record, entry, int64(level), level)
+	return broken
+}
+
+// declarationWithItsWithdrawalRule judges a declaration that may join a
+// withdrawal: `level` is the one at which its backup key is read, `block` that
+// of the block that takes it.
+func declarationWithItsWithdrawalRule(state, record, entry map[string]any, level int64, block uint64) (string, string) {
+	if !hasMember(entry, "withdrawal") {
+		return emergencyDeclarationRule(state, record, entry, level), ""
+	}
+	withdrawal, holder := mapAt(entry, "withdrawal"), textAt(entry, "validator")
+	if broken := withdrawalRule(state, record, withdrawal, level, true); broken != "" {
+		return broken, ".withdrawal"
+	}
+	after := map[string]any{}
+	for name, value := range record {
+		after[name] = value
+	}
+	for _, name := range []string{"declarations", "withdrawals", "backup_keys"} {
+		mine := map[string]any{}
+		if entries, given := mapAt(record, name)[holder]; given {
+			mine[holder] = deepCopy(entries)
+		}
+		after[name] = mine
+	}
+	recordWithdrawal(after, withdrawal, block, emergencyBackupKey(state, record, holder, level))
+	return declarationSignedBy(state, after, entry, func() string { return textAt(withdrawal, "new_backup_key") }), ""
+}
+
+// declarationSignedBy gives the first rule of a declaration that is broken,
+// the key that signs it being the one a function gives, or none.
+func declarationSignedBy(state, record, d map[string]any, signer func() string) string {
+	holder := d["validator"].(string)
+	crisis := number(record["crisis"])
+	switch {
+	case !validatorsAt(state)[holder]:
+		return "outside_the_validators"
+	case number(d["crisis"]) != crisis:
+		return "not_this_crisis"
+	case lastRegime(state) == "exit":
+		return "after_the_exit"
+	case silencedIn(record, holder):
+		return "silenced"
+	case number(d["sequence"]) != withdrawnIn(record, holder, crisis):
+		return "wrong_sequence"
+	}
+	signed := without(d, "signature", "withdrawal")
+	included, _ := record["declarations"].(map[string]any)[holder].([]any)
+	stands, kept := false, false
+	for _, item := range included {
+		declaration := item.(map[string]any)["declaration"].(map[string]any)
+		kept = kept || bytes.Equal(without(declaration, "signature"), signed)
+		stands = stands || hasMember(declaration, "signature") && number(declaration["crisis"]) == crisis
+	}
+	key := signer()
+	if key == "" {
+		return "no_backup_key"
+	}
+	if !kept && hasSigned(record, holder, key) {
+		return "backup_key_spent"
+	}
+	if !kept && stands {
+		return "declared_already"
+	}
+	if !hashVerifies(key, d["signature"].(string), signed, "kern.emergency", schemaNetwork) {
+		return "wrong_backup_signature"
+	}
+	return ""
+}
+
+func emergencyWithdrawalRule(state, record, w map[string]any, level int64) string {
+	return withdrawalRule(state, record, w, level, false)
+}
+
+// withdrawalRule judges a withdrawal, alone or joined to a declaration: an
+// emergency takes no withdrawal alone.
+func withdrawalRule(state, record, w map[string]any, level int64, joined bool) string {
+	holder, crisis := w["validator"].(string), number(w["crisis"])
+	if !validatorsAt(state)[holder] {
+		return "outside_the_validators"
+	}
+	if crisis != number(record["crisis"]) {
+		return "not_this_crisis"
+	}
+	if lastRegime(state) != "normal" && !joined {
+		return "in_emergency"
+	}
+	withdrawals, _ := record["withdrawals"].(map[string]any)[holder].([]any)
+	if withdrawnIn(record, holder, crisis) >= 64 {
+		return "withdrawals_full"
+	}
+	for _, item := range withdrawals {
+		earlier := item.(map[string]any)
+		if number(earlier["crisis"]) == crisis && number(earlier["sequence"]) == number(w["sequence"]) {
+			return "withdrawn_already"
+		}
+	}
+	if number(w["sequence"]) != withdrawnIn(record, holder, crisis) {
+		return "wrong_sequence"
+	}
+	if hadBackupKey(state, record, holder, w["new_backup_key"].(string), level) {
+		return "known_backup_key"
+	}
+	declaration := w["declaration"].(map[string]any)
+	if broken := emergencyDeclarationRule(state, record, declaration, level); broken != "" {
+		return broken
+	}
+	if !hashVerifies(declaration["emergency_key"].(string), w["signature"].(string),
+		without(w, "signature", "declaration"), "kern.withdraw", schemaNetwork) {
+		return "wrong_withdrawal_signature"
+	}
+	return ""
+}
+
+// declaredWith is whether the record holds, of its crisis, a declaration
+// that a backup key signed: one a block included, or one that a withdrawal
+// withdrew.
+func declaredWith(record map[string]any, holder, key string) bool {
+	crisis := number(record["crisis"])
+	included, _ := record["declarations"].(map[string]any)[holder].([]any)
+	for _, item := range included {
+		entry := item.(map[string]any)
+		if entry["backup_key"] == key && number(entry["declaration"].(map[string]any)["crisis"]) == crisis {
+			return true
+		}
+	}
+	withdrawals, _ := record["withdrawals"].(map[string]any)[holder].([]any)
+	for _, item := range withdrawals {
+		w := item.(map[string]any)
+		if number(w["crisis"]) == crisis && w["backup_key"] == key {
+			return true
+		}
+	}
+	return false
+}
+
+func emergencyPairRule(state, record, pair map[string]any, level int64) string {
+	first, second := pair["first"].(map[string]any), pair["second"].(map[string]any)
+	holder, key := first["validator"].(string), pair["backup_key"].(string)
+	switch {
+	case !validatorsAt(state)[holder]:
+		return "outside_the_validators"
+	case number(first["crisis"]) != number(record["crisis"]) || number(second["crisis"]) != number(record["crisis"]):
+		return "not_this_crisis"
+	case !hadBackupKey(state, record, holder, key, level):
+		return "not_its_backup_key"
+	case emergencyBackupKey(state, record, holder, level) != key && !declaredWith(record, holder, key):
+		return "not_its_backup_key"
+	case silencedIn(record, holder):
+		return "silenced_already"
+	}
+	for _, d := range []map[string]any{first, second} {
+		if !hashVerifies(key, d["signature"].(string), without(d, "signature"), "kern.emergency", schemaNetwork) {
+			return "wrong_backup_signature"
+		}
+	}
+	return ""
+}
+
+func instanceProposerOf(state map[string]any, crisis, round int64) string {
+	validators := state["validators"].([]any)
+	return validators[(crisis-1+round)%int64(len(validators))].(map[string]any)["address"].(string)
+}
+
+func keyInD(declarations []any, holder string) string {
+	for _, item := range declarations {
+		if d := item.(map[string]any); d["validator"] == holder {
+			return d["emergency_key"].(string)
+		}
+	}
+	return ""
+}
+
+func instanceMessageRule(state, record, block, m map[string]any) string {
+	declarations := block["declarations"].([]any)
+	holder := m["validator"].(string)
+	switch {
+	case number(m["crisis"]) != number(record["crisis"]):
+		return "not_this_crisis"
+	case m["block_hash"] != blockHash(block["header"].(map[string]any)):
+		return "not_its_block"
+	case silencedIn(record, holder):
+		return "silenced"
+	case m["kind"] == "propose" && holder != instanceProposerOf(state, number(m["crisis"]), number(m["round"])):
+		return "not_its_turn"
+	}
+	key := keyInD(declarations, holder)
+	if key == "" {
+		return "not_in_d"
+	}
+	if !hashVerifies(key, m["signature"].(string), without(m, "signature"), emergencyPurposes[m["kind"].(string)],
+		schemaNetwork) {
+		return "wrong_instance_signature"
+	}
+	return ""
+}
+
+func emergencyEvidenceRule(state, record, evidence map[string]any, level uint64) string {
+	vote, place := mapAt(evidence, "vote_a"), "crisis"
+	if lastRegime(state) == "normal" {
+		return "not_this_crisis"
+	}
+	at := lastDeparture(state) + 1 // where a vote of the instance is read: at the level after the first emergency block
+	if hasMember(vote, "level") {
+		place = "level" // two votes of a block of the emergency after the first
+		if levelAt(vote, "level") < at || levelAt(vote, "level") > level {
+			return "not_this_crisis"
+		}
+		at = levelAt(vote, "level")
+	} else if number(vote["crisis"]) != number(record["crisis"]) {
+		return "not_this_crisis"
+	}
+	punished := objectsOf(listAt(record, "punished"))
+	faults := 0 // those of this validator: each has 16 of the crisis at most
+	for _, offence := range punished {
+		if offence["validator"] == vote["validator"] {
+			faults++
+		}
+		same := hasMember(offence, place)
+		for _, name := range []string{"validator", "kind", place, "round"} {
+			same = same && sameValue(offence[name], vote[name])
+		}
+		if same {
+			return "punished_already"
+		}
+	}
+	if faults >= 16 {
+		return "faults_full"
+	}
+	key := currentText(state, textAt(vote, "validator"), at) // the one key that a vote of that level counts by
+	for _, name := range []string{"vote_a", "vote_b"} {
+		each := mapAt(evidence, name)
+		if !strings.HasPrefix(key, "kpk3.") || !hashVerifies(key, textAt(each, "signature"), without(each, "signature"),
+			emergencyPurposes[textAt(each, "kind")], schemaNetwork) {
+			return "wrong_instance_signature"
+		}
+	}
+	return ""
+}
+
+// levelOfD is the level at which the backup key of a declaration of D is
+// read: the level of P, or the level after it for a validator whose
+// withdrawal block P included, whose new backup key counts from there.
+func levelOfD(state, record map[string]any, item any) int64 {
+	level := number(state["level"])
+	withdrawals, _ := record["withdrawals"].(map[string]any)[item.(map[string]any)["validator"].(string)].([]any)
+	for _, withdrawal := range withdrawals {
+		if number(withdrawal.(map[string]any)["level"]) == level {
+			return level + 1
+		}
+	}
+	return level
+}
+
+func firstBlockRule(state, parent, record, block map[string]any) (string, string) {
+	header, declarations := block["header"].(map[string]any), block["declarations"].([]any)
+	switch {
+	case number(header["level"]) != number(state["level"])+1:
+		return "not_after_p", "header.level"
+	case header["parent_hash"] != blockHash(parent):
+		return "not_on_p", "header.parent_hash"
+	case number(header["crisis"]) != number(record["crisis"]):
+		return "not_this_crisis", "header.crisis"
+	case header["previous_checkpoint"] != record["checkpoint"]:
+		return "wrong_checkpoint", "header.previous_checkpoint"
+	}
+	minimum := number(state["constants"].(map[string]any)["min_block_seconds"])
+	if number(header["timestamp"]) < number(parent["timestamp"])+minimum {
+		return "too_close_to_p", "header.timestamp"
+	}
+	proposer := header["proposer"].(string)
+	if proposer != instanceProposerOf(state, number(header["crisis"]), number(header["payload_round"])) {
+		return "not_its_turn", "header.proposer"
+	}
+	key := keyInD(declarations, proposer)
+	if key == "" {
+		return "not_in_d", "header.proposer"
+	}
+	// The entry of the proposer, its header, then the others: a block it did not sign costs four signatures at most.
+	order := []int{}
+	for position, item := range declarations {
+		if textAt(item.(map[string]any), "validator") == proposer {
+			order = append([]int{position}, order...)
+		} else {
+			order = append(order, position)
+		}
+	}
+	for rank, position := range order {
+		d := declarations[position].(map[string]any)
+		if broken, member := entryOfDRule(state, record, d); broken != "" {
+			return broken, fmt.Sprintf("declarations.%d%s", position, member)
+		}
+		if hasHad(mapAt(state, "keys"), textAt(d, "validator"), textAt(d, "emergency_key")) {
+			return "known_emergency_key", fmt.Sprintf("declarations.%d", position)
+		}
+		if rank == 0 && !hashVerifies(key, header["signature"].(string), without(header, "signature"), "kern.header",
+			schemaNetwork) {
+			return "wrong_first_header_signature", "header.signature"
+		}
+	}
+	return "", ""
+}
+
+func finalFirstBlockRule(state, parent, record, final map[string]any) (string, string) {
+	block, certificate := final["block"].(map[string]any), final["certificate"].(map[string]any)
+	if !certifiesFirst(certificate, block["header"].(map[string]any)) {
+		return "not_its_certificate", "certificate"
+	}
+	if rule, where := firstBlockRule(state, parent, record, block); rule != "" {
+		return rule, where
+	}
+	signatures := certificate["signatures"].(map[string]any)
+	declarations := block["declarations"].([]any)
+	for _, holder := range sortedNames(signatures) {
+		if silencedIn(record, holder) {
+			return "silenced", "certificate.signatures." + holder
+		}
+		if keyInD(declarations, holder) == "" {
+			return "not_in_d", "certificate.signatures." + holder
+		}
+	}
+	for _, holder := range sortedNames(signatures) {
+		vote := map[string]any{"kind": certificate["kind"], "crisis": certificate["crisis"],
+			"round": certificate["round"], "block_hash": certificate["block_hash"], "validator": holder}
+		if !hashVerifies(keyInD(declarations, holder), signatures[holder].(string), without(vote), "kern.endorse",
+			schemaNetwork) {
+			return "wrong_instance_signature", "certificate.signatures." + holder
+		}
+	}
+	return "", ""
+}
+
+// checkEmergency reads the member "emergency" of the vectors of the profile.
+func checkEmergency(raw []byte, network, other []byte) (int, int, int) {
+	var whole map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&whole); err != nil {
+		panic(err)
+	}
+	e := whole["emergency"].(map[string]any)
+	reader := schemaNetwork
+	schemaNetwork = network
+	defer func() { schemaNetwork = reader }()
+	message := unhex(e["message"].(string))
+
+	// The text forms.
+	decoders := map[string]func(string) error{
+		"account_emergency_key":   func(t string) error { _, err := decodeText("kpk2.", 48, t); return err },
+		"validator_emergency_key": func(t string) error { _, err := decodeText("kpk3.", 48, t); return err },
+		"account_signature":       func(t string) error { _, err := decodeText("ksig2.", 16224, t); return err },
+		"validator_signature":     func(t string) error { _, err := decodeText("ksig3.", 35664, t); return err },
+	}
+	forms := e["text_forms"].(map[string]any)
+	for _, item := range forms["accepted"].([]any) {
+		c := item.(map[string]any)
+		size := int(number(c["bytes"]))
+		data := pattern(size, int(number(c["factor"])), int(number(c["offset"])))
+		prefix := map[string]string{"account_emergency_key": "kpk2.", "validator_emergency_key": "kpk3.",
+			"account_signature": "ksig2.", "validator_signature": "ksig3."}[c["kind"].(string)]
+		check("text of an emergency, "+c["kind"].(string), textOf(prefix, data) == c["text"] &&
+			decoders[c["kind"].(string)](c["text"].(string)) == nil)
+	}
+	for _, item := range forms["refused"].([]any) {
+		c := item.(map[string]any)
+		check("refused, the text of an emergency: "+c["kind"].(string)+", "+c["why"].(string),
+			decoders[c["kind"].(string)](c["text"].(string)) != nil)
+	}
+
+	// The signatures, each in its purpose alone, on one network.
+	signatures := e["signatures"].([]any)
+	for _, item := range signatures {
+		c := item.(map[string]any)
+		for _, purpose := range every {
+			check(fmt.Sprintf("signature of a %s key, verified for %s", c["key"], purpose),
+				hashVerifies(c["public_key"].(string), c["signature"].(string), message, purpose, network) ==
+					(purpose == c["purpose"]))
+		}
+		check(fmt.Sprintf("signature of a %s key, on another network", c["key"]),
+			!hashVerifies(c["public_key"].(string), c["signature"].(string), message, c["purpose"].(string), other))
+	}
+
+	// Signatures drawn at random, and each of them changed by one byte.
+	drawn := e["random"].(map[string]any)
+	key, _ := decodeText("kpk3.", 48, drawn["public_key"].(string))
+	otherKey, _ := decodeText("kpk3.", 48, drawn["other_key"].(string))
+	samples := drawn["signatures"].([]any)
+	for i, item := range samples {
+		c := item.(map[string]any)
+		raw, _ := decodeText("ksig3.", 35664, c["signature"].(string))
+		check(fmt.Sprintf("signature drawn at random %d", i),
+			slhVerify("SLH-DSA-SHAKE-192f", unhex(c["message"].(string)), unhex(c["context"].(string)), raw, key))
+	}
+	long := drawn["long_context"].(map[string]any)
+	longContext, longMessage := unhex(long["context"].(string)), unhex(long["message"].(string))
+	longSignature, _ := decodeText("ksig3.", 35664, long["signature"].(string))
+	check("a signature over a context of 256 bytes and a message, with no context",
+		slhVerify("SLH-DSA-SHAKE-192f", join(longContext, longMessage), nil, longSignature, key))
+	check("the same signature over the message with that context of 256 bytes, refused",
+		!slhVerify("SLH-DSA-SHAKE-192f", longMessage, longContext, longSignature, key))
+	changes := drawn["changed"].([]any)
+	for _, item := range changes {
+		c := item.(map[string]any)
+		sample := samples[number(c["of"])].(map[string]any)
+		msg, ctx := unhex(sample["message"].(string)), unhex(sample["context"].(string))
+		raw, _ := decodeText("ksig3.", 35664, sample["signature"].(string))
+		verifying, at := key, number(c["byte"])
+		switch c["what"] {
+		case "randomizer", "fors", "hypertree":
+			raw[at] ^= 1
+		case "message":
+			msg[at] ^= 1
+		case "context":
+			ctx[at] ^= 1
+		default:
+			verifying = otherKey
+		}
+		check(fmt.Sprintf("signature drawn at random %d, changed in its %s", number(c["of"]), c["what"]),
+			!slhVerify("SLH-DSA-SHAKE-192f", msg, ctx, raw, verifying))
+	}
+
+	// The objects: of their schema, with what they sign, verified in their purpose alone.
+	objects := e["objects"].(map[string]any)
+	for _, name := range sortedNames(objects) {
+		entry := objects[name].(map[string]any)
+		value := resolved(entry["object"], objects)
+		schemaName := entry["schema"].(string)
+		check("object of an emergency of its schema: "+name, emergencySchemas[schemaName](value) == "")
+		if signs, signed := entry["signs"].(string); signed {
+			o := value.(map[string]any)
+			part, leftOut, signature := o, []string{"signature"}, ""
+			if schemaName == "first emergency block" {
+				part = o["header"].(map[string]any)
+			}
+			if schemaName == "withdrawal" {
+				leftOut = append(leftOut, "declaration")
+			}
+			if schemaName == "emergency transaction" {
+				leftOut = witnessFields
+			}
+			signature = part["signature"].(string)
+			check("what is signed in "+name, same(without(part, leftOut...), signs))
+			for _, purpose := range every {
+				verified := hashVerifies(entry["key"].(string), signature, unhex(signs), purpose, network)
+				check(fmt.Sprintf("the signature of %s, verified for %s", name, purpose),
+					verified == (purpose == entry["purpose"]))
+			}
+		}
+	}
+
+	// The first emergency block: its roots, its hash and its short fingerprint; the proposers of the instance.
+	block := resolved(objects["first block"].(map[string]any)["object"], objects).(map[string]any)
+	header := block["header"].(map[string]any)
+	values := e["first_block"].(map[string]any)
+	written := strings.ToLower(base32.StdEncoding.EncodeToString(unhex(blockHash(header))[:20]))
+	groups := []string{}
+	for i := 0; i < 32; i += 4 {
+		groups = append(groups, written[i:i+4])
+	}
+	check("the hash of the first emergency block", blockHash(header) == values["hash"])
+	check("the short fingerprint of the first emergency block", strings.Join(groups, " ") == values["fingerprint"])
+	check("the root of D", rootOf(block["declarations"].([]any)) == values["declarations_root"])
+	check("the root of the headers", rootOf(block["headers"].([]any)) == values["headers_root"])
+	// A block of an emergency after the first: the hash of section 9.7, which its messages and its certificate
+	// name, each vote of the certificate verified with the key of its validator in D.
+	later := resolved(objects["emergency header"].(map[string]any)["object"], objects).(map[string]any)
+	laterHash := blockHash(later)
+	check("the hash of a block of an emergency after the first", laterHash == e["later_block"].(map[string]any)["hash"])
+	check("a block of an emergency after the first, on the first block", later["parent_hash"] == blockHash(header))
+	laterCertificate := resolved(objects["emergency certificate"].(map[string]any)["object"], objects).(map[string]any)
+	check("the certificate of a block of an emergency after the first names it",
+		laterCertificate["block_hash"] == laterHash)
+	for _, holder := range sortedNames(laterCertificate["signatures"].(map[string]any)) {
+		vote := map[string]any{"kind": laterCertificate["kind"], "level": laterCertificate["level"],
+			"round": laterCertificate["round"], "block_hash": laterHash, "validator": holder}
+		signature := laterCertificate["signatures"].(map[string]any)[holder].(string)
+		check("the vote under "+holder+" in the certificate of a block of an emergency",
+			hashVerifies(keyInD(block["declarations"].([]any), holder), signature, without(vote), "kern.endorse", network))
+	}
+	// The pre endorsements of a block proposed again, in the instance and after it: the vote under an address has the
+	// valid round of the certificate, and without it nothing verifies.
+	for _, name := range []string{"certificate of a block proposed again", "emergency certificate of a block proposed again"} {
+		lock := resolved(objects[name].(map[string]any)["object"], objects).(map[string]any)
+		for _, holder := range sortedNames(lock["signatures"].(map[string]any)) {
+			vote := map[string]any{"validator": holder}
+			for member, value := range lock {
+				if member != "signatures" {
+					vote[member] = value
+				}
+			}
+			key, signature := keyInD(block["declarations"].([]any), holder), lock["signatures"].(map[string]any)[holder].(string)
+			check("the vote under "+holder+" in the "+name,
+				hashVerifies(key, signature, without(vote), "kern.preendorse", network) &&
+					!hashVerifies(key, signature, without(vote, "valid_round"), "kern.preendorse", network))
+		}
+	}
+	// Transactions that a key of an emergency signs: what each signs, in its purpose alone, the second signature
+	// of a rotation, by its new key, its witness leaf, and the root of those leaves.
+	witnesses := e["witnesses"].(map[string]any)
+	leaves := [][]byte{}
+	for _, item := range witnesses["transactions"].([]any) {
+		c := item.(map[string]any)
+		tx := c["transaction"].(map[string]any)
+		check("what a transaction of an emergency signs: "+c["why"].(string), same(without(tx, witnessFields...),
+			c["signs"].(string)))
+		for _, purpose := range every {
+			check(fmt.Sprintf("the signature of a transaction of an emergency, verified for %s: %s", purpose,
+				c["why"]), hashVerifies(c["key"].(string), tx["signature"].(string), unhex(c["signs"].(string)),
+				purpose, network) == (purpose == c["purpose"]))
+			if second, turns := tx["second_signature"].(string); turns {
+				check(fmt.Sprintf("the second signature of a transaction of an emergency, verified for %s: %s", purpose,
+					c["why"]), hashVerifies(textAt(mapAt(tx, "params"), "new_public_key"), second,
+					unhex(c["signs"].(string)), purpose, network) == (purpose == "kern.rotate"))
+			}
+		}
+		leaf := emergencyWitnessLeaf(tx)
+		check("the witness leaf of a transaction of an emergency: "+c["why"].(string), same(leaf, c["leaf"].(string)))
+		leaves = append(leaves, leaf)
+	}
+	check("the root of the witness leaves of an emergency", same(merkleRoot(network, leaves), witnesses["root"].(string)))
+	world := e["world"].(map[string]any)
+	state, parent := world["state"].(map[string]any), world["parent"].(map[string]any)
+	for _, item := range e["proposers"].([]any) {
+		c := item.(map[string]any)
+		check(fmt.Sprintf("the proposer of round %s of crisis %s", c["round"], c["crisis"]),
+			instanceProposerOf(state, number(c["crisis"]), number(c["round"])) == c["proposer"])
+	}
+
+	// The forms that are refused, and the objects judged on the state after P.
+	refused := e["refused"].([]any)
+	for _, item := range refused {
+		c := item.(map[string]any)
+		check("refused, an object of an emergency: "+c["why"].(string),
+			emergencySchemas[c["schema"].(string)](madeOf(c, objects)) == c["rule"])
+	}
+	judged := e["judged"].([]any)
+	for _, item := range judged {
+		c := item.(map[string]any)
+		state := state
+		if given, ok := c["keys"].(map[string]any); ok {
+			state = withRegistry(state, given)
+		}
+		for _, member := range []string{"regimes", "schemes"} {
+			if given, ok := c[member].([]any); ok {
+				state = withMember(state, member, given)
+			}
+		}
+		kept := map[string]any{}
+		for name, value := range world["record"].(map[string]any) {
+			kept[name] = value
+		}
+		for name, value := range resolved(c["record"], objects).(map[string]any) {
+			kept[name] = value
+		}
+		value := madeOf(c, objects).(map[string]any)
+		rule, where := "", ""
+		switch c["rule_of"] {
+		case "declaration":
+			rule = emergencyDeclarationRule(state, kept, value, number(c["level"]))
+		case "withdrawal":
+			rule = emergencyWithdrawalRule(state, kept, value, number(c["level"]))
+		case "pair":
+			rule = emergencyPairRule(state, kept, value, number(c["level"]))
+		case "instance message":
+			rule = instanceMessageRule(state, kept, block, value)
+		case "evidence":
+			at := uint64(number(state["level"])) + 1
+			if hasMember(c, "level") {
+				at = levelAt(c, "level")
+			}
+			rule = emergencyEvidenceRule(state, kept, value, at)
+		case "first block":
+			rule, where = firstBlockRule(state, parent, kept, value)
+		case "final first block":
+			rule, where = finalFirstBlockRule(state, parent, kept, value)
+		}
+		expected, _ := c["rule"].(string)
+		wantWhere, _ := c["where"].(string)
+		check("judged on the state after P: "+c["why"].(string), rule == expected && where == wantWhere)
+	}
+	// The validators whose hybrid signature a block that carries withdrawals counts.
+	lifts := e["lifting"].([]any)
+	for _, item := range lifts {
+		c := item.(map[string]any)
+		kept := map[string]any{}
+		for name, value := range world["record"].(map[string]any) {
+			kept[name] = value
+		}
+		for name, value := range resolved(c["record"], objects).(map[string]any) {
+			kept[name] = value
+		}
+		found := liftedBy(withMember(state, "emergency", kept), madeOf(c, objects).(map[string]any))
+		names := []any{}
+		for _, name := range sortedNames(asSet(found.holders)) {
+			names = append(names, name)
+		}
+		mine, _ := canonicalJSON(names)
+		theirs, _ := canonicalJSON(c["lifts"])
+		check("lifted by a block: "+c["why"].(string), bytes.Equal(mine, theirs) && found.block == c["block_hash"])
+	}
+	return len(signatures) + len(samples) + len(objects) + len(leaves), len(changes),
+		len(refused) + len(judged) + len(lifts)
+}
+
+// asSet is a set of names as the map whose names it is.
+func asSet(names map[string]bool) map[string]any {
+	out := map[string]any{}
+	for name := range names {
+		out[name] = true
+	}
+	return out
+}
+
+// ---------------------------------------------------------------- the passages between the regimes
+//
+// The closed table of section 9.34: from which regime to which, whether it
+// comes after a crisis (-1: before any, 1: after one, 0: either way), what
+// authorizes it, nothing for a line that is reserved, and whether it retires
+// the scheme of every day.
+
+var passageTable = []struct {
+	name, from, to string
+	when           int
+	authority      string
+	retires        bool
+}{
+	{"departure", "normal", "emergency", -1, "final_first_block", true},
+	{"exit", "emergency", "exit", 0, "exit_votes", false},
+	{"renewal", "exit", "normal", 0, "", false},
+	{"replacement", "normal", "normal", 0, "", true},
+	{"later_departure", "normal", "emergency", 1, "final_first_block", true},
+}
+
+var passageRules = []string{"retired_scheme", "not_in_the_table", "reserved", "history_full"}
+
+// admittedPassage is the line of the table that admits a passage asked of a
+// state, or the first rule the passage breaks.
+func admittedPassage(state, asks map[string]any) (string, string) {
+	history := objectsOf(listAt(state, "regimes"))
+	last := history[len(history)-1]
+	for _, scheme := range listAt(asks, "activates") {
+		for _, entry := range objectsOf(listAt(state, "schemes")) {
+			if number(entry["scheme"]) == number(scheme) && entry["status"] == "retired" {
+				return "", "retired_scheme"
+			}
+		}
+	}
+	authority, _ := asks["authority"].(string)
+	crises := number(last["crisis"])
+	for _, line := range passageTable {
+		fits := line.from == last["regime"] && line.to == asks["regime"] && line.authority == authority &&
+			(line.when == 0 || (line.when > 0) == (crises > 0))
+		for _, scheme := range listAt(asks, "retires") {
+			fits = fits && line.retires && number(scheme) == 1
+		}
+		switch {
+		case !fits:
+		case line.authority == "":
+			return "", "reserved"
+		case len(history) >= 3073:
+			return "", "history_full"
+		default:
+			return line.name, ""
+		}
+	}
+	return "", "not_in_the_table"
+}
+
+// wholeCycles is a history of whole cycles, one passage at each level.
+func wholeCycles(count int) []any {
+	history := []any{}
+	for level := 0; level <= 3*count; level++ {
+		history = append(history, map[string]any{"regime": []string{"normal", "emergency", "exit"}[level%3],
+			"level": levelOf(uint64(level)), "crisis": levelOf(uint64((level + 2) / 3))})
+	}
+	return history
+}
+
+func orNothing(text *string) string {
+	if text == nil {
+		return ""
+	}
+	return *text
+}
+
+// ---------------------------------------------------------------- what outlives an emergency
+//
+// The member "exit" of profile.json, written from docs/api-stability.md,
+// section 9, and from the note: the contexts of an exit.
+
+func checkExit(raw []byte, network, other []byte) (int, int) {
+	var whole map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&whole); err != nil {
+		panic(err)
+	}
+	e := whole["exit"].(map[string]any)
+	message := unhex(e["message"].(string))
+	signatures, outside := e["signatures"].([]any), e["out_of_purpose"].([]any)
+	for i, item := range append(append([]any{}, signatures...), outside...) {
+		c := item.(map[string]any)
+		for _, purpose := range every {
+			check(fmt.Sprintf("a signature of an exit, of a %s key for %s, verified for %s", c["key"], c["purpose"], purpose),
+				hashVerifies(c["public_key"].(string), c["signature"].(string), message, purpose, network) ==
+					(i < len(signatures) && purpose == c["purpose"]))
+		}
+		check(fmt.Sprintf("a signature of an exit, of a %s key for %s, on another network", c["key"], c["purpose"]),
+			!hashVerifies(c["public_key"].(string), c["signature"].(string), message, c["purpose"].(string), other))
+	}
+	// The address of an account whose first pair is of scheme 2.
+	address := e["address"].(map[string]any)
+	first, backup := pattern(48, 13, 7), pattern(48, 11, 5)
+	written, digest := addressOfPair(network, 0x02, first, backup)
+	elsewhere, _ := addressOfPair(other, 0x02, first, backup)
+	check("the address of a first pair of scheme 2", written == address["address"] &&
+		same(digest, address["hash"].(string)))
+	check("the address of a first pair of scheme 2 on another network", elsewhere == address["address_other_network"])
+	// Which backup key an address has at a level, through two crises. Where the record holds nothing of the
+	// address, and no key waited at a departure, the registry alone gives the same one.
+	backups := mapAt(e, "backup_keys")
+	for _, c := range objectsOf(listAt(backups, "cases")) {
+		state := mapAt(backups, "state")
+		for _, member := range []string{"regimes", "schemes", "keys"} {
+			state = withMember(state, member, c[member])
+		}
+		key, _ := c["key"].(string)
+		check("the backup key: "+textAt(c, "why"),
+			emergencyBackupKey(state, mapAt(c, "record"), textAt(c, "holder"), int64(levelAt(c, "level"))) == key)
+		if c["of_the_registry"] == true {
+			written := ""
+			if found := currentBackupKey(state, textAt(c, "holder"), levelAt(c, "level")); found != nil {
+				written = textOf("kbk1.", found)
+			}
+			check("the backup key that the registry alone gives: "+textAt(c, "why"), written == key)
+		}
+	}
+	// Which key signs for an address at a level.
+	signing := e["signing"].(map[string]any)
+	cases := objectsOf(signing["cases"].([]any))
+	for _, c := range cases {
+		state := signing["state"].(map[string]any)
+		for _, member := range []string{"regimes", "schemes", "keys", "emergency"} {
+			if given, ok := c[member]; ok {
+				state = withMember(state, member, given)
+			}
+		}
+		at := levelAt(c, "level")
+		if hasMember(c, "authorizes_at") {
+			at = levelAt(c, "authorizes_at")
+		}
+		key := signingKey(state, textAt(c, "holder"), levelAt(c, "level"), at, c["lifted"] == true)
+		prefix, _ := c["key"].(string)
+		check("the key that signs: "+textAt(c, "why"), strings.HasPrefix(key, prefix) && (prefix == "") == (key == ""))
+	}
+	return len(signatures) + len(outside), len(cases) + len(listAt(backups, "cases"))
 }

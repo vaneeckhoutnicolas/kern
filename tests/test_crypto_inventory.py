@@ -29,6 +29,7 @@ imports them.
 from __future__ import annotations
 
 import ast
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -43,8 +44,9 @@ README = ROOT / "README.md"
 
 # The sentences the inventory and the README carry, word for word, for as long as they are true.
 STATUS = ("Every signature the node makes or checks is a composite of ML-DSA-65 and ECDSA on P-384, valid only if both "
-          "are. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum "
-          "computers until one has.")
+          "are. One exception: an object of an emergency that a block carries is signed with SLH-DSA, which the node "
+          "checks and never makes. No cryptographer has reviewed this implementation yet, and Kern claims no "
+          "resistance to quantum computers until one has.")
 
 
 # ---------------------------------------------------------------------------
@@ -259,22 +261,31 @@ def test_every_signature_the_node_makes_or_checks_is_the_composite_one():
     verify are imported by kern/composite.py alone (the next test). What
     that module offers but the composite is the rule for Ed25519, which one
     function calls, in the Mini-EVM, that no file of the node imports. The
-    signature of FIPS 205 signs and verifies nothing: kern/keys.py takes
-    its key generation, for the backup key. And the five functions of the
-    table of section 1.1 ask kern/keys.py, which asks the composite."""
-    assert _calls("ed25519_verify", "kern", "kern_explorer", "scripts", "networks") == {
+    signature of FIPS 205 is that of the backup keys and of the emergency
+    keys: kern/keys.py asks for it, kern/emergency.py and kern/schemas.py
+    ask kern/keys.py to verify it, and no file of the node signs with it.
+    And the five functions of the table of section 1.1 ask kern/keys.py,
+    which asks the composite."""
+    EVERYWHERE = ("kern", "kern_explorer", "scripts", "networks")
+    assert _calls("ed25519_verify", *EVERYWHERE) == {
         ("kern/evm/frames.py", "_precompile_ecrecover")}
     for path in (ROOT / "kern").glob("*.py"):
         if _rel(path) not in OUTSIDE_BLOCKS:
             assert "evm" not in _kern_modules(path), _rel(path)
     source = (ROOT / "kern" / "keys.py").read_text(encoding="utf-8")
-    assert set(re.findall(r"\bslhdsa\.(\w+)", source.split('"""', 2)[2])) == {"SLH_DSA_SHAKE_192S", "keygen"}
+    assert set(re.findall(r"\bslhdsa\.(\w+)", source.split('"""', 2)[2])) == {
+        "SLH_DSA_SHAKE_192S", "SLH_DSA_SHAKE_192F", "keygen", "sign", "verify"}
+    asked = {name: {file for file, _ in _calls(name, *EVERYWHERE)} for name in ("verify_backup", "verify_emergency")}
+    assert asked == {"verify_backup": {"kern/emergency.py"}, "verify_emergency": {"kern/emergency.py"}}
+    for name in ("BackupKey", "EmergencyKey"):  # what signs with them: the module of the emergency alone
+        assert {file for file, _ in _calls(name, *EVERYWHERE)} <= {"kern/emergency.py"}, name
+    assert not any(_calls(name, *EVERYWHERE) - {("kern/emergency.py", name)} for name in ("declare", "withdraw"))
     assert set(re.findall(r"return composite\.(\w+)\(", source)) == {"verify"}
     table = _section(_inventory(), "### 1.1 Signatures")
     checked = re.findall(r"\| `(\w+)`, `kern/schemas\.py` \|$", table, re.M)
     assert checked == ["verify_transaction", "verify_rotation", "verify_header", "verify_message", "verify_batch"]
     tree = ast.parse((ROOT / "kern" / "schemas.py").read_text(encoding="utf-8"))
-    asking = {owner for file, owner in _calls("verify", "kern") if file == "kern/schemas.py"}
+    asking = {owner for file, owner in _calls("verify_text", "kern") if file == "kern/schemas.py"}
     assert asking == set(checked) == {node.name for node in tree.body if isinstance(node, ast.FunctionDef)
                                       and node.name.startswith("verify_")}
     assert not any(name in _imports(path) for path in _sources("kern_explorer") for name in ("nacl", "cryptography"))
@@ -362,14 +373,14 @@ def test_only_the_listed_libraries_do_cryptography():
 # The files of the node that use the modules of the release in preparation, and what each one imports: one entry
 # for each file.
 SWITCHED = {
-    "kern/ledger.py": {"keys", "schemas", "state", "transition"},               # the chain of a node
+    "kern/ledger.py": {"continuity", "emergency", "keys", "schemas", "state", "transition"},  # the chain of a node
     "kern/node.py": {"keys", "schemas", "state", "transition"},                 # the node
-    "kern/bft.py": {"keys", "schemas", "state", "transition"},                  # the engine of the consensus
+    "kern/bft.py": {"keys", "schemas", "transition"},                  # the engine of the consensus
     "kern/rpc.py": {"schemas", "state"},                                        # the door of a client
     "kern/storage.py": {"keys"},                                                # the database of a node
     "kern/network.py": {"keys", "schemas"},                                     # the door of a peer
     "kern/keyfile.py": {"keys"},                                                # the key file of an identity
-    "scripts/genesis_v1.py": {"keys", "state"},                                 # the tool of a genesis
+    "scripts/genesis_v1.py": {"continuity", "emergency", "keys", "state"},      # the tool of a genesis
     "scripts/kern_wallet.py": {"keys", "schemas", "state"},                     # the wallet
     "scripts/generate_keys.py": {"keys"},                                       # a key file for a network
     "networks/devnet_bootstrap.py": {"keys"},                                   # the devnet
@@ -386,8 +397,15 @@ def test_the_node_uses_the_modules_of_the_release_in_preparation():
     it. kern/slhdsa.py is in the repository the same way: it imports
     nothing of Kern, and one module of them imports it, kern/keys.py,
     which builds the backup key of an identity with it (seventh version of
-    the profile). kern/transition.py asks the interpreter of the node what
-    the language says of a contract: it imports kern/skald.
+    the profile). kern/emergency.py, the objects of an emergency, imports
+    kern/keys.py and kern/schemas.py; kern/schemas.py imports it to judge
+    the objects of an emergency that a block carries, kern/state.py for the
+    record of an emergency that a state retains, and kern/transition.py to
+    know which validators sign nothing while a declaration of them stands.
+    kern/continuity.py, the regimes of a network and the status of its
+    schemes, imports the same two, and the modules that read a state import
+    it. kern/transition.py asks the interpreter of the node what the
+    language says of a contract: it imports kern/skald.
 
     Each file of the node that imports one of them is named in SWITCHED
     with the modules it imports, one entry for each file. The four
@@ -398,23 +416,28 @@ def test_the_node_uses_the_modules_of_the_release_in_preparation():
     in a text. Section 1.7 of the inventory presents each of them, and says
     that the node runs on them."""
     preparation = ("kern/composite.py", "kern/keys.py", "kern/schemas.py", "kern/state.py", "kern/transition.py",
-                   "kern/slhdsa.py")
+                   "kern/emergency.py", "kern/continuity.py", "kern/slhdsa.py")
     switched = SWITCHED
     users: dict[str, set[str]] = {}
     sources = _sources("kern", "kern_explorer", "scripts", "networks", "kern_site")
     assert len(sources) > 40 and set(preparation) | set(switched) <= {_rel(path) for path in sources}
     for path in sources:
         allowed = OUTSIDE_BLOCKS.get(_rel(path), set())                     # held by the next test
-        for module in _kern_modules(path) & {"composite", "keys", "schemas", "state", "transition", "slhdsa"} - allowed:
+        for module in (_kern_modules(path) & {"composite", "keys", "schemas", "state", "transition", "slhdsa",
+                                              "emergency", "continuity"}) - allowed:
             users.setdefault(module, set()).add(_rel(path))
         if _rel(path) not in preparation and _rel(path) not in switched:       # nor by a name built at run time
             text = path.read_text(encoding="utf-8")
             for name in ("kern.composite", "kern.keys", "kern.schemas", "kern.state", "kern.transition",
-                         "kern.slhdsa"):
+                         "kern.slhdsa", "kern.emergency", "kern.continuity"):
                 assert name not in text or name[len("kern."):] in allowed, (_rel(path), name)
     expected = {"composite": {"kern/keys.py"}, "slhdsa": {"kern/keys.py"},
-                "keys": {"kern/schemas.py", "kern/state.py", "kern/transition.py"},
-                "schemas": {"kern/state.py", "kern/transition.py"}, "state": {"kern/transition.py"}}
+                "keys": {"kern/schemas.py", "kern/state.py", "kern/transition.py", "kern/emergency.py",
+                         "kern/continuity.py"},
+                "schemas": {"kern/state.py", "kern/transition.py", "kern/emergency.py", "kern/continuity.py"},
+                "state": {"kern/transition.py"},
+                "emergency": {"kern/schemas.py", "kern/state.py", "kern/transition.py"},
+                "continuity": {"kern/emergency.py", "kern/state.py", "kern/transition.py"}}
     for user, modules in switched.items():
         for module in modules:
             expected.setdefault(module, set()).add(user)
@@ -425,12 +448,16 @@ def test_the_node_uses_the_modules_of_the_release_in_preparation():
     assert "failpoints" in _kern_modules(ROOT / "kern" / "node.py")                         # from . import
     assert "node" in _kern_modules(ROOT / "scripts" / "genesis_v1.py")                      # from kern.node import
     assert _kern_modules(ROOT / "kern" / "keys.py") == {"composite", "nesting", "slhdsa"}     # and a helper of the node
-    assert _kern_modules(ROOT / "kern" / "schemas.py") == {"keys", "nesting"}
-    assert _kern_modules(ROOT / "kern" / "state.py") == {"keys", "nesting", "schemas"}
-    assert _kern_modules(ROOT / "kern" / "transition.py") == {"keys", "schemas", "skald", "state"}
+    assert _kern_modules(ROOT / "kern" / "schemas.py") == {"emergency", "keys", "nesting"}    # emergency: a block
+    assert _kern_modules(ROOT / "kern" / "state.py") == {"continuity", "emergency", "keys", "nesting", "schemas"}
+    assert _kern_modules(ROOT / "kern" / "transition.py") == {"continuity", "emergency", "keys", "schemas",
+                                                                      "skald", "state"}
     assert _kern_modules(ROOT / "kern" / "slhdsa.py") == set()
+    assert _kern_modules(ROOT / "kern" / "emergency.py") == {"continuity", "keys", "nesting", "schemas"}
+    assert _kern_modules(ROOT / "kern" / "continuity.py") == {"keys", "schemas"}
     section = _section(_inventory(), "### 1.7 ")
     assert "The node runs on them, and the explorer verifies no signature." in section
+    assert "No node of this version conducts an emergency." in section
     assert re.findall(r"^- \[`(kern/\w+\.py)`\]", section, re.M) == list(preparation)
 
 
@@ -625,15 +652,15 @@ def test_nothing_in_the_node_reads_a_block_without_its_signatures():
         assert tuple(inspect.signature(getattr(transition, name + "_verified_by")).parameters) == (
             "verifier", "network_id", "state", "block", "language"), name
     assert tuple(inspect.signature(transition.begin).parameters) == (
-        "network_id", "state", "proposer", "language", "parent_hash")
+        "network_id", "state", "proposer", "language", "objects", "parent_hash")
     assert tuple(inspect.signature(transition.begin_verified_by).parameters) == (
-        "verifier", "network_id", "state", "proposer", "language", "parent_hash")
+        "verifier", "network_id", "state", "proposer", "language", "objects", "parent_hash")
     # The functions that take a verifier: the three readings, and private ones that only they and a block that
     # is built reach. No attribute of a block that is built is a verifier a caller would set.
     tree = ast.parse((ROOT / "kern" / "transition.py").read_text(encoding="utf-8"))
     taking = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
               and "verifier" in [argument.arg for argument in node.args.args]}
-    assert taking - {"__init__"} == set(READINGS) | {"_charged", "_taken", "_operate"}
+    assert taking - {"__init__"} == set(READINGS) | {"_charged", "_rescue_rule", "_taken", "_operate"}
     owner = _enclosing_functions(tree)
     callers = {name: {owner[node] for node in ast.walk(tree) if isinstance(node, ast.Call)
                       and _named(node.func) == name} for name in taking if name.startswith("_")}
@@ -703,6 +730,53 @@ def test_nothing_in_the_node_reads_a_block_without_its_signatures():
                                      "kern/transition.py")
 
 
+# What a key of scheme 2 or 3 signs: the function that gives its bytes, the member of the object that names the address
+# it signs for, and the form of the object.
+NAMES_ITS_ADDRESS = {
+    ("schemas", "signed_transaction"): ("sender", "emergency transaction"),
+    ("schemas", "signed_header"): ("proposer", "emergency header"),
+    ("schemas", "signed_message"): ("validator", "emergency vote"),
+    ("schemas", "signed_batch"): ("sequencer", "rollup batch"),
+    ("emergency", "signed_message"): ("validator", "instance vote"),
+    ("emergency", "signed_first_header"): ("proposer", "first emergency header"),
+    ("emergency", "signed_withdrawal"): ("validator", "withdrawal"),
+}
+
+
+def test_everything_a_key_built_on_hash_functions_signs_names_its_address():
+    """Two addresses may have one key of scheme 2 or 3, since nothing
+    proves who holds the one that a declaration or a rescue names (section
+    9.14). They are never taken for each other as long as the bytes that
+    are signed hold the address: every verification of such a signature in
+    the modules reads the bytes of one of the functions above, and each
+    keeps the member that names it, which the form requires. The vote for
+    the exit has no form yet: the day it has one, its line comes here."""
+    from kern import emergency, keys, schemas
+    read = set()
+    for name in ("continuity", "emergency", "schemas", "state", "transition"):
+        source = (ROOT / "kern" / f"{name}.py").read_text(encoding="utf-8")
+        assert '"kern.exit"' not in source, name
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Call) and _named(node.func) in ("verify_emergency", "verify_text"):
+                signed = node.args[2 if _named(node.func) == "verify_emergency" else 1]
+                assert isinstance(signed, ast.Call) and isinstance(signed.func, ast.Name), (name, node.lineno)
+                read.add((name, signed.func.id))
+    assert read == set(NAMES_ITS_ADDRESS)
+    modules, holder = {"emergency": emergency, "schemas": schemas}, "kn1 the address it signs for"
+    for (module, function), (member, form) in NAMES_ITS_ADDRESS.items():
+        signed = getattr(modules[module], function)({member: holder, "signature": "ksig3."})
+        assert json.loads(signed) == {member: holder}, function
+        if form == "emergency transaction":
+            forms = [schemas.transaction_of(kind, emergency.EMERGENCY_KINDS, schemas.hash_signature)
+                     for kind in emergency.EMERGENCY_KINDS]
+        else:
+            forms = [{**schemas.SCHEMAS, **emergency.SCHEMAS}[form]]
+        assert all((member, True) in [(name, required) for name, _, required in given.fields] for given in forms), form
+    assert set(keys.EMERGENCY_PURPOSES[2]) | set(keys.EMERGENCY_PURPOSES[3]) == {
+        "kern.tx", "kern.rotate", "kern.header", "kern.propose", "kern.preendorse", "kern.endorse", "kern.batch",
+        "kern.withdraw", "kern.exit"}
+
+
 # ---------------------------------------------------------------------------
 # Public texts
 # ---------------------------------------------------------------------------
@@ -718,7 +792,7 @@ def test_the_inventory_and_the_readme_say_what_the_node_signs_with_in_the_same_w
     assert (README.read_text(encoding="utf-8")).count(STATUS) == 1
     # What the status leaves out is said next to it.
     status = next(line for line in _inventory().splitlines() if line.startswith("> **Status.**"))
-    for left in ("the backup key of an account is recorded by the chain and signs nothing in this version",
+    for left in ("the backup key of an account is recorded by the chain, and no node of this version signs with it",
                  "the connections between peers are neither encrypted nor authenticated",
                  "precompile `0x01` of the Mini-EVM verifies Ed25519, outside the rules of a block",
                  "proofs are verified over the curve BN254, on which no block relies"):

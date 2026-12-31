@@ -18,10 +18,12 @@ this file rebuilds the vectors:
 Both commands use the `cryptography` package, for ML-DSA, and
 tests/p384_reference.py, for ECDSA on P-384 with no library; the first
 uses the module kern/slhdsa.py, for the key generation of FIPS 205 that a
-backup key and an emergency key need. The profile is frozen: the first
-command must give back every value the file already holds, but those the
-seventh version changes, which tests/test_vectors.py lists and checks,
-and the second is not to be run again once the seventh version is frozen,
+backup key and an emergency key need, and for the signatures in the
+deterministic variant of the standard that the objects of an emergency
+carry, which tests/emergency_reference.py builds. The profile is frozen:
+the first command must give back every value the file already holds, but
+those the seventh version changes, which tests/test_vectors.py lists and
+checks, and the second is not to be run again once the seventh version is frozen,
 since it makes new signatures (the ML-DSA part is randomized) where the
 file must keep the ones it has. The signatures the Go program made are
 kept, or taken from the file given, which is the output of
@@ -198,10 +200,15 @@ SIGNATURE_MIN_BYTES = MLDSA_SIGNATURE_BYTES + p384.SIGNATURE_MIN_BYTES          
 SIGNATURE_MAX_BYTES = MLDSA_SIGNATURE_BYTES + p384.SIGNATURE_MAX_BYTES                     # 3,412
 
 PURPOSES = ("kern.tx", "kern.header", "kern.propose", "kern.preendorse",
-            "kern.endorse", "kern.batch", "kern.rotate", "kern.rescue", "kern.emergency")
-# The first seven are those of a hybrid key. The last two are those of a
-# backup key and of nothing else (section 6.2).
-HYBRID_PURPOSES, BACKUP_PURPOSES = PURPOSES[:7], PURPOSES[7:]
+            "kern.endorse", "kern.batch", "kern.rotate", "kern.rescue", "kern.emergency",
+            "kern.withdraw", "kern.exit", "kern.possess")
+# The first seven are those of a hybrid key, and of an emergency key. A
+# backup key alone signs in the next two (section 6.2) and in the last, the
+# proof that whoever records it holds it. The tenth and the eleventh are
+# those of the emergency key of a validator, of scheme 3: the withdrawal of
+# a declaration, and a vote for the exit.
+HYBRID_PURPOSES, BACKUP_PURPOSES = PURPOSES[:7], PURPOSES[7:9] + PURPOSES[11:]
+EMERGENCY_PURPOSES = {2: PURPOSES[:7], 3: PURPOSES[:7] + PURPOSES[9:11]}
 
 
 def signing_context(purpose: str, network_id: bytes) -> bytes:
@@ -248,12 +255,13 @@ def address_from_hash(network_id: bytes, digest: bytes) -> str:
 BACKUP_KEY_BYTES = 48
 
 
-def account_address(network_id: bytes, public_key: bytes, backup_key: bytes) -> str:
+def account_address(network_id: bytes, public_key: bytes, backup_key: bytes, scheme: int = SCHEME) -> str:
     """The address commits to both keys of an identity: the scheme number,
-    the 2,049 bytes of the hybrid key, the 48 bytes of the backup key."""
-    if len(public_key) != PUBLIC_KEY_BYTES or len(backup_key) != BACKUP_KEY_BYTES:
-        raise ValueError("public key of 2,049 bytes, backup key of 48 bytes")
-    return address_from_hash(network_id, H("kern.addr", network_id, bytes([SCHEME]) + public_key + backup_key))
+    the 2,049 bytes of the hybrid key, or the 48 of a key of scheme 2, and
+    the 48 bytes of the backup key."""
+    if len(public_key) != {1: PUBLIC_KEY_BYTES, 2: 48}.get(scheme) or len(backup_key) != BACKUP_KEY_BYTES:
+        raise ValueError("public key of 2,049 bytes under scheme 1 and of 48 under scheme 2, backup key of 48 bytes")
+    return address_from_hash(network_id, H("kern.addr", network_id, bytes([scheme]) + public_key + backup_key))
 
 
 def backup_key_text(backup_key: bytes) -> str:
@@ -322,6 +330,17 @@ def _decode_text(text: str, prefix: str, smallest: int, largest: int | None = No
 def key_from_text(text: str) -> bytes:
     """The 2,049 bytes of a public key written as `kpk1.`, or ValueError."""
     return _decode_text(text, "kpk1.", PUBLIC_KEY_BYTES)
+
+
+def key_of_text(text: str) -> tuple[int, bytes]:
+    """The scheme number and the bytes of a public key of any scheme: the
+    2,049 bytes written as `kpk1.`, or the 48 of a key built on hash
+    functions, written as `kpk2.` or `kpk3.`. ValueError on anything
+    else."""
+    for scheme in (2, 3):
+        if isinstance(text, str) and text.startswith(f"kpk{scheme}."):
+            return scheme, _decode_text(text, f"kpk{scheme}.", 48)
+    return 1, key_from_text(text)
 
 
 def signature_from_text(text: str) -> bytes:
@@ -923,7 +942,36 @@ def build_vectors() -> dict:
                            "in the Go program on the other. The scalar and the public key of P-384 come from "
                            "tests/p384_reference.py, with no library, on one side and from crypto/ecdsa on the "
                            "other.",
+        "eighth_version": "The eighth version of the profile adds the objects of an emergency: the declaration of "
+                          "a validator, its withdrawal, the pair of declarations of one backup key, the messages "
+                          "and the certificate of the instance that makes the first emergency block final, that "
+                          "block and its short fingerprint, the evidence of a fault of the instance, the header, "
+                          "the messages and the certificate of a block of an emergency after the first "
+                          "(docs/api-stability.md, sections 9.24 to 9.33). In this file it adds three contexts at "
+                          "the end of their list, the withdrawal of a declaration, a vote for the exit and the "
+                          "proof that a backup key is held, and the members `emergency` and `exit`. It "
+                          "changes no value the file held. Their signatures are made in the "
+                          "deterministic variant of FIPS 205 by the module kern/slhdsa.py, and verified by it and "
+                          "by a verification written in the Go program.",
+        "emergency": _emergency(),
+        "exit": _exit(),
     }
+
+
+def _emergency() -> dict:
+    """The member `emergency`: the keys, the signatures and the objects of
+    an emergency (tests/emergency_reference.py)."""
+    import emergency_reference
+
+    return emergency_reference.build()
+
+
+def _exit() -> dict:
+    """The member `exit`: what outlives an emergency
+    (tests/continuity_reference.py)."""
+    import continuity_reference
+
+    return continuity_reference.build()
 
 
 # ---------------------------------------------------------------------------

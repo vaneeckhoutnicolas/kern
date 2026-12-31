@@ -17,7 +17,8 @@ root a header commits to, and from a genesis the block of level 0.
     check(schema, value, network_id)     raises Refused unless the value is an object of the schema
     receive(schema, data, network_id)    the same for bytes read from outside, which it decodes
     state_root(network_id, state)        the root of a state, by the function the state names
-    current_key(state, address, level)   the key of an address at a level, from the registry
+    key_at(state, address, level)        the key of an address at a level, from the registry, with its scheme
+    current_key(state, address, level)   the bytes of that key
     current_backup_key(state, address, level)   its backup key at that level, which waits after a rotation
     unusable_keys(state)                 the keys of the registry that no signature could be verified with
     first_block_hash(genesis)            the hash of the block of level 0, the parent of the block of level 1
@@ -30,6 +31,9 @@ root a header commits to, and from a genesis the block of level 0.
 
 It changes no state: what a block does to one is not written here. It
 holds no state either, and a check reads the whole value it is given.
+What a state retains of an emergency, its member `emergency`, has the
+form of the record of kern.emergency (section 9.31); the history of its
+regimes and the status of its schemes have the forms of kern.continuity.
 
 Every table here is held by the vectors of tests/vectors/kern/schemas.json
 and of tests/vectors/kern/profile.json, and compared with the section as
@@ -45,11 +49,11 @@ from __future__ import annotations
 import bisect
 from typing import Any, Iterator, Mapping, Optional, Sequence
 
-from . import keys, schemas
+from . import continuity, emergency, keys, schemas
 from .nesting import json_depth
 from .schemas import (AMOUNT, CHAIN, CODE, FIELDS, HASH, INT_MAX, LEVEL, NETWORK, NONCE, POSITIVE, ROUND,
                           ROUND_MAX, SCHEMA_NAME, SUBJECT, TIME, Check, Refused, address, backup_key, boolean,
-                          choice, claim, integer, key, list_of, map_of, obj)
+                          choice, claim, integer, list_of, map_of, obj, scheme_key)
 
 # The limits of structure version 1 that bound a state.
 LIMITS = {
@@ -64,6 +68,7 @@ WIDE_PLACES = 2
 
 PERIOD = integer(1, ROUND_MAX)                       # a number of blocks
 STILL_HELD = integer(0, ROUND_MAX)                   # a number of blocks that can be none at all
+RESCUES = integer(1, ROUND_MAX)                      # a number of rescues
 SPACING = integer(1, ROUND_MAX)                      # a number of seconds between two blocks: never none at all
 LATENESS = integer(1, ROUND_MAX)                     # a number of seconds a block may be dated behind a clock
 LENGTH_MS = integer(1, ROUND_MAX)                    # a length of time in milliseconds: never none at all
@@ -85,7 +90,17 @@ def _tranches(holding: dict, network_id: bytes) -> None:
 
 
 CONTRACT = obj("contract", [("code", CODE, True), ("storage", FIELDS, True)])
-KEY_ENTRY = obj("key entry", [("from", LEVEL, True), ("public_key", key, True), ("backup_key", backup_key, True)])
+
+
+def _backup_key_of_every_day(entry: dict, network_id: bytes) -> None:
+    """A key of the scheme of every day stands with a backup key: only an
+    entry whose key is built on hash functions can have none."""
+    if "backup_key" not in entry and keys.scheme_of_key(entry["public_key"]).family == keys.EVERYDAY:
+        raise Refused("inconsistent", "backup_key", "a key of every day without its backup key")
+
+
+KEY_ENTRY = obj("key entry", [("from", LEVEL, True), ("public_key", scheme_key, True),
+                              ("backup_key", backup_key, False)], [_backup_key_of_every_day])
 VALIDATOR = obj("validator", [("address", address, True), ("stake", POSITIVE, True)])
 TRANCHE = obj("tranche", [("level", LEVEL, True), ("amount", POSITIVE, True)])
 DELEGATION = obj("delegation", [
@@ -144,12 +159,14 @@ PENDING_SLASH = obj("pending slash", [
     ("ended_from", LEVEL, False),
 ])
 
-# The phases of a proposal, by track, and the two in which it is over.
+# The phases of a proposal, by track, and the three in which it is over: the third is that of a proposal that the
+# first emergency block has closed without a decision (section 9.35).
+CLOSED = "closed"
 PHASES = {
-    "protocol": ("submitted", "exploration", "cooldown", "adoption", "activated", "rejected"),
-    "treasury": ("submitted", "voting", "passed", "executed", "rejected"),
+    "protocol": ("submitted", "exploration", "cooldown", "adoption", "activated", "rejected", CLOSED),
+    "treasury": ("submitted", "voting", "passed", "executed", "rejected", CLOSED),
 }
-OVER = {"protocol": ("activated", "rejected"), "treasury": ("executed", "rejected")}
+OVER = {"protocol": ("activated", "rejected", CLOSED), "treasury": ("executed", "rejected", CLOSED)}
 # For each phase a proposal goes through before it is over, the constant
 # that says how many blocks it lasts.
 LENGTHS = {
@@ -301,6 +318,9 @@ CONSTANTS = obj("constants", [
     ("creations_per_block", EXECUTIONS, True),
     ("calls_per_block", EXECUTIONS, True),
     ("contract_bytes_per_block", ADDED_BYTES, True),
+    ("rescue_fee", POSITIVE, True),
+    ("rescues_per_block", RESCUES, True),
+    ("emergency_min_block_seconds", SPACING, True),
 ], [_a_period_is_made_of_epochs, _a_period_is_longer_than_a_wait, _unbonding_covers_a_late_report,
     _delay_within_the_wait])
 
@@ -331,8 +351,8 @@ def phase_window(track: str, proposal: Mapping[str, Any], constants: Mapping[str
 
 
 def ended_in_time(track: str, proposal: Mapping[str, Any], constants: Mapping[str, int]) -> bool:
-    """Whether a proposal that is over ended at a level at which it could.
-    A vote ends a protocol proposal. A treasury proposal ends with its vote
+    """Whether a proposal that is over, but for one that a departure has
+    closed, ended at a level at which it could. A vote ends a protocol proposal. A treasury proposal ends with its vote
     when the vote rejects it; one that passed is paid or dropped by a
     guardian in a later block, or is rejected when its wait ends."""
     ends, ended = phase_ends(track, proposal, constants), proposal["ended_at"]
@@ -475,39 +495,81 @@ def _levels_of_keys(state: dict, network_id: bytes) -> None:
             raise Refused("inconsistent", f"keys.{holder}", "levels that do not grow, or one too far ahead")
 
 
+def _opens(network_id: bytes, holder: str, public_key: bytes, backup: bytes, scheme: int) -> bool:
+    """Whether a pair of keys is the one whose hash is an address. No pair
+    of scheme 3 has an address."""
+    try:
+        return keys.account_address(network_id, public_key, backup, scheme) == holder
+    except ValueError:
+        return False
+
+
 def _first_key(state: dict, network_id: bytes) -> None:
     for holder, entries in state["keys"].items():
         first = entries[0]
-        if keys.account_address(network_id, keys.public_key_from_text(first["public_key"]),
-                                keys.backup_key_from_text(first["backup_key"])) != holder:
+        scheme, public_key = keys.key_of_text(first["public_key"])
+        if "backup_key" not in first or not _opens(network_id, holder, public_key,
+                                                   keys.backup_key_from_text(first["backup_key"]), scheme):
             raise Refused("inconsistent", f"keys.{holder}.0", "not the pair of keys whose hash is the address")
 
 
 def key_parts(public_key: bytes) -> tuple[bytes, bytes]:
-    """The ML-DSA part of a public key, its first 1,952 bytes, and its
-    ECDSA part, the 97 bytes of its point of P-384."""
+    """The ML-DSA part of a hybrid public key, its first 1,952 bytes, and
+    its ECDSA part, the 97 bytes of its point of P-384."""
     cut = keys.MLDSA_PUBLIC_KEY_BYTES
     return public_key[:cut], public_key[cut:]
 
 
+def proved(entry: Mapping[str, Any], departed: Sequence[int]) -> bool:
+    """Whether the key of an entry of the registry signed what recorded it
+    (section 9.14): that of a genesis, of a first transaction or of a
+    rotation, and neither the emergency key that a declaration or a rescue
+    names, whose entry has no backup key, nor the hybrid key that a rescue
+    carries. That one is of a block above the first emergency block, where
+    no hybrid signature counts: the last rotation that one authorized is of
+    the block before it, and its entry `from` its level. `departed` holds
+    the levels of the first emergency blocks (`continuity.departures`)."""
+    return "backup_key" in entry and (
+        not departed or entry["from"] <= departed[0] or keys.scheme_of_key(entry["public_key"]).family != keys.EVERYDAY)
+
+
 def _keys_once(state: dict, network_id: bytes) -> None:
-    recorded: set[bytes] = set()
+    """A key that signed what recorded it stands once among those of the
+    registry that did. A key that nothing proves its address to hold is
+    compared with the keys of that address alone: whoever sees it in a
+    waiting object would otherwise record it first, and lock its holder
+    out for good."""
+    recorded: set[tuple[int, bytes]] = set()
+    departed = continuity.departures(state)
     for holder, entries in state["keys"].items():
         had: tuple[set[bytes], set[bytes]] = (set(), set())
+        mine: set[tuple[int, bytes]] = set()
         backup_keys: set[bytes] = set()
+        # The backup keys that the table of the record of an emergency holds for this address, with their block.
+        named = [(keys.backup_key_from_text(line["backup_key"]), line["level"])
+                 for line in state["emergency"]["backup_keys"].get(holder, ())]
         for position, entry in enumerate(entries):
-            public_key = keys.public_key_from_text(entry["public_key"])
-            if public_key in recorded:
+            scheme, public_key = keys.key_of_text(entry["public_key"])
+            once = proved(entry, departed)
+            if (scheme, public_key) in mine or once and (scheme, public_key) in recorded:
                 raise Refused("inconsistent", f"keys.{holder}.{position}", "a key recorded twice")
-            recorded.add(public_key)
-            for earlier, part in zip(had, key_parts(public_key)):
+            mine.add((scheme, public_key))
+            if once:
+                recorded.add((scheme, public_key))
+            # A hybrid key has two parts, a key built on hash functions none.
+            for earlier, part in zip(had, key_parts(public_key) if scheme == keys.SCHEME else ()):
                 if part in earlier:
                     raise Refused("inconsistent", f"keys.{holder}.{position}", "a part of an earlier key")
                 earlier.add(part)
+            if "backup_key" not in entry:
+                continue
             # A backup key is held to no address: only the one that had it may not have it again.
             backup = keys.backup_key_from_text(entry["backup_key"])
             if backup in backup_keys:
                 raise Refused("inconsistent", f"keys.{holder}.{position}", "a backup key this address has had")
+            if any(key == backup and level < entry["from"] for key, level in named):
+                raise Refused("inconsistent", f"keys.{holder}.{position}",
+                              "a backup key a withdrawal named for this address before")
             backup_keys.add(backup)
 
 
@@ -553,6 +615,13 @@ def _dated(state: Mapping[str, Any]) -> Iterator[tuple[str, int]]:
                 yield f"attestations.{identifier}", attestation[name]
     for position, vote in enumerate(state["consensus_slashes"]):
         yield f"consensus_slashes.{position}", vote["level"]
+    for member in ("declarations", "withdrawals", "backup_keys"):
+        for holder, entries in state["emergency"][member].items():
+            for position, entry in enumerate(entries):
+                yield f"emergency.{member}.{holder}.{position}", entry["level"]
+    for position, offence in enumerate(state["emergency"]["punished"]):
+        if "level" in offence:
+            yield f"emergency.punished.{position}", offence["level"]
     for track in TRACKS:
         for position, proposal in enumerate(state["governance"][track]):
             if "ended_at" in proposal:
@@ -701,6 +770,15 @@ def _slashed_votes(state: dict, network_id: bytes) -> None:
             raise Refused("inconsistent", f"consensus_slashes.{position}", "a vote too old to be kept")
 
 
+def _slashed_since_the_departure(state: dict, network_id: bytes) -> None:
+    """The first emergency block removes the votes that were punished, and
+    the votes of an emergency are of the levels after its own."""
+    started = max(continuity.departures(state), default=-1)
+    for position, vote in enumerate(state["consensus_slashes"]):
+        if vote["level"] <= started:
+            raise Refused("inconsistent", f"consensus_slashes.{position}", "a vote of before the last departure")
+
+
 def _proposals_in_order(state: dict, network_id: bytes) -> None:
     for track in TRACKS:
         proposals = state["governance"][track]
@@ -758,8 +836,33 @@ def _released_after_the_delay(state: dict, network_id: bytes) -> None:
 
 def _ended_in_time(state: dict, network_id: bytes) -> None:
     for track, where, proposal in _over(state):
-        if not ended_in_time(track, proposal, state["constants"]):
+        if proposal["phase"] != CLOSED and not ended_in_time(track, proposal, state["constants"]):
             raise Refused("inconsistent", where + ".ended_at", "not a level at which it could end")
+
+
+def _closed_by_a_departure(state: dict, network_id: bytes) -> None:
+    """A closed proposal was in progress in the state before a first
+    emergency block, and that block closed it: it was submitted below the
+    level of that departure, and its last phase had not ended there."""
+    departed = set(continuity.departures(state))
+    for track, where, proposal in _over(state):
+        if proposal["phase"] != CLOSED:
+            continue
+        last = LENGTHS[track][-1][0]
+        if (proposal["ended_at"] not in departed or not proposal["submitted_at"] < proposal["ended_at"]
+                <= phase_ends(track, proposal, state["constants"])[last]):
+            raise Refused("inconsistent", where + ".ended_at", "not the level of a departure that could close it")
+
+
+def _nothing_in_progress_in_an_emergency(state: dict, network_id: bytes) -> None:
+    """The first emergency block closes every proposal in progress, and no
+    block submits one before the exit."""
+    if state["regimes"][-1]["regime"] != continuity.EMERGENCY:
+        return
+    for track in TRACKS:
+        for position, proposal in enumerate(state["governance"][track]):
+            if proposal["phase"] not in OVER[track]:
+                raise Refused("inconsistent", f"governance.{track}.{position}.phase", "in progress in an emergency")
 
 
 def _proposals_leave(state: dict, network_id: bytes) -> None:
@@ -784,6 +887,96 @@ def _voters_are_validators(state: dict, network_id: bytes) -> None:
     for where, voter in voters:
         if voter not in validating:
             raise Refused("inconsistent", where, "not a validator")
+
+
+# The regime that follows each regime, and how many crises start with it.
+_FOLLOWS = {"normal": ("emergency", 1), "emergency": ("exit", 0), "exit": ("normal", 0)}
+
+
+def _regimes_go_forward(state: dict, network_id: bytes) -> None:
+    """The history starts with the genesis and only goes forward: no entry
+    comes back to a regime of a crisis that is over."""
+    regimes = state["regimes"]
+    if regimes[0]["regime"] != "normal" or regimes[0]["level"] != 0 or regimes[0]["crisis"] != 0:
+        raise Refused("inconsistent", "regimes.0", "not the normal regime of level 0, before any crisis")
+    for position in range(1, len(regimes)):
+        earlier, entry = regimes[position - 1], regimes[position]
+        follows, crises = _FOLLOWS[earlier["regime"]]
+        if (entry["regime"] != follows or entry["crisis"] != earlier["crisis"] + crises
+                or not earlier["level"] < entry["level"] <= state["level"]):
+            raise Refused("inconsistent", f"regimes.{position}", "not what follows the regime before it")
+
+
+def _first_blocks_named(state: dict, network_id: bytes) -> None:
+    """The first emergency block of a crisis is named by the block after
+    it: no state can name the block that commits to it."""
+    for position, entry in enumerate(state["regimes"]):
+        if ("first_block" in entry) != (entry["regime"] == "emergency" and entry["level"] < state["level"]):
+            raise Refused("inconsistent", f"regimes.{position}.first_block",
+                          "present for an emergency that started below the level of the state, and only then")
+
+
+def _schemes_follow_regimes(state: dict, network_id: bytes) -> None:
+    departed = continuity.departures(state)
+    for position, entry in enumerate(state["schemes"]):
+        if entry["scheme"] != position + 1:
+            raise Refused("inconsistent", f"schemes.{position}", "not schemes 1, 2 and 3 in their order")
+        if keys.SCHEMES[entry["scheme"]].family == keys.EVERYDAY:
+            due = {"status": "retired", "retired_at": departed[0]} if departed else {"status": "active"}
+        else:
+            due = {"status": "active" if departed else "emergency_only"}
+        if entry != {"scheme": entry["scheme"], **due}:
+            raise Refused("inconsistent", f"schemes.{position}", "not the status the history gives it")
+
+
+def _record_of_its_crisis(state: dict, network_id: bytes) -> None:
+    last = state["regimes"][-1]
+    if state["emergency"]["crisis"] != last["crisis"] + (last["regime"] == "normal"):
+        raise Refused("inconsistent", "emergency.crisis", "not the crisis the history says")
+
+
+def _traces_have_their_lines(state: dict, network_id: bytes) -> None:
+    """Each declaration and each withdrawal that the record of an emergency
+    keeps has its line in the table of backup keys, which the rules of the
+    keys read (section 9.31): a state that comes from elsewhere says it."""
+    record = state["emergency"]
+    for holder in [*record["declarations"], *record["withdrawals"]]:
+        lines = record["backup_keys"].get(holder, ())
+        written = {(line["level"], line["backup_key"], line["role"]) for line in lines}
+        for position, entry in enumerate(record["declarations"].get(holder, ())):
+            if (entry["level"], entry["backup_key"], emergency.SIGNED) not in written:
+                raise Refused("inconsistent", f"emergency.declarations.{holder}.{position}",
+                              "without its line in the table")
+        for position, entry in enumerate(record["withdrawals"].get(holder, ())):
+            signed = any(line["backup_key"] == entry["backup_key"] and line["role"] == emergency.SIGNED
+                         and line["level"] <= entry["level"] for line in lines)
+            if not signed or (entry["level"], entry["new_backup_key"], emergency.NAMED) not in written:
+                raise Refused("inconsistent", f"emergency.withdrawals.{holder}.{position}",
+                              "without its lines in the table")
+
+
+def _keys_of_their_scheme(state: dict, network_id: bytes) -> None:
+    """A key is recorded for a level at which its scheme signs, or, by a
+    rotation in the block before a departure, for the level of that
+    departure; and with the scheme of its address. No key built on hash
+    functions is recorded for the level of a departure: the first emergency
+    block records those of its declarations for the level after its own. A
+    rescue of an address that never sent anything records its first pair,
+    which its address commits to, whatever that key signs: the entry of the
+    rescue follows it at the next level."""
+    departed, validating = continuity.departures(state), set(_validating(state))
+    for holder, entries in state["keys"].items():
+        for position, entry in enumerate(entries):
+            scheme = keys.scheme_of_key(entry["public_key"])
+            if scheme.family == keys.EVERYDAY:
+                rescued = position == 0 and len(entries) > 1 and entries[1]["from"] == entry["from"] + 1 \
+                    and keys.scheme_of_key(entries[1]["public_key"]).number == 2
+                kept = not departed or entry["from"] <= departed[0] or rescued
+            else:
+                kept = (bool(departed) and entry["from"] > departed[0]
+                        and scheme.number == (3 if holder in validating else 2))
+            if not kept:
+                raise Refused("inconsistent", f"keys.{holder}.{position}", "a scheme that does not sign there")
 
 
 STATE = obj("state", [
@@ -811,15 +1004,21 @@ STATE = obj("state", [
     ("governance", GOVERNANCE, True),
     ("parameters", STATE_PARAMETERS, True),
     ("constants", CONSTANTS, True),
+    ("emergency", emergency.RECORD, True),
+    ("regimes", list_of(continuity.REGIME, 1, continuity.LIMITS["regimes"]), True),
+    ("schemes", list_of(continuity.SCHEME, 3, 3), True),
 ], [
     _validators_once, _weights_are_what_was_counted, _validators_have_keys, _a_contract_has_no_key,
     _the_treasury_has_no_key, _guardians_once, _guardians_only_guard, _who_has_a_key, _levels_of_keys, _first_key,
     _keys_once, _supply, _delegations_name_validators, _nothing_ahead, _unbonding_is_in_order,
     _past_its_release_is_held, _ends_are_due_later, _slashes_are_due_later, _slashes_that_wait_are_bounded,
     _the_last_places_are_wide, _wide_from_a_report,
-    _bonds_are_released, _slashed_votes,
+    _bonds_are_released, _slashed_votes, _slashed_since_the_departure,
     _proposals_in_order, _bonds_of_proposals, _phases_are_current, _released_by_another_guardian,
-    _released_after_the_delay, _ended_in_time, _proposals_leave, _voters_are_validators,
+    _released_after_the_delay, _ended_in_time, _closed_by_a_departure, _nothing_in_progress_in_an_emergency,
+    _proposals_leave, _voters_are_validators,
+    _regimes_go_forward, _first_blocks_named, _schemes_follow_regimes, _record_of_its_crisis, _keys_of_their_scheme,
+    _traces_have_their_lines,
 ])
 
 # ---------------------------------------------------------------------------
@@ -940,44 +1139,57 @@ def state_root(network_id: bytes, state: Mapping[str, Any]) -> bytes:
 # Section 9.14: the key registry
 # ---------------------------------------------------------------------------
 
-def current_key(state: Mapping[str, Any], holder: str, level: int) -> Optional[bytes]:
-    """The key of an address at a level: the last one of its entries whose
-    `from` is not above that level. None when the address has no key at
-    that level. A signature made for a level is verified with the key that
-    was current at that level."""
+def key_at(state: Mapping[str, Any], holder: str, level: int) -> Optional[tuple[int, bytes]]:
+    """The key of an address at a level, with the number of its scheme: the
+    last one of its entries whose `from` is not above that level. None
+    when the address has no key at that level."""
     current = None
     for entry in state["keys"].get(holder, ()):
         if entry["from"] > level:
             break
         current = entry["public_key"]
-    return None if current is None else keys.public_key_from_text(current)
+    return None if current is None else keys.key_of_text(current)
+
+
+def current_key(state: Mapping[str, Any], holder: str, level: int) -> Optional[bytes]:
+    """The bytes of the key of an address at a level (`key_at`). A
+    signature made for a level is verified with the key that was current
+    at that level."""
+    current = key_at(state, holder, level)
+    return None if current is None else current[1]
 
 
 # A backup key that a rotation records becomes current `backup_key_delay_blocks`
-# levels after the public key it comes with (note, section 6.4). The hybrid key
-# alone authorizes a rotation: without the wait, whoever forges hybrid
-# signatures could replace a backup key before an emergency is declared. The
-# wait is a constant of the state: a network fixes it at its genesis, and no
-# proposal changes it.
+# levels after the public key it comes with (note, section 6.4), when the key
+# that authorizes the rotation is of a scheme of every day: without the wait,
+# whoever forges its signatures could replace a backup key before an emergency
+# is declared. No emergency retires a key built on hash functions alone, and
+# the backup key it authorizes is current with its public key. The wait is a
+# constant of the state: a network fixes it at its genesis, and no proposal
+# changes it.
 
 
 def current_backup_key(state: Mapping[str, Any], holder: str, level: int) -> Optional[bytes]:
-    """The backup key of an address at a level, as its rotations give it
-    (note, section 6.4). The first entry of an address gives its backup key
-    from its own `from`: it replaces nothing. A later entry, which a
-    rotation recorded, gives its backup key only `backup_key_delay_blocks`
-    levels after its `from`, the constant of the state; until then the
-    backup key of the entry before is still the one that counts, however
-    many rotations come in between. None when the address has no backup key
-    at that level. The function reads rotations and nothing else: what an
-    emergency does to a backup key that still waits when it starts (note,
-    section 6.6) is not a rule of this module."""
+    """The backup key of an address at a level, as its entries give it
+    (section 9.14). The first entry of an address gives its backup key from
+    its own `from`: it replaces nothing. A later entry, which a rotation
+    recorded, gives its backup key `backup_key_delay_blocks` levels after
+    its `from`, the constant of the state, when a key of every day
+    authorized that rotation, and from its `from` when a key built on hash
+    functions alone did; until then the backup key of the entry before is
+    still the one that counts, however many rotations come in between. An
+    entry without a backup key leaves the address without one from its own
+    `from`: the backup key that opened it authorizes nothing more. None
+    when the address has no backup key at that level. The function reads
+    the registry and nothing else: what an emergency does to a backup key
+    that still waits when it starts (note, section 6.6) is not a rule of
+    this module."""
     current, delay = None, state["constants"]["backup_key_delay_blocks"]
-    for position, entry in enumerate(state["keys"].get(holder, ())):
-        # The levels of the entries grow, and so do these: the first one above the level ends the search.
-        if entry["from"] + (delay if position else 0) > level:
-            break
-        current = entry["backup_key"]
+    entries = state["keys"].get(holder, ())
+    for position, entry in enumerate(entries):
+        # Of the entries that count at the level, the last one recorded is the one.
+        if entry["from"] + (0 if continuity.authorized_by(entries, position) is None else delay) <= level:
+            current = entry.get("backup_key")
     return None if current is None else keys.backup_key_from_text(current)
 
 
@@ -989,7 +1201,7 @@ def unusable_keys(state: Mapping[str, Any]) -> list[str]:
     before it starts."""
     return [f"keys.{holder}.{position}" for holder, entries in state["keys"].items()
             for position, entry in enumerate(entries)
-            if not keys.public_key_is_valid(keys.public_key_from_text(entry["public_key"]))]
+            if not keys.scheme_of_key(entry["public_key"]).key_is_valid(keys.key_of_text(entry["public_key"])[1])]
 
 
 # ---------------------------------------------------------------------------
@@ -1027,6 +1239,11 @@ def _nothing_yet(genesis: dict, network_id: bytes) -> None:
             raise Refused("inconsistent", f"state.governance.{track}", "not empty")
 
 
+def _no_emergency_yet(genesis: dict, network_id: bytes) -> None:
+    if genesis["state"]["emergency"] != emergency.first_record():
+        raise Refused("inconsistent", "state.emergency", "not the record before the first crisis")
+
+
 def _keys_of_validators(genesis: dict, network_id: bytes) -> None:
     state = genesis["state"]
     for validator in _validating(state):
@@ -1061,7 +1278,7 @@ _GENESIS = obj("genesis", [
     ("timestamp", TIME, True),
     ("state", STATE, True),
     ("holds_value", only_true, False),
-], [_starts_at_zero, _nothing_yet, _keys_of_validators, _seed_of_zeros, _no_bit_yet,
+], [_starts_at_zero, _nothing_yet, _no_emergency_yet, _keys_of_validators, _seed_of_zeros, _no_bit_yet,
     _one_set_of_weights])
 
 
@@ -1116,7 +1333,7 @@ def first_block_hash(genesis: Mapping[str, Any]) -> bytes:
 SCHEMAS: dict[str, Check] = {"state": STATE, "account": ACCOUNT, "genesis": GENESIS}
 TABLES: Sequence[Check] = (STATE, CONTRACT, KEY_ENTRY, VALIDATOR, DELEGATION, TRANCHE, UNBONDING, ATTESTATION,
                            SLASHED_VOTE, PENDING_SLASH, GOVERNANCE, PROTOCOL_PROPOSAL, DOUBLE_VOTE, TREASURY_PROPOSAL,
-                           STATE_PARAMETERS, CONSTANTS, ACCOUNT, GENESIS)
+                           STATE_PARAMETERS, CONSTANTS, continuity.REGIME, continuity.SCHEME, ACCOUNT, GENESIS)
 
 
 def check(schema: str, value: Any, network_id: bytes) -> None:

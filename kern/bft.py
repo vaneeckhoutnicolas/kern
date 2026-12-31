@@ -32,10 +32,12 @@ Design notes
 
 - Messages are those of section 9.6 of docs/api-stability.md, signed
   in the context of their kind (kern.schemas). A signature is verified
-  with the key the registry of the state holds for its validator at the
-  level of the message (section 9.14): no message carries a key. The
-  state is the one before the block of the level in progress, the state
-  the head of the node left (docs/consensus-wire.md); for a vote of a
+  with the key of its validator that counts at the level of the message
+  (section 9.14, kern.transition.counted_key): no message carries a key,
+  and while a declaration of a validator stands no key of it counts, save
+  for the block that carries its withdrawal (`lifted`). The state is the
+  one before the block of the level in progress, the state the head of
+  the node left (docs/consensus-wire.md); for a vote of a
   level the node has not reached, it is the key the node knows, and a
   vote that does not verify with it is dropped. Every certificate is
   checked by `kern.transition.certificate_rule` on that state.
@@ -78,7 +80,6 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from . import keys, schemas, transition
-from . import state as kern_state
 
 LOG = logging.getLogger("kern.bft")
 
@@ -121,14 +122,15 @@ class Keyring:
     address: str
     pairs: Sequence[keys.Keypair]
 
-    def at(self, state: Mapping[str, Any], level: int) -> Optional[keys.Keypair]:
+    def at(self, state: Mapping[str, Any], level: int, lifted: bool = False) -> Optional[keys.Keypair]:
         """The identity that signs for the validator at `level`: the one
-        whose public key the registry of `state` holds for its address at
-        that level, or None when it holds none of them there."""
-        current = kern_state.current_key(state, self.address, level)
-        if current is None:
-            return None
-        return next((pair for pair in self.pairs if pair.public_key == current), None)
+        whose public key is the key a signature of its address verifies
+        with there (kern.transition.signing_key), or None when it is none of
+        them, or when no signature of that address counts: a declaration of
+        it stands, and what is signed is not for the block that carries its
+        withdrawal (`lifted`)."""
+        key = transition.signing_key(state, self.address, level, lifted=lifted)
+        return next((pair for pair in self.pairs if (keys.SCHEME, pair.public_key) == key), None)
 
 
 @dataclass
@@ -176,14 +178,17 @@ class ConsensusMessage:
         the level of the message (Keyring.at)."""
         self.signature = schemas.sign_message(pair, self.statement())
 
-    def signed_by(self, network_id: bytes, state: Mapping[str, Any]) -> bool:
+    def signed_by(self, network_id: bytes, state: Mapping[str, Any],
+                  lifted: transition.Lifted = transition.NOBODY) -> bool:
         """Whether the signature verifies, in the context of its kind, with
-        the key the registry of `state` holds for the validator at the
-        level of the message (section 9.14). An address that has no key at
-        that level signed nothing."""
+        the key of the validator that counts on `state` at the level of the
+        message (kern.transition.counted_key). An address that has no key at
+        that level signed nothing, nor did a validator while a
+        declaration of it stands, save for the block that `lifted` names."""
         if self.signature is None:
             return False
-        key = kern_state.current_key(state, self.validator, self.level)
+        key = transition.counted_key(state, self.validator, self.level, self.signature,
+                                     lifted=lifted.counts(self.validator, self.block_hash))
         return key is not None and schemas.verify_message(network_id, self.to_dict(), key)
 
     def to_dict(self) -> dict:
@@ -242,12 +247,14 @@ class QuorumCertificate:
         return cls(kind=MsgKind(d["kind"]), level=d["level"], round=d["round"], block_hash=d["block_hash"],
                    signatures=dict(d["signatures"]), valid_round=d.get("valid_round", -1))
 
-    def verify(self, network_id: bytes, state: Mapping[str, Any]) -> Tuple[bool, str]:
+    def verify(self, network_id: bytes, state: Mapping[str, Any],
+               lifted: transition.Lifted = transition.NOBODY) -> Tuple[bool, str]:
         """What the consensus checks of a certificate on the state before
         its block (kern.transition.certificate_rule): its level, its
         signers, its quorum, every signature with the key of its level.
+        `lifted` says for whom the withdrawals of its block count.
         Returns (ok, the rule it breaks)."""
-        rule = transition.certificate_rule(network_id, state, self.to_dict())
+        rule = transition.certificate_rule(network_id, state, self.to_dict(), lifted)
         return (True, "ok") if rule is None else (False, rule)
 
 
@@ -407,6 +414,10 @@ class BftEngine:
     # which it sent a vote that verifies, and when that vote was taken
     # (take_from_afar): nothing else is kept of such a vote.
     from_afar: Dict[Tuple[int, str], Tuple[int, float]] = field(default_factory=dict)
+    # For the blocks of the level in progress that the node judged and that carry
+    # withdrawals of declarations: whose hybrid signature counts for each, by its
+    # hash (kern.transition.lifted_by, `lift`).
+    lifted: Dict[str, transition.Lifted] = field(default_factory=dict)
     # Votes this engine holds that the node sends its peers once more (_relay_again).
     to_relay: List[ConsensusMessage] = field(default_factory=list)
     # Phase E: proposal equivocations, kept (not slashable yet).
@@ -453,9 +464,10 @@ class BftEngine:
         not reached was verified with the key the registry held then. Every
         such vote kept for the level now in progress is verified again with
         the key of its level, and a vote that does not verify is forgotten,
-        with a certificate of its round that holds it. Two votes of a
-        validator that verify, for two blocks, are then the evidence of an
-        equivocation (_equivocates)."""
+        with a certificate of its round that holds it: the block before that
+        level can hold a rotation of its validator, or its declaration. Two
+        votes of a validator that verify, for two blocks, are then the
+        evidence of an equivocation (_equivocates)."""
         self.state = state
         level = int(state["level"]) + 1
         for (vote_level, round_), round_state in self.states.items():
@@ -463,27 +475,51 @@ class BftEngine:
                 continue
             for msg in [*round_state.preendorsements.values(), *round_state.endorsements.values(),
                         *round_state.others.values()]:
-                validator = msg.validator
                 key = self._vote_key(msg)
                 if self._verified_on.get(key, level - 1) >= level - 1:
                     continue
                 if msg.signed_by(self.network_id, state):
                     self._verified_on[key] = level - 1
                     continue
-                del self._verified_on[key]
-                other = round_state.others.pop((msg.kind, validator), None)
-                if other is not msg:            # the first one goes, and the other one, if there is one, is the first
-                    del round_state.first(msg.kind)[validator]
-                    if other is not None:
-                        round_state.first(msg.kind)[validator] = other
-                if round_state.preendorse_qc is not None and validator in round_state.preendorse_qc.signatures:
-                    round_state.preendorse_qc = None
-                if round_state.endorse_qc is not None and validator in round_state.endorse_qc.signatures:
-                    round_state.endorse_qc = None
-                LOG.warning("forgot %s of %s at L%d R%d: it does not verify with the key of its level",
-                            msg.kind.value, validator, vote_level, round_)
+                self._forget(round_state, msg)
             for (kind, validator), second in round_state.others.items():
                 self._equivocates(round_state.first(kind)[validator], second)
+
+    def _forget(self, state: RoundState, msg: "ConsensusMessage") -> None:
+        """Let go of a vote that does not verify with the key of its level,
+        and of a certificate of its round that holds it."""
+        validator = msg.validator
+        self._verified_on.pop(self._vote_key(msg), None)
+        other = state.others.pop((msg.kind, validator), None)
+        if other is not msg:                    # the first one goes, and the other one, if there is one, is the first
+            del state.first(msg.kind)[validator]
+            if other is not None:
+                state.first(msg.kind)[validator] = other
+        if state.preendorse_qc is not None and validator in state.preendorse_qc.signatures:
+            state.preendorse_qc = None
+        if state.endorse_qc is not None and validator in state.endorse_qc.signatures:
+            state.endorse_qc = None
+        LOG.warning("forgot %s of %s at L%d R%d: it does not verify with the key of its level",
+                    msg.kind.value, validator, state.level, state.round)
+
+    def lift(self, lifted: transition.Lifted) -> None:
+        """The node holds a block of the level in progress, which it judged:
+        whose hybrid signature counts for it because it carries their
+        withdrawals."""
+        if lifted.validators:
+            self.lifted[lifted.block_hash] = lifted
+
+    def lifted_for(self, block_hash: str) -> transition.Lifted:
+        """Whose hybrid signature counts for a block though a declaration of
+        it stands: nobody's, for a block the node has not judged."""
+        return self.lifted.get(block_hash, transition.NOBODY)
+
+    def _heard(self, validator: str, level: int, block_hash: str) -> bool:
+        """Whether a signature of a validator for a block of a level can
+        count (kern.transition.signing_key): none does while a declaration of
+        it stands, save for the block that carries its withdrawal."""
+        lifted = self.lifted_for(block_hash).counts(validator, block_hash)
+        return transition.signing_key(self.state, validator, level, lifted=lifted) is not None
 
     @property
     def validator_set(self) -> List[dict]:
@@ -499,9 +535,11 @@ class BftEngine:
             return None
         return self.keyring.address
 
-    def _can_vote(self) -> bool:
-        own = self._own_address()
-        return own is not None and self._is_validator(own)
+    def _can_vote(self, state: RoundState) -> bool:
+        """Whether a vote of this validator for the proposal of a round can count."""
+        own, block_hash = self._own_address(), state.proposed_block_hash
+        return (own is not None and block_hash is not None and self._is_validator(own)
+                and self._heard(own, state.level, block_hash))
 
     def _is_current(self, round_: int) -> bool:
         return self.current_round is None or round_ == self.current_round
@@ -530,23 +568,35 @@ class BftEngine:
                 target: Optional[str], valid_round: int = -1) -> Optional[QuorumCertificate]:
         """Build a quorum certificate for `target` from the votes of `kind`
         that are for that exact hash and sign that valid round, and return
-        it only if it verifies against the validator set. Pure; never
-        stores."""
+        it only if it verifies against the validator set. A certificate that
+        holds one signature that does not verify is refused whole: every
+        vote kept for the level in progress verifies (on_message,
+        take_state), and should one not, it is forgotten here and the quorum
+        counted again without it, so that no vote takes with it the
+        certificate that the others make. No certificate is stored."""
         if target is None:
             return None
-        votes = state.votes_for(kind, target, valid_round)
-        if not self._has_quorum(votes, target):
-            return None
-        qc = QuorumCertificate(
-            kind=kind, level=state.level, round=state.round, block_hash=target,
-            signatures={a: m.signature for a, m in votes.items() if m.signature is not None}, valid_round=valid_round,
-        )
-        ok, reason = qc.verify(self.network_id, self.state)
-        if not ok:
+        votes, lifted = state.votes_for(kind, target, valid_round), self.lifted_for(target)
+        while self._has_quorum(votes, target):
+            qc = QuorumCertificate(
+                kind=kind, level=state.level, round=state.round, block_hash=target,
+                signatures={a: m.signature for a, m in votes.items() if m.signature is not None},
+                valid_round=valid_round,
+            )
+            ok, reason = qc.verify(self.network_id, self.state, lifted)
+            if ok:
+                return qc
             LOG.warning("discarded %s QC at L%d R%d: %s",
                         kind.value, state.level, state.round, reason)
-            return None
-        return qc
+            if reason != "wrong_message_signature":
+                return None
+            false = [m for m in votes.values() if not m.signed_by(self.network_id, self.state, lifted)]
+            if not false:
+                return None
+            for msg in false:
+                self._forget(state, msg)
+                del votes[msg.validator]
+        return None
 
     def _build_qc(self, kind: MsgKind, state: RoundState) -> Optional[QuorumCertificate]:
         """Certificate for the round's PROPOSED block (Phase C): of the
@@ -674,12 +724,17 @@ class BftEngine:
         For a level after it, the key of the two votes is not settled, and a
         report in the next block would fail: a report names no level after
         the one of its block (section 9.17). take_state brings the votes kept
-        for that level here once it is in progress."""
+        for that level here once it is in progress. Two votes that count
+        because each is for a block that carries the withdrawal of its
+        validator are the evidence too: a report of them holds once a block
+        of that level has included it, and the node asks before it files
+        (kern.node, _evidence_with_a_place)."""
         key = (first.validator, first.kind.value, first.level, first.round)
         if first.level != int(self.state["level"]) + 1 or key in self._evidence_keys:
             return
         ev = SlashingEvidence(offender=first.validator, msg_a=first, msg_b=second)
-        if ev.verify(self.network_id, self.state)[0]:
+        if ev.verify(self.network_id, self.state)[0] or all(
+                msg.signed_by(self.network_id, self.state, self.lifted_for(msg.block_hash)) for msg in (first, second)):
             self._evidence_keys.add(key)
             self.pending_evidence.append(ev)
 
@@ -703,7 +758,8 @@ class BftEngine:
         assert self.keyring is not None
         if self.signing_stopped or self.signing_withheld:
             return False
-        pair = self.keyring.at(self.state, msg.level)
+        pair = self.keyring.at(self.state, msg.level,
+                               self.lifted_for(msg.block_hash).counts(msg.validator, msg.block_hash))
         if pair is None:
             LOG.error("not signing %s at L%d R%d: this node holds no key that the registry names for %s at "
                       "that level", msg.kind.value, msg.level, msg.round, self.keyring.address)
@@ -794,7 +850,7 @@ class BftEngine:
                 or qc.block_hash != block_hash):
             LOG.warning("signing journal: ignoring a certificate for another round or block")
             return False
-        ok, reason = qc.verify(self.network_id, self.state)
+        ok, reason = qc.verify(self.network_id, self.state, self.lifted_for(block_hash))
         if not ok:
             LOG.warning("signing journal: ignoring a certificate that does not verify: %s", reason)
             return False
@@ -860,7 +916,7 @@ class BftEngine:
         current = self._is_current(state.round)
 
         # Rule 2: pre-endorse.
-        if current and self._can_vote() and not state.preendorsed and self._may_preendorse(state):
+        if current and self._can_vote(state) and not state.preendorsed and self._may_preendorse(state):
             msg = self._vote(MsgKind.PREENDORSE, state, lv)
             if msg is not None:
                 assert msg.validator is not None
@@ -876,7 +932,7 @@ class BftEngine:
                 lv.valid_round, lv.valid_hash = state.round, x
 
         # Rule 3: endorse and lock, once per round, in the current round.
-        if state.preendorse_qc is not None and current and self._can_vote() and not state.endorsed:
+        if state.preendorse_qc is not None and current and self._can_vote(state) and not state.endorsed:
             after = LevelState(locked_round=state.round, locked_hash=x,
                                valid_round=max(lv.valid_round, state.round),
                                valid_hash=x if state.round >= lv.valid_round else lv.valid_hash)
@@ -913,7 +969,7 @@ class BftEngine:
             if (proposal_msg.kind != MsgKind.PROPOSE or proposal_msg.level != level
                     or proposal_msg.round != round_ or proposal_msg.block_hash != block_hash
                     or proposal_msg.valid_round != valid_round
-                    or not proposal_msg.signed_by(self.network_id, self.state)):
+                    or not proposal_msg.signed_by(self.network_id, self.state, self.lifted_for(block_hash))):
                 LOG.warning("rejected proposal at L%d R%d: PROPOSE message does not match",
                             level, round_)
                 return []
@@ -964,7 +1020,7 @@ class BftEngine:
                 or proof.round != valid_round or valid_round >= round_
                 or proof.block_hash != block_hash):
             return False
-        return proof.verify(self.network_id, self.state)[0]
+        return proof.verify(self.network_id, self.state, self.lifted_for(block_hash))[0]
 
     def enter_round(self, level: int, round_: int) -> List[ConsensusMessage]:
         """The node moved to `round_` at `level`: re-evaluate that round,
@@ -1005,6 +1061,9 @@ class BftEngine:
         (kind, level, round), another one, or after two others the one for
         the proposal; or, at the level in progress, it is the first one for
         another block, the second half of an equivocation (_contradicts).
+        And none of a validator while no signature of it counts for that
+        block (_heard): a peer that is behind this node, and has not the
+        block of its declaration yet, brings such votes and is honest.
 
         The node asks before it checks the signature of a vote and before
         it relays it. Nothing here vouches for the vote: the answer only
@@ -1013,6 +1072,8 @@ class BftEngine:
         if msg.kind not in (MsgKind.PREENDORSE, MsgKind.ENDORSE):
             return False
         if not self._is_validator(msg.validator) or not self.in_window(msg.level, msg.round):
+            return False
+        if not self._heard(msg.validator, msg.level, msg.block_hash):
             return False
         state = self.states.get((msg.level, msg.round))
         if state is None:
@@ -1024,11 +1085,14 @@ class BftEngine:
         window, can still tell this engine how far a validator is: its round
         is above the one kept of that validator, and not above `farthest`,
         the last round the validators can have reached; and no such vote of
-        that validator was taken in the last `every` seconds. The node asks
-        before it checks the signature, as it asks `wants`."""
+        that validator was taken in the last `every` seconds; and a signature
+        of it counts (_heard). The node asks before it checks the signature,
+        as it asks `wants`."""
         if msg.kind not in (MsgKind.PREENDORSE, MsgKind.ENDORSE) or self.current_round is None:
             return False
         if msg.level != int(self.state["level"]) + 1 or not self._is_validator(msg.validator):
+            return False
+        if not self._heard(msg.validator, msg.level, msg.block_hash):
             return False
         if not self.current_round + MAX_ROUND_DISTANCE < msg.round <= farthest:
             return False
@@ -1047,7 +1111,7 @@ class BftEngine:
             LOG.debug("dropped out-of-window consensus message L%d R%d from %s",
                       msg.level, msg.round, msg.validator)
             return []
-        if not msg.signed_by(self.network_id, self.state):
+        if not msg.signed_by(self.network_id, self.state, self.lifted_for(msg.block_hash)):
             LOG.warning("rejected unsigned/invalid consensus message from %s", msg.validator)
             return []
         if not self._is_validator(msg.validator):
@@ -1189,6 +1253,7 @@ class BftEngine:
         self._verified_on = {k: v for k, v in self._verified_on.items() if k[1] >= level}
         self.from_afar = {k: v for k, v in self.from_afar.items() if k[0] >= level}
         self.min_level = max(self.min_level, level)
+        self.lifted.clear()                     # of blocks of the level that is over
 
 
 # ---------------------------------------------------------------------------
@@ -1208,6 +1273,9 @@ class SlashingEvidence:
     msg_b: ConsensusMessage
 
     def verify(self, network_id: bytes, state: Mapping[str, Any]) -> Tuple[bool, str]:
+        """Whether the two votes are what a report in the block after
+        `state` quotes (section 9.17), each signed with the key of its
+        validator that counts at its level (kern.transition.past_key)."""
         if self.msg_a.validator != self.offender or self.msg_b.validator != self.offender:
             return False, "messages do not come from the named offender"
         if self.msg_a.kind != self.msg_b.kind:
@@ -1216,6 +1284,9 @@ class SlashingEvidence:
             return False, "messages are not at the same (level, round)"
         if self.msg_a.block_hash == self.msg_b.block_hash:
             return False, "messages are not in conflict"
-        if not self.msg_a.signed_by(network_id, state) or not self.msg_b.signed_by(network_id, state):
-            return False, "one or both signatures invalid"
+        for msg in (self.msg_a, self.msg_b):
+            key = None if msg.signature is None else transition.past_key(
+                state, msg.validator, msg.level, msg.signature, int(state["level"]) + 1)
+            if key is None or not schemas.verify_message(network_id, msg.to_dict(), key):
+                return False, "one or both signatures invalid"
         return True, "valid equivocation evidence"

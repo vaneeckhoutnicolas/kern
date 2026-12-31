@@ -37,6 +37,14 @@ the same files.
   included, through `kern.transition`, and compares that module with the
   reference on blocks drawn at random. `tests/test_protected_parameters.py`
   applies the whole blocks again, to hold what no proposal changes.
+- `tests/test_emergency_vectors.py` runs the member `emergency` of
+  `kern/profile.json` through `kern.keys` and `kern.emergency`: the keys,
+  the signatures and the objects of an emergency, and every verdict of a
+  form and on a state. `tests/emergency_reference.py` builds that member
+  for `tests/profile_reference.py`, from the tables of section 9 of
+  `docs/api-stability.md` and without `kern.emergency`, and the Go program
+  reads it with tables of its own and verifies every signature with its
+  own verification of SLH-DSA.
 - `tests/test_signed_vectors.py` runs `kern/signed.json`, the vectors of
   structure version 1 whose signatures are real, through `kern.transition`
   and `kern.state`, every signature verified, and sees that
@@ -44,9 +52,10 @@ the same files.
   signatures it holds.
 - `tests/test_slhdsa.py` runs the three extracts of `nist-acvp/` through
   `kern.slhdsa`: every key, every signature and every verdict of the test
-  groups they keep. The Go program runs their twenty keys, with a key
-  generation written with its standard library, which has no SLH-DSA; it
-  does not sign or verify with it.
+  groups they keep. The Go program runs their twenty keys, their 56
+  verdicts and their 56 signatures, with a key generation and a
+  verification written with its standard library, which has no SLH-DSA;
+  it signs nothing with it.
 - `kern/profile_check.go` does the same with the Go standard library alone.
   The continuous integration runs it on every pull request, on the vectors
   of `kern/` and, with `-official`, on the official files. With `-signed`

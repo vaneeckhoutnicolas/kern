@@ -90,11 +90,15 @@ def test_the_sizes_and_the_names_are_those_of_the_note():
                    "an address has 75 characters and begins with `kn1`",
                    "| `kbk1.` | The backup key of an identity of scheme 1 | 48 | 69 |"):
         assert stated in NOTE, stated
-    # The nine purposes and the 27 domains, in the order of the tables of the note. The
-    # first seven purposes are those of a hybrid key, the last two those of a backup key.
-    assert list(keys.PURPOSES) == _table_after("| Purpose | Signed object |\n|---|---|") == list(ref.PURPOSES)
-    assert len(keys.PURPOSES) == 9 and keys.HYBRID_PURPOSES + keys.BACKUP_PURPOSES == keys.PURPOSES
-    assert keys.BACKUP_PURPOSES == ("kern.rescue", "kern.emergency") == tuple(ref.BACKUP_PURPOSES)
+    # The purposes and the 27 domains, in the order of the tables of the note. The first
+    # seven purposes are those of a hybrid key, the next two those of a backup key: the
+    # nine of the table of section 6.2. The withdrawal of a declaration, the vote for the
+    # exit and the proof of a backup key follow them (tests/test_hash_keys.py).
+    assert list(keys.PURPOSES[:9]) == _table_after("| Purpose | Signed object |\n|---|---|") == list(ref.PURPOSES[:9])
+    assert keys.PURPOSES == ref.PURPOSES and keys.PURPOSES[9:] == ("kern.withdraw", "kern.exit",
+                                                                                  "kern.possess")
+    assert len(keys.PURPOSES) == 12 and keys.HYBRID_PURPOSES + keys.BACKUP_PURPOSES[:2] == keys.PURPOSES[:9]
+    assert keys.BACKUP_PURPOSES == ("kern.rescue", "kern.emergency", "kern.possess") == tuple(ref.BACKUP_PURPOSES)
     assert keys.HYBRID_PURPOSES == tuple(ref.HYBRID_PURPOSES) and len(keys.HYBRID_PURPOSES) == 7
     assert list(keys.BYTE_DOMAINS) == _table_after("Domains whose data is a string of bytes:\n\n"
                                                    "| Domain | Data | What the hash is |\n|---|---|---|")
@@ -373,7 +377,7 @@ def test_signing_outside_the_purposes_raises_and_verifying_answers_no():
         with pytest.raises(ValueError):
             pair.sign(message, bad)                                                 # type: ignore[arg-type]
         assert not keys.verify(pair.public_key, message, signature, bad, NETWORK)   # type: ignore[arg-type]
-    # The two purposes of a backup key are contexts of the profile, and not those of a
+    # The three purposes of a backup key are contexts of the profile, and not those of a
     # hybrid key: it does not sign in them, and no hybrid signature verifies in them,
     # not even one made in their context with the mechanism under the profile.
     for backup_purpose in keys.BACKUP_PURPOSES:
@@ -701,8 +705,11 @@ def test_the_module_gives_no_access_to_a_component_key():
         "canonical_json", "decode_canonical", "H", "merkle_root", "signing_context",
         "public_key_text", "public_key_from_text", "signature_is_framed", "signature_text", "signature_from_text",
         "backup_key_text", "backup_key_from_text", "backup_key_is_valid",
+        "emergency_key_text", "emergency_key_from_text", "hash_signature_text", "hash_signature_from_text",
+        "emergency_public_key", "BackupKey", "EmergencyKey", "verify_backup", "verify_emergency",
         "address_from_hash", "hash_from_address", "account_address", "contract_address",
-        "public_key_is_valid", "contract_key", "Keypair", "verify"}
+        "public_key_is_valid", "contract_key", "Keypair", "verify",
+        "Scheme", "scheme_of_key", "scheme_of_signature", "key_of_text", "verify_text"}
     # Nothing a key pair returns is a secret of the derivation: neither the seed, nor a
     # component seed, nor the composite private key, nor the two secret values of the
     # backup key. Its third value, PK.seed, is public: it is the first half of the key.

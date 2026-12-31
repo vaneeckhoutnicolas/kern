@@ -419,6 +419,23 @@ def test_compaction_keeps_the_last_level_a_validator_signed_at_when_it_missed_th
     assert held.lowest_level() == 2
 
 
+def test_compaction_removes_the_kept_blocks_of_the_levels_a_validator_did_not_sign_at(tmp_path):
+    """A validator that signs no more, since it declared or since its node
+    holds no key of its own, still keeps each block proposed to it: those
+    that are final go, or its disk and its memory fill for as long as it is
+    silent. The blocks of the last level it signed at stay with its records."""
+    journal = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())
+    for level in (2, 3):
+        _signed(journal, level)
+    for bound in (65, 129):
+        for level in range(bound - 61, bound + 1):
+            journal.record_block(level, A, {"level": level})
+        journal.compact(bound)
+        for held in (journal, SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())):
+            assert [record["level"] for record in held.block_records] == [3, bound]
+            assert held.lowest_level() == 3 and len(held.records) == 6
+
+
 def test_a_journal_that_signed_once_is_never_empty_after_a_compaction(tmp_path):
     journal = SigningJournal(str(tmp_path / JOURNAL_FILE), NETWORK.hex())
     _signed(journal, 3)

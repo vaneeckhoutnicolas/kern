@@ -14,6 +14,10 @@ regexes = [
   # of SLH-DSA-SHAKE-192s. The vectors hold it in members named `backup_key`, which the generic rule takes for an
   # API key. Nothing secret has this form: a secret key of that scheme is 96 bytes, and no text form is given to it.
   '''kbk1\.[A-Za-z0-9_-]{64}''',
+  # The text form of an emergency key (docs/api-stability.md, section 9.24): `kpk2.` or `kpk3.` and the 48 bytes of a
+  # PUBLIC key of SLH-DSA. The vectors hold it in members named `emergency_key`, `key` and `other_key`. Nothing secret
+  # has this form either: a secret key of that scheme is 96 bytes, and no text form is given to it.
+  '''kpk[23]\.[A-Za-z0-9_-]{64}''',
 ]
 paths = [
   # Official test vectors, kept as unchanged copies of public files (tests/vectors/SOURCES.json).

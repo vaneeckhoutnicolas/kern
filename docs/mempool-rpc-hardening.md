@@ -95,6 +95,13 @@ either: it is looked at again when it comes again, since its account may have
 moved. A client is answered `400` with the reason, and `429` for a lack of
 room: the same transaction can be taken later.
 
+No transaction of a validator counts while its declaration of an emergency
+stands (section 9.14 of [`api-stability.md`](api-stability.md)). It is refused at
+the door by the name a block refuses it with, `wrong_signature`, before any
+signature is verified, and what waited of that validator leaves with the block
+that includes the declaration, though the block holds nothing it sent. Nothing
+of this is counted against whoever brings it.
+
 A transaction whose signature does not hold closes no connection, since two
 honest nodes whose heads differ can disagree on the key of an account. When one
 connection brings more than 16 of them within 60 seconds, the node looks at none

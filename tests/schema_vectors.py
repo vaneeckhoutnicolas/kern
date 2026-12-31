@@ -34,6 +34,8 @@ from typing import Any, Callable, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))      # the references stand next to this file
 
+import continuity_reference as continuity                     # noqa: E402
+import emergency_reference as er                              # noqa: E402
 import p384_reference as p384                                 # noqa: E402
 import profile_reference as ref                               # noqa: E402
 import schema_reference as sch                                # noqa: E402
@@ -60,6 +62,9 @@ DIRECTIVES = {
                    "is the key m of $backup",
     "$key_of_parts": "[n, m]: the text form of the first 1,952 bytes of the key n of $key, its ML-DSA part, followed "
                      "by the last 97 bytes of the key m, its ECDSA part",
+    "$hash_key": "[scheme, N]: the text form of a public key of scheme 2 or 3, the 48 bytes SHAKE256('kern schema "
+                 "vectors, key of scheme S, N')",
+    "$account_of_scheme_2": "the address of the account whose first pair is `$hash_key` [2, N] and `$backup` N",
     "$text": "[count, piece]: the piece written count times",
     "$concat": "[parts]: the parts one after the other, an integer in decimal",
     "$canonical": "the canonical JSON of the argument, once its directives are carried out, as a text",
@@ -150,6 +155,13 @@ class Vectors:
             return ref.address_from_hash(self.network_id, filler("address", self.expand(argument, index), 48))
         if name == "$backup":
             return ref.backup_key_text(filler("backup key", self.expand(argument, index), ref.BACKUP_KEY_BYTES))
+        if name == "$hash_key":
+            scheme, number = (self.expand(part, index) for part in argument)
+            return f"kpk{scheme}." + ref.backup_key_text(filler(f"key of scheme {scheme},", number, 48))[5:]
+        if name == "$account_of_scheme_2":
+            number = self.expand(argument, index)
+            return ref.account_address(self.network_id, filler("key of scheme 2,", number, 48),
+                                       filler("backup key", number, 48), 2)
         if name == "$account":
             number = self.expand(argument, index)
             return self.account_of(number, number)
@@ -309,6 +321,7 @@ CONSTANTS_OF_THE_VECTORS = {
     "backup_key_delay_blocks": 400, "min_block_seconds": 1,
     "behind_seconds": 30, "declaration_blocks": 400, "emergency_round_ms": 5_000,
     "creations_per_block": 1_024, "calls_per_block": 1_024, "contract_bytes_per_block": 1_073_741_824,
+    "rescue_fee": 1_000_000, "rescues_per_block": 4, "emergency_min_block_seconds": 5,
 }
 
 
@@ -337,6 +350,23 @@ def difference(before: Any, after: Any, path: str = "") -> tuple[list[str], dict
             remove += more
             put.update(values)
     return remove, put
+
+
+# The letters of the text form of a signature of schemes 2 and 3 after its prefix.
+HASH_SIGNATURE_LETTERS = {2: 21_632, 3: 47_552}
+
+
+def shortened(value: Any) -> Any:
+    """A value with the signatures of bytes of zero written as the
+    directives that give them."""
+    if isinstance(value, dict):
+        return {name: shortened(item) for name, item in value.items()}
+    if isinstance(value, list):
+        return [shortened(item) for item in value]
+    for scheme, letters in HASH_SIGNATURE_LETTERS.items():
+        if value == f"ksig{scheme}." + "A" * letters:
+            return {"$concat": [f"ksig{scheme}.", {"$text": [letters, "A"]}]}
+    return value
 
 
 RULED = sch.CHAPTER_2 + sch.CHAPTER_3                         # the objects whose tables come with sentences
@@ -483,6 +513,21 @@ DESCRIPTION = (
     "(`blocks`: the levels of its blocks) or four bytes it reads before a frame (`prefix`); `verdicts` gives "
     "`accepted`, `refused` or `closed` for each step. `served` holds what a node sends when several requests reach "
     "it on one connection: `held` as in `answers`, and the levels of one answer for each request. "
+    "`passages` holds passages from one regime to another, each asked of the state of an accepted vector (`from`), "
+    "or of that state with, for its `regimes`, the history of a number of whole `cycles`, one passage at each level: "
+    "`asks` gives the `regime` the passage leads to, the `authority` it is asked under, and the schemes it `retires` "
+    "or `activates` when it names some; `line` is the line of the table that admits it, or `rule` the rule that "
+    "refuses it, by a key of `passage_rules`. "
+    "`departures` holds first emergency blocks, each on a state after P: `from` names the state of an accepted vector, "
+    "`block` is a first emergency block of its form, whose signatures are bytes of zero that nothing verifies, and "
+    "`then` gives the state the departure leads to as in `transitions`, without a root: the header of the block names "
+    "one that nobody compares. "
+    "`emergency_blocks` holds blocks of an emergency after the first, each on the state that a departure or another of "
+    "these blocks leads to (`from`): `block` is of its form, its signatures being bytes of zero, and the state it "
+    "leads to is given as in `transitions`, or `rule` names the first rule that a transaction of it breaks, by a key "
+    "of `rescue_rules`, of `regime_rules`, of `block_rules` or of `key_rules`, and `at` its position. "
+    "`regime_cadences` holds the moments of blocks in each regime: `parent` and `timestamp` are the moments of the two "
+    "blocks, and `rule` is there when the second comes too soon. "
     "The accepted objects of the schemas `rollup batch`, `inclusion request`, `Mini-EVM state` and `verifier key` "
     "are hashed outside blocks. Each comes with what the profile computes from it: the hash of a batch, taken "
     "without its signature (`hash`), and for the first one the text its sequencer signs and its context (`signed`, "
@@ -562,6 +607,10 @@ class Builder(Vectors):
         self.contracted: list[dict] = []
         self.rotated: list[dict] = []
         self.paced: list[dict] = []
+        self.passed: list[dict] = []
+        self.departing: list[dict] = []
+        self.emergent: list[dict] = []
+        self.spaced: list[dict] = []
         self.clocked: list[dict] = []
         self.exchanged: list[dict] = []
         self.served: list[dict] = []
@@ -726,7 +775,7 @@ class Builder(Vectors):
         return self.with_supply({
             "level": 0, "chain_id": "kern-devnet", "state_root_function": "json", "total_supply": 0,
             "treasury_address": self.address(9), "guardians": self.guardians(),
-            "balances": {self.account(100): 5_000_000, self.address(1): 70_000_000_000_000, self.address(2): 1,
+            "balances": {self.account(100): 105_000_000, self.address(1): 70_000_000_000_000, self.address(2): 1,
                          self.address(9): 14_000_000_000_000},
             "nonces": {}, "contracts": {},
             "keys": {self.account(100 + i): [self.key_entry(0, 100 + i)] for i in range(validators)},
@@ -736,6 +785,8 @@ class Builder(Vectors):
             "delegations": {}, "delegation_unbonding": [], "attestations": {}, "consensus_slashes": [],
             "pending_slashes": [], "governance": {"protocol": [], "treasury": []},
             "parameters": dict(PARAMETERS_OF_TODAY), "constants": dict(CONSTANTS_OF_THE_VECTORS),
+            "emergency": copy(sch.FIRST_RECORD), "regimes": copy(sch.FIRST_REGIMES),
+            "schemes": copy(sch.FIRST_SCHEMES),
         })
 
     def full_state(self) -> dict:
@@ -836,7 +887,42 @@ class Builder(Vectors):
             },
             "parameters": {**PARAMETERS_OF_TODAY, "treasury_share_ppm": 40_000},
             "constants": dict(CONSTANTS_OF_THE_VECTORS),
+            "emergency": copy(sch.FIRST_RECORD), "regimes": copy(sch.FIRST_REGIMES),
+            "schemes": copy(sch.FIRST_SCHEMES),
         })
+
+    def hash_entry(self, level: int, scheme: int, key: int, backup: int | None = None) -> dict:
+        """An entry of the key registry with a key of scheme 2 or 3, as
+        directives, without a backup key unless one is given."""
+        return {"from": level, "public_key": {"$hash_key": [scheme, key]},
+                **({} if backup is None else {"backup_key": {"$backup": backup}})}
+
+    def departed(self, state: dict, *levels: int) -> dict:
+        """A state whose history holds an emergency, an exit and a normal
+        regime after the first, as many of them as there are levels."""
+        order = ("emergency", "exit", "normal")
+        for i, level in enumerate(levels):
+            entry = {"regime": order[i % 3], "level": level, "crisis": i // 3 + 1}
+            if entry["regime"] == "emergency" and level < state["level"]:
+                entry["first_block"] = "fb" * 48
+            state["regimes"].append(entry)
+        state["schemes"] = [{"scheme": 1, "status": "retired", "retired_at": levels[0]},
+                            {"scheme": 2, "status": "active"}, {"scheme": 3, "status": "active"}]
+        state["emergency"]["crisis"] = (len(levels) + 2) // 3 + (len(levels) % 3 == 0)
+        return state
+
+    def hash_keys_state(self) -> dict:
+        """The full state in the regime of an exit, with keys of schemes 2
+        and 3: the address whose rotation is due at the next level has its
+        rotation at the level of the departure."""
+        state = self.departed(self.full_state(), 930, 955)
+        state["keys"][self.account(120)][1]["from"] = 930
+        c, g, new = self.account(102), self.account(135), self.expand({"$account_of_scheme_2": 170})
+        state["keys"][c].append(self.hash_entry(940, 3, 102))
+        state["keys"][g] += [self.hash_entry(945, 2, 135), self.hash_entry(970, 2, 136, 136)]
+        state["keys"][new] = [self.hash_entry(960, 2, 170, 170)]
+        state["nonces"][new] = 1
+        return state
 
     def states(self) -> None:
         top = INT_MAX
@@ -976,6 +1062,38 @@ class Builder(Vectors):
         self.yes("state_early", "state", "a state of level 300, the length of the window, in which two slashes hold an "
                  "`ended_from` of 0: one was reported at level 100 at the latest, the other one at level 300",
                  self.with_supply(early))
+
+        # Keys built on hash functions: a validator that has declared, an account that a rescue saved, the same
+        # with a new backup key since, and an account whose first pair is of scheme 2.
+        self.yes("state_hash_keys", "state", "keys of schemes 2 and 3 in the registry: a validator whose key of "
+                 "scheme 3 came without a backup key, an account whose key of scheme 2 came without one and was then "
+                 "replaced with one, and an account whose first pair is of scheme 2", self.hash_keys_state())
+
+        # The regimes, one after the other, on the first state: what a scheme signs follows them.
+        for name, what, level, levels in (
+                ("state_departed", "a state at the level of a first emergency block, which no state names yet", 930,
+                 (930,)),
+                ("state_in_emergency", "a state one level later: the history names the first emergency block", 931,
+                 (930,)),
+                ("state_exited", "a state at the level at which the exit from an emergency starts", 955, (930, 955)),
+                ("state_after_exit", "a state in the normal regime that follows an exit: the next crisis is the "
+                 "second, and scheme 1 stays retired", 1000, (930, 955, 990)),
+                ("state_second_emergency", "a state in a second emergency, with the first block of each", 1000,
+                 (930, 955, 990, 995))):
+            self.yes(name, "state", what, self.departed({**self.first_state(), "level": level}, *levels),
+                     mutate=name == "state_in_emergency", maps=maps)
+
+        # A departure at the level of the state: every proposal that waited for a decision is closed.
+        shut = {**self.departed(self.full_state(), 1000), "consensus_slashes": []}
+        shut["keys"][e][1]["from"] = 1000                    # a rotation of the block before the departure
+        for track in ("protocol", "treasury"):
+            for proposal in shut["governance"][track]:
+                if "bond" in proposal:
+                    del proposal["bond"]
+                    proposal.update(phase="closed", ended_at=1000)
+        self.yes("state_closed", "state", "`state_full` at the level of a first emergency block: the proposals that "
+                 "waited for a decision, two on each track and one more on the second, are closed and hold no bond",
+                 self.with_supply(shut))
 
         # Payments: what a vote passed, and what guardians did with it. With the constants of these vectors a
         # proposal submitted at S ends its vote at S + 300; the other guardians release from S + 350 on, and
@@ -1121,6 +1239,8 @@ class Builder(Vectors):
            set={"constants.backup_key_delay_blocks": 0})
         no("out_of_range", "a wait of 2^32 levels for a new backup key",
            set={"constants.backup_key_delay_blocks": ROUND_MAX + 1})
+        no("out_of_range", "a network whose blocks hold no rescue: `rescues_per_block` is 1 at least",
+           set={"constants.rescues_per_block": 0})
         no("out_of_range", "a network on which two blocks could be dated at the same second: `min_block_seconds` is "
            "1 at least", set={"constants.min_block_seconds": 0})
         no("out_of_range", "a time of 2^32 seconds between two blocks",
@@ -1138,7 +1258,7 @@ class Builder(Vectors):
         no("bad_address", "a treasury that is not an address", set={"treasury_address": "kn1treasury"})
         no("bad_address", "a balance under an address of another network",
            set={"balances." + ref.address_from_hash(bytes(32), filler("address", 1, 48)): 1})
-        no("bad_key", "a key of another scheme in the registry",
+        no("bad_key", "a key of scheme 2 in the registry, at the length of one of scheme 1",
            set={f"keys.{f}.0.public_key": {"$concat": ["kpk2.", {"$text": [2732, "A"]}]}})
         no("missing_field", "no treasury", remove=["treasury_address"])
         no("missing_field", "no guardians", remove=["guardians"])
@@ -1220,12 +1340,129 @@ class Builder(Vectors):
              "is the address", set={f"keys.{f}.0.backup_key": {"$backup": 199}})
         rule("A public key stands once", "the key of one address given to another by a rotation",
              set={f"keys.{e}.1.public_key": {"$key": 111}})
+        def hashed(breaks: str, why: str, **how: Any) -> None:
+            self.no("state_hash_keys", "inconsistent", why, breaks=breaks, **how)
+
+        new = self.expand({"$account_of_scheme_2": 170})
+        hashed("An entry without `backup_key`", "a key of scheme 1 without its backup key",
+               remove=[f"keys.{d}.1.backup_key"])
+        hashed("The first pair of keys", "a first pair whose public key is of scheme 3",
+               set={f"keys.{c}": [self.hash_entry(940, 3, 102, 102)]})
+        hashed("The first pair of keys", "a first pair of scheme 2 with another backup key",
+               set={f"keys.{new}.0.backup_key": {"$backup": 171}})
+        hashed("The first pair of keys", "a first key of scheme 2 without a backup key",
+               remove=[f"keys.{new}.0.backup_key"])
+        hashed("A public key stands once", "one key of scheme 2 for two addresses",
+               set={f"keys.{g}.2.public_key": {"$hash_key": [2, 170]}})
+        hashed("A public key stands once", "a key of scheme 2 without a backup key, twice for one address",
+               set={f"keys.{g}.2": self.hash_entry(970, 2, 135)})
+        hashed("A public key stands once", "a key of scheme 1 recorded for the level of the departure, which another "
+               "address has had", set={f"keys.{e}.1.public_key": {"$key": 111}})
+        hashed("A public key stands once", "a key of scheme 2 that comes with a backup key its address has had",
+               set={f"keys.{g}.2.backup_key": {"$backup": 135}})
+        def moved(breaks: str, why: str, base: str = "state_exited", **how: Any) -> None:
+            self.no(base, "inconsistent", why, breaks=breaks, **how)
+
+        order = "The first of `regimes`"
+        moved(order, "a history that starts with a crisis", set={"regimes.0.crisis": 1})
+        moved(order, "a history that starts above level 0", set={"regimes.0.level": 1})
+        moved(order, "an exit that starts at the level of its emergency", set={"regimes.2.level": 930})
+        moved(order, "an exit above the level of the state", set={"regimes.2.level": 956})
+        moved(order, "an exit of another crisis than its emergency", set={"regimes.2.crisis": 2,
+                                                                          "emergency.crisis": 2})
+        moved(order, "a normal regime right after an emergency", set={"regimes.2.regime": "normal",
+                                                                      "emergency.crisis": 2})
+        moved(order, "an emergency after another, with no exit from it", base="state_second_emergency",
+              remove=["regimes.3", "regimes.2"])
+        moved("`first_block` is present", "an emergency of a lower level whose first block is not named",
+              remove=["regimes.1.first_block"])
+        moved("`first_block` is present", "an exit that names a first block", set={"regimes.2.first_block": "fb" * 48})
+        moved("`first_block` is present", "a state at the level of a first emergency block, and that names it",
+              base="state_departed", set={"regimes.1.first_block": "fb" * 48})
+        statuses = "`schemes` holds schemes 1, 2 and 3"
+        moved(statuses, "scheme 1 active again after an emergency",
+              set={"schemes.0": {"scheme": 1, "status": "active"}})
+        moved(statuses, "scheme 1 active again in the normal regime that follows an exit", base="state_after_exit",
+              set={"schemes.0": {"scheme": 1, "status": "active"}})
+        moved(statuses, "scheme 1 retired at a level that is not the one of the departure",
+              set={"schemes.0.retired_at": 955})
+        moved(statuses, "scheme 2 retired", set={"schemes.1.status": "retired", "schemes.1.retired_at": 930})
+        moved(statuses, "scheme 3 kept for an emergency once one has started",
+              set={"schemes.2.status": "emergency_only"})
+        moved(statuses, "scheme 2 active before any emergency", base="state_first", set={"schemes.1.status": "active"})
+        moved(statuses, "scheme 1 twice", set={"schemes.1": {"scheme": 1, "status": "retired", "retired_at": 930}})
+        moved(statuses, "a retired scheme without the level of its retirement",
+              remove=["schemes.0.retired_at"])
+        moved(statuses, "an active scheme with a level of retirement", base="state_first",
+              set={"schemes.0.retired_at": 5})
+        of_its_crisis = "The `crisis` of `emergency`"
+        moved(of_its_crisis, "a record of the next crisis before the exit is over", set={"emergency.crisis": 2})
+        moved(of_its_crisis, "a record of the crisis that is over", base="state_after_exit",
+              set={"emergency.crisis": 1})
+        signing = "An entry of `keys` of scheme 1"
+        hashed(signing, "a key of scheme 1 recorded after the departure", set={f"keys.{e}.1.from": 931})
+        hashed(signing, "a first key of scheme 1 recorded after the departure, with no other after it",
+               set={f"keys.{e}": [self.key_entry(931, 120)]})
+        hashed(signing, "a first key of scheme 1 recorded after the departure, and one of scheme 2 two levels later",
+               set={f"keys.{e}": [self.key_entry(931, 120), self.hash_entry(933, 2, 121)]})
+        hashed(signing, "a key of scheme 3 recorded before the departure", set={f"keys.{c}.1.from": 929})
+        hashed(signing, "a key of scheme 3 recorded for the level of the departure", set={f"keys.{c}.1.from": 930})
+        hashed(signing, "a key of scheme 2 for a validator", set={f"keys.{c}.1.public_key": {"$hash_key": [2, 102]}})
+        hashed(signing, "a key of scheme 3 for an account", set={f"keys.{g}.1.public_key": {"$hash_key": [3, 135]}})
+        moved(signing, "a key of scheme 3 on a network that has known no emergency", base="state_full",
+              set={f"keys.{q}.1": self.hash_entry(900, 3, 103)})
+        self.no("state_hash_keys", "inconsistent", "a vote punished of a level at which the network was in no "
+                "emergency yet", breaks="Each slashed vote is of a level above",
+                set={"consensus_slashes.1.level": 930})
+        self.no("state_closed", "inconsistent", "a fault of an emergency punished at a level after that of the state",
+                breaks="Nothing happened after `level`",
+                set={"emergency.punished": [{"validator": a, "kind": "endorse", "level": 1001, "round": 0}]})
+        # What a departure closed.
+        base = self.objects["state_closed"]
+        closed, running = "A proposal that is `closed`", "Every proposal is over when"
+        moved(closed, "a proposal closed one level before the departure", base="state_closed",
+              set={"governance.protocol.2.ended_at": 999})
+        moved(closed, "a proposal closed at the level at which it was submitted", base="state_closed",
+              set={"governance.treasury.3.submitted_at": 1000})
+        moved(closed, "a proposal closed one level after the end of its last phase", base="state_closed",
+              set={"governance.protocol.2.submitted_at": 599})
+        moved(closed, "a payment closed one level after the end of its wait", base="state_closed",
+              set={"governance.treasury.0": {**base["governance"]["treasury"][1], "proposal_id": h("cf"),
+                                              "submitted_at": 549}})
+        bond = CONSTANTS_OF_THE_VECTORS["treasury_bond"]
+        moved(running, "a proposal still submitted at the level of a first emergency block", base="state_closed",
+              set={"governance.treasury.3": {**full["governance"]["treasury"][3], "bond": bond},
+                   "total_supply": base["total_supply"] + bond})
+        for base, why, how in (("state_first", "no history", {"remove": ["regimes"]}),
+                               ("state_first", "no status of the schemes", {"remove": ["schemes"]})):
+            self.no(base, "missing_field", why, **how)
+        self.no("state_first", "out_of_range", "a history without a regime", set={"regimes": []})
+        self.no("state_first", "out_of_range", "a history of 3,074 regimes",
+                set={"regimes": {"$list": [3_074, sch.FIRST_REGIMES[0]]}})
+        self.no("state_first", "out_of_range", "a fourth scheme", set={"schemes.3": {"scheme": 4, "status": "active"}})
+        self.no("state_first", "bad_text", "a regime of another name", set={"regimes.0.regime": "paused"})
         rule("A public key stands once", "a rotation that keeps the ML-DSA part of the key it replaces",
              set={f"keys.{d}.1.public_key": {"$key_of_parts": [110, 111]}})
         rule("A public key stands once", "a rotation that keeps the ECDSA part of the key it replaces",
              set={f"keys.{d}.1.public_key": {"$key_of_parts": [111, 110]}})
         rule("A public key stands once", "a rotation that keeps the backup key it replaces",
              set={f"keys.{d}.1.backup_key": {"$backup": 110}})
+        def line(level: int, number: int, role: str) -> dict:
+            return {"level": level, "backup_key": {"$backup": number}, "role": role}
+
+        rule("A public key stands once", "a rotation that records a backup key that the record of an emergency holds "
+             "for its address, named by a withdrawal in a block before it",
+             set={f"emergency.backup_keys.{d}": [line(300, 111, "named")]})
+        traces = {"level": 300, "crisis": 1, "sequence": 0, "backup_key": {"$backup": 501},
+                  "emergency_key": {"$hash_key": [3, 501]}, "new_backup_key": {"$backup": 500}}
+        for why, lines in (("whose new backup key has no line in the table of backup keys", [line(300, 501, "signed")]),
+                           ("whose table does not say who signed the declaration withdrawn", [line(300, 500, "named")]),
+                           ("whose new backup key has its line at another level",
+                            [line(300, 501, "signed"), line(301, 500, "named")]),
+                           ("whose table says that the key which signed did so after it",
+                            [line(300, 500, "named"), line(301, 501, "signed")])):
+            rule("Each of `declarations` of `emergency`", f"a record that keeps a withdrawal {why}",
+                 set={f"emergency.withdrawals.{d}": [traces], f"emergency.backup_keys.{d}": lines})
         rule("`total_supply` is the sum", "a supply one above what exists", set={"total_supply": supply + 1})
         rule("`total_supply` is the sum", "a supply one below what exists", set={"total_supply": supply - 1})
         rule("A delegation names a validator", "a delegation to an address that is not a validator, which no "
@@ -1253,6 +1490,12 @@ class Builder(Vectors):
              set={f"attestations.{h('a4')}.revoked_at": 1001})
         rule("Nothing happened after `level`", "a slashed vote of a level after the level of the state",
              set={"consensus_slashes.0.level": 1001})
+        rule("Nothing happened after `level`", "a line of the table of backup keys written after the level of the "
+             "state", set={f"emergency.backup_keys.{d}": [line(1001, 501, "signed")]})
+        rule("Nothing happened after `level`", "a withdrawal that the record of an emergency keeps, of a level after "
+             "that of the state", set={
+                 f"emergency.withdrawals.{d}": [{**traces, "level": 1001}],
+                 f"emergency.backup_keys.{d}": [line(1001, 501, "signed"), line(1001, 500, "named")]})
         rule("The level `unbonding_from` of a delegation", "a release one level late",
              set={"delegation_unbonding.0.release_at": 1501})
         rule("whose `release_at` is not above `level`", "a delegation that should have been released by the block of "
@@ -1411,22 +1654,22 @@ class Builder(Vectors):
              set={f"attestations.{h('a4')}.revoked_at": 99})
         rule("slashed holds no bond", "a slashed attestation that still holds a bond",
              set={f"attestations.{h('a3')}.bond": 5, "total_supply": supply + 5})
-        rule("`activated` or `rejected`", "a proposal that is over and still holds its bond",
+        rule("`activated`, `rejected` or `closed`", "a proposal that is over and still holds its bond",
              set={"governance.protocol.0.bond": 100_000_000, "total_supply": supply + 100_000_000})
-        rule("`activated` or `rejected`", "a proposal that is over and does not say since when",
+        rule("`activated`, `rejected` or `closed`", "a proposal that is over and does not say since when",
              remove=["governance.protocol.0.ended_at"])
-        rule("`executed` or `rejected`", "a proposal in its vote that holds no bond",
+        rule("`executed`, `rejected` or `closed`", "a proposal in its vote that holds no bond",
              remove=["governance.treasury.1.bond"], set={"total_supply": supply - 10_000_000})
-        rule("`executed` or `rejected`", "a proposal that has ended and is still submitted",
+        rule("`executed`, `rejected` or `closed`", "a proposal that has ended and is still submitted",
              set={"governance.treasury.3.ended_at": 990})
         waits("`released_by` is present only", "a payment already made that still names who released it",
               set={"governance.treasury.0.released_by": second})
         waits("`released_by` is present only", "a proposal that its vote rejected and that names a guardian",
               set={"governance.treasury.4.released_by": third})
-        waits("`executed` or `rejected`", "a payment that waits and holds no bond",
+        waits("`executed`, `rejected` or `closed`", "a payment that waits and holds no bond",
               remove=["governance.treasury.5.bond"],
               set={"total_supply": self.objects["state_payments"]["total_supply"] - 10_000_000})
-        waits("`executed` or `rejected`", "a payment that waits and says when it ended",
+        waits("`executed`, `rejected` or `closed`", "a payment that waits and says when it ended",
               set={"governance.treasury.5.ended_at": 900})
         rule("one double vote in a phase", "two double votes of a voter in one phase",
              set={"governance.protocol.2.double_votes.1": {"voter": b, "phase": "exploration", "level": 970,
@@ -1554,6 +1797,12 @@ class Builder(Vectors):
                  "proposal_id": "c1" * 48, "submitter": a, "payload": {"recipients": [{"address": a, "amount": 1}]},
                  "submitted_at": 0, "phase": "submitted", "votes": {}, "bond": 10_000_000},
                  "state.total_supply": self.objects["state_first"]["total_supply"] + 10_000_000})
+        rule("the record before the first crisis", "a first state that has already silenced a validator",
+             set={"state.emergency.silenced": [{"validator": a, "crisis": 1}]})
+        rule("the record before the first crisis", "a first state that has already punished a fault of an instance",
+             set={"state.emergency.punished": [{"validator": a, "kind": "endorse", "crisis": 1, "round": 0}]})
+        rule("the record before the first crisis", "a first state that names a checkpoint before it",
+             set={"state.emergency.checkpoint": "ab" * 48})
         rule("one key, current from level 0", "a validator whose key is current from level 1",
              set={f"state.keys.{a}.0.from": 1})
         rule("one key, current from level 0", "a validator with a second key, due at level 1",
@@ -2099,7 +2348,9 @@ class Builder(Vectors):
                 holder, step = locate(result, path)
                 assert holder[step] == value, (why, path, holder[step])
             if not set(did) & {"slashed", "reported"}:
-                assert {name: result[name] for name in sch.SLASHED_TABLES} == tables(**before), why
+                untouched = tables(**before)
+                assert {name: result[name] for name in sch.SLASHED_TABLES} == {
+                    name: untouched[name] for name in sch.SLASHED_TABLES}, why
             self.slashed.append({"why": why, "before": start, "operations": operations, "then": result})
             return result
 
@@ -2389,6 +2640,24 @@ class Builder(Vectors):
         slash("the second of the two was revoked before the first was issued",
               [contradiction("x2", "x1")], ["not_at_once"], {}, 0,
               attestations={"x1": statement(1, 100, 500, revoked_at=550), "x2": statement(2, 100, 551)})
+
+        # Across a departure: what the state notes from before it proves nothing.
+        history = [{"regime": "normal", "level": 0, "crisis": 0}, {"regime": "emergency", "level": 961, "crisis": 1}]
+        report("a double vote noted at the level before a first emergency block", [governance()],
+               ["before_a_departure"], [], regimes=history)
+        report("a double vote noted at the level of the emergency: no vote is one, and the rule lets it through",
+               [governance()], ["reported"], [waits(960)], regimes=[history[0], {**history[1], "level": 960}])
+        report("the same double vote, noted between the first and the second of two emergencies", [governance()],
+               ["before_a_departure"], [],
+               regimes=[history[0], {**history[1], "level": 900}, {"regime": "exit", "level": 910, "crisis": 1},
+                        {"regime": "normal", "level": 920, "crisis": 1}, {**history[1], "crisis": 2}])
+        for why, level, did, credits, burned in (
+                ("the second issued at the level before a first emergency block", 601, "before_a_departure", {}, 0),
+                ("the first of them issued before a first emergency block, the second at its level", 600,
+                 "before_a_departure", {}, 0),
+                ("both issued at the level of the emergency or after it", 500, "slashed", {"i": 950, "r": 30}, 270)):
+            slash(f"two attestations of an issuer, {why}", [contradiction()], [did], credits, burned,
+                  attestations=pair, regimes=[history[0], {**history[1], "level": level}])
 
     def matures(self) -> None:
         """What matures in the block of level 1,500, a boundary, and what is
@@ -2764,6 +3033,8 @@ class Builder(Vectors):
                 ],
             },
             "parameters": dict(PARAMETERS_OF_TODAY), "constants": dict(CONSTANTS_OF_THE_VECTORS),
+            "emergency": copy(sch.FIRST_RECORD), "regimes": copy(sch.FIRST_REGIMES),
+            "schemes": copy(sch.FIRST_SCHEMES),
         })
 
     def transitions(self) -> None:
@@ -3566,6 +3837,20 @@ class Builder(Vectors):
                       "for its address, and the rotation to that key fails and has paid. The block is valid",
                       "state_quick", a, [first, gift], failed=(1,))
         assert after["keys"][b] == self.objects["state_quick"]["keys"][b] and after["nonces"][b] == 1
+        withdrawn = copy(full)
+        withdrawn["emergency"]["withdrawals"] = {d: [{
+            "level": 300, "crisis": 1, "sequence": 0, "backup_key": {"$backup": 501},
+            "emergency_key": {"$hash_key": [3, 501]}, "new_backup_key": {"$backup": 500}}]}
+        withdrawn["emergency"]["backup_keys"] = {d: [
+            {"level": 300, "backup_key": {"$backup": 501}, "role": "signed"},
+            {"level": 300, "backup_key": {"$backup": 500}, "role": "named"}]}
+        self.yes("state_withdrawn", "state", "`state_full`, whose record of an emergency holds the withdrawal of a "
+                 "declaration of an address, included at level 300, which names a backup key", withdrawn)
+        after = whole("the block of level 1,001 on that state: the address rotates to the backup key its withdrawal "
+                      "named, a backup key it has had, and the rotation fails and has paid; another address rotates "
+                      "in the same block",
+                      "state_withdrawn", a, [rot(d, 3, 1, 113, 500), rot(e, 5, 2, 122, fee=0)], failed=(0,))
+        assert after["keys"][d] == full["keys"][d] and [entry["from"] for entry in after["keys"][e]] == [50, 1001, 1002]
 
     def shortest_in_blocks(self, whole: Callable[..., dict]) -> None:
         """Whole blocks on a state whose constants are all the lowest of
@@ -3782,8 +4067,9 @@ class Builder(Vectors):
             return self.tx(kind, nonce=nonce, sig=sig, sender=sender or {"$account": account}, **fields)
 
         def carried(why: str, transactions: list, then: dict | None = None, rule: str = "", at: int | None = None,
-                    keys: dict | None = None, level: int = 7) -> None:
-            before = {"level": level, "keys": copy(registry if keys is None else keys)}
+                    keys: dict | None = None, level: int = 7, regimes: list | None = None) -> None:
+            before = {"level": level, "keys": copy(registry if keys is None else keys),
+                      **({"regimes": regimes} if regimes else {})}
             for tx in self.expand(transactions):
                 sch.check("transaction", tx, self.network_id)
             result = sch.first_keys(self.network_id, self.expand(before), self.expand(transactions))
@@ -3837,6 +4123,13 @@ class Builder(Vectors):
                 [sent(338, 338)], rule="key_known", at=0, keys=rotated)
         carried("the same block on a registry that does not hold that key",
                 [sent(338, 338)], {**registry, other: entry(338)})
+        saved = {self.account(356): [self.key_entry(5, 338), self.hash_entry(6, 2, 356)]}
+        carried("the key of a new account was carried before by the rescue of another address, which it does not sign: "
+                "it is compared with no key recorded that way",
+                [sent(338, 338)], {**saved, other: entry(338)}, keys=saved, regimes=self.since(4))
+        carried("the same block, where the registry holds that key from the level of the first emergency block: a "
+                "rotation of the block before it recorded it", [sent(338, 338)], rule="key_known", at=0,
+                keys={validator: [self.key_entry(0, 100), self.key_entry(4, 338)]}, regimes=self.since(4))
         mixed = {"$account_of": [338, 300]}
         carried("the public key alone is looked at: an account whose address is the hash of that public key and of "
                 "another backup key sends its first transaction, and the block is invalid",
@@ -3853,6 +4146,11 @@ class Builder(Vectors):
         unchecked = {validator: [self.key_entry(0, 100), self.key_entry(5, -305)]}
         carried("a key that passes no check and that the registry holds for another address: the check comes "
                 "first", [sent(-305, -305)], rule="not_a_key", at=0, keys=unchecked)
+
+    def since(self, level: int) -> list[dict]:
+        """The history of a network whose first emergency started at a level."""
+        return [{"regime": "normal", "level": 0, "crisis": 0},
+                {"regime": "emergency", "level": level, "crisis": 1, "first_block": "fb" * 48}]
 
     def rotations(self) -> None:
         """Rotations in one block: what each one does to the key registry,
@@ -3872,12 +4170,14 @@ class Builder(Vectors):
             return [{"from": level, "public_key": key if isinstance(key, dict) else {"$key": key},
                      "backup_key": {"$backup": key if backup is None else backup}}]
 
-        def rotated(why: str, transactions: list, did: list, added: dict | None = None, level: int = 7) -> None:
-            before = {"level": level, "keys": copy(registry)}
+        def rotated(why: str, transactions: list, did: list, added: dict | None = None, level: int = 7,
+                    emergency: dict | None = None, keys: dict | None = None, regimes: list | None = None) -> None:
+            before = {"level": level, "keys": copy(keys or registry),
+                      **({"emergency": emergency} if emergency else {}), **({"regimes": regimes} if regimes else {})}
             for tx in self.expand(transactions):
                 sch.check("transaction", tx, self.network_id)
             then = {"did": did, "keys": {address: entries + (added or {}).get(address, [])
-                                         for address, entries in copy(registry).items()}}
+                                         for address, entries in copy(keys or registry).items()}}
             result = sch.rotate(self.network_id, self.expand(before), self.expand(transactions))
             assert result == self.expand(then), (why, result["did"])
             self.rotated.append({"why": why, "before": before, "transactions": transactions, "then": then})
@@ -3904,6 +4204,11 @@ class Builder(Vectors):
         rotated("a new public key that another rotation of this block recorded for its sender, and that is due at "
                 "the next level", [rot(338, 402), rot(300, 402, 400, sig=2)], ["rotated", "key_recorded"],
                 {b: due(402)})
+        saved = {a: [self.key_entry(5, 300)], b: [self.key_entry(5, 400), self.hash_entry(6, 2, 338)]}
+        rotated("a new key that the rescue of another address carried before: it did not sign that rescue, and keeps "
+                "nobody out", [rot(300, 400)], ["rotated"], {a: due(400)}, keys=saved, regimes=self.since(4))
+        rotated("a new key that a rescue of its sender carried before: its sender has had it",
+                [rot(338, 400, 401)], ["key_recorded"], keys=saved, regimes=self.since(4))
         rotated("a new key that keeps the ML-DSA part of the key it replaces",
                 [rot(300, parts(300, 400), 400)], ["earlier_part"])
         rotated("a new key that keeps the ECDSA part of the key it replaces",
@@ -3921,6 +4226,14 @@ class Builder(Vectors):
         rotated("a new backup key that is the one its sender has now", [rot(300, 400, 300)], ["earlier_backup_key"])
         rotated("a new backup key its sender had before, with its first key",
                 [rot(338, 402, 338)], ["earlier_backup_key"])
+        for role, why in (("named", "that a withdrawal named for its sender"),
+                          ("signed", "that signed a declaration of its sender")):
+            rotated(f"a new backup key {why}, in a crisis before the one of the record of an emergency, whose table "
+                    "of backup keys holds it: its sender has had it (section 9.31)",
+                    [rot(300, 400, 500)], ["earlier_backup_key"],
+                    emergency={"crisis": 2, "checkpoint": "0" * 96, "declarations": {}, "withdrawals": {},
+                               "backup_keys": {a: [{"level": 3, "backup_key": {"$backup": 500}, "role": role}]},
+                               "silenced": [], "punished": []})
         rotated("a new backup key that another address has: it is not refused (note, section 6.5). Two addresses "
                 "take the backup key of a third in one block",
                 [rot(300, 400, 100), rot(338, 402, 100, sig=2)], ["rotated", "rotated"],
@@ -4852,14 +5165,19 @@ class Builder(Vectors):
         self.transitions()
         self.moments()
         self.exchanges()
+        self.passages()
+        self.departures()
+        self.emergency_blocks()
         self.outside()
         return {"description": DESCRIPTION, "network_id": self.network_id.hex(), "limits": LIMITS,
                 "rules": sch.RULES, "block_rules": sch.BLOCK_RULES, "guardian_rules": sch.GUARDIAN_RULES,
-                "slash_rules": sch.SLASH_RULES, "whole_block_rules": sch.WHOLE_BLOCK_RULES,
+                "slash_rules": sch.SLASH_RULES, "departure_rules": sch.DEPARTURE_RULES,
+                "rescue_rules": sch.RESCUE_RULES, "regime_rules": sch.REGIME_RULES,
+                "whole_block_rules": sch.WHOLE_BLOCK_RULES,
                 "key_rules": sch.KEY_RULES, "delegating_rules": sch.DELEGATING_RULES,
                 "proposing_rules": sch.PROPOSING_RULES, "attesting_rules": sch.ATTESTING_RULES,
                 "contract_rules": sch.CONTRACT_RULES, "rotating_rules": sch.ROTATING_RULES,
-                "cadence_rules": sch.CADENCE_RULES,
+                "cadence_rules": sch.CADENCE_RULES, "passage_rules": continuity.ADMISSION_SENTENCES,
                 "directives": DIRECTIVES,
                 "accepted": self.accepted, "refused": self.refused,
                 "accepted_texts": self.accepted_texts, "refused_texts": self.refused_texts,
@@ -4869,9 +5187,345 @@ class Builder(Vectors):
                 "matures": self.matured,
                 "first_transactions": self.keyed, "delegations": self.staked, "proposals": self.governed,
                 "attestations": self.attested, "contracts": self.contracted, "rotations": self.rotated,
-                "transitions": self.applied,
-                "cadences": self.paced, "clocks": self.clocked,
-                "exchanges": self.exchanged, "served": self.served}
+                "transitions": self.applied, "cadences": self.paced, "clocks": self.clocked,
+                "exchanges": self.exchanged, "served": self.served, "passages": self.passed,
+                "departures": self.departing, "emergency_blocks": self.emergent, "regime_cadences": self.spaced}
+
+    def declaration(self, number: int, crisis: int = 1, sequence: int = 0, key: int | None = None) -> dict:
+        """The declaration of the validator whose account is `number`, as
+        directives, with a signature of bytes of zero."""
+        return {"kind": "declaration", "validator": {"$account": number}, "crisis": crisis, "sequence": sequence,
+                "anchor": {"level": 0, "round": 0, "block_hash": {"$text": [48, "aa"]}},
+                "emergency_key": {"$hash_key": [3, number if key is None else key]},
+                "signature": {"$concat": ["ksig2.", {"$text": [HASH_SIGNATURE_LETTERS[2], "A"]}]}}
+
+    def joined(self, number: int, sequence: int, old: int, key: int) -> dict:
+        """The declaration of a validator of the sequence after one that a
+        withdrawal withdrew, with that withdrawal: the key `old` signed the
+        declaration withdrawn, and `key` is the new one."""
+        return {**self.declaration(number, sequence=sequence + 1, key=key), "withdrawal": {
+            "kind": "withdrawal", "validator": {"$account": number}, "crisis": 1, "sequence": sequence,
+            "new_backup_key": {"$backup": key}, "declaration": self.declaration(number, sequence=sequence, key=old),
+            "signature": {"$concat": ["ksig3.", {"$text": [HASH_SIGNATURE_LETTERS[3], "A"]}]}}}
+
+    def rescue(self, account: int, nonce: int, fee: int, key: int, **more: Any) -> dict:
+        """The rescue of an account, as directives: `key` is the number of
+        the emergency key of scheme 2 it names."""
+        return {"kind": "rescue_key", "sender": {"$account": account}, "nonce": nonce, "fee": fee, "gas_limit": 0,
+                "chain_id": "kern-devnet", "params": {"emergency_key": {"$hash_key": [2, key]}},
+                "signature": {"$concat": ["ksig2.", {"$text": [HASH_SIGNATURE_LETTERS[2], "A"]}]}, **more}
+
+    def emergency_blocks(self) -> None:
+        """Blocks of an emergency after the first (section 9.36), and the
+        moments of the blocks of each regime (section 9.7)."""
+        krn, d, f, g = CONSTANTS_OF_THE_VECTORS["rescue_fee"], 110, 130, 135
+        a, b, c = (self.account(100 + i) for i in range(3))
+        crowd = self.full_state()
+        crowd["balances"].update({self.account(d): 5 * krn, self.account(f): krn, self.account(g): 3,
+                                  self.account(300): 2 * krn, self.account(338): krn, self.account(339): 5,
+                                  self.account(-301): krn, self.expand({"$account_of": [300, 338]}): krn})
+        crowd["delegations"].update({self.account(n): {"validator": a, "amount": amount, "tranches": [
+            {"level": 200, "amount": amount}]} for n, amount in ((f, krn), (g, krn), (339, krn - 1))})
+        crowd["consensus_set"][0]["stake"] += 3 * krn - 1                # the snapshot of level 1,000 counted the three
+        self.yes("state_accounts", "state", "`state_full` with accounts to rescue: two that hold the price of a rescue "
+                 "and have sent transactions, one of which has delegated it too, one that has delegated it and holds "
+                 "less, and five that have sent nothing, one of which holds less and has delegated less, two of which "
+                 "have one public key, and one of which is the hash of a key that is no point of the curve",
+                 self.with_supply(crowd))
+        self.yes("state_two_before_the_last", "state", "`state_accounts` two levels before the last one there is, with "
+                 "nothing in progress, and an account that has sent as many transactions as it can", self.with_supply({
+                     **crowd, "level": INT_MAX - 2, "delegation_unbonding": [], "consensus_slashes": [],
+                     "pending_slashes": [],
+                     "nonces": {**crowd["nonces"], self.account(f): INT_MAX},
+                     "attestations": {}, "governance": {"protocol": [], "treasury": []}}))
+        for base, name in (("state_accounts", "departed_accounts"),
+                           ("state_two_before_the_last", "departed_before_the_last")):
+            self.departs("a first emergency block on that state, which the blocks of an emergency follow", base,
+                         [self.declaration(100 + i) for i in range(3)], a, name)
+
+        def block(why: str, base: str, txs: list, *, rule: str | None = None, at: int | None = None,
+                  name: str | None = None) -> dict:
+            state, given = self.objects[base], self.expand(txs)
+            level = state["level"] + 1
+            header = {"version": 1, "level": level, "payload_round": 0, "timestamp": 1794000000 + min(level, 10**6),
+                      "parent_hash": {"$text": [48, "fb"]}, "state_root": {"$text": [48, "00"]},
+                      "txs_root": ref.merkle_root(self.network_id, [sch.transaction_id(self.network_id, tx)
+                                                                    for tx in given]).hex(),
+                      "witness_root": ref.merkle_root(self.network_id, [bytes.fromhex(er.witness_leaf(tx))
+                                                                        for tx in given]).hex(),
+                      "draw_salt": "5a" * 16, "proposer": b,
+                      "signature": {"$concat": ["ksig3.", {"$text": [HASH_SIGNATURE_LETTERS[3], "A"]}]}}
+            whole = {"header": header, "transactions": txs}
+            result = sch.transition(self.network_id, state, self.expand(whole))
+            record: dict[str, Any] = {"why": why, "from": base, "block": whole}
+            self.emergent.append(record)
+            if rule is not None:
+                assert result == {"valid": False, "rule": rule, "at": at}, (why, result)
+                record.update(rule=rule, at=at)
+                return {}
+            assert result["valid"], (why, result)
+            after = result["state"]
+            sch.check("state", after, self.network_id)
+            header["state_root"] = sch.state_root(self.network_id, after).hex()
+            assert sch.apply(self.network_id, state, self.expand(whole))["valid"]
+            remove, put = difference(state, after)
+            record["then"] = {"failed": result["failed"], "remove": remove, "set": shortened(put),
+                              "state_root": header["state_root"], **pin(ref.canonical_json(after))}
+            if name:
+                record["name"] = name
+                self.objects[name], self.schemas[name] = after, "state"
+            return after
+
+        start, sleeping, mixed = "departed_accounts", {**self.key_pair(300)}, {"$account_of": [300, 338]}
+        first = self.rescue(300, 0, krn, 300, **sleeping)
+        quiet = block("an empty block of the level after the departure: it names the first emergency block by the hash "
+                      "of its parent, its proposer has the reward, and its level ends no epoch", start, [])
+        near = {**self.first_state(), "level": 1498, "draw_seed": "5e" * 48, "draw_bits": "5e" * 48}
+        near["previous_consensus_set"] = [{**entry, "stake": entry["stake"] + 7}
+                                          for entry in near["consensus_set"]]
+        self.yes("state_before_a_boundary", "state", "`state_first` two levels before a boundary, which opens an epoch "
+                 "too: each validator weighed 7 mukrn more in the period before", self.with_supply(near))
+        self.departs("the first emergency block at the level before a boundary", "state_before_a_boundary",
+                     [self.declaration(100 + i) for i in range(3)], a, "departed_before_a_boundary")
+        after = block("an empty block of an emergency at a boundary, which opens an epoch: no snapshot of the weights "
+                      "is taken, and those of the period before stay as they were; the seed of the draws is the bits "
+                      "written since the departure, one of them", "departed_before_a_boundary", [])
+        assert after["draw_seed"] == after["draw_bits"] == "00" * 47 + "01"
+        assert after["previous_consensus_set"] == near["previous_consensus_set"] != after["consensus_set"]
+        after = block("three rescues: one of an account that has sent transactions, one of an account that has sent "
+                      "none, which carries its two keys, and one of an account that has delegated the price, from "
+                      "which the block takes nothing, though it names the same fee. The two that pay burn it, and each "
+                      "account has its emergency key from the next level on", start,
+                      [self.rescue(d, 3, krn, d), first, self.rescue(g, 2, krn, g)],
+                      name="rescued_accounts")
+        assert [len(after["keys"][self.account(n)]) for n in (d, 300, g)] == [3, 2, 2]
+        moved = {"kind": "transfer", "sender": {"$account": 300}, "nonce": 1, "fee": 1000, "gas_limit": 0,
+                 "chain_id": "kern-devnet", "recipient": {"$address": 2}, "amount": 5,
+                 "signature": {"$concat": ["ksig2.", {"$text": [HASH_SIGNATURE_LETTERS[2], "A"]}]}}
+        block("the next block, with a transfer of an account that the block before rescued", "rescued_accounts",
+              [moved])
+        block("a second rescue of an address, in the same block", start,
+              [self.rescue(d, 3, krn, d), self.rescue(d, 4, krn, 400)], rule="no_key_for_a_rescue", at=1)
+        block("a second rescue of an address, in the block after: its key signs", "rescued_accounts",
+              [self.rescue(d, 4, krn, 400)], rule="rescue_not_needed", at=0)
+        block("the rescue of a validator", start, [self.rescue(100, 6, krn, 100)], rule="rescue_of_a_validator", at=0)
+        shared = block("a rescue that names the emergency key of another account, rescued before it in the block: "
+                       "nothing proves which of the two holds it, and each has it", start,
+                       [self.rescue(d, 3, krn, d), self.rescue(f, 2, krn, d)])
+        assert shared["keys"][self.account(d)][-1] == shared["keys"][self.account(f)][-1]
+        block("the first rescue of an address, which carries the hybrid key of another account and its own backup "
+              "key, then that of the account: the key was recorded a block before, and both are taken", start,
+              [self.rescue(300, 0, krn, 301, sender=mixed, **self.key_pair(300, 338)), first])
+        block("in the exit, the rescue of an account that a rotation has given a key of scheme 2 and a backup key: its "
+              "key signs, and a rescue would cost it nothing once for each rotation", "state_hash_keys",
+              [self.rescue(g, 2, krn, 400)], rule="rescue_not_needed", at=0)
+        block("a rescue in the last block there is: no level is left for its key", "departed_before_the_last",
+              [self.rescue(d, 3, krn, d)], rule="rescue_out_of_range", at=0)
+        block("a rescue of the last nonce there is, in the last block there is: the nonce is looked at first",
+              "departed_before_the_last", [self.rescue(f, INT_MAX, krn, f)], rule="wrong_nonce", at=0)
+        for account, nonce, whose in ((d, 3, "holds the price"), (g, 2, "has delegated it")):
+            for fee, why in ((krn - 1, "1 mukrn less than the price"), (krn + 1, "1 mukrn more"), (0, "0")):
+                block(f"a rescue whose fee is {why}, of an account that {whose}", start,
+                      [self.rescue(account, nonce, fee, account)], rule="wrong_rescue_fee", at=0)
+        block("a rescue of an account that has delegated 1 mukrn less than the price and does not hold it", start,
+              [self.rescue(339, 0, krn, 339, **self.key_pair(339))], rule="unpaid_fee", at=0)
+        whole = block("a rescue of an account that has delegated the price to the mukrn, and holds it too: the block "
+                      "takes nothing, whatever the balance", start, [self.rescue(f, 2, krn, f)])
+        assert whole["balances"][self.account(f)] == quiet["balances"][self.account(f)]
+        fed = block("a transfer of 1 mukrn to an account that has delegated the price, then its rescue: whoever sends "
+                    "to it does not make it pay", start,
+                    [{"kind": "transfer", "sender": a, "nonce": 6, "fee": 0, "gas_limit": 0, "chain_id": "kern-devnet",
+                      "recipient": {"$account": g}, "amount": 1, "signature": {"$concat": ["ksig3.", {
+                          "$text": [HASH_SIGNATURE_LETTERS[3], "A"]}]}}, self.rescue(g, 2, krn, g)])
+        assert fed["balances"][self.account(g)] == quiet["balances"][self.account(g)] + 1
+        four = [self.rescue(d, 3, krn, d), self.rescue(g, 2, krn, g), first, self.rescue(338, 0, krn, 338,
+                                                                                         **self.key_pair(338))]
+        block("four rescues, one of which costs nothing, on a network whose blocks hold four", start, four)
+        block("one more: the bound counts them whatever each one costs", start,
+              [*four, self.rescue(f, 2, krn, f)], rule="too_many_rescues", at=4)
+        block("a rescue whose nonce is ahead", start, [self.rescue(d, 4, krn, d)], rule="wrong_nonce", at=0)
+        block("a rescue for another chain", start, [self.rescue(d, 3, krn, d, chain_id="kern-other")],
+              rule="wrong_chain", at=0)
+        block("a rescue without the two keys of an account that has sent nothing", start, [self.rescue(300, 0, krn, 1)],
+              rule="key_missing", at=0)
+        block("a rescue that carries the keys of its account, which the registry holds", start,
+              [self.rescue(d, 3, krn, d, **self.key_pair(d))], rule="key_carried_again", at=0)
+        block("a rescue that carries the keys of another account", start,
+              [self.rescue(300, 0, krn, 1, **self.key_pair(338))], rule="key_of_another", at=0)
+        block("a rescue that carries the two keys of its account, whose hash is the address, the ECDSA part of the "
+              "first being no point of the curve", start, [self.rescue(-301, 0, krn, 1, **self.key_pair(-301))],
+              rule="not_a_key", at=0)
+        zeros = {scheme: {"$concat": [f"ksig{scheme}.", {"$text": [letters, "A"]}]}
+                 for scheme, letters in HASH_SIGNATURE_LETTERS.items()}
+        for kind, fields in (
+                ("delegate_stake", {"amount": 1, "params": {"validator": a}}), ("undelegate_stake", {}),
+                ("governance_propose", {"params": {"track": "protocol", "salt": 1,
+                                                   "payload": {"params": {"treasury_share_ppm": 1}}}}),
+                ("governance_vote", {"params": {"track": "protocol", "proposal_id": "b2" * 48, "vote": "yes"}}),
+                ("release_payment", {"params": {"proposal_id": "c1" * 48}}),
+                ("cancel_payment", {"params": {"proposal_id": "c1" * 48}}),
+                ("rotate_key", {"params": {"new_public_key": {"$hash_key": [3, 9]}, "new_backup_key": {"$backup": 9}},
+                                "second_signature": zeros[3]})):
+            block(f"a `{kind}`, which an emergency stops", start, [{
+                "kind": kind, "sender": c, "nonce": 1, "fee": 0, "gas_limit": 0, "chain_id": "kern-devnet", **fields,
+                "signature": zeros[3]}], rule="not_in_this_regime", at=0)
+
+        both = {"min_block_seconds": 1, "emergency_min_block_seconds": 5}
+        for regime, seconds, rule in (("normal", 1, None), ("normal", 0, "too_soon"), ("emergency", 5, None),
+                                      ("emergency", 4, "too_soon"), ("exit", 5, None), ("exit", 1, "too_soon")):
+            earlier = {"timestamp": 1794000000}
+            assert sch.cadence_of(regime, both, earlier, {"timestamp": 1794000000 + seconds}) == rule
+            self.spaced.append({"why": f"a block {seconds} seconds after its parent, in the regime `{regime}`",
+                                "regime": regime, "constants": both, "parent": 1794000000,
+                                "timestamp": 1794000000 + seconds, **({"rule": rule} if rule else {})})
+
+    def departs(self, why: str, base: str, declarations: list, proposer: str, name: str | None = None) -> dict:
+        """A first emergency block on the state after P: a block that keeps
+        to the rules that read no signature, and the state it leads to."""
+        state = self.objects[base]
+        given = sorted(declarations, key=lambda one: self.expand(one["validator"]))
+        level, crisis = state["level"] + 1, state["emergency"]["crisis"]
+        block = {"header": {
+            "version": 1, "profile": 8, "network_id": self.network_id.hex(), "crisis": crisis,
+            "previous_checkpoint": state["emergency"]["checkpoint"], "level": level, "payload_round": 0,
+            "timestamp": 1794000000 + min(level, 10**6), "parent_hash": {"$text": [48, "ab"]},
+            "state_root": {"$text": [48, "00"]},
+            "declarations_root": er.root(self.expand(given)), "headers_root": er.root([]),
+            "weights": {"levels": [0], "root": {"$text": [48, "cc"]}}, "proposer": proposer,
+            "signature": {"$concat": ["ksig3.", {"$text": [HASH_SIGNATURE_LETTERS[3], "A"]}]}},
+            "declarations": given, "headers": []}
+        after = sch.departed(state, self.expand(block))
+        sch.check("state", after, self.network_id)
+        assert after["draw_seed"] == after["draw_bits"] == "00" * 48 and after["draw_weights"] == state["consensus_set"]
+        assert all(after[name] == state[name] for name in ("consensus_set", "previous_consensus_set", "validators"))
+        remove, put = difference(state, after)
+        assert ref.canonical_json(self.edited(state, remove, put)) == ref.canonical_json(after), why
+        record: dict[str, Any] = {"why": why, "from": base, "block": block}
+        if name:
+            record["name"] = name
+            self.objects[name], self.schemas[name] = after, "state"
+        record["then"] = {"remove": remove, "set": shortened(put), **pin(ref.canonical_json(after))}
+        self.departing.append(record)
+        return after
+
+    def departures(self) -> None:
+        """First emergency blocks on the state after P, and the state each
+        leads to (section 9.35). A block here keeps to the rules that read
+        no signature."""
+        departs = self.departs
+
+        def held(state: dict, address: str) -> int:
+            return state["balances"].get(address, 0)
+
+        a, b, c = (self.account(100 + i) for i in range(3))
+        departs("the block of level 1 of a network, with a declaration of each of its three validators: the history "
+                "gains an emergency, scheme 1 is retired at that level, the record keeps each declaration with the "
+                "line of the key that signed it, and each validator has its emergency key from level 2 on. The "
+                "proposer has the reward of the block", "state_first",
+                [self.declaration(100 + i) for i in range(3)], a)
+        after = departs("the block of level 1,001 on a state in which every table holds something, with the "
+                        "declarations of three validators of four: the fourth keeps its keys, which sign nothing "
+                        "more", "state_full", [self.declaration(100 + i) for i in range(3)], b)
+        assert [len(after["keys"][holder]) for holder in (a, b, c, self.account(103))] == [2, 2, 2, 1]
+        before = self.full_state()
+
+        def line(level: int, number: int, role: str) -> dict:
+            return {"level": level, "backup_key": {"$backup": number}, "role": role}
+
+        before["keys"][c].append(self.key_entry(1001, 105))
+        before["emergency"].update(
+            declarations={b: [{"level": 990, "backup_key": {"$backup": 101}, "declaration": self.declaration(101)}]},
+            withdrawals={a: [{"level": 1000, "crisis": 1, "sequence": 0, "backup_key": {"$backup": 100},
+                              "emergency_key": {"$hash_key": [3, 100]}, "new_backup_key": {"$backup": 500}}]},
+            backup_keys={a: [line(1000, 100, "signed"), line(1000, 500, "named")], b: [line(990, 101, "signed")]})
+        self.yes("state_declared", "state", "`state_full` once a validator has declared, another has withdrawn its "
+                 "declaration in the last block, and a third has rotated its keys in that block",
+                 {**before, "consensus_slashes": []})
+        after = departs("the first emergency block on that state: the validator that has withdrawn declares again, "
+                        "with the backup key its withdrawal named in block P; the declaration that a block had "
+                        "included keeps its level; and the rotation of block P keeps its entry, at the level of the "
+                        "departure, before the one of the declaration", "state_declared",
+                        [self.declaration(100, sequence=1, key=500), self.declaration(101), self.declaration(102)], c)
+        assert [entry["backup_key"] for entry in after["emergency"]["declarations"][a]] == [
+            self.expand({"$backup": 500})]
+        assert [entry["from"] for entry in after["keys"][c]] == [0, 1001, 1002]
+        after = departs("a first emergency block whose D joins to a declaration the withdrawal that names its key, "
+                        "which no block had included: the record keeps the two at the level of the departure, and "
+                        "the table three lines of the address", "state_full",
+                        [self.joined(100, 0, 100, 500), self.declaration(101), self.declaration(102)], b)
+        assert [entry["role"] for entry in after["emergency"]["backup_keys"][a]] == ["signed", "named", "signed"]
+        after = departs("the same on the state in which block P had included a first withdrawal of that validator: "
+                        "the second one names the key, and that of the first signed the declaration withdrawn, "
+                        "which no block had included", "state_declared",
+                        [self.joined(100, 1, 500, 501), self.declaration(101), self.declaration(102)], c)
+        assert [(entry["level"], entry["role"]) for entry in after["emergency"]["backup_keys"][a]] == [
+            (1000, "signed"), (1000, "named"), (1001, "signed"), (1001, "named"), (1001, "signed")]
+        after = departs("the first emergency block at a boundary, on a state in which slashes, 64 of them against one "
+                        "validator, and the ends of two delegations wait: every slash falls and both delegations "
+                        "stand, one of them without the tranche that the last snapshot did not count, which returns. "
+                        "No weight moves", "state_waiting", [self.declaration(100 + i) for i in range(3)], b)
+        assert after["pending_slashes"] == [] and sorted(
+            (delegation["amount"], "ends_at" in delegation) for delegation in after["delegations"].values()) == [
+                (250, False), (700, False)]
+        after = departs("the same with two delegations that a slash held past their `release_at`: both return",
+                        "state_held", [self.declaration(100 + i) for i in range(3)], b)
+        assert after["delegation_unbonding"] == [] and len(self.objects["state_held"]["delegation_unbonding"]) == 2
+        departs("a departure after a crisis: the crisis is the second, and scheme 1 stays retired at the level of "
+                "the first", "state_after_exit", [self.declaration(100 + i, crisis=2) for i in range(3)], a)
+        due, waiting = self.objects["state_due"], self.objects["state_payments"]
+        after = departs("the first emergency block at a level at which something is due for every step of a block and "
+                        "which ends an epoch: the phases that end there decide nothing, and every proposal that waits "
+                        "is closed, its bond returned; the bond of an attestation and a delegation return, what is "
+                        "over for long leaves, and the snapshot is not taken", "state_due",
+                        [self.declaration(100 + i) for i in range(3)], a)
+        assert after["consensus_set"] == due["consensus_set"] and after["parameters"] == due["parameters"]
+        after = departs("the first emergency block on payments that wait, some of them released by a guardian: none "
+                        "is made", "state_payments", [self.declaration(100 + i) for i in range(3)], c)
+        assert [payment["phase"] for payment in after["governance"]["treasury"][5:]] == ["closed"] * 6
+        assert held(after, self.address(9)) >= held(waiting, self.address(9))
+        self.yes("state_before_the_last", "state", "`state_first` at the level before the last one there is",
+                 {**self.objects["state_first"], "level": INT_MAX - 1})
+        after = departs("a departure at the last level there is: the declarations are recorded, and no entry of the "
+                        "key registry, since no level comes after", "state_before_the_last",
+                        [self.declaration(100), self.declaration(101)], b)
+        assert [len(entries) for entries in after["keys"].values()] == [1, 1, 1]
+
+    def passages(self) -> None:
+        """Passages from one regime to another, each asked of a state of
+        the file (section 9.34)."""
+        def asked(why: str, base: str, regime: str, authority: str | None, line: str | None, rule: str | None,
+                  cycles: int | None = None, **schemes: list[int]) -> None:
+            asks = {"regime": regime, "authority": authority, **schemes}
+            state = self.objects[base]
+            if cycles is not None:
+                state = {**state, "regimes": continuity.cycles(cycles)}
+            assert continuity.admitted(state, asks) == (line, rule), why
+            self.passed.append({"why": why, "from": base, **({} if cycles is None else {"cycles": cycles}),
+                                "asks": asks, "line": line, "rule": rule})
+
+        first, broken, out, again, second = ("state_first", "state_in_emergency", "state_exited", "state_after_exit",
+                                             "state_second_emergency")
+        block, votes, none = "final_first_block", "exit_votes", "not_in_the_table"
+        asked("the first departure of a network", first, "emergency", block, "departure", None, retires=[1])
+        asked("the exit from an emergency", broken, "exit", votes, "exit", None)
+        asked("a departure after a crisis", again, "emergency", block, "later_departure", None)
+        asked("the exit from a second emergency", second, "exit", votes, "exit", None)
+        asked("a normal regime after an exit", out, "normal", None, None, "reserved")
+        asked("a scheme replaced in normal operation", first, "normal", None, None, "reserved", retires=[1])
+        asked("normal operation again, from an emergency", broken, "normal", votes, None, none)
+        asked("the emergency of the same crisis again, from its exit", out, "emergency", block, None, none)
+        asked("a second first block in one crisis", broken, "emergency", block, None, none)
+        asked("an emergency that a vote of the governance starts", first, "emergency", "governance", None, none)
+        asked("an emergency that a vote of the governance stops", broken, "exit", "governance", None, none)
+        asked("a scheme retired by its own signatures", first, "normal", "everyday_signatures", None, none,
+              retires=[1])
+        asked("an exit before any emergency", first, "exit", votes, None, none)
+        asked("a departure that retires scheme 2 too", first, "emergency", block, None, none, retires=[1, 2])
+        asked("an exit that retires a scheme", broken, "exit", votes, None, none, retires=[1])
+        asked("scheme 1 signing again after an exit", out, "normal", None, None, "retired_scheme", activates=[1])
+        asked("scheme 1 signing again at the exit", broken, "exit", votes, None, "retired_scheme", activates=[1])
+        asked("a departure after 1,024 crises", again, "emergency", block, None, "history_full", cycles=1_024)
+        asked("a departure after 1,023 crises", again, "emergency", block, "later_departure", None, cycles=1_023)
 
     def transactions(self) -> None:
         yes, no, tx, limit = self.yes, self.no, self.tx, LIMITS

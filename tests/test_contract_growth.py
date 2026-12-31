@@ -245,7 +245,7 @@ def test_the_interpreter_of_the_vectors_keeps_no_answer_of_an_execution_taken_ba
     the block. The same call taken by the block after it is kept whole."""
     chain, address = _chain(150, held="x" * 100)
     language = transition.Interpreter()
-    building = transition.begin(NETWORK, chain.state, VALIDATOR.address, language, chain.head_hash)
+    building = transition.begin(NETWORK, chain.state, VALIDATOR.address, language, parent_hash=chain.head_hash)
     first, second = _written(address, 0, "y" * 130), _written(address, 1, "z" * 260)
     assert building.offer(first) == (transition.TAKEN, None) and list(language.language) == ["0"]
     said = copy.deepcopy(language.language)

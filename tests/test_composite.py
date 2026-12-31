@@ -1009,9 +1009,9 @@ WRONG_IN_ECDSA_ONLY = {
 def test_the_signatures_of_both_programs_verify_whole_in_their_context_only(maker):
     public_key, message = H(SIGNED["public_key"]), H(SIGNED["message"])
     # The seven purposes of a hybrid key. A signature made for one of them holds in none of the
-    # other eight contexts, the two of a backup key included.
+    # other eleven contexts, those of a backup key, of a withdrawal and of an exit included.
     assert [c["purpose"] for c in SIGNED[maker]] == list(ref.HYBRID_PURPOSES) and len(ref.HYBRID_PURPOSES) == 7
-    assert len(ref.PURPOSES) == 9
+    assert len(ref.PURPOSES) == 12
     for c in SIGNED[maker]:
         signature = H(c["signature"])
         assert composite.verify(public_key, message, signature, ref.signing_context(c["purpose"], NETWORK))

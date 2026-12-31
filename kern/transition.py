@@ -22,20 +22,34 @@ state it was given, which it does not change.
 
     apply(network_id, state, block)        the state a block leads to, when its header commits to it
     transition(network_id, state, block)   the same without the root of the header: the nine steps
+    departed(state, block), depart(network_id, state, parent, final)
+                                           what the first emergency block does to the state after P
     begin(network_id, state, proposer)     the block of the next level, built one transaction at a time
     Verifier                               what verifies the signatures of a block: the two rules apart
     apply_verified_by, transition_verified_by, begin_verified_by
                                            the same three, with a verifier the caller gives: the vectors
     charge, first_keys, rotate             what a block charges, and the keys it records
+    signing_key(state, holder, level)      the key a signature of an address at a level verifies with
+    counted_key, past_key, sender_key      that key for the text of a signature, for one that a report or a stored
+                                           block holds, and for a transaction
+    batch_signed(network_id, state, batch, level)
+                                           whether a rollup batch read at a level is signed by its sequencer
     decide, guard, delegate, govern, attest, contract, mature
                                            one part of a block each, on the tables it reads
     departure_cancels(state)               what the start of an emergency cancels of what waits, on a state
     slash_now(state, offender, offence)    a slash that does not wait, on the state of a block that is being done
     reward, tally, slash                   the arithmetic of a block
+    reported_next(state, reports)          what the next block would do of reports of two votes: what a node asks
     cadence(constants, parent, header)     the rule that ties the moment of a block to that of its parent
+    cadence_of(regime, constants, parent, header)
+                                           the same with the interval of a regime
+    interval_of(regime, constants)         that interval, which a proposer adds to the moment of the head
+    rescue_order(after_p, state, rescues)  the rescues of accounts as an honest proposer offers them
     ahead(header, clock)                   whether a block is dated too far ahead of a clock
     draw_entry(state), proposer(network_id, state, entry, round_)
                                            what the draw of the next level reads, and the validator it names
+    lifted_by(network_id, state, block)    the validators whose hybrid signature a block that carries their
+                                           withdrawals counts again
     header_rule, propose_rule, vote_rule, certificate_rule
                                            what the consensus checks of each, on the state before the block
     final_block_rule(network_id, state, parent, final_block)
@@ -45,7 +59,9 @@ state it was given, which it does not change.
 
 A rule that is broken is answered by its name, the one the vectors give
 it. `apply` and `transition` answer `{"valid": False, "rule": ...}`, with
-the position of the transaction that breaks the rule where there is one.
+the position of the transaction that breaks the rule where there is one,
+under `at`, or of the object of an emergency that breaks one, under
+`object` (section 9.16).
 An operation that fails is another matter: its transaction stays in the
 block, has paid its fee, and its position is in `failed`. What the
 consensus checks is answered by the name of the first rule that is
@@ -53,7 +69,10 @@ broken, or by nothing: those names, and the order in which each function
 looks at its rules, are those of section 9.6 (CONSENSUS_RULES).
 
 Signatures. `apply`, `transition` and `begin` verify every signature of a
-block, each with the key the registry holds for its level (kern.state):
+block, each with the key the registry holds for its level (kern.state),
+and with none when no signature of its scheme counts there for that
+address (kern.continuity), or for a validator while a declaration of it
+stands, which the record of an emergency of the state says (section 9.14):
 the signature of each transaction, the second one of a `rotate_key`, and
 those of the two votes a report quotes. No argument turns that off.
 `Verifier` is what verifies, and it holds the two rules apart: the
@@ -87,10 +106,12 @@ module gives those beside it, as it gives `cadence`: `header_rule` and
 `certificate_rule`, each on the state before the block. Nor does
 `apply` read the moment of a block: the `timestamp` of a header is no
 part of what a block does to a state. The rule of validity that ties
-that moment to the one of its parent is held by `cadence`: a caller that
-judges a block asks `header_rule`, `cadence` and `certificate_rule` as
+that moment to the one of its parent is held by `cadence_of`: a caller that
+judges a block asks `header_rule`, `cadence_of` and `certificate_rule` as
 well as `apply`, and `final_block_rule` asks the first three in one go,
-once it has found that the certificate is the one of the block.
+once it has found that the certificate is the one of the block. A caller
+that asks them one by one gives them what `lifted_by` says of the block:
+without it, the block of a withdrawal is refused.
 
 Every rule of what a block does but the two of its signatures is held by
 the vectors of tests/vectors/kern/schemas.json and compared, on blocks
@@ -113,9 +134,9 @@ from __future__ import annotations
 import bisect
 import copy
 import math
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Sequence
 
-from . import keys, schemas, skald
+from . import continuity, emergency, keys, schemas, skald
 from . import state as kern_state
 from .skald.typecheck import type_check
 
@@ -151,6 +172,10 @@ CADENCE_RULES = ("too_soon",)
 # report fails.
 SIGNATURE_RULE = "wrong_signature"
 EVIDENCE_RULE = "votes_not_signed"
+
+# The rule of the two reports whose proof is the state itself, a double vote of the governance or two attestations,
+# after an emergency has started (section 9.17): no signature stops them there, and this rule alone does.
+DEPARTURE_RULE = "before_a_departure"
 
 Says = Callable[[dict], Any]                         # one question about the language, and its answer
 
@@ -192,19 +217,29 @@ def _weighing(state: Mapping[str, Any]) -> list[dict]:
             for validator in state["validators"]]
 
 
+def _takes_a_snapshot(state: Mapping[str, Any]) -> bool:
+    """Whether the block of the level of a state takes the snapshot of the
+    weights: it does at a boundary, but for an emergency, where no weight
+    moves but by a slash, which writes it itself (section 9.36)."""
+    level, constants = state["level"], state["constants"]
+    return (level % constants["weight_period_blocks"] == 0
+            and continuity.regime_at(state, level) != continuity.EMERGENCY)
+
+
 def _opened(new: dict) -> None:
     """Step 1 of a block, on the copy of the state before it: `level`
     becomes the level of the block. When that level is a boundary, a
     multiple of `weight_period_blocks`, the block takes the snapshot of the
-    weights, and what each validator weighed until here is kept as
-    `previous_consensus_set`, the weights of the period that ends. When it
+    weights (`_takes_a_snapshot`), and what each validator weighed until
+    here is kept as `previous_consensus_set`, the weights of the period
+    that ends. When it
     is a multiple of `epoch_blocks`, an epoch opens, and the weights that
     its draws read, `draw_weights`, are taken here: what weighs at that
     level before any transaction of the block, and before what matures in
     it. Nothing else writes the two (section 9.16)."""
     constants = new["constants"]
     new["level"] += 1
-    if new["level"] % constants["weight_period_blocks"] == 0:
+    if _takes_a_snapshot(new):
         new["previous_consensus_set"] = new["consensus_set"]
         new["consensus_set"] = copy.deepcopy(new["consensus_set"])
     if new["level"] % constants["epoch_blocks"] == 0:
@@ -333,8 +368,12 @@ class _Backers:
 # ---------------------------------------------------------------------------
 
 
-def _too_large(parameters: Mapping[str, Any], transactions: Sequence[Mapping[str, Any]]) -> bool:
-    return sum(schemas.transaction_size(tx) for tx in transactions) > parameters["max_block_bytes"]
+def _too_large(parameters: Mapping[str, Any], transactions: Sequence[Mapping[str, Any]],
+               objects: Sequence[Mapping[str, Any]] = ()) -> bool:
+    """Whether the transactions of a block, with the canonical JSON of the
+    objects of an emergency it carries, weigh more than the state allows."""
+    size = sum(schemas.transaction_size(tx) for tx in transactions)
+    return size + sum(len(keys.canonical_json(item)) for item in objects) > parameters["max_block_bytes"]
 
 
 # The kinds of transactions that run the language, each with the constant
@@ -483,26 +522,32 @@ def charge(state: Mapping[str, Any], proposer: str, transactions: Sequence[Mappi
 
 
 class _Known:
-    """The public keys of a key registry: every entry of every address,
-    the earlier keys of an address among them. They are read off the
-    registry the first time a block looks for one, as the transactions
-    before it left the registry, and each key the block records afterwards
-    is added. A block looks through the registry that way once at most,
-    however many keys it looks for. This is no part of the state: the
-    state holds the registry (section 9.14), and the root reads it."""
+    """The public keys of a key registry that signed what recorded them
+    (`kern_state.proved`): those of every address, its earlier keys among
+    them. They are read off the registry the first time a block looks for
+    one, as the transactions before it left the registry, and each key of
+    that sort the block records afterwards is added. A block looks through
+    the registry that way once at most, however many keys it looks for,
+    and never for a key that it compares with those of one address alone
+    (`_has_had`). This is no part of the state: the state holds the
+    registry (section 9.14), and the root reads it. `departed` holds the
+    levels of the first emergency blocks of the state."""
 
-    def __init__(self, registry: Mapping[str, Any]) -> None:
-        self.registry = registry
+    def __init__(self, registry: Mapping[str, Any], departed: Sequence[int] = ()) -> None:
+        self.registry, self.departed = registry, departed
         self.texts: Optional[set[str]] = None
+        self.rescues = 0                              # those the block has taken (section 9.36)
 
     def holds(self, text: str) -> bool:
-        """Whether an address has had this public key, given by its text."""
+        """Whether an address has recorded this public key, given by its
+        text, by something that the key signed."""
         if self.texts is None:
-            self.texts = {entry["public_key"] for entries in self.registry.values() for entry in entries}
+            self.texts = {entry["public_key"] for entries in self.registry.values() for entry in entries
+                          if kern_state.proved(entry, self.departed)}
         return text in self.texts
 
     def recorded(self, text: str) -> None:
-        """A public key the block has just recorded in the registry."""
+        """A public key the block has just recorded, by something that it signed."""
         if self.texts is not None:
             self.texts.add(text)
 
@@ -511,12 +556,34 @@ class _Known:
         if self.texts is not None:
             self.texts.discard(text)
 
+    def took(self) -> None:
+        """A rescue that the block has just taken."""
+        self.rescues += 1
 
-def _key_rule(network_id: bytes, registry: Mapping[str, Any], tx: Mapping[str, Any], known: _Known) -> Optional[str]:
+
+def _has_had(registry: Mapping[str, Any], holder: str, text: str) -> bool:
+    """Whether an address has this public key, given by its text, among
+    its own. A key that nothing proves its address to hold, one that a
+    declaration or a rescue names, is compared with those alone (section
+    9.14)."""
+    return any(entry["public_key"] == text for entry in registry.get(holder, ()))
+
+
+def _departed(before: Mapping[str, Any]) -> Sequence[int]:
+    """The levels of the first emergency blocks of a state, or of the
+    tables of one: none where they hold no history of the regimes."""
+    return continuity.departures(before) if "regimes" in before else ()
+
+
+def _key_rule(network_id: bytes, registry: Mapping[str, Any], tx: Mapping[str, Any],
+              known: Optional[_Known]) -> Optional[str]:
     """Looks at the two keys a transaction carries, on the registry as the
     transactions before it left it: the rule it breaks, the first one in
     the order of the document, which makes its block invalid, or nothing.
-    It records nothing: `_record` does.
+    It records nothing: `_record` does. `known` is None for a rescue: it
+    is signed by the backup key alone, the public key it carries is bound
+    to its sender by the address, their hash, and is compared with no key
+    of another.
 
     A text form is the one spelling of its key (note, section 5), so two
     keys of a registry are the same key exactly when their texts are."""
@@ -531,17 +598,18 @@ def _key_rule(network_id: bytes, registry: Mapping[str, Any], tx: Mapping[str, A
     if not keys.public_key_is_valid(public_key):
         return "not_a_key"
     # The public key alone: two addresses may have the same backup key.
-    if known.holds(tx["public_key"]):
+    if known is not None and known.holds(tx["public_key"]):
         return "key_known"
     return None
 
 
-def _record(registry: dict, level: int, tx: Mapping[str, Any], known: _Known) -> None:
+def _record(registry: dict, level: int, tx: Mapping[str, Any], known: Optional[_Known]) -> None:
     """The two keys a transaction carries, once `_key_rule` lets them
     through, recorded for its sender from the level of the block."""
     if "public_key" in tx:
         registry[tx["sender"]] = [{"from": level, "public_key": tx["public_key"], "backup_key": tx["backup_key"]}]
-        known.recorded(tx["public_key"])
+        if known is not None:
+            known.recorded(tx["public_key"])
 
 
 def _key(network_id: bytes, registry: dict, level: int, tx: Mapping[str, Any], known: _Known) -> Optional[str]:
@@ -557,10 +625,11 @@ def _key(network_id: bytes, registry: dict, level: int, tx: Mapping[str, Any], k
 def first_keys(network_id: bytes, before: Mapping[str, Any], transactions: Sequence[Mapping[str, Any]]) -> dict:
     """What the transactions of a block do to the key registry, or the rule
     that makes the block invalid. `before` holds the level of the block
-    (`level`) and `keys`. The second transaction of a new account finds
-    the keys its first one recorded."""
+    (`level`) and `keys`, and `regimes` where the network has known an
+    emergency. The second transaction of a new account finds the keys its
+    first one recorded."""
     registry = copy.deepcopy(before["keys"])
-    known = _Known(registry)
+    known = _Known(registry, _departed(before))
     for position, tx in enumerate(transactions):
         rule = _key(network_id, registry, before["level"], tx, known)
         if rule is not None:
@@ -568,22 +637,124 @@ def first_keys(network_id: bytes, before: Mapping[str, Any], transactions: Seque
     return {"valid": True, "keys": registry}
 
 
-def _key_of(state: Mapping[str, Any], level: int, tx: Mapping[str, Any]) -> Optional[bytes]:
+def signing_key(state: Mapping[str, Any], holder: str, level: int, authorizes_at: Optional[int] = None,
+                lifted: bool = False) -> Optional[tuple[int, bytes]]:
+    """The key a signature of `holder` at `level` verifies with, and its
+    scheme, or none when no signature of it counts (section 9.14):
+
+    - the key is the one the registry holds for that level;
+    - its scheme signs for that address at that level: the status the
+      scheme has then says so, and in an emergency or after it a validator
+      signs with scheme 3 and any other address with scheme 2;
+    - no key built on hash functions of a validator that a pair of
+      declarations has silenced in the crisis of the record signs anything
+      (section 9.31);
+    - it signs still at `authorizes_at`, the level of the block that reads
+      the signature, when that is another one: a vote quoted as evidence
+      once its scheme is retired authorizes nothing;
+    - no hybrid signature of a validator counts while a declaration of it
+      stands, from the level after the block that includes the declaration
+      to the block that includes its withdrawal, unless it is `lifted`:
+      the signature is one for the block that carries the withdrawal,
+      which `lifted_by` says."""
+    key = kern_state.key_at(state, holder, level)
+    if key is None:
+        return None
+    scheme = key[0]
+    if (keys.SCHEMES[scheme].family == keys.EVERYDAY and not lifted
+            and emergency.declared(state["emergency"], holder, level)):
+        return None
+    if keys.SCHEMES[scheme].family == keys.HASH and emergency.is_silenced(state["emergency"], holder):
+        return None
+    if not all(continuity.signs(state, holder, scheme, at) for at in {level, authorizes_at or level}):
+        return None
+    return key
+
+
+def batch_signed(network_id: bytes, state: Mapping[str, Any], batch: Mapping[str, Any], level: int) -> bool:
+    """Whether a rollup batch read at `level` is signed by its sequencer
+    (section 9.20): its signature verifies with the key a signature of
+    that address verifies with at that level (`signing_key`), as that of
+    any other object of the profile. So a batch of a sequencer whose scheme
+    is retired counts no more, nor one of a validator while a declaration
+    of it stands. `batch` has the form of section 9.20, and `state` is the
+    state on which the batch is read. No transaction of version 1 carries
+    a batch: who takes one asks this function, and `kern.rollup` is given
+    the key.
+
+    The signature of a batch is a hybrid one. A sequencer whose key is
+    built on hash functions signs none: the form of section 9.20 has no
+    place for its signature."""
+    key = counted_key(state, batch["sequencer"], level, batch["signature"])
+    return key is not None and schemas.verify_batch(network_id, batch, key)
+
+
+def counted_key(state: Mapping[str, Any], holder: str, level: int, signature: str,
+                 authorizes_at: Optional[int] = None, lifted: bool = False) -> Optional[bytes]:
+    """The key that `signature`, a text, of `holder` at `level` verifies
+    with: that of `signing_key`, when its scheme is the one the text
+    names, or none."""
+    key = signing_key(state, holder, level, authorizes_at, lifted)
+    return None if key is None or not _of_scheme(signature, key[0]) else key[1]
+
+
+def past_key(state: Mapping[str, Any], holder: str, level: int, signature: str,
+             authorizes_at: Optional[int] = None) -> Optional[bytes]:
+    """The key that `signature`, a text, of `holder` at `level` verifies
+    with, or none, on a state that the block of that level or a later one
+    has left (section 9.14). It is that of `counted_key`, and the
+    signature of a validator for the level of the block that included its
+    withdrawal counts: it is one for that block. `authorizes_at` is the
+    level of the block that a report which quotes the signature is in
+    (section 9.17), and nothing for a signature that is read as history,
+    in a block that is final."""
+    lifted = emergency.withdrawn_in(state["emergency"], holder, level)
+    return counted_key(state, holder, level, signature, authorizes_at, lifted)
+
+
+def _of_scheme(signature: str, scheme: int) -> bool:
+    try:
+        return keys.scheme_of_signature(signature).number == scheme
+    except ValueError:
+        return False
+
+
+def sender_key(state: Mapping[str, Any], level: int, tx: Mapping[str, Any]) -> Optional[bytes]:
     """The key of the sender of a transaction at the level of its block,
     once the rules of the keys hold for it: the one it carries, which is
     recorded from that level, or the one the registry holds. A key that a
     rotation of this block recorded is current from the next level: it
-    signs nothing here."""
+    signs nothing here. The rules of `signing_key` hold for both, and one
+    more: a declaration of the sender that this block includes, which it
+    takes before its transactions, already stands for them, and one whose
+    withdrawal it includes stands for them still (section 9.14)."""
+    sender = tx["sender"]
+    if _of_scheme(tx["signature"], keys.SCHEME) and emergency.declared_in(state["emergency"], sender, level):
+        return None
     if "public_key" in tx:
-        return keys.public_key_from_text(tx["public_key"])
-    return kern_state.current_key(state, tx["sender"], level)
+        held = {**state, "keys": {sender: [{"from": level, "public_key": tx["public_key"]}]}}
+        return counted_key(held, sender, level, tx["signature"])
+    return counted_key(state, sender, level, tx["signature"])
+
+
+def _goes_to_a_scheme_that_signs(state: Mapping[str, Any], level: int, tx: Mapping[str, Any]) -> bool:
+    """Whether the new key of a `rotate_key` is of a scheme that signs for
+    its sender at the level of the block: the second signature of a
+    rotation to a retired scheme counts for nothing (section 9.14)."""
+    if tx["kind"] != "rotate_key":
+        return True
+    return continuity.signs(state, tx["sender"], keys.scheme_of_key(tx["params"]["new_public_key"]).number, level)
 
 
 def _signed(network_id: bytes, key: Optional[bytes], tx: Mapping[str, Any]) -> bool:
     """The eighth rule of what a block charges: the signature of a
     transaction verifies with the key of its sender at the level of the
     block, and in a `rotate_key` the second signature verifies with the new
-    key, in the context `kern.rotate` (note, sections 6.3 and 6.4)."""
+    key, in the context `kern.rotate` (note, sections 6.3 and 6.4). A
+    `rescue_key` verifies with the backup key of its sender, in the context
+    `kern.rescue` (note, section 6.6)."""
+    if tx["kind"] == "rescue_key":
+        return key is not None and emergency.verify_rescue(network_id, tx, key)
     if key is None or not schemas.verify_transaction(network_id, tx, key):
         return False
     return tx["kind"] != "rotate_key" or schemas.verify_rotation(network_id, tx)
@@ -594,10 +765,21 @@ def _signed(network_id: bytes, key: Optional[bytes], tx: Mapping[str, Any]) -> b
 # ---------------------------------------------------------------------------
 
 
-def _rotate(registry: dict, level: int, tx: Mapping[str, Any], known: _Known) -> str:
+def _named(record: Optional[Mapping[str, Any]], holder: str) -> frozenset[str]:
+    """The backup keys, as texts, that the record of an emergency holds in
+    its table for an address, of any crisis: keys that address has had
+    (section 9.16)."""
+    return frozenset() if record is None else emergency.backup_keys_had(record, holder)
+
+
+def _rotate(registry: dict, level: int, tx: Mapping[str, Any], known: _Known,
+            named: frozenset[str] = frozenset()) -> str:
     """A `rotate_key` on the key registry, in the block of a level:
     `rotated`, or the rule that makes it fail, the first one broken in the
-    order of the document, in which case nothing has changed.
+    order of the document, in which case nothing has changed. `named` are
+    the backup keys that the withdrawals of the record of an emergency
+    named for its sender: its sender has had them, as it has had those of
+    the registry.
 
     Raises ValueError on what no block holds: a sender that has no key,
     and a new key that does not pass the check made of a key before it is
@@ -610,14 +792,17 @@ def _rotate(registry: dict, level: int, tx: Mapping[str, Any], known: _Known) ->
     new_key = keys.public_key_from_text(params["new_public_key"])
     if not keys.public_key_is_valid(new_key):
         raise ValueError("a new key that passes no check: its second signature verifies nothing, and no block holds it")
-    if known.holds(params["new_public_key"]):
+    if _has_had(registry, sender, params["new_public_key"]) or known.holds(params["new_public_key"]):
         return "key_recorded"
     new_parts = kern_state.key_parts(new_key)
     for entry in mine:
-        had = kern_state.key_parts(keys.public_key_from_text(entry["public_key"]))
+        scheme, earlier = keys.key_of_text(entry["public_key"])
+        if scheme != keys.SCHEME:
+            continue                                        # a key built on hash functions has no parts
+        had = kern_state.key_parts(earlier)
         if new_parts[0] == had[0] or new_parts[1] == had[1]:
             return "earlier_part"
-    if any(entry["backup_key"] == params["new_backup_key"] for entry in mine):
+    if any(entry.get("backup_key") == params["new_backup_key"] for entry in mine) or params["new_backup_key"] in named:
         return "earlier_backup_key"
     if mine[-1]["from"] > level:
         return "rotated_already"
@@ -630,16 +815,19 @@ def _rotate(registry: dict, level: int, tx: Mapping[str, Any], known: _Known) ->
 
 def rotate(network_id: bytes, before: Mapping[str, Any], transactions: Sequence[Mapping[str, Any]]) -> dict:
     """What the rotations of a block do to the key registry. `before` holds
-    the level of the block (`level`) and `keys`; the transactions are whole
-    `rotate_key` transactions. Each one is looked at on the registry as
-    those before it left it.
+    the level of the block (`level`) and `keys`, and, when it holds
+    `emergency`, the record of an emergency of the state, whose
+    withdrawals name backup keys their address has had, and `regimes` its
+    history where the network has known an emergency; the transactions
+    are whole `rotate_key` transactions. Each one is looked at on the
+    registry as those before it left it.
 
     Returns what each one did, `rotated` or the rule that makes it fail,
     then the registry as they leave it. A rotation that fails stays in its
     block. No signature is verified here."""
-    registry = copy.deepcopy(before["keys"])
-    known = _Known(registry)
-    did = [_rotate(registry, before["level"], tx, known) for tx in transactions]
+    registry, record = copy.deepcopy(before["keys"]), before.get("emergency")
+    known = _Known(registry, _departed(before))
+    did = [_rotate(registry, before["level"], tx, known, _named(record, tx["sender"])) for tx in transactions]
     return {"did": did, "keys": registry}
 
 
@@ -889,8 +1077,9 @@ def slash_now(state: dict, offender: str, offence: int, backers: Optional[_Backe
     that `state` is worked out for: a state on which the block is being
     done, already of its level, which this changes. For an offence whose
     proof no one makes with hybrid signatures alone: a slash that such
-    signatures prove waits, and goes through `pending_slashes`. No object of
-    this structure version holds such a proof.
+    signatures prove waits, and goes through `pending_slashes`. A block of an
+    emergency calls it for each report it holds, and its first block for each
+    fault of the instance (sections 9.33 and 9.35).
 
     It takes what a slash that bites takes (section 9.17), and the weight of
     the validator comes down the same way. Nobody receives anything: all of
@@ -993,8 +1182,9 @@ def mature(before: Mapping[str, Any]) -> dict:
 
 def departure_cancels(state: Mapping[str, Any]) -> dict:
     """What a state becomes of what hybrid signatures asked for and that
-    still waits, when an emergency starts from it (note, section 6.6): no
-    block applies this, and nothing here says when an emergency starts.
+    still waits, when an emergency starts from it (note, section 6.6): the
+    first emergency block does this first, on the state after its parent
+    (section 9.35).
 
     Every pending slash falls. A tranche that the last snapshot did not
     count returns to its delegator, and a delegation that keeps none leaves
@@ -1474,10 +1664,21 @@ def _report(tables: dict, protocol: Sequence[dict], level: int, constants: Mappi
     `signed` says of a vote whether its validator signed it with the key
     of its level. When it is given, the two votes of a
     `slash_consensus_equivocation` are asked for it once the rules that
-    read them hold, and before anything is written."""
+    read them hold, and before anything is written.
+
+    A declaration of the validator that is reported changes nothing here:
+    the slash waits as any other, and the start of an emergency has it fall
+    (`departure_cancels`).
+
+    Once an emergency has started, a double vote that the state noted
+    before it, or two attestations one of which was issued before it, take
+    nothing from anyone (`before_a_departure`): what they prove was written
+    in the state by signatures that a forger could have made. The history
+    of the regimes, when `tables` hold it, says since when."""
     sender, kind, params = operation["sender"], operation["kind"], operation["params"]
     window = constants["report_window_blocks"]
     credits: dict[str, int] = {}
+    started = max(continuity.departures(tables), default=0) if "regimes" in tables else 0
     if kind == "slash_attestation_equivocation":
         named = (params["attestation_id_1"], params["attestation_id_2"])
         if named[0] == named[1] or not all(identifier in tables["attestations"] for identifier in named):
@@ -1491,6 +1692,8 @@ def _report(tables: dict, protocol: Sequence[dict], level: int, constants: Mappi
         if any("revoked_at" in first and first["revoked_at"] < second["issued_at"]
                for first, second in ((one, two), (two, one))):
             return "not_at_once"
+        if min(one["issued_at"], two["issued_at"]) < started:
+            return DEPARTURE_RULE
         taken = _share(max(one["bond"], two["bond"]))
         if taken == 0:
             return "nothing_to_take"
@@ -1510,6 +1713,8 @@ def _report(tables: dict, protocol: Sequence[dict], level: int, constants: Mappi
         if not doubles:
             return "too_old"
         offender, offence = params["equivocator"], doubles[0]["level"]
+        if offence < started:
+            return DEPARTURE_RULE
     else:
         one, two = params["msg_a"], params["msg_b"]
         if any(one[name] != two[name] for name in ("validator", "kind", "level", "round")) \
@@ -1556,15 +1761,18 @@ def slash(before: Mapping[str, Any], operations: Sequence[Mapping[str, Any]]) ->
     report reads and writes: `validators`, `delegations`,
     `delegation_unbonding`, `attestations`, `consensus_slashes`,
     `pending_slashes` and, under `protocol`, the proposals of the protocol
-    track, each with its `proposal_id` and its `double_votes`. An operation
-    is its `sender`, its `kind` and its `params`.
+    track, each with its `proposal_id` and its `double_votes`; and, once an
+    emergency has started, `regimes`, the history of the regimes, which a
+    report reads. An operation is its `sender`, its `kind` and its
+    `params`.
 
     Returns what each operation did, `reported` for a validator, whose slash
     waits, `slashed` for two attestations, or the rule that makes it fail;
     then what each address receives (`credits`), what was burned, and the
     tables as the operations leave them. No signature is verified here: the
     votes of these tables carry none."""
-    tables = copy.deepcopy({name: before[name] for name in SLASHED_TABLES})
+    read = tuple(name for name in ("regimes",) if name in before)
+    tables = copy.deepcopy({name: before[name] for name in (*SLASHED_TABLES, *read)})
     backers = _Backers(tables)
     credits: dict[str, int] = {}
     burned, did = 0, []
@@ -1577,7 +1785,129 @@ def slash(before: Mapping[str, Any], operations: Sequence[Mapping[str, Any]]) ->
             _move(credits, holder, amount)
         burned += outcome[2]
         did.append(outcome[0])
-    return {"did": did, "credits": credits, "burned": burned, **tables}
+    left = {name: tables[name] for name in SLASHED_TABLES}
+    return {"did": did, "credits": credits, "burned": burned, **left}
+
+
+def reported_next(state: Mapping[str, Any], reports: Sequence[Mapping[str, Any]]) -> list[str]:
+    """What the block after a whole state would do of reports of two votes,
+    `slash_consensus_equivocation`, that it holds in this order and in
+    front of its other transactions (section 9.17): of each, `reported`, or
+    the rule that would make it fail, which is paid all the same. What one
+    takes is taken before the ones after it, a place among the pending
+    slashes first of all. A report is its `sender`, its `kind` and its
+    `params`.
+
+    No signature is verified: a vote is taken for signed when a key of its
+    validator counts at its level (`past_key`), and who asks has verified
+    it with that key. Nothing is written in the state: of its tables, such
+    a report writes the two that are copied here."""
+    level, constants = state["level"] + 1, state["constants"]
+    tables = {**state, "consensus_slashes": list(state["consensus_slashes"]),
+              "pending_slashes": list(state["pending_slashes"])}
+    backers = _Backers(tables)
+
+    def signed(vote: Mapping[str, Any]) -> bool:
+        return past_key(state, vote["validator"], vote["level"], vote["signature"], level) is not None
+    outcomes = [_report(tables, state["governance"]["protocol"], level, constants, backers, report, signed)
+                for report in reports]
+    return [outcome if isinstance(outcome, str) else outcome[0] for outcome in outcomes]
+
+
+# ---------------------------------------------------------------------------
+# Section 9.16: what a block does with the objects of an emergency it carries
+# ---------------------------------------------------------------------------
+
+
+def _late(new: dict, declaration: Mapping[str, Any]) -> Optional[str]:
+    """What a block of an emergency does with a declaration besides
+    recording it (section 9.36): its validator signs with the emergency key
+    it names from the next level on, by an entry of the key registry
+    without a backup key. `late_declaration_rule` has refused the
+    declaration of a validator that has such an entry, the same one or
+    another. The rule it breaks, `known_emergency_key`, or nothing: an
+    address has a key once in the registry."""
+    holder, written, level = declaration["validator"], declaration["emergency_key"], new["level"]
+    registry = new["keys"]
+    if _has_had(registry, holder, written):
+        return "known_emergency_key"
+    if level < INT_MAX:
+        registry[holder].append({"from": level + 1, "public_key": written})
+    return None
+
+
+def _punish(new: dict, evidence: Mapping[str, Any], backers: _Backers) -> None:
+    """What the evidence of a fault of an emergency does (section 9.36): the
+    record keeps the fault, and its validator loses at once 30 parts of 100
+    of its stake and of the tranches that answer for the fault
+    (`slash_now`). All of it is burned, the tenth a report pays its sender
+    included: an evidence has no author to pay. A vote of the instance has
+    no level: it is of the first emergency block."""
+    vote, record = evidence["vote_a"], new["emergency"]
+    record["punished"].append(emergency.offence_of(evidence))
+    slash_now(new, vote["validator"], vote.get("level", max(continuity.departures(new), default=new["level"])), backers)
+
+
+def _carried(network_id: bytes, new: dict, objects: Sequence[Mapping[str, Any]],
+             backers: _Backers) -> Optional[tuple[str, int]]:
+    """Step 1 of a block, for the objects of an emergency it carries
+    (section 9.16): each is judged on the state as the objects before it
+    left it, at the level of the block, by the rules of section 9.31, then
+    recorded in the record of the state. The rule the first object that
+    breaks one breaks, and its place, or nothing; the state has then
+    taken every object of the block.
+
+    - A declaration is recorded with the level of its block and the
+      backup key that signed it. The same declaration, carried again,
+      changes nothing.
+    - A withdrawal is recorded with its new backup key, which is current
+      from the next level. The declaration it withdraws keeps its place in
+      the record, without its signature.
+    - The table of backup keys takes a line for each key that signed a
+      declaration the block takes, and for each key a withdrawal names.
+    - In an emergency, a declaration opens an entry of the key registry for
+      its validator too (`_late`), after the withdrawal it joins is
+      recorded, when it joins one; and an evidence of a fault takes from
+      the validator it accuses (`_punish`).
+    - A pair of declarations of one backup key silences the emergency key
+      of its validator for the crisis of the pair, which the record keeps
+      with the validator, and takes 30 parts of 100 of its stake and of
+      the tranches that back it, at once (`slash_now`): two signatures of
+      a backup key prove it, and no one makes them with hybrid signatures.
+      All of it is burned, the tenth a report pays its sender included,
+      since an object of an emergency has no author to pay."""
+    record, level = new["emergency"], new["level"]
+    for position, item in enumerate(objects):
+        holder = item["validator"] if "validator" in item else item["first"]["validator"] if "first" in item else ""
+        if item["kind"] == "declaration":
+            late = continuity.in_emergency(new)
+            judge = emergency.late_declaration_rule if late else emergency.declaration_rule
+            rule = judge(network_id, new, record, item, level)
+            key = emergency.backup_key(new, record, holder, level)
+            if rule is None and late:
+                rule = _late(new, item)
+            if rule is None and key is not None:                    # one there is: `no_backup_key` holds
+                if "withdrawal" in item:
+                    emergency.record_withdrawal(record, item["withdrawal"], level, key)
+                    key = keys.backup_key_from_text(item["withdrawal"]["new_backup_key"])
+                emergency.record_declaration(record, item, level, key)
+        elif item["kind"] == "withdrawal":
+            rule = emergency.withdrawal_rule(network_id, new, record, item, level)
+            key = emergency.backup_key(new, record, holder, level)
+            if rule is None and key is not None:
+                emergency.record_withdrawal(record, item, level, key)
+        elif item["kind"] == "emergency_evidence":
+            rule = emergency.evidence_rule(network_id, new, record, item, level)
+            if rule is None:
+                _punish(new, item, backers)
+        else:
+            rule = emergency.pair_rule(network_id, new, record, item, level)
+            if rule is None:
+                record["silenced"].append({"validator": holder, "crisis": item["first"]["crisis"]})
+                slash_now(new, holder, level, backers)
+        if rule is not None:
+            return rule, position
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1652,10 +1982,12 @@ def _operate(network_id: bytes, state: dict, tx: Mapping[str, Any], says: Says, 
     if kind in ("originate", "call"):
         return _contract(network_id, state, tx, says, growth) not in CONTRACT_RULES
     if kind == "rotate_key":
-        return _rotate(state["keys"], level, tx, known) not in ROTATING_RULES
+        return _rotate(state["keys"], level, tx, known, _named(state["emergency"], tx["sender"])) not in ROTATING_RULES
     def signed(vote: Mapping[str, Any]) -> bool:
-        """A vote quoted as evidence, asked of the verifier with the key the registry held at its level."""
-        return verifier.evidence(network_id, kern_state.current_key(state, vote["validator"], vote["level"]), vote)
+        """A vote quoted as evidence, asked of the verifier with the key the
+        registry held at its level (`past_key`)."""
+        return verifier.evidence(
+            network_id, past_key(state, vote["validator"], vote["level"], vote["signature"], level), vote)
     outcome = _report(state, state["governance"]["protocol"], level, constants, backers, tx, signed)
     if isinstance(outcome, str):
         return False
@@ -1729,8 +2061,10 @@ class Verifier:
       held for its validator at the level of the vote. A report whose
       votes do not is an operation that fails, and its block stays valid.
 
-    `key` is None for an address that has no key at that level: nothing
-    verifies then. Each method answers for one rule, and neither reads
+    `key` is None for an address that has no key at that level, for one
+    whose key is of a scheme that does not sign there, and for a validator
+    while a declaration of it stands (section 9.14): nothing verifies
+    then. Each method answers for one rule, and neither reads
     what the other answers. Another object with the same two methods can
     be given in its place, to `apply_verified_by` and the two functions
     beside it: the tests give one to read the vectors, whose signatures
@@ -1746,16 +2080,163 @@ class Verifier:
 _VERIFIED = Verifier()                  # what `apply`, `transition` and `begin` ask, and what nothing replaces
 
 
+# What an emergency stops (section 9.36): the operations on stakes, on the governance and of the guardians, and the
+# rotation of keys. A block of an emergency that holds one of them is invalid, by a rule of its own.
+STOPPED = ("delegate_stake", "undelegate_stake", "governance_propose", "governance_vote", "release_payment",
+           "cancel_payment", "rotate_key")
+REGIME_RULE = "not_in_this_regime"
+
+
+def _open_in_the_regime(state: Mapping[str, Any], kind: str) -> bool:
+    """Whether a block of the level of the state holds transactions of a
+    kind: every kind of section 9.5 in normal operation, and in an
+    emergency those that it does not stop. A rescue is for the accounts
+    whose scheme an emergency has retired: it is open from the first
+    departure on, without an end."""
+    if kind == "rescue_key":
+        return bool(continuity.departures(state))
+    return kind not in STOPPED or continuity.regime_at(state, state["level"]) != continuity.EMERGENCY
+
+
+# The rules of a rescue, each of which makes its block invalid, in the order in which `_rescue_rule` looks at them,
+# after `wrong_chain`, `wrong_nonce` and the rules of the keys that a transaction carries, and before its signature.
+RESCUE_RULES = ("rescue_of_a_validator", "rescue_not_needed", "no_key_for_a_rescue", "rescue_key_recorded",
+                "rescue_out_of_range", "wrong_rescue_fee", "too_many_rescues")
+
+
+def _rescued_for_nothing(state: Mapping[str, Any], sender: str) -> bool:
+    """Whether a rescue of an address costs it nothing on a state: it has a
+    delegation in force of `rescue_fee` at least. Its balance is not read:
+    anyone can send to it, and nobody else touches its delegation."""
+    constants, delegation = state["constants"], state["delegations"].get(sender)
+    return delegation is not None and delegation["amount"] >= constants["rescue_fee"]
+
+
+def _rescue_rule(network_id: bytes, state: Mapping[str, Any], tx: Mapping[str, Any], verifier: Any,
+                 known: _Known) -> Optional[str]:
+    """The rule that a rescue breaks when its turn comes, which makes its
+    block invalid, or nothing (section 9.36). It changes nothing.
+
+    - `wrong_chain` and `wrong_nonce`, as for any transaction. The fee
+      floor is not asked: a vote could have set it out of reach.
+    - `rescue_of_a_validator`: its sender is no validator, whose
+      declaration is its rescue.
+    - The rules of the two keys: an account that has sent nothing carries
+      its public key and its backup key, whose hash is its address, and no
+      other account carries any.
+    - `rescue_not_needed`: no key of the account signs at the level of the
+      block (`signing_key`). One that has sent nothing has no key yet.
+    - `no_key_for_a_rescue`: the account has a backup key at the level of
+      the block, or the one it carries. It has none once it has been
+      rescued, in this block included, where the entry that says so is of
+      the next level.
+    - `rescue_key_recorded`: its sender has not had the emergency key it
+      names. Another address may have it: nothing proves that either holds
+      it.
+    - `rescue_out_of_range`: there is a level after the one of the block.
+    - `wrong_rescue_fee`: its fee is `rescue_fee`, whoever sends it.
+    - `unpaid_fee`: the account has a delegation in force of that amount at
+      least, and its block takes nothing from it (`_rescued_for_nothing`),
+      or its balance holds the fee.
+    - `too_many_rescues`: the block holds fewer rescues before it than
+      `rescues_per_block`, whatever each one costs. Which ones it takes is
+      for its proposer (`rescue_order`).
+    - Then the signature, which verifies with that backup key."""
+    sender, fee, level, constants = tx["sender"], tx["fee"], state["level"], state["constants"]
+    if tx["chain_id"] != state["chain_id"]:
+        return "wrong_chain"
+    if tx["nonce"] != state["nonces"].get(sender, 0) or tx["nonce"] == INT_MAX:
+        return "wrong_nonce"
+    if _validating(state, sender) is not None:
+        return "rescue_of_a_validator"
+    rule = _key_rule(network_id, state["keys"], tx, None)
+    if rule is not None:
+        return rule
+    if signing_key(state, sender, level) is not None:
+        return "rescue_not_needed"
+    backup = keys.backup_key_from_text(tx["backup_key"]) if "backup_key" in tx \
+        else emergency.backup_key(state, state["emergency"], sender, level)
+    if backup is None or state["keys"].get(sender, [{"from": level}])[-1]["from"] > level:
+        return "no_key_for_a_rescue"
+    if _has_had(state["keys"], sender, tx["params"]["emergency_key"]):
+        return "rescue_key_recorded"
+    if level >= INT_MAX:
+        return "rescue_out_of_range"
+    if fee != constants["rescue_fee"]:
+        return "wrong_rescue_fee"
+    if state["balances"].get(sender, 0) < fee and not _rescued_for_nothing(state, sender):
+        return "unpaid_fee"
+    if known.rescues >= constants["rescues_per_block"]:
+        return "too_many_rescues"
+    return None if verifier.transaction(network_id, backup, tx) else SIGNATURE_RULE
+
+
+def _rescue(new: dict, tx: Mapping[str, Any], known: _Known) -> None:
+    """A rescue that breaks no rule, taken by its block: its fee is burned,
+    unless its account is rescued for nothing, its sender takes its next
+    nonce, and the emergency key it names is
+    recorded for it from the next level on, without a backup key: the one
+    that signed has signed once."""
+    sender, registry, nonces = tx["sender"], new["keys"], new["nonces"]
+    taken = 0 if _rescued_for_nothing(new, sender) else tx["fee"]
+    _move(new["balances"], sender, -taken)
+    new["total_supply"] -= taken
+    nonces[sender] = tx["nonce"] + 1
+    registry[sender].append({"from": new["level"] + 1, "public_key": tx["params"]["emergency_key"]})
+    known.took()
+
+
+def rescue_order(after_p: Mapping[str, Any], state: Mapping[str, Any],
+                 rescues: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The rescues in the order in which an honest proposer offers them to
+    its block. It is no rule of validity.
+
+    - Those that pay and those that cost nothing come in turn, one that
+      pays first, for as long as there are some of both: whatever the
+      number of rescues a block takes, each sort has half of the places,
+      and one that it leaves empty is for the other. Which one a rescue is
+      of is read on `state`, in the delegation of its account, and never
+      in the rescue: each names the same fee.
+    - Each sort is ordered by what its address held on `after_p`, the
+      state after P, the parent of the first emergency block: the most
+      first, its balance, its delegation and what of it is on its way
+      back. Then by what it holds on `state`, that of the block, then by
+      address. What an address is given once the emergency has started
+      does not put it ahead: whoever fills new addresses, or copies the
+      key of a rescue that waits, passes after those who had something."""
+    def held(value: Mapping[str, Any]) -> dict[str, int]:
+        found = dict(value["balances"])
+        for item in value["delegation_unbonding"]:
+            _move(found, item["delegator"], item["amount"])
+        for holder, delegation in value["delegations"].items():
+            _move(found, holder, delegation["amount"])
+        return found
+
+    before, now = held(after_p), held(state)
+    ranked = sorted(rescues, key=lambda tx: (-before.get(tx["sender"], 0), -now.get(tx["sender"], 0), tx["sender"],
+                                             tx["nonce"]))
+    free = [tx for tx in ranked if _rescued_for_nothing(state, tx["sender"])]
+    paid = [tx for tx in ranked if not _rescued_for_nothing(state, tx["sender"])]
+    both = min(len(paid), len(free))
+    return [tx for pair in zip(paid, free) for tx in pair] + paid[both:] + free[both:]
+
+
 def _charged(network_id: bytes, new: Mapping[str, Any], tx: Mapping[str, Any], verifier: Any,
              known: _Known) -> Optional[str]:
     """The rule of what a block charges that one transaction breaks, on the
     state as the transactions before it left it (section 9.16): the first
-    one in the order of this module, the six rules of a block, then the
-    five of the keys, then the signature; or nothing. Nothing changes
+    one in the order of this module, that its kind is open in the regime of
+    the block, the six rules of a block, then the five of the keys, then
+    the signature; or nothing. Nothing changes
     here, so that a transaction that a block cannot take leaves the state
     as it found it."""
+    if not _open_in_the_regime(new, tx["kind"]):
+        return REGIME_RULE
+    if tx["kind"] == "rescue_key":
+        return _rescue_rule(network_id, new, tx, verifier, known)
     rule = _unpaid(new, new["balances"], new["nonces"], tx) or _key_rule(network_id, new["keys"], tx, known)
-    if rule is None and not verifier.transaction(network_id, _key_of(new, new["level"], tx), tx):
+    if rule is None and not (_goes_to_a_scheme_that_signs(new, new["level"], tx)
+                             and verifier.transaction(network_id, sender_key(new, new["level"], tx), tx)):
         rule = SIGNATURE_RULE
     return rule
 
@@ -1767,7 +2248,12 @@ def _taken(network_id: bytes, new: dict, proposer: str, tx: Mapping[str, Any], s
     nonce, the keys it carries are recorded from the level of the block,
     and its operation is applied (section 9.16). Whether the operation
     succeeded: one that fails changes nothing else, and its transaction
-    stays in the block, having paid."""
+    stays in the block, having paid. A rescue pays nobody and never fails
+    (`_rescue`)."""
+    if tx["kind"] == "rescue_key":
+        _record(new["keys"], new["level"], tx, None)
+        _rescue(new, tx, known)
+        return True
     _pay(new["balances"], new["nonces"], proposer, tx)
     _record(new["keys"], new["level"], tx, known)
     return _operate(network_id, new, tx, says, verifier, known, growth, backers)
@@ -1811,30 +2297,53 @@ def _closed(new: dict, proposer: str, parent_hash: Optional[str], backers: _Back
     if parent_hash is None:                                                              # step 9
         raise ValueError("a block writes the last bit of the hash of its parent, and none is given")
     new["draw_bits"] = _with_its_bit(new["draw_bits"], parent_hash)
-    if level % constants["weight_period_blocks"] == 0:
+    if _takes_a_snapshot(new):
         new["consensus_set"] = _weighing(new)
     if level % constants["epoch_blocks"] == 0:
         new["draw_seed"] = new["draw_bits"]
 
 
-def _form(network_id: bytes, block: Any) -> Optional[dict]:
-    """What a block that is not of its schema (section 9.7) answers, or
-    nothing for a block of its schema: the block is invalid for the rule
-    the schema names, with the position of the transaction where the
-    schema finds it, as a rule of what a block charges is answered. The
-    header and the two roots are part of that form; a rule found there
-    has no position.
+def _checked(network_id: bytes, state: Mapping[str, Any], schema: str, value: Any) -> None:
+    """Raises Refused on a block, or on a transaction, that has not the form
+    of the regime of the level after `state`: the one of chapter 1 in
+    normal operation, and the one of section 9.33 in an emergency and in
+    the exit from one."""
+    if continuity.regime_at(state, state["level"] + 1) == continuity.NORMAL:
+        schemas.check(schema, value, network_id)
+    else:
+        emergency.check(f"emergency {schema}", value, network_id)
+
+
+def _form(network_id: bytes, state: Mapping[str, Any], block: Any) -> Optional[dict]:
+    """What a block that is not of its schema answers, or nothing for a
+    block of its schema: the block is invalid for the rule the schema
+    names, with the position of the transaction where the schema finds it,
+    as a rule of what a block charges is answered. The header and its roots
+    are part of that form; a rule found there has no position. The schema
+    is that of the regime (`_checked`).
 
     A node checks a block against its schema where it receives it
     (kern.schemas). This module checks it again, before any other rule:
     nothing it applies is of another form, whoever gives it the block."""
     try:
-        schemas.check("block", block, network_id)
+        _checked(network_id, state, "block", block)
     except schemas.Refused as refusal:
         steps = refusal.steps
         within = len(steps) > 1 and steps[0] == "transactions" and steps[1].isdigit()
         return {"valid": False, "rule": refusal.rule, **({"at": int(steps[1])} if within else {})}
     return None
+
+
+def _name_the_first_block(new: dict, parent_hash: Optional[str]) -> None:
+    """The block after a first emergency block names it in the history of
+    the regimes, by the hash of its parent: no state names a block that
+    commits to it (section 9.12). Raises ValueError when the hash is wanted
+    and not given."""
+    last = new["regimes"][-1]
+    if last["regime"] == continuity.EMERGENCY and "first_block" not in last and last["level"] < new["level"]:
+        if parent_hash is None:
+            raise ValueError("the block after a first emergency block names it: its hash is to be given")
+        new["regimes"] = [*new["regimes"][:-1], {**last, "first_block": parent_hash}]
 
 
 def transition(network_id: bytes, state: Mapping[str, Any], block: Mapping[str, Any], language: Any = None) -> dict:
@@ -1883,14 +2392,14 @@ def transition_verified_by(verifier: Any, network_id: bytes, state: Mapping[str,
     Raises ValueError as `transition` does, and, with a verifier that
     lets a rotation through without its second signature, on a rotation
     to a key that passes no check: no block holds one."""
-    refused = _form(network_id, block)
+    refused = _form(network_id, state, block)
     if refused is not None:
         return refused
-    header, transactions = block["header"], block["transactions"]
+    header, transactions, objects = block["header"], block["transactions"], block.get("emergency", ())
     level, proposer = header["level"], header["proposer"]
     if level != state["level"] + 1:
         return {"valid": False, "rule": "wrong_level"}
-    if _too_large(state["parameters"], transactions):
+    if _too_large(state["parameters"], transactions, objects):
         return {"valid": False, "rule": "block_too_large"}
     constants = state["constants"]
     if _too_many(constants, transactions):
@@ -1900,8 +2409,12 @@ def transition_verified_by(verifier: Any, network_id: bytes, state: Mapping[str,
     language = NodeInterpreter() if language is None else language
     new = copy.deepcopy(dict(state))                                                     # the one copy
     _opened(new)                                                                         # step 1
-    known, growth = _Known(new["keys"]), _Growth(new["contracts"], constants["contract_bytes_per_block"])
-    backers = _Backers(new)
+    _name_the_first_block(new, header["parent_hash"])
+    known, backers = _Known(new["keys"], _departed(new)), _Backers(new)
+    growth = _Growth(new["contracts"], constants["contract_bytes_per_block"])
+    broken = _carried(network_id, new, objects, backers)
+    if broken is not None:
+        return {"valid": False, "rule": broken[0], "object": broken[1]}
     failed = []
     for position, tx in enumerate(transactions):                                         # step 2
         rule = _charged(network_id, new, tx, verifier, known)
@@ -1924,6 +2437,117 @@ def apply_verified_by(verifier: Any, network_id: bytes, state: Mapping[str, Any]
     if result["valid"] and block["header"]["state_root"] != kern_state.state_root(network_id, result["state"]).hex():
         return {"valid": False, "rule": "wrong_state_root"}
     return result
+
+
+# ---------------------------------------------------------------------------
+# Section 9.35: what the first emergency block does to the state
+# ---------------------------------------------------------------------------
+
+# What `depart` does not look at, by its name: whether the signers of the certificate hold the thresholds of the
+# instance, and the root of the state that the header names.
+AWAITED = ("quorum", "state_root")
+
+
+def awaited_quorum(state: Mapping[str, Any], final: Mapping[str, Any]) -> bool:
+    """Whether the signers of a final first block hold the thresholds of
+    the instance on the state after P. This function waits for that rule,
+    which is not written yet: it supposes that they do."""
+    return True
+
+
+def _close(state: dict) -> None:
+    """Closes without a decision every proposal of a state that waits for
+    one, at the level of the state: a first emergency block does. Its votes
+    are signatures of every day, which count for nothing any more. Its bond
+    returns whole to its submitter, and nothing is burned: the bond of a
+    proposal is lost when a vote rejects it, and no vote did."""
+    for track in kern_state.TRACKS:
+        for proposal in state["governance"][track]:
+            if proposal["phase"] in kern_state.OVER[track]:
+                continue
+            _move(state["balances"], proposal["submitter"], proposal.pop("bond"))
+            proposal.pop("released_by", None)
+            proposal.update(phase=kern_state.CLOSED, ended_at=state["level"])
+
+
+def departed(state: Mapping[str, Any], block: Mapping[str, Any]) -> dict:
+    """The state that a first emergency block leads to from the state
+    after P (section 9.35). It judges nothing: the block keeps to the rules
+    of `emergency.first_block_rule`, and `depart` asks them.
+
+    - What hybrid signatures asked for and that still waits is cancelled
+      first (`departure_cancels`): no weight moves by it.
+    - The level is the one of the block, and the history gains the
+      emergency of the crisis from that level. The block after this one
+      gives it the hash of this block: no state names a block that commits
+      to it.
+    - Every scheme of every day that signs is retired at that level, and
+      the schemes built on hash functions alone sign.
+    - Each declaration of D is recorded as a block of this level included
+      it, with the backup key that signed it, read as
+      `emergency.first_block_rule` reads it, and after the withdrawal that
+      is joined to it when there is one. Its validator gains an entry in
+      the key registry, from the level after, with the emergency key it
+      names and no backup key: it has none until a rotation brings one.
+    - Every proposal that waits for a decision is closed without one, and
+      its bond returns (`_close`).
+    - The votes already punished leave the state: they are there so that no
+      report of two hybrid votes takes twice, and none takes any more.
+    - Then steps 3 to 9 of a block (section 9.16).
+    - The draw starts again as at a genesis: its seed and the bits that the
+      next seeds are taken from are zeros, and its weights are those of
+      `consensus_set`, whatever D holds. Whoever forged the blocks up to P
+      chose the bits that those had written, and a root of D is chosen by
+      the last one to declare."""
+    header, new = block["header"], departure_cancels(state)
+    registry, level = new["keys"], header["level"]
+    for declaration in block["declarations"]:
+        holder = declaration["validator"]
+        key = emergency.backup_key(state, state["emergency"], holder,
+                                   emergency.level_of_d(state, state["emergency"], declaration))
+        if key is None:
+            raise ValueError("a declaration of D is signed by the backup key of its validator")
+        if "withdrawal" in declaration:
+            emergency.record_withdrawal(new["emergency"], declaration["withdrawal"], level, key)
+            key = keys.backup_key_from_text(declaration["withdrawal"]["new_backup_key"])
+        emergency.record_declaration(new["emergency"], declaration, level, key)
+        if level < INT_MAX:                                         # after the last level there is, nothing is signed
+            registry[holder].append({"from": level + 1, "public_key": declaration["emergency_key"]})
+    new["regimes"] = [*new["regimes"],
+                      {"regime": continuity.EMERGENCY, "level": level, "crisis": new["emergency"]["crisis"]}]
+    new["schemes"] = continuity.departed_schemes(new["schemes"], level)
+    _opened(new)
+    _close(new)
+    new["consensus_slashes"] = []
+    _closed(new, header["proposer"], header["parent_hash"], _Backers(new))
+    new["draw_seed"] = new["draw_bits"] = kern_state.FIRST_DRAW_SEED
+    new["draw_weights"] = copy.deepcopy(new["consensus_set"])
+    return new
+
+
+def depart(network_id: bytes, state: Mapping[str, Any], parent: Mapping[str, Any],
+           final: Mapping[str, Any]) -> dict:
+    """What a final first emergency block does to the state after P: the
+    state of its departure, or the first rule it breaks and where. `state`
+    is the state after P, `parent` the header of P. The table of the
+    passages is asked first (`continuity.admissible`), then
+    `emergency.final_first_block_rule`.
+
+    An answer names in `awaits` what nobody has looked at (`AWAITED`): it
+    is not the whole judgment of a departure, and the caller that takes
+    one asks for the rest."""
+    everyday = [entry["scheme"] for entry in state["schemes"]
+                if entry["status"] == continuity.ACTIVE and keys.SCHEMES[entry["scheme"]].family == keys.EVERYDAY]
+    _, refused = continuity.admissible(state, {"regime": continuity.EMERGENCY, "authority": "final_first_block",
+                                               "retires": everyday})
+    if refused is not None:
+        return {"valid": False, "rule": refused}
+    broken = emergency.final_first_block_rule(network_id, state, parent, state["emergency"], final)
+    if broken is not None:
+        return {"valid": False, "rule": broken[0], "where": broken[1]}
+    if not awaited_quorum(state, final):
+        return {"valid": False, "rule": "quorum", "where": "certificate"}
+    return {"valid": True, "state": departed(state, final["block"]), "awaits": AWAITED}
 
 
 # ---------------------------------------------------------------------------
@@ -1953,10 +2577,21 @@ class Building:
     at it, and the block a building gives is one `apply` accepts, leading
     to the same state. What verifies its signatures is given once, by
     `begin` or `begin_verified_by`, and kept as its own: no attribute of a
-    building is one a caller sets."""
+    building is one a caller sets.
+
+    The objects of an emergency that are offered to the block are given
+    with the state, and taken before any transaction, as step 1 takes
+    them: every withdrawal first, since withdrawals of one block count
+    together for its certificate, then the others, each group in the
+    order given. `objects` is what the block took, in its order, and
+    `left_out` each object it did not, with the rule it breaks on the
+    state as those before it leave it, or `block_too_large` when the
+    block has no room left for it. A transaction of a validator whose
+    declaration or whose withdrawal the block includes is then evicted,
+    save after a withdrawal of a declaration that no block had included."""
 
     def __init__(self, network_id: bytes, state: Mapping[str, Any], proposer: str, language: Any,
-                 verifier: Any, parent_hash: Optional[str] = None) -> None:
+                 verifier: Any, objects: Sequence[Mapping[str, Any]] = (), parent_hash: Optional[str] = None) -> None:
         level = state["level"] + 1
         if level > INT_MAX:
             raise ValueError("a state of the last level there is has no block after it")
@@ -1964,11 +2599,29 @@ class Building:
             raise ValueError("the proposer of a block is a validator: the consensus says which one")
         self.network_id, self.proposer, self._verifier = network_id, proposer, verifier          # given once
         self.parent_hash = parent_hash                                  # the block it builds holds it in its header
+        self.before = {"level": state["level"], "regimes": state["regimes"]}          # what says the form of its regime
         self.language = NodeInterpreter() if language is None else language
         self.state = copy.deepcopy(dict(state))                                          # the one copy
         _opened(self.state)                                                              # step 1
-        self.known, self.backers = _Known(self.state["keys"]), _Backers(self.state)
+        _name_the_first_block(self.state, parent_hash)
+        self.known, self.backers = _Known(self.state["keys"], _departed(self.state)), _Backers(self.state)
+        self.objects: list[Mapping[str, Any]] = []
+        self.left_out: list[tuple[Mapping[str, Any], str]] = []
         self.room = state["parameters"]["max_block_bytes"]
+        for item in sorted(objects, key=lambda one: one["kind"] != "withdrawal"):       # equal ones keep their order
+            size = len(keys.canonical_json(item))
+            if item["kind"] == "emergency_evidence" and any(
+                    taken["kind"] == item["kind"] and taken["vote_a"]["validator"] == item["vote_a"]["validator"]
+                    for taken in self.objects):
+                self.left_out.append((item, "inconsistent"))                             # the form of a block takes one
+                continue
+            broken = ("block_too_large", 0) if size > self.room \
+                else _carried(network_id, self.state, [item], self.backers)
+            if broken is not None:
+                self.left_out.append((item, broken[0]))
+                continue
+            self.objects.append(item)
+            self.room -= size
         # How many more creations and calls the block can hold (section 9.18).
         constants = state["constants"]
         self.executions = {kind: constants[bound] for kind, bound in EXECUTED.items()}
@@ -2008,9 +2661,9 @@ class Building:
         document: it is this module's, and what a node does with a
         transaction that is evicted is not said here.
 
-        A transaction that is not of its schema (section 9.5) is evicted
-        for the rule the schema names, before any other rule is looked
-        at: no block can take it.
+        A transaction that is not of the schema of its regime (section
+        9.5, or 9.33) is evicted for the rule the schema names, before any
+        other rule is looked at: no block of that regime can take it.
 
         What the block looks at and keeps is a copy of the transaction,
         made here once its schema has bounded how deep it is: what its caller does with the object afterwards changes
@@ -2022,7 +2675,7 @@ class Building:
         if self.finished:
             raise ValueError("a block that is finished takes no more transactions")
         try:
-            schemas.check("transaction", tx, self.network_id)
+            _checked(self.network_id, self.before, "transaction", tx)
         except schemas.Refused as refusal:
             return EVICTED, refusal.rule
         tx = copy.deepcopy(tx)
@@ -2034,7 +2687,8 @@ class Building:
         rule = _charged(self.network_id, self.state, tx, self._verifier, self.known)
         if rule is not None:
             ahead = self.state["nonces"].get(tx["sender"], 0) < tx["nonce"] < INT_MAX
-            return (LEFT if rule == "wrong_nonce" and ahead else EVICTED), rule
+            waits = rule == "wrong_nonce" and ahead or rule == "too_many_rescues"
+            return (LEFT if waits else EVICTED), rule
         position = len(self.transactions)
         touched = _touched(self.network_id, tx) if tx["kind"] in EXECUTED else None
         before, added = [] if touched is None else self._held(tx, touched), self.growth.added
@@ -2086,30 +2740,36 @@ class Building:
         self.language.done()
         _closed(self.state, self.proposer, self.parent_hash, self.backers)               # steps 3 to 9
         return {"transactions": list(self.transactions), "state": self.state, "failed": list(self.failed),
+                **({"emergency": list(self.objects)} if self.objects else {}),
                 "state_root": kern_state.state_root(self.network_id, self.state).hex()}
 
 
 def begin(network_id: bytes, state: Mapping[str, Any], proposer: str, language: Any = None,
-          parent_hash: Optional[str] = None) -> Building:
+          objects: Sequence[Mapping[str, Any]] = (), parent_hash: Optional[str] = None) -> Building:
     """The block of the level after `state`, proposed by `proposer`, to be
     built one transaction at a time (`Building`). Its signatures are
     verified as `transition` verifies them, and `language` answers for the
-    language as it does for `transition`. `parent_hash` is the hash of the
-    block that left `state`, as the header of the block will hold it: a
-    block writes its last bit in `draw_bits`, which the seeds of the draws
-    are taken from (section 9.16, step 9), and `finish` raises ValueError
-    without it.
+    language as it does for `transition`. `objects` are the objects of an
+    emergency it is offered: it takes those that break no rule, as far as
+    it has room, the withdrawals first, and all of them before any
+    transaction. `parent_hash` is the hash of the block that left `state`,
+    as the header of the block will hold it: a block writes its last bit in
+    `draw_bits`, which the seeds of the draws are taken from (section 9.16,
+    step 9), and `finish` raises ValueError without it. The block after a
+    first emergency block names that one in the history of the regimes too,
+    and cannot be begun without it.
 
     Raises ValueError on a proposer that is not a validator, which the
     consensus names, and on a state of the last level there is."""
-    return Building(network_id, state, proposer, language, _VERIFIED, parent_hash)
+    return Building(network_id, state, proposer, language, _VERIFIED, objects, parent_hash)
 
 
 def begin_verified_by(verifier: Any, network_id: bytes, state: Mapping[str, Any], proposer: str,
-                      language: Any = None, parent_hash: Optional[str] = None) -> Building:
+                      language: Any = None, objects: Sequence[Mapping[str, Any]] = (),
+                      parent_hash: Optional[str] = None) -> Building:
     """`begin`, with the signatures verified by `verifier`, as
     `transition_verified_by` says: the reading of the vectors."""
-    return Building(network_id, state, proposer, language, verifier, parent_hash)
+    return Building(network_id, state, proposer, language, verifier, objects, parent_hash)
 
 
 # ---------------------------------------------------------------------------
@@ -2122,9 +2782,10 @@ CLOCK_SECONDS = 10
 
 
 def cadence(constants: Mapping[str, int], parent: Mapping[str, Any], header: Mapping[str, Any]) -> Optional[str]:
-    """The rule that ties the moment of a block to that of its parent: the
-    name of the rule the block breaks, which makes it invalid, or nothing.
-    Its `timestamp` is at least that of its parent plus `min_block_seconds`.
+    """The rule that ties the moment of a block of normal operation to that
+    of its parent: the name of the rule the block breaks, which makes it
+    invalid, or nothing. Its `timestamp` is at least that of its parent
+    plus `min_block_seconds`.
 
     `constants` is the table of that name of a state, which the genesis
     fixes: the one thing read in it is `min_block_seconds`. `parent` is the
@@ -2148,6 +2809,25 @@ def behind(constants: Mapping[str, int], header: Mapping[str, Any], clock: int) 
     fixes: the one thing read in it is `behind_seconds`. `clock` is read as
     for `ahead`."""
     return clock - header["timestamp"] > constants["behind_seconds"]
+
+
+def cadence_of(regime: str, constants: Mapping[str, int], parent: Mapping[str, Any],
+               header: Mapping[str, Any]) -> Optional[str]:
+    """`cadence` for a block of a level of `regime` (kern.continuity). In an
+    emergency and in the exit from one the interval is
+    `emergency_min_block_seconds`: a signature of a key built on hash
+    functions is long to make and to carry. The first emergency block
+    follows its parent by the interval of normal operation, which
+    `emergency.first_block_rule` asks."""
+    if regime == continuity.NORMAL:
+        return cadence(constants, parent, header)
+    return "too_soon" if header["timestamp"] < parent["timestamp"] + interval_of(regime, constants) else None
+
+
+def interval_of(regime: str, constants: Mapping[str, int]) -> int:
+    """The least time between a block of a level of `regime` and its parent,
+    in seconds: what a proposer adds to the moment of the head."""
+    return constants["min_block_seconds" if regime == continuity.NORMAL else "emergency_min_block_seconds"]
 
 
 def ahead(header: Mapping[str, Any], clock: int) -> bool:
@@ -2189,6 +2869,23 @@ def ahead(header: Mapping[str, Any], clock: int) -> bool:
 CONSENSUS_RULES = ("not_this_level", "wrong_parent", "not_the_proposer", "wrong_header_signature",
                    "signer_not_a_validator", "no_quorum", "wrong_message_signature",
                    "not_the_certificate_of_the_block")
+
+
+class Lifted(NamedTuple):
+    """The validators whose hybrid signature counts for one block though a
+    declaration of them stands on the state before it: the block carries
+    their withdrawals (section 9.14). The hash of the block is part of
+    it, so that no message for another block counts by it."""
+
+    block_hash: str
+    validators: frozenset[str]
+
+    def counts(self, holder: str, block_hash: str) -> bool:
+        return block_hash == self.block_hash and holder in self.validators
+
+
+# What a caller that holds no block gives: a declaration that stands is then lifted for nobody.
+NOBODY = Lifted("", frozenset())
 
 
 def draw_entry(state: Mapping[str, Any]) -> bytes:
@@ -2258,17 +2955,65 @@ def _weights(state: Mapping[str, Any]) -> dict[str, int]:
     return {entry["address"]: entry["stake"] for entry in state["consensus_set"]}
 
 
-def _signed_by_its_validator(network_id: bytes, state: Mapping[str, Any], message: Mapping[str, Any]) -> bool:
+def lifted_by(network_id: bytes, state: Mapping[str, Any], block: Mapping[str, Any]) -> Lifted:
+    """The validators whose hybrid signature counts for this block because
+    it carries their withdrawals (section 9.6, and 9.14). `state` is the
+    state before the block. The rules of a header, of a message and of a
+    certificate take what this gives, and `final_block_rule` asks for it.
+
+    Each withdrawal is judged on that state, at the level of the block, by
+    the rule of a withdrawal (`kern.emergency.withdrawal_rule`): an object
+    that has the form of one gives nothing. One that is refused makes the
+    block invalid, so it is the last one looked at, and nobody counts:
+    whoever sends a block does not have the signatures after it verified.
+    Two withdrawals of one validator are refused before any signature, as
+    every block refuses the second.
+
+    A block that is not of the next level, or whose header does not commit
+    to the objects given with it, gives nobody: the hash of a block is
+    that of its header, and other objects are those of another block."""
+    header, objects, level = block["header"], block.get("emergency", ()), state["level"] + 1
+    nobody = Lifted(schemas.block_hash(network_id, header).hex(), frozenset())
+    withdrawals = [item for item in objects if item["kind"] == "withdrawal"]
+    holders = frozenset(item["validator"] for item in withdrawals)
+    if (header["level"] != level or not holders or len(holders) != len(withdrawals)
+            or header.get("emergency_root") != schemas.emergency_root(network_id, objects).hex()):
+        return nobody
+    for item in withdrawals:
+        if emergency.withdrawal_rule(network_id, state, state["emergency"], item, level) is not None:
+            return nobody
+    return Lifted(nobody.block_hash, holders)
+
+
+def _signed_by_its_validator(network_id: bytes, state: Mapping[str, Any], message: Mapping[str, Any],
+                             lifted: Lifted) -> bool:
     """Whether a vote or a propose message is signed by its `validator`:
     its signature verifies, in the context of its kind, with the key the
     registry holds for that address at the level of the message (section
-    9.14). An address that has no key at that level signed nothing."""
-    key = kern_state.current_key(state, message["validator"], message["level"])
+    9.14). An address that has no key at that level signed nothing, and
+    neither did a validator while a declaration of it stands, save for the
+    block that `lifted` names."""
+    holder = message["validator"]
+    key = counted_key(state, holder, message["level"], message["signature"],
+                       lifted=lifted.counts(holder, message["block_hash"]))
     return key is not None and schemas.verify_message(network_id, message, key)
 
 
+def _header_but_its_signature(network_id: bytes, state: Mapping[str, Any], parent: Mapping[str, Any],
+                              header: Mapping[str, Any]) -> Optional[str]:
+    """What `header_rule` asks of a header before its signature:
+    `not_this_level`, `wrong_parent` and `not_the_proposer`."""
+    if header["level"] != state["level"] + 1:
+        return "not_this_level"
+    if header["parent_hash"] != schemas.block_hash(network_id, parent).hex():
+        return "wrong_parent"
+    if header["proposer"] != proposer(network_id, state, draw_entry(state), header["payload_round"]):
+        return "not_the_proposer"
+    return None
+
+
 def header_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[str, Any],
-                header: Mapping[str, Any]) -> Optional[str]:
+                header: Mapping[str, Any], lifted: Lifted = NOBODY) -> Optional[str]:
     """What the consensus checks of the header of a block (section 9.7):
     the name of the first rule the header breaks, or nothing. `state` is
     the state before the block, the parent state from which the
@@ -2286,28 +3031,29 @@ def header_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[str
       that level, on the seed of the epoch (`draw_entry`).
     - `wrong_header_signature`: its signature is the one of its proposer,
       in the context `kern.header`: it verifies with the key of that
-      address at the level of the header (section 9.14).
+      address at the level of the header (section 9.14). While a
+      declaration of the proposer stands, no key does: its header is
+      refused, and its round passes. The header of the block that carries
+      its withdrawal counts: `lifted` is what `lifted_by` gives for that
+      block, and names nobody when a caller holds the header alone.
 
     An object that breaks several rules is answered by the first one, in
     the order of section 9.6, in which the signature is verified last.
     Nothing here ties `parent` to `state`: the caller holds a state
     together with the header of the block that left it. The moment of the
     block is not looked at: `cadence` does."""
-    if header["level"] != state["level"] + 1:
-        return "not_this_level"
-    parent_hash = schemas.block_hash(network_id, parent)
-    if header["parent_hash"] != parent_hash.hex():
-        return "wrong_parent"
-    if header["proposer"] != proposer(network_id, state, draw_entry(state), header["payload_round"]):
-        return "not_the_proposer"
-    key = kern_state.current_key(state, header["proposer"], header["level"])
+    broken = _header_but_its_signature(network_id, state, parent, header)
+    if broken is not None:
+        return broken
+    holder, own = header["proposer"], schemas.block_hash(network_id, header).hex()
+    key = counted_key(state, holder, header["level"], header["signature"], lifted=lifted.counts(holder, own))
     if key is None or not schemas.verify_header(network_id, header, key):
         return "wrong_header_signature"
     return None
 
 
 def propose_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[str, Any],
-                 message: Mapping[str, Any]) -> Optional[str]:
+                 message: Mapping[str, Any], lifted: Lifted = NOBODY) -> Optional[str]:
     """What the consensus checks of a propose message (section 9.6): the
     name of the first rule the message breaks, or nothing. `state` is the
     state before the block that is proposed, from which the selection of
@@ -2325,7 +3071,8 @@ def propose_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[st
       the later round.
     - `wrong_message_signature`: its signature is the one of that
       validator, in the context `kern.propose`: it verifies with the key
-      of that address at the level of the message.
+      of that address at the level of the message. `lifted` is what
+      `lifted_by` gives for the block it names, as for `header_rule`.
 
     The order is that of section 9.6, the signature last. What ties the
     message to its block and to the proof it travels with is the form of
@@ -2334,12 +3081,13 @@ def propose_rule(network_id: bytes, state: Mapping[str, Any], parent: Mapping[st
         return "not_this_level"
     if message["validator"] != proposer(network_id, state, draw_entry(state), message["round"]):
         return "not_the_proposer"
-    if not _signed_by_its_validator(network_id, state, message):
+    if not _signed_by_its_validator(network_id, state, message, lifted):
         return "wrong_message_signature"
     return None
 
 
-def vote_signer_rule(network_id: bytes, state: Mapping[str, Any], vote: Mapping[str, Any]) -> Optional[str]:
+def vote_signer_rule(network_id: bytes, state: Mapping[str, Any], vote: Mapping[str, Any],
+                     lifted: Lifted = NOBODY) -> Optional[str]:
     """What the consensus checks of who signed a vote (section 9.6): the
     name of the first rule the vote breaks, or nothing.
 
@@ -2348,6 +3096,9 @@ def vote_signer_rule(network_id: bytes, state: Mapping[str, Any], vote: Mapping[
       first state (section 9.12): every state names the same ones.
     - `wrong_message_signature`: its signature verifies with the key of
       its address at the level of the vote, in the context of its kind.
+      `lifted` is what `lifted_by` gives for the block it names: a vote
+      whose validator has a declaration that stands counts for the block
+      that carries the withdrawal, and is refused without that block.
 
     The level of the vote is not compared with the one of the state: this
     is what `vote_rule` asks once it has. The key is the one the registry
@@ -2357,12 +3108,13 @@ def vote_signer_rule(network_id: bytes, state: Mapping[str, Any], vote: Mapping[
     is looked at before the signature, in the order of section 9.6."""
     if vote["validator"] not in _weights(state):
         return "signer_not_a_validator"
-    if not _signed_by_its_validator(network_id, state, vote):
+    if not _signed_by_its_validator(network_id, state, vote, lifted):
         return "wrong_message_signature"
     return None
 
 
-def vote_rule(network_id: bytes, state: Mapping[str, Any], vote: Mapping[str, Any]) -> Optional[str]:
+def vote_rule(network_id: bytes, state: Mapping[str, Any], vote: Mapping[str, Any],
+              lifted: Lifted = NOBODY) -> Optional[str]:
     """What the consensus checks of a vote (section 9.6): the name of the
     first rule the vote breaks, or nothing. `state` is the state before
     the block the vote is for: the validators of a level and the weights
@@ -2378,10 +3130,11 @@ def vote_rule(network_id: bytes, state: Mapping[str, Any], vote: Mapping[str, An
 
     An object that breaks several rules is answered by the first one, in
     the order of section 9.6, in which a signature is verified last. Which
-    block the vote is for is not looked at."""
+    block the vote is for is not looked at, save to say whether `lifted`
+    is of that block."""
     if vote["level"] != state["level"] + 1:
         return "not_this_level"
-    return vote_signer_rule(network_id, state, vote)
+    return vote_signer_rule(network_id, state, vote, lifted)
 
 
 def _more_than_two_thirds(held: int, total: int) -> bool:
@@ -2419,7 +3172,22 @@ def two_thirds(state: Mapping[str, Any], validators: Iterable[str]) -> bool:
     return _more_than_two_thirds(*weight_held(state, validators))
 
 
-def certificate_rule(network_id: bytes, state: Mapping[str, Any], certificate: Mapping[str, Any]) -> Optional[str]:
+def _certificate_but_its_signatures(state: Mapping[str, Any], certificate: Mapping[str, Any]) -> Optional[str]:
+    """What `certificate_rule` asks of a certificate before its
+    signatures: `not_this_level`, `signer_not_a_validator` and
+    `no_quorum`."""
+    if certificate["level"] != state["level"] + 1:
+        return "not_this_level"
+    signed, weights = certificate["signatures"], _weights(state)
+    if any(address not in weights for address in signed):
+        return "signer_not_a_validator"
+    if not two_thirds(state, signed):
+        return "no_quorum"
+    return None
+
+
+def certificate_rule(network_id: bytes, state: Mapping[str, Any], certificate: Mapping[str, Any],
+                     lifted: Lifted = NOBODY) -> Optional[str]:
     """What the consensus checks of a certificate (section 9.6): the name
     of the first rule the certificate breaks, or nothing. `state` is the
     state before the block the certificate is for: the certificate of a
@@ -2434,7 +3202,11 @@ def certificate_rule(network_id: bytes, state: Mapping[str, Any], certificate: M
       its address at that level. The signature under an address is the
       one of the vote made of the other fields of the certificate and of
       that address (`schemas.vote_of`): that of a pre-endorsement which
-      signs another valid round is no signature of the certificate.
+      signs another valid round is no signature of the certificate. The
+      signature of a validator while a declaration of it stands verifies
+      with no key (section 9.14): a certificate that holds one is refused,
+      unless it is that of the block which carries the withdrawal, as
+      `lifted` says.
 
     Every signature is verified, and not only those of a quorum: the
     document says every one. The order is that of section 9.6, in which
@@ -2442,15 +3214,11 @@ def certificate_rule(network_id: bytes, state: Mapping[str, Any], certificate: M
     signature. Which block the certificate is for is not looked at: the
     form of a final block and of a frame ties a certificate to its block
     (sections 9.7 and 9.8), and `final_block_rule` ties it again."""
-    if certificate["level"] != state["level"] + 1:
-        return "not_this_level"
-    signed, weights = certificate["signatures"], _weights(state)
-    if any(address not in weights for address in signed):
-        return "signer_not_a_validator"
-    if not two_thirds(state, signed):
-        return "no_quorum"
-    for address in signed:
-        if not _signed_by_its_validator(network_id, state, schemas.vote_of(certificate, address)):
+    broken = _certificate_but_its_signatures(state, certificate)
+    if broken is not None:
+        return broken
+    for address in certificate["signatures"]:
+        if not _signed_by_its_validator(network_id, state, schemas.vote_of(certificate, address), lifted):
             return "wrong_message_signature"
     return None
 
@@ -2510,11 +3278,24 @@ def final_block_rule(network_id: bytes, state: Mapping[str, Any], parent: Mappin
       judges a block in one go cannot take for final a block that is only
       locked, or another block.
 
-    Then `header_rule` is asked of the header, then `cadence` of its
-    moment, with the constants of the state, then `certificate_rule` of
-    the certificate, each on the state before the block, where the
-    consensus reads its validators (docs/consensus-wire.md), and on the
-    header of the block that left it.
+    Then what costs no signature: what `header_rule` asks of the header,
+    `cadence_of` its moment, with the constants of the state, and
+    `certificate_rule` of the certificate, each on the state before the
+    block, where the consensus reads its validators
+    (docs/consensus-wire.md), and on the header of the block that left it.
+    Then the signatures:
+
+    - `wrong_header_signature`: that of the header, as `header_rule` says;
+    - `wrong_message_signature`: those of the certificate, as
+      `certificate_rule` says.
+
+    The withdrawals that the block carries are read here, by `lifted_by`,
+    for its header and for its certificate alike, and only if they can
+    change an answer: if a declaration of its proposer, or of a signer of
+    its certificate, stands at its level, and once the header verifies
+    with the hybrid key of its proposer, as if they were all valid. A
+    block that its proposer did not sign has none of their signatures
+    verified, whatever it copies from others.
 
     That order is the one of section 9.6. It applies nothing and reads no
     clock: `apply` says whether the block leads to the state its header
@@ -2525,5 +3306,21 @@ def final_block_rule(network_id: bytes, state: Mapping[str, Any], parent: Mappin
             or certificate["round"] < header["payload_round"]
             or certificate["block_hash"] != schemas.block_hash(network_id, header).hex()):
         return "not_the_certificate_of_the_block"
-    return (header_rule(network_id, state, parent, header) or cadence(constants, parent, header)
-            or certificate_rule(network_id, state, certificate))
+    holder, level, own = header["proposer"], header["level"], certificate["block_hash"]
+    broken = (_header_but_its_signature(network_id, state, parent, header)
+              or cadence_of(continuity.regime_at(state, level), constants, parent, header)
+              or _certificate_but_its_signatures(state, certificate))
+    if broken is not None:
+        return broken
+    key = counted_key(state, holder, level, header["signature"], lifted=True)
+    if key is None or not schemas.verify_header(network_id, header, key):
+        return "wrong_header_signature"
+    silent = any(emergency.declared(state["emergency"], signer, level) for signer in (
+        holder, *certificate["signatures"]))
+    lifted = lifted_by(network_id, state, final_block["block"]) if silent else NOBODY
+    if counted_key(state, holder, level, header["signature"], lifted=lifted.counts(holder, own)) is None:
+        return "wrong_header_signature"
+    for address in certificate["signatures"]:
+        if not _signed_by_its_validator(network_id, state, schemas.vote_of(certificate, address), lifted):
+            return "wrong_message_signature"
+    return None

@@ -69,7 +69,8 @@ PROTECTED = ("epoch_blocks", "weight_period_blocks", "delegation_unbonding_block
              "protocol_cooldown_blocks", "protocol_adoption_blocks", "treasury_proposal_blocks",
              "treasury_vote_blocks", "guardian_delay_blocks", "treasury_release_blocks", "protocol_bond",
              "treasury_bond", "backup_key_delay_blocks", "min_block_seconds", "behind_seconds", "declaration_blocks",
-             "emergency_round_ms", "creations_per_block", "calls_per_block", "contract_bytes_per_block")
+             "emergency_round_ms", "creations_per_block", "calls_per_block", "contract_bytes_per_block",
+             "rescue_fee", "rescues_per_block", "emergency_min_block_seconds")
 CONSTANTS = tuple(name for name, _, _ in state.CONSTANTS.fields)
 
 
@@ -148,17 +149,18 @@ def test_no_constant_is_a_name_a_proposal_can_change(objects):
     """The test of the protected parameters. It reads the list of the
     constants wherever it is written, and looks for each name wherever a
     proposal is given a name it can change."""
-    assert len(CONSTANTS) == len(set(CONSTANTS)) >= 23
+    assert len(CONSTANTS) == len(set(CONSTANTS)) >= 26
     assert _names(sch.CONSTANTS) == _table("Constants") == list(CONSTANTS)
     assert sorted(_go_table("theConstants")) == sorted(CONSTANTS)
-    # A constant never leaves the list: these twenty three are there, the period of the weights, the window of the
+    # A constant never leaves the list: these twenty six are there, the period of the weights, the window of the
     # reports, the wait of a backup key, the least time between two blocks, how far behind its clock a first proposal
     # may be dated, the two numbers of the emergency and the bounds of the creations and the calls of a block and of
     # what they add to the contracts among them.
-    assert set(PROTECTED) <= set(CONSTANTS) and len(PROTECTED) == 23
+    assert set(PROTECTED) <= set(CONSTANTS) and len(PROTECTED) == 26
     assert {"weight_period_blocks", "report_window_blocks", "backup_key_delay_blocks", "min_block_seconds",
             "behind_seconds", "declaration_blocks", "emergency_round_ms", "creations_per_block", "calls_per_block",
-            "contract_bytes_per_block"} <= set(CONSTANTS)
+            "contract_bytes_per_block", "rescue_fee", "rescues_per_block",
+            "emergency_min_block_seconds"} <= set(CONSTANTS)
     changeable = {
         "the parameters of a proposal, in kern.schemas": _names(schemas.PARAMETERS),
         "the parameters of a state, in kern.state": _names(state.STATE_PARAMETERS),
@@ -306,7 +308,7 @@ def test_no_block_changes_a_constant(objects):
         applied += 1
     # The same blocks do change what a vote changes, when a proposal is activated: parameters in three of them,
     # the function of the root in a fourth. The two tables of a state are not treated alike.
-    assert (applied, changed_parameters, swapped) == (41, 3, 1)
+    assert (applied, changed_parameters, swapped) == (42, 3, 1)
     # Deciding proposals gives parameters and a function, and no constant: an activated proposal has nowhere
     # to write one. Were a state to hold a proposal that names a constant, past every schema, its value would
     # land among the parameters, where the schema of a state refuses it, and the constants would not move.
@@ -386,7 +388,7 @@ MUTATORS = frozenset({"append", "extend", "insert", "remove", "pop", "popitem", 
 WHOLE = {"state": {"total_supply", "parameters", "state_root_function"},
          "new": {"level", "total_supply", "consensus_set", "previous_consensus_set", "draw_seed", "draw_bits",
                  "draw_weights",
-                 "consensus_slashes", "governance"},
+                 "consensus_slashes", "governance", "regimes", "schemes"},
          "tables": {"delegations", "delegation_unbonding", "consensus_slashes", "pending_slashes"}}
 # The other tables the module writes, under the names its functions give them. A write to a table of any
 # other name fails the test below: the name is to be added here, once what it holds has been looked at.
@@ -399,10 +401,13 @@ TABLES = frozenset({
     "taken", "cut_off", "entry",                                                # what a slash takes, and one that waits
     "failed", "did", "decided", "protocol_phases", "treasury_phases", "bitten",             # what is given
     "said", "self",                                                             # what the language said
+    "record",                             # the record of an emergency (9.16): kern/emergency.py writes its entries
 })
 # The functions that are handed the table of constants: they read it. `cadence` reads one member of it, which
-# the test of the moment of a block holds below, and `_too_many` the two bounds of the creations and the calls.
-READERS = frozenset({"kern_state.phase_ends", "kern_state.phase_window", "_govern", "cadence", "_too_many",
+# the test of the moment of a block holds below, `interval_of` one of two, and `_too_many` the two bounds of the
+# creations and the calls.
+READERS = frozenset({"kern_state.phase_ends", "kern_state.phase_window", "_govern", "cadence", "cadence_of",
+                     "interval_of", "_too_many",
                      # the waits, the window of the reports and the snapshot of the weights
                      "kern_state.matures_at", "kern_state.last_snapshot", "kern_state.counted", "kern_state.weighs",
                      "kern_state.weighed", "kern_state.still_held", "backers.answer",
@@ -465,7 +470,8 @@ def _unknown_writes(source: str) -> list[str]:
 def _loose_states(source: str) -> list[str]:
     """The places where a source holds a whole state otherwise than by the
     name of one of its members, or whole: a member taken by a name that is
-    computed, a method called on the state, a loop over it."""
+    computed, a method called on the state, a loop over it. A function may
+    give the state it has made."""
     tree, parent = _tree(source)
     members = set(_names(state.STATE))
     loose = []
@@ -474,7 +480,7 @@ def _loose_states(source: str) -> list[str]:
             above = parent[node]
             by_member = (isinstance(above, ast.Subscript) and above.value is node
                          and isinstance(above.slice, ast.Constant) and above.slice.value in members)
-            whole = (isinstance(above, ast.Call) and node in above.args) or isinstance(above, ast.Dict)
+            whole = (isinstance(above, ast.Call) and node in above.args) or isinstance(above, (ast.Dict, ast.Return))
             if not (by_member or whole):
                 loose.append(f"line {node.lineno}: {ast.unparse(above)[:70]}")
     return loose
@@ -550,6 +556,7 @@ READS = (
     'new["level"] = level', 'table[holder] = now', 'tables["delegations"][sender] = mine',
     'return {"valid": True, "state": new, "failed": failed}', 'minted = reward(new, proposer)',
     'constants, header = state["constants"], final_block["block"]["header"]', 'cadence(constants, parent, header)',
+    'cadence_of(regime, constants, parent, header)',
 )
 
 
@@ -577,14 +584,16 @@ def test_the_module_writes_only_the_tables_it_is_known_to_write():
     assert "constants" not in TABLES | set(WHOLE) and not {"constants", "bonds", "fixed"} & TABLES
     assert all("constants" not in members for members in WHOLE.values())
     assert ("state", ("parameters",)) in {(start, path) for _, start, path in written}  # a vote does replace parameters
-    # The table of constants is taken from a state in eleven places, each time under its own name. One is the
-    # opening of a block, one the weights that a snapshot takes, one what the start of an emergency cancels, one a
-    # slash that does not wait, one the judging of a final block, which hands it to `cadence`, and two read the
-    # bounds of the creations and the calls of a block, in `transition` and in a building.
+    # The table of constants is taken from a state in fifteen places, each time under its own name. One is the
+    # opening of a block, one the question whether it takes a snapshot, two the rescue of an account and its price,
+    # one the weights that a snapshot takes, one what the start of an emergency cancels, one a slash that does not
+    # wait, one what the next block would do of reports of two votes, one the judging of a final block, which hands
+    # it to `cadence_of`, and two read the bounds of the creations and the calls of a block, in `transition` and in
+    # a building.
     tree, parent = _tree(source)
     taken = [node for node in ast.walk(tree) if isinstance(node, ast.Subscript)
              and isinstance(node.slice, ast.Constant) and node.slice.value == "constants"]
-    assert len(taken) == 11 and {_bound_to(node, parent) for node in taken} == {"constants"}
+    assert len(taken) == 15 and {_bound_to(node, parent) for node in taken} == {"constants"}
     # Each way of reaching the table of constants is seen, the two a reviewer tried first; a read is not.
     for reach in REACHES:
         assert _faults(reach), reach

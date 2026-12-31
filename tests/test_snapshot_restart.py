@@ -878,7 +878,8 @@ def test_a_missing_block_is_said_before_a_note_that_lacks(tmp_path):
 @pytest.mark.parametrize("text", ["{not json", "[]", '{"state": {}}'])
 def test_restart_refuses_a_genesis_it_cannot_read_at_level_0(tmp_path, text):
     """The genesis at level 0 is read as a node reads a genesis
-    (kern.ledger.read_genesis): what is not one is refused by a refusal."""
+    (kern.ledger.read_genesis): what is not one is refused by a refusal,
+    which says what to do when an earlier version wrote it."""
     storage, _ = _build(tmp_path, 3)
     storage.conn.execute("UPDATE blocks SET json = ? WHERE level = 0", (text,))
     storage.close()
@@ -886,6 +887,8 @@ def test_restart_refuses_a_genesis_it_cannot_read_at_level_0(tmp_path, text):
     with pytest.raises(RuntimeError, match="the genesis stored at level 0 cannot be read") as refusal:
         _restart(tmp_path)
     assert type(refusal.value) is kern.storage.Refusal
+    assert "its network starts again from a new genesis: run `init` with that one on a new directory" in \
+        str(refusal.value)
 
 
 def test_restart_refuses_a_genesis_stored_under_another_hash(tmp_path):

@@ -49,7 +49,8 @@ python scripts/genesis_v1.py --out my-genesis.json --network-id $NETWORK \
     --treasury-proposal-blocks 200 --treasury-vote-blocks 100 \
     --guardian-delay-blocks 50 --treasury-release-blocks 150 \
     --protocol-bond 100000000 --treasury-bond 10000000 \
-    --min-block-seconds 1 --emergency-round-ms 5000
+    --min-block-seconds 1 --emergency-round-ms 5000 \
+    --rescue-fee 1000000 --rescues-per-block 32 --emergency-min-block-seconds 15
 ```
 
 Amounts are in **mukrn** (1 KRN = 1 000 000 mukrn). The stake of a validator (`1000000000` mukrn = 1 000 KRN) is bonded from the start, and is not in its balance. The periods, in blocks, are those of a devnet. Section 9.12 of [`api-stability.md`](api-stability.md) says what each value does: the parameters can be changed by a protocol vote, the constants never.
@@ -64,7 +65,7 @@ The program says the hash of the block of level 0, which commits to the whole fi
 python -c "import json; print({k: v for k, v in json.load(open('my-genesis.json'))['state']['constants'].items() if k.endswith('_per_block')})"
 ```
 
-One creation and one call is what is measured: what judging the heaviest block found at these bounds costs a node. The bytes of a contract of the greatest length, written as code usually is, fit in 81,920 with its storage and its first call. A network that holds value, whose genesis says `holds_value`, takes no more of any of the three, and its epochs last 14,400 levels at least: `init` and `start` refuse its genesis otherwise, and so does the program. A network of tests can take other values, and the program says of more creations or more calls that they are above the measured ones.
+It prints `rescues_per_block` too, which only an emergency reads. One creation and one call is what is measured: what judging the heaviest block found at these bounds costs a node. The bytes of a contract of the greatest length, written as code usually is, fit in 81,920 with its storage and its first call. A network that holds value, whose genesis says `holds_value`, takes no more of any of the three, and its epochs last 14,400 levels at least: `init` and `start` refuse its genesis otherwise, and so does the program. A network of tests can take other values, and the program says of more creations or more calls that they are above the measured ones.
 
 ### 3. Initialize the node data directory
 

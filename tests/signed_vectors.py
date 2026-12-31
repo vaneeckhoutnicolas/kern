@@ -61,6 +61,8 @@ text, to the byte.
 from __future__ import annotations
 
 import argparse
+import copy
+import functools
 import hashlib
 import json
 import subprocess
@@ -72,8 +74,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import chain_v1  # noqa: E402
+import emergency_world  # noqa: E402
 import identities_v1  # noqa: E402
-from kern import keys, schemas, transition  # noqa: E402
+from kern import emergency, keys, schemas, transition  # noqa: E402
 from kern import state as kern_state  # noqa: E402
 from kern.evm import Op, execute  # noqa: E402
 
@@ -271,18 +274,30 @@ class Build:
     # -- the families --------------------------------------------------------
 
     def whole(self, why: str, program: str, before: str, block: dict, rule: Optional[str] = None,
-              at: Optional[int] = None, after: Optional[str] = None, did: Optional[dict] = None) -> Optional[dict]:
+              at: Optional[int] = None, after: Optional[str] = None, did: Optional[dict] = None,
+              object_at: Optional[int] = None, form: Optional[str] = "block") -> Optional[dict]:
         """A whole block on a state of the file, with the verdict its
         construction gives: valid, with the state it leads to, the
         operations that fail and what each report does; or the rule that
-        makes it invalid, at a transaction."""
+        makes it invalid, at a transaction, or at an object of an
+        emergency that it carries, or, for a block that has not the schema
+        of its regime, the rule that this schema names, and its place where
+        a transaction breaks it. `form` is the schema the block has: that
+        of a block of normal operation where the vector says none, that of
+        a block of an emergency, or none at all."""
         value = self.states[before]
+        if form == "emergency block":
+            emergency.check(form, block, NETWORK)
+        elif form is not None:
+            schemas.check(form, block, NETWORK)
         answer = transition.apply(NETWORK, value, block)
-        record: dict[str, Any] = {"why": why, "signed_by": program, "from": before, "block": block}
+        record: dict[str, Any] = {"why": why, "signed_by": program, "from": before, "block": block,
+                                  **({} if form == "block" else {"form": form})}
         if rule is not None:
-            if answer != {"valid": False, "rule": rule, "at": at}:
-                raise ValueError(f"{why}: kern.transition says {answer}, the vector {rule} at {at}")
-            record.update(rule=rule, at=at)
+            place = {name: number for name, number in (("at", at), ("object", object_at)) if number is not None}
+            if answer != {"valid": False, "rule": rule, **place}:
+                raise ValueError(f"{why}: kern.transition says {answer}, the vector {rule} at {place}")
+            record.update(rule=rule, **place)
             self.file["blocks"].append(record)
             return None
         if not answer["valid"]:
@@ -303,10 +318,17 @@ class Build:
         breaks, or none. An object that breaks two rules says both
         (`breaks`), in the order of section 9.6: its verdict is the first,
         and `variant`, the same object without the first change, breaks
-        the second."""
+        the second. `with_block` is the place in `blocks` of the whole
+        block it is judged with, on the same state: the validators whose
+        withdrawals that block carries count for it."""
+        if "with_block" in given:
+            whole = self.file["blocks"][given["with_block"]]
+            assert whole["from"] == given["state"], why
+            given = {**given, "lifted": transition.lifted_by(NETWORK, self.states[given["state"]], whole["block"])}
         answer = _verdict(family, self.states[given["state"]], given)
         if answer != rule:
             raise ValueError(f"{why}: kern.transition says {answer}, the vector {rule}")
+        given = {name: item for name, item in given.items() if name != "lifted"}
         record = {"why": why, "signed_by": program, **given, "rule": rule}
         if breaks is not None:
             assert variant is not None and len(breaks) == 2 and breaks[0] == rule
@@ -321,14 +343,15 @@ class Build:
 def _verdict(family: str, value: dict, given: dict) -> Optional[str]:
     """What kern.transition says of a header, a propose message, a vote, a
     certificate or a final block on a state."""
+    lifted = given.get("lifted", transition.NOBODY)
     if family == "headers":
-        return transition.header_rule(NETWORK, value, given["parent"], given["header"])
+        return transition.header_rule(NETWORK, value, given["parent"], given["header"], lifted)
     if family == "proposals":
-        return transition.propose_rule(NETWORK, value, given["parent"], given["message"])
+        return transition.propose_rule(NETWORK, value, given["parent"], given["message"], lifted)
     if family == "votes":
-        return transition.vote_rule(NETWORK, value, given["vote"])
+        return transition.vote_rule(NETWORK, value, given["vote"], lifted)
     if family == "certificates":
-        return transition.certificate_rule(NETWORK, value, given["certificate"])
+        return transition.certificate_rule(NETWORK, value, given["certificate"], lifted)
     return transition.final_block_rule(NETWORK, value, given["parent"], given["final_block"])
 
 
@@ -364,7 +387,7 @@ def _reports(value: dict, block: dict) -> dict:
     assert reports == [0] and len(block["transactions"]) == 1
     tx = block["transactions"][0]
     tables = {name: value[name] for name in transition.SLASHED_TABLES if name != "protocol"}
-    tables.update(level=value["level"] + 1, protocol=value["governance"]["protocol"],
+    tables.update(level=value["level"] + 1, protocol=value["governance"]["protocol"], regimes=value["regimes"],
                   **{name: value["constants"][name] for name in ("report_window_blocks", "weight_period_blocks",
                                                                  "backup_key_delay_blocks")})
     unsigned = transition.slash(tables, [{"sender": tx["sender"], "kind": tx["kind"], "params": tx["params"]}])
@@ -566,6 +589,545 @@ def _reported_by_go(build: Build) -> None:
            vote("11" * 48, 2), "not_an_offence")
     report("the two pre-endorsements for two blocks, the valid round of the first taken away",
            {name: item for name, item in under.items() if name != "valid_round"}, without, "votes_not_signed")
+
+
+def _retired(build: Build, program: str) -> None:
+    """Section 9.14: a signature of scheme 1 counts for nothing from the
+    level at which an emergency retires that scheme. A state of level
+    1,000, the first of an emergency: what the keys of the registry sign
+    for the level after it verifies with them, and is refused all the
+    same."""
+    validators = [build.identity(number, program) for number in VALIDATORS]
+    account = build.identity(ACCOUNT, program)
+    value = json.loads(json.dumps(build.states["first_1"]))
+    value["level"] = 1_000
+    value["regimes"].append({"regime": "emergency", "level": 1_000, "crisis": 1})
+    value["schemes"] = [{"scheme": 1, "status": "retired", "retired_at": 1_000}, {"scheme": 2, "status": "active"},
+                        {"scheme": 3, "status": "active"}]
+    retired = build.keep("retired", value)
+    parent = {"version": 1, "level": 1_000, "payload_round": 0, "timestamp": chain_v1.MOMENT + 1_000,
+              "parent_hash": "ab" * 48, "state_root": kern_state.state_root(NETWORK, value).hex(),
+              "txs_root": keys.merkle_root(NETWORK, []).hex(), "witness_root": keys.merkle_root(NETWORK, []).hex(),
+              "draw_salt": "5a" * 16, "proposer": validators[0].address}
+    parent["signature"] = schemas.sign_header(validators[0], parent)
+    proposer = _drawn(validators, value, parent)
+    tx = build.sent(account, "transfer", value["nonces"][account.address], recipient=validators[0].address, amount=1)
+    build.whole("a transaction signed by the hybrid key of its sender, in an emergency", program, retired,
+                chain_v1.block(value, parent, proposer, [tx]), "bad_signature")
+    block = chain_v1.block(value, parent, proposer, [])
+    block_hash = _hash(block["header"])
+    on = {"state": retired, "parent": parent}
+    build.judged("headers", "a header signed by the hybrid key of its proposer, in an emergency", program,
+                 "wrong_header_signature", **on, header=block["header"])
+    build.judged("proposals", "a propose message signed by the hybrid key of its proposer, in an emergency", program,
+                 "wrong_message_signature", **on, message=chain_v1.proposal(proposer, 1_001, 0, block_hash))
+    build.judged("votes", "an endorsement signed by the hybrid key of its validator, in an emergency", program,
+                 "wrong_message_signature", state=retired,
+                 vote=chain_v1.vote(validators[1], "endorse", 1_001, 0, block_hash))
+    build.judged("certificates", "the endorsements of four validators, each signed by its hybrid key, in an "
+                 "emergency", program, "wrong_message_signature", state=retired,
+                 certificate=_certified(build, program, validators, block, [0, 1, 2, 3]))
+
+
+# The signatures of hash based keys are made here alone, each once, in the deterministic variant of FIPS 205: the file
+# is built again with the same bytes, and they have no record among `signatures`.
+
+@functools.lru_cache(maxsize=None)
+def _declaration_text(seed: bytes, holder: str, sequence: int, tag: str, crisis: int) -> str:
+    anchor = {"level": 990, "round": 0, "block_hash": hashlib.sha3_384(f"kern signed vectors: "
+                                                                       f"{tag}".encode()).hexdigest()}
+    return json.dumps(emergency_world.fast_declaration(seed, holder, crisis, sequence, anchor))
+
+
+def _declared(number: int, sequence: int = 0, seed: Optional[bytes] = None, tag: str = "a", crisis: int = 1) -> dict:
+    """The declaration of the identity of a number, by its backup seed, which is its seed, or by another."""
+    return json.loads(_declaration_text(seed or identities_v1.seed(number), identities_v1.identity(number).address,
+                                        sequence, tag, crisis))
+
+
+@functools.lru_cache(maxsize=None)
+def _withdrawal_text(seed: bytes, declaration: str, new_backup_key: bytes) -> str:
+    return json.dumps(emergency.withdraw(seed, NETWORK, json.loads(declaration), new_backup_key, deterministic=True))
+
+
+def _withdrew(declaration: dict, seed: bytes, new_backup_key: bytes) -> dict:
+    return json.loads(_withdrawal_text(seed, json.dumps(declaration), new_backup_key))
+
+
+@functools.lru_cache(maxsize=None)
+def _forged_text(seed: bytes, declaration: str) -> str:
+    """A withdrawal of a declaration that the emergency key of another seed signs, and that no rule accepts."""
+    withdrawn = json.loads(declaration)
+    body = {"kind": "withdrawal", **{name: withdrawn[name] for name in ("validator", "crisis", "sequence")},
+            "new_backup_key": keys.backup_key_text(_backup_key(seed))}
+    signature = keys.EmergencyKey(seed, NETWORK, 3).sign(emergency.signed_withdrawal(body), "kern.withdraw", True)
+    return json.dumps({**body, "declaration": withdrawn, "signature": keys.hash_signature_text(3, signature)})
+
+
+@functools.lru_cache(maxsize=None)
+def _backup_key(seed: bytes) -> bytes:
+    return keys.BackupKey(seed, NETWORK).public_key
+
+
+# A text of the form of a signature of scheme 3, which verifies nothing.
+ANY_BY_HASH = keys.hash_signature_text(3, bytes(keys.HASH_SIGNATURE_BYTES[3]))
+
+
+def _unsigned_carrying(value: dict, parent: dict, proposer: Identity, objects: list, transactions: list) -> dict:
+    """The block of the next level with these objects of an emergency and
+    these transactions, committing to the state they lead to, or to none;
+    its header has no signature."""
+    header = {"version": 1, "level": value["level"] + 1, "payload_round": 0, "timestamp": parent["timestamp"] + 1,
+              "parent_hash": _hash(parent), "state_root": chain_v1.NO_ROOT,
+              "txs_root": schemas.txs_root(NETWORK, transactions).hex(),
+              "witness_root": schemas.witness_root(NETWORK, transactions).hex(), "draw_salt": "5a" * 16,
+              "proposer": proposer.address}
+    block: dict[str, Any] = {"header": header, "transactions": transactions}
+    if objects:
+        header["emergency_root"] = schemas.emergency_root(NETWORK, objects).hex()
+        block["emergency"] = objects
+    # The form of a block asks for a signature, which no state reads: that of this header, without its root, stands.
+    stands = ANY_BY_HASH if value["regimes"][-1]["regime"] != "normal" else schemas.sign_header(
+        identities_v1.identity(proposer.number), header)
+    led = transition.transition(NETWORK, value, {**block, "header": {**header, "signature": stands}})
+    if led["valid"]:
+        header["state_root"] = kern_state.state_root(NETWORK, led["state"]).hex()
+    return block
+
+
+def _declaring(build: Build, program: str) -> None:
+    """Sections 9.14, 9.16 and 9.17: what a block of normal operation does
+    with the objects of an emergency it carries, and what a declaration it
+    included does to the signatures of its validator, to its transactions
+    and to the reports against it. Blocks of level 1,001 on states of level
+    1,000, and what the consensus checks on the states they lead to."""
+    validators = [build.identity(number, program) for number in VALIDATORS]
+    account, one = build.identity(ACCOUNT, program), validators[1]
+    second, third = identities_v1.seed(901), identities_v1.seed(902)
+    unknown = identities_v1.identity(RECIPIENT)
+    base = json.loads(json.dumps(build.states["first_1"]))
+    base["level"] = 1_000
+    base["balances"][one.address] = base["balances"].get(one.address, 0) + FUNDS
+    base["delegations"][account.address] = {"validator": one.address, "amount": 1_000, "tranches": [
+        {"level": 1, "amount": 600}, {"level": 1_000, "amount": 400}]}
+    for weights in ("consensus_set", "draw_weights"):   # the snapshot of level 1,000 counted its first tranche
+        next(entry for entry in base[weights] if entry["address"] == one.address)["stake"] += 600
+    base["total_supply"] += FUNDS + 1_000
+    nonce = base["nonces"][account.address]
+    declaration, twin = _declared(1), _declared(1, tag="b")
+    withdrawal = _withdrew(declaration, identities_v1.seed(1), _backup_key(second))
+    renewed = _declared(1, 1, second)
+    pair = emergency.declaration_pair(_backup_key(identities_v1.seed(1)), declaration, twin)
+
+    def unsigned_parent(value: dict) -> dict:
+        return {"version": 1, "level": value["level"], "payload_round": 0,
+                "timestamp": chain_v1.MOMENT + value["level"], "parent_hash": "ab" * 48,
+                "state_root": kern_state.state_root(NETWORK, value).hex(),
+                "txs_root": keys.merkle_root(NETWORK, []).hex(),
+                "witness_root": keys.merkle_root(NETWORK, []).hex(), "draw_salt": "5a" * 16,
+                "proposer": validators[0].address}
+
+    def parent_of(value: dict) -> dict:
+        return _resigned_header(build, unsigned_parent(value), validators[0])
+
+    def with_record(name: str, changes: Callable[[dict], None], start: Optional[dict] = None) -> str:
+        value = copy.deepcopy(base if start is None else start)
+        changes(value)
+        return build.keep(name, value)
+
+    def carries(why: str, before: str, objects: list, transactions: Optional[list] = None, after: Optional[str] = None,
+                **verdict: Any) -> Optional[dict]:
+        value = build.states[before]
+        block = _unsigned_carrying(value, unsigned_parent(value), validators[2], objects, transactions or [])
+        if value["regimes"][-1]["regime"] == "normal":
+            block["header"] = _resigned_header(build, block["header"], validators[2])
+        else:
+            block["header"]["signature"] = _signed_by_hash(2, 3, schemas.signed_header(block["header"]), "kern.header")
+        return build.whole(why, program, before, block, after=after, **verdict)
+
+    calm = build.keep("calm", base)
+    sent = build.sent(account, "transfer", nonce, recipient=validators[0].address, amount=5)
+    own = build.sent(one, "transfer", base["nonces"].get(one.address, 0), recipient=validators[0].address, amount=5)
+    # -- what a block takes
+    carries("a declaration: it is recorded with the level of the block and the key that signed it, which has its line "
+            "in "
+            "the table of backup keys, and a transaction of another address follows it", calm, [declaration], [sent],
+            after="declaring")
+    carries("the same declaration, carried twice: the second copy changes nothing", calm, [declaration, declaration],
+            after="declaring_alone")
+    carries("a declaration that a block includes already, carried again", "declaring", [declaration],
+            after="declaring_on")
+    carries("a declaration, then its withdrawal: the declaration keeps no signature, and the key it names is current "
+            "from the next level", calm, [declaration, withdrawal], after="declared_and_withdrawn")
+    carries("a withdrawal that carries a declaration no block had included: both keys have their lines, and a "
+            "transaction "
+            "of its validator is valid in that block", calm, [withdrawal], [own], after="withdrawn")
+    carries("the declaration of the next sequence, by the key that the withdrawal named, in the next block",
+            "withdrawn", [renewed], after="renewed")
+    carries("a pair of declarations: its validator is silenced and loses 30 parts of 100, as do both tranches that "
+            "back "
+            "it, and all of it is burned", calm, [pair], after="silencing")
+    # -- the rules of an object, one change away each
+    outsider = json.loads(_declaration_text(identities_v1.seed(RECIPIENT), unknown.address, 0, "a", 1))
+    carries("a declaration, then one of an address that is no validator", calm, [_declared(3), outsider],
+            rule="outside_the_validators", object_at=1)
+    carries("a declaration of the second crisis in the first one", calm, [_declared(1, crisis=2)],
+            rule="not_this_crisis", object_at=0)
+    carries("a declaration of the next sequence before any withdrawal", calm, [_declared(1, 1)], rule="wrong_sequence",
+            object_at=0)
+    carries("a declaration withdrawn, carried again", "withdrawn", [declaration], rule="wrong_sequence", object_at=0)
+    carries("a declaration, then another that the same key signed", calm, [declaration, twin], rule="backup_key_spent",
+            object_at=1)
+    carries("a withdrawal, then a declaration of the next sequence that the key before it signed, in one block", calm,
+            [withdrawal, _declared(1, 1)], rule="backup_key_spent", object_at=1)
+    carries("a declaration signed by the backup key of another seed", calm, [_declared(1, 0, second)],
+            rule="wrong_backup_signature", object_at=0)
+    carries("a declaration of a validator that a pair silenced", "silencing", [declaration], rule="silenced",
+            object_at=0)
+    carries("a pair, then its second copy: a fault is punished once", calm, [pair, pair], rule="silenced_already",
+            object_at=1)
+    carries("a pair under the key that a withdrawal of the validator has not named yet", calm, [
+        emergency.declaration_pair(_backup_key(second), _declared(1, 0, second), _declared(1, 0, second, "b"))],
+        rule="not_its_backup_key", object_at=0)
+    changed = {**pair, "first": {**pair["first"], "signature": pair["second"]["signature"]}}
+    carries("a pair whose first declaration has the signature of the second", calm, [changed],
+            rule="wrong_backup_signature", object_at=0)
+    changed = {**pair, "second": {**pair["second"], "signature": pair["first"]["signature"]}}
+    carries("a pair whose second declaration has the signature of the first", calm, [changed],
+            rule="wrong_backup_signature", object_at=0)
+    carries("a second withdrawal of one declaration", "withdrawn", [withdrawal], rule="withdrawn_already", object_at=0)
+    known = _withdrew(declaration, identities_v1.seed(1), _backup_key(identities_v1.seed(1)))
+    carries("a withdrawal that names the backup key its validator has", calm, [known], rule="known_backup_key",
+            object_at=0)
+    moved = {**withdrawal, "new_backup_key": keys.backup_key_text(_backup_key(third))}
+    carries("a withdrawal whose new backup key was changed after it was signed", calm, [moved],
+            rule="wrong_withdrawal_signature", object_at=0)
+
+    def other_stands(value: dict) -> None:
+        emergency.record_declaration(value["emergency"], _declared(1, 0, third), 900, _backup_key(third))
+
+    with_record("other_stands", other_stands)
+    carries("a declaration when another of its validator stands, signed by another key", "other_stands", [declaration],
+            rule="declared_already", object_at=0)
+
+    def all_withdrawn(value: dict) -> None:
+        record, signer = value["emergency"], third
+        for sequence in range(emergency.LIMITS["record_withdrawals"]):
+            named = second if sequence == emergency.LIMITS["record_withdrawals"] - 1 else hashlib.sha256(
+                b"kern signed vectors: a key named %d" % sequence).digest()
+            key = _backup_key(second) if named is second else hashlib.sha3_384(named).digest()
+            emergency.record_withdrawal(record, {
+                "validator": one.address, "crisis": 1, "sequence": sequence, "declaration": declaration,
+                "new_backup_key": keys.backup_key_text(key)}, 800 + sequence,
+                _backup_key(signer) if sequence == 0 else hashlib.sha3_384(signer).digest())
+            signer = named
+
+    with_record("all_withdrawn", all_withdrawn)
+    last = _declared(1, 64, second)
+    carries("a declaration of a validator that has made its 64 withdrawals", "all_withdrawn", [last],
+            after="never_withdrawn")
+    carries("the withdrawal of that declaration", "all_withdrawn", [_withdrew(last, second, _backup_key(third))],
+            rule="withdrawals_full", object_at=0)
+
+    def left(value: dict) -> None:
+        value["regimes"] += [
+            {"regime": "emergency", "level": 500, "crisis": 1, "first_block": "cd" * 48},
+            {"regime": "exit", "level": 700, "crisis": 1}]
+        value["schemes"] = [{"scheme": 1, "status": "retired", "retired_at": 500}, {"scheme": 2, "status": "active"},
+                            {"scheme": 3, "status": "active"}]
+
+    with_record("left", left)
+    carries("a declaration once the network has left the emergency", "left", [declaration], rule="after_the_exit",
+            object_at=0, form="emergency block")
+    carries("a withdrawal once a first emergency block is final: the form of a block of an emergency has no place for "
+            "it", "left", [withdrawal], rule="bad_text", form=None)
+
+    def returned(value: dict) -> None:
+        left(value)
+        value["regimes"].append({"regime": "normal", "level": 900, "crisis": 1})
+        value["emergency"] = {**emergency.first_record(), "crisis": 2, "checkpoint": "cd" * 48}
+        value["keys"][one.address].append({"from": 501, "public_key": keys.emergency_key_text(
+            3, keys.emergency_public_key(identities_v1.seed(1), NETWORK, 3))})
+
+    with_record("returned", returned)
+    carries("a declaration of an address that has no backup key", "returned", [_declared(1, crisis=2)],
+            rule="no_backup_key", object_at=0)
+    # -- the validator that has declared (section 9.14)
+    carries("a transaction of a validator in the block that includes its declaration", calm, [declaration], [sent, own],
+            rule="wrong_signature", at=1)
+    carries("a transaction of a validator whose declaration stands", "declaring_alone", [], [own],
+            rule="wrong_signature", at=0)
+    carries("a transaction of a validator in the block that includes its withdrawal", "declaring_alone", [withdrawal],
+            [own], rule="wrong_signature", at=0)
+    carries("a transaction of a validator in the block after the one of its withdrawal", "declared_and_withdrawn", [],
+            [own], after="sent_again")
+    standing = build.states["declaring_alone"]
+    parent = parent_of(standing)
+    on = {"state": "declaring_alone", "parent": parent}
+    rounds = {pair_.number: next(round_ for round_ in range(400)
+                                 if _drawn(validators, standing, parent, round_) is pair_) for pair_ in validators[:3]}
+    said = ((1, "wrong_header_signature", "wrong_message_signature"), (2, None, None))
+    for number, header_rule, message_rule in said:
+        block = _unsigned_carrying(standing, parent, validators[number], [], [])
+        header = _resigned_header(build, block["header"], validators[number], payload_round=rounds[number])
+        who = "a validator whose declaration stands" if number == 1 else "another validator, on the same state"
+        build.judged("headers", f"a header of {who}", program, header_rule, **on, header=header)
+        build.judged("proposals", f"a propose message of {who}", program, message_rule, **on,
+                     message=chain_v1.proposal(validators[number], 1_002, rounds[number], _hash(header)))
+        build.judged("votes", f"an endorsement of {who}", program, message_rule, state="declaring_alone",
+                     vote=chain_v1.vote(validators[number], "endorse", 1_002, 0, _hash(header)))
+    block = {"header": header, "transactions": []}
+    for signing, rule in (([0, 1, 2, 3], "wrong_message_signature"), ([0, 2, 3], None), ([0, 2], "no_quorum")):
+        what = {4: "of the four validators, one of which has a declaration that stands", 3: "of the three others",
+                2: "of two of them"}[len(signing)]
+        build.judged("certificates", f"the endorsements {what}", program, rule, state="declaring_alone",
+                     certificate=_certified(build, program, validators, block, signing))
+    # The block that includes the declaration still counts its validator: its header, and its certificate.
+    parent = parent_of(base)
+    round_ = next(round_ for round_ in range(400) if _drawn(validators, base, parent, round_) is one)
+    including = _unsigned_carrying(base, parent, one, [declaration], [])["header"]
+    header = _resigned_header(build, including, one, payload_round=round_)
+    build.judged("headers", "a header of a validator for the block that includes its declaration", program, None,
+                 state=calm, parent=parent, header=header)
+    build.judged("certificates", "the endorsements of that block by its validator and two others", program, None,
+                 state=calm, certificate=_certified(build, program, validators, {"header": header}, [0, 1, 2]))
+    # -- the block that includes its withdrawal (sections 9.6 and 9.14): validators 0 and 1 have declared, and no block
+    # of the next level is final, save one that carries a withdrawal
+    def two_declared(value: dict) -> None:
+        for number in (0, 1):
+            emergency.record_declaration(value["emergency"], _declared(number), 950,
+                                         _backup_key(identities_v1.seed(number)))
+
+    with_record("two_declared", two_declared)
+    halted = build.states["two_declared"]
+    parent = parent_of(halted)
+    rounds = {number: next(round_ for round_ in range(400)
+                           if _drawn(validators, halted, parent, round_) is validators[number]) for number in (1, 2)}
+    block = _unsigned_carrying(halted, parent, one, [withdrawal], [])
+    block["header"] = header = _resigned_header(build, block["header"], one, payload_round=rounds[1])
+    place = len(build.file["blocks"])
+    build.whole("the withdrawal of a validator, in the block that this validator proposes", program, "two_declared",
+                block, after="one_withdrew")
+    other = _resigned_header(build, _unsigned_carrying(halted, parent, one, [], [])["header"], one,
+                             payload_round=rounds[1])
+    on = {"state": "two_declared", "parent": parent}
+    within = {"with_block": place}
+    for what, mine, given, header_rule, message_rule in (
+            ("the block that carries its withdrawal", header, within, None, None),
+            ("the same block, judged without it", header, {}, "wrong_header_signature", "wrong_message_signature"),
+            ("another block of that level", other, within, "wrong_header_signature", "wrong_message_signature")):
+        build.judged("headers", f"a header of a validator for {what}", program, header_rule, **on, **given, header=mine)
+        build.judged("proposals", f"a propose message of a validator for {what}", program, message_rule, **on, **given,
+                     message=chain_v1.proposal(one, 1_001, rounds[1], _hash(mine)))
+        build.judged("votes", f"an endorsement of a validator for {what}", program, message_rule, state="two_declared",
+                     **given, vote=chain_v1.vote(one, "endorse", 1_001, rounds[1], _hash(mine)))
+    build.judged("votes", "an endorsement of the validator whose withdrawal the block does not carry", program,
+                 "wrong_message_signature", state="two_declared", **within,
+                 vote=chain_v1.vote(validators[0], "endorse", 1_001, rounds[1], _hash(header)))
+    for what, mine, signing, given, rule in (
+            ("the block of a withdrawal, by its validator and the two that have not declared", header, [1, 2, 3],
+             within, None),
+            ("the same block, judged without it", header, [1, 2, 3], {}, "wrong_message_signature"),
+            ("the same block, by the four validators, one of which has a declaration that stands", header,
+             [0, 1, 2, 3], within, "wrong_message_signature"),
+            ("the same block, by the two that have not declared", header, [2, 3], within, "no_quorum"),
+            ("another block of that level, by the first three", other, [1, 2, 3], within, "wrong_message_signature")):
+        build.judged("certificates", f"the endorsements of {what}", program, rule, state="two_declared", **given,
+                     certificate=_certified(build, program, validators, {"header": mine}, signing, round_=rounds[1]))
+    build.judged("final_blocks", "the block of a withdrawal and its certificate, by its validator and the two that "
+                 "have not declared", program, None, **on, final_block={"block": block, "certificate": _certified(
+                     build, program, validators, block, [1, 2, 3], round_=rounds[1])})
+    forged = json.loads(_forged_text(third, json.dumps(_declared(0))))
+    false = _unsigned_carrying(halted, parent, validators[2], [forged], [])
+    false["header"] = _resigned_header(build, false["header"], validators[2], payload_round=rounds[2])
+    build.judged("final_blocks", "a block that carries a withdrawal of validator 0 signed by the emergency key of "
+                 "another seed, and a certificate that this validator signs", program, "wrong_message_signature", **on,
+                 final_block={"block": false, "certificate": _certified(
+                     build, program, validators, false, [0, 2, 3], round_=rounds[2])})
+    unlifted = _unsigned_carrying(halted, parent, one, [json.loads(_forged_text(third, json.dumps(declaration)))], [])
+    unlifted["header"] = _resigned_header(build, unlifted["header"], one, payload_round=rounds[1])
+    build.judged("final_blocks", "a block that its proposer signed, which has declared, and that carries a withdrawal "
+                 "of it signed by the emergency key of another seed: its hybrid signature does not count, and that of "
+                 "the header is named before those of the certificate", program, "wrong_header_signature", **on,
+                 final_block={"block": unlifted, "certificate": _certified(
+                     build, program, validators, unlifted, [1, 2, 3], round_=rounds[1])})
+    # The order of the objects of one block decides what it does with a transaction of their validator.
+    carries("a declaration, its withdrawal, and a transaction of their validator", calm, [declaration, withdrawal],
+            [own], rule="wrong_signature", at=0)
+    carries("a withdrawal, the declaration it carries, and a transaction of their validator", calm,
+            [withdrawal, declaration], [own], rule="wrong_sequence", object_at=1)
+    # -- the reports against it (section 9.17)
+    window = base["constants"]["report_window_blocks"]
+
+    def report(why: str, before: str, offence: int, did: str) -> None:
+        votes = [chain_v1.vote(one, "endorse", offence, 0, digit * 96) for digit in "12"]
+        tx = build.sent(account, "slash_consensus_equivocation", build.states[before]["nonces"][account.address],
+                        params={"msg_a": votes[0], "msg_b": votes[1]})
+        carries(why, before, [], [tx], after=f"declared_report_{len(build.file['blocks'])}", did={"0": did})
+
+    report("two votes of a level below that of the declaration, while it stands", "declaring_alone", 900, "reported")
+    report("the same two votes after the withdrawal", "declared_and_withdrawn", 900, "reported")
+
+    def waited(at: int) -> Callable[[dict], None]:
+        def change(value: dict) -> None:
+            value["level"] = at
+            emergency.record_declaration(value["emergency"], declaration, 950, _backup_key(identities_v1.seed(1)))
+            emergency.record_withdrawal(value["emergency"], withdrawal, 999, _backup_key(identities_v1.seed(1)))
+        return change
+
+    report("two votes of a level at which the declaration stood, after its withdrawal",
+           with_record("waited", waited(1_000)), 960, "votes_not_signed")
+    report("two votes of the level before the block of the withdrawal", "waited", 998, "votes_not_signed")
+    report("two votes of the level of the block of the withdrawal", "waited", 999, "reported")
+    report("two votes of the level of the block of the declaration", "waited", 950, "reported")
+    # The levels from 950 to 999, at which the declaration stood, count as any other in the window of a report.
+    report("two votes in the last block a report has: the levels at which a declaration stood count as any other",
+           with_record("waited_to_the_end", waited(900 + window - 1)), 900, "reported")
+    report("the same two votes one level later", with_record("waited_beyond", waited(900 + window)),
+           900, "too_old")
+
+
+def _hash_key_text(number: int, scheme: int) -> str:
+    """The text of the emergency key of a scheme of the identity of a number, by its backup seed."""
+    return keys.emergency_key_text(scheme, keys.emergency_public_key(identities_v1.seed(number), NETWORK, scheme))
+
+
+@functools.lru_cache(maxsize=None)
+def _signed_by_hash(number: int, scheme: Optional[int], message: bytes, purpose: str) -> str:
+    """The signature of an emergency key of the identity of a number, or of its backup key where there is no scheme."""
+    seed = identities_v1.seed(number)
+    key = keys.BackupKey(seed, NETWORK) if scheme is None else keys.EmergencyKey(seed, NETWORK, scheme)
+    return emergency_world.signed_once(key, message, purpose)
+
+
+def _in_an_emergency(build: Build, program: str) -> None:
+    """Sections 9.14, 9.33 and 9.36: what the keys that take the place of
+    those of a retired scheme sign, and what the keys of that scheme sign
+    no more; and what the objects that a block of an emergency carries do
+    to the state. The state `crisis` is one of the first level of an
+    emergency: each validator but the last had its declaration in D, and
+    holds its key of scheme 3 from the next level on. The fee of a
+    transaction is one that no fee floor of the file exceeds."""
+    account, other = build.identity(ACCOUNT, program), build.identity(RECIPIENT, program)
+    fee = 1_000_000
+    value = copy.deepcopy(build.states["retired"])
+    validators, late = [build.identity(number, program) for number in VALIDATORS], VALIDATORS[-1]
+    for number in VALIDATORS[:-1]:
+        emergency.record_declaration(value["emergency"], _declared(number), 1_000,
+                                     _backup_key(identities_v1.seed(number)))
+        value["keys"][validators[number].address].append({"from": 1_001, "public_key": _hash_key_text(number, 3)})
+    crisis = build.keep("crisis", value)
+    nonce = value["nonces"][account.address]
+
+    def sent(number: int, scheme: Optional[int], purpose: str, kind: str, sequence: int, sender: str = account.address,
+             **fields: Any) -> dict:
+        tx = {"kind": kind, "sender": sender, "nonce": sequence, "fee": fee, "gas_limit": 10_000,
+              "chain_id": chain_v1.CHAIN, **fields}
+        return {**tx, "signature": _signed_by_hash(number, scheme, schemas.signed_transaction(tx), purpose)}
+
+    def holds(why: str, before: str, transactions: list, form: Optional[str] = "emergency block",
+              after: Optional[str] = None, objects: Optional[list] = None, **verdict: Any) -> None:
+        """A block of the next level with these transactions and these
+        objects, whose header the key of scheme 3 of validator 2 signs."""
+        start = build.states[before]
+        header = {"version": 1, "level": start["level"] + 1, "payload_round": 0,
+                  "timestamp": chain_v1.MOMENT + start["level"] + 1, "parent_hash": "ab" * 48,
+                  "state_root": chain_v1.NO_ROOT, "txs_root": schemas.txs_root(NETWORK, transactions).hex(),
+                  "witness_root": (chain_v1.NO_ROOT if form is None else
+                                   emergency.emergency_witness_root(NETWORK, transactions).hex()),
+                  "draw_salt": "5a" * 16, "proposer": build.identity(2, program).address}
+        block: dict[str, Any] = {"header": header, "transactions": transactions}
+        if objects:
+            header["emergency_root"] = schemas.emergency_root(NETWORK, objects).hex()
+            block["emergency"] = objects
+        led = transition.transition(NETWORK, start, {**block, "header": {**header, "signature": ANY_BY_HASH}})
+        if led["valid"]:
+            header["state_root"] = kern_state.state_root(NETWORK, led["state"]).hex()
+        block["header"] = {**header, "signature": _signed_by_hash(2, 3, schemas.signed_header(header), "kern.header")}
+        build.whole(why, program, before, block, after=after, form=form, **verdict)
+
+    rescue: dict[str, Any] = {"params": {"emergency_key": _hash_key_text(ACCOUNT, 2)}}
+    paying: dict[str, Any] = {"recipient": other.address, "amount": 5}
+    holds("the rescue of an account by its backup key, in an emergency", crisis,
+          [sent(ACCOUNT, None, "kern.rescue", "rescue_key", nonce, **rescue)], after="rescued")
+    holds("a rescue signed by the backup key of another address", crisis,
+          [sent(RECIPIENT, None, "kern.rescue", "rescue_key", nonce, **rescue)], rule="wrong_signature", at=0)
+    holds("a transfer of an account by the key of scheme 2 that its rescue named, in the next block", "rescued",
+          [sent(ACCOUNT, 2, "kern.tx", "transfer", nonce + 1, **paying)], after="rescued_and_paid")
+    holds("the same transfer, signed by a key of the same seed in the form of another scheme than the one the registry "
+          "holds", "rescued", [sent(ACCOUNT, 3, "kern.tx", "transfer", nonce + 1, **paying)], rule="wrong_signature",
+          at=0)
+    # The objects of such a block: a declaration that comes late, a pair, and the evidence of a fault.
+    declaration, silent = _declared(late), validators[1].address
+    holds("the declaration of a validator that had none in D: it signs from the next level on", crisis, [],
+          objects=[declaration], after="declared_late")
+    # The same validator, which had declared, withdrawn and declared again before the emergency, in blocks left out.
+    once_more = identities_v1.seed(904)
+    joined = {**_declared(late, 1, once_more), "withdrawal": _withdrew(
+        declaration, identities_v1.seed(late), _backup_key(once_more))}
+    holds("a late declaration with the withdrawal that names its key, both unknown to the state: the withdrawal is "
+          "recorded, and its validator signs with the new key from the next level on", crisis, [], objects=[joined],
+          after="declared_late_with_its_withdrawal")
+    holds("the declaration withdrawn, then the new one with its withdrawal: the first one that a block takes is the "
+          "only one", crisis, [], objects=[declaration, joined], rule="declared_already", object_at=1)
+    holds("the same two in the other order", crisis, [], objects=[joined, declaration], rule="declared_already",
+          object_at=1)
+    holds("the declaration withdrawn, once the new one has been taken", "declared_late_with_its_withdrawal", [],
+          objects=[declaration], rule="declared_already", object_at=0)
+    holds("a declaration of a validator of D", crisis, [], objects=[_declared(1)], rule="declared_already",
+          object_at=0)
+    unproven = {**joined, "withdrawal": json.loads(_forged_text(once_more, json.dumps(declaration)))}
+    holds("a late declaration with a withdrawal that the emergency key of the declaration withdrawn did not sign",
+          crisis, [], objects=[unproven], rule="wrong_withdrawal_signature", object_at=0)
+    named = {name: item for name, item in declaration.items() if name != "signature"}
+    named["emergency_key"] = _hash_key_text(0, 3)
+    named["signature"] = _signed_by_hash(late, None, keys.canonical_json(named), "kern.emergency")
+    holds("a declaration that names the emergency key of another validator: nothing proves which of the two holds it, "
+          "and each has it", crisis, [], objects=[named], after="declared_late_with_the_key_of_another")
+    again = copy.deepcopy(value)
+    again["level"] = 1_010
+    again["regimes"][-1]["first_block"] = "ab" * 48
+    seed, zeros = identities_v1.seed(903), keys.emergency_key_text(3, bytes(48))
+    renewed = _declared(late, 0, seed)
+    again["keys"][validators[late].address] += [{"from": 1_004, "public_key": zeros}, {
+        "from": 1_005, "public_key": renewed["emergency_key"], "backup_key": keys.backup_key_text(_backup_key(seed))}]
+    holds("a declaration of a validator whose last key is an emergency key, given by a rotation to the two keys of one "
+          "seed: it signs with that key, and declares no more", build.keep("rotated_to_its_emergency_key", again), [],
+          objects=[renewed], rule="declared_already", object_at=0)
+    votes = [{"kind": "endorse", "level": 1_001, "round": 0, "block_hash": digit * 96,
+              "validator": validators[0].address} for digit in "12"]
+    votes = [{**vote, "signature": _signed_by_hash(0, 3, schemas.signed_message(vote), "kern.endorse")}
+             for vote in votes]
+    from_the_late = sent(late, 3, "kern.tx", "transfer", value["nonces"].get(validators[late].address, 0),
+                         validators[late].address, **paying)
+    holds("the evidence of two votes of one level, and a transfer of the validator that declared late: 30 parts of 100 "
+          "are burned, the tenth of a reporter with them", "declared_late", [from_the_late],
+          objects=[emergency.emergency_evidence(*votes)], after="punished_in_the_emergency")
+    pair = emergency.declaration_pair(_backup_key(identities_v1.seed(1)), _declared(1), _declared(1, tag="b"))
+    holds("a pair of declarations in an emergency: its validator is silenced and what it loses is burned", crisis, [],
+          objects=[pair], after="silenced_in_the_emergency")
+    holds("a transfer of a validator that a pair silences in the same block", crisis, [
+        sent(1, 3, "kern.tx", "transfer", value["nonces"].get(silent, 0), silent, **paying)], objects=[pair],
+        rule="wrong_signature", at=0)
+    # The keys of the retired scheme: in a first transaction, which carries one, and as the new key of a rotation.
+    parent = {"version": 1, "level": 1_000, "payload_round": 0, "timestamp": chain_v1.MOMENT + 1_000,
+              "parent_hash": "ab" * 48, "state_root": kern_state.state_root(NETWORK, value).hex(),
+              "txs_root": keys.merkle_root(NETWORK, []).hex(), "witness_root": keys.merkle_root(NETWORK, []).hex(),
+              "draw_salt": "5a" * 16, "proposer": account.address}
+    first = build.sent(other, "transfer", 0, carry=True, recipient=account.address, amount=5)
+    build.whole("the first transaction of an account, with its two keys and signed by the hybrid key it carries, in an "
+                "emergency", program, crisis,
+                chain_v1.block(value, parent, build.identity(2, program), [first]), "bad_signature")
+    gone = copy.deepcopy(build.states["rescued"])
+    gone["regimes"].append({"regime": "exit", "level": gone["level"], "crisis": 1})
+    left = build.keep("rescued_then_left", gone)
+    newer = build.identity(ROTATED, program)
+    turned = sent(ACCOUNT, 2, "kern.tx", "rotate_key", nonce + 1, params={
+        "new_public_key": keys.public_key_text(newer.public_key),
+        "new_backup_key": keys.backup_key_text(newer.backup_key)})
+    turned["second_signature"] = schemas.sign_transaction(newer, turned, "kern.rotate")
+    holds("a rotation signed by the key of scheme 2 of its account, whose new key is of the retired scheme and signs "
+          "it too: no form holds that transaction", left, [turned], form=None, rule="bad_key", at=0)
 
 
 def _certified(build: Build, program: str, pairs: list, block: dict, signing: list, kind: str = "endorse",
@@ -794,6 +1356,11 @@ def _consensus_by_python(build: Build) -> None:
                  {"final_block": {"block": damaged, "certificate": every}}, **on,
                  final_block={"block": damaged,
                               "certificate": _certified(build, program, validators, other_block, [0, 1, 2, 3])})
+    two = _certified(build, program, validators, block, [0, 3])
+    build.judged("final_blocks", "the signature of the header damaged, and the endorsements of two validators of four: "
+                 "what costs no signature is looked at first", program, "no_quorum",
+                 ["no_quorum", "wrong_header_signature"], {"final_block": {"block": damaged, "certificate": every}},
+                 **on, final_block={"block": damaged, "certificate": two})
     soon = {**block, "header": _resigned_header(build, block["header"], proposer, timestamp=parent["timestamp"])}
     finals("a block dated at the second of its parent, and its certificate", "too_soon",
            {"block": soon, "certificate": _certified(build, program, validators, soon, [0, 1, 2, 3])})
@@ -1052,7 +1619,10 @@ def _batches(build: Build) -> None:
     `backups`, whose keys two rotations replace: the key that signs is the
     one of level 4, and at level 5 the registry holds another one. Each
     program signs the batch; each vector is valid, or one change away from
-    a valid one: a part of the signature turned over, or another level. Its
+    a valid one: a part of the signature turned over, or another level. The
+    general rule of the schemes holds for a batch: on the state `crisis`,
+    one signed by the first key of the same account counts to the level
+    before the emergency and no further. Its
     two roots are commitments of the Mini-EVM before and after its program,
     and `tx_data_hash` is the hash of that program."""
     state = build.states["backups"]
@@ -1064,9 +1634,11 @@ def _batches(build: Build) -> None:
              "tx_data_hash": schemas.program_hash(NETWORK, PROGRAM).hex(), "timestamp": chain_v1.MOMENT,
              "sequencer": identities_v1.identity(ACCOUNT).address}
     level = state["level"]
+    crisis = build.states["crisis"]
     for program in PROGRAMS:
         signer = build.identity(LATER_KEYS[0], program)
         text = keys.signature_text(signer.sign(schemas.signed_batch(batch), "kern.batch"))
+        own = keys.signature_text(build.identity(ACCOUNT, program).sign(schemas.signed_batch(batch), "kern.batch"))
         for why, at, signature, valid in (
                 (f"a batch signed by its sequencer with the key of level {level}, by {program}", level, text, True),
                 ("the same batch, the ML-DSA part of its signature damaged", level, build.damaged(text, "mldsa"),
@@ -1074,22 +1646,34 @@ def _batches(build: Build) -> None:
                 ("the same batch, the ECDSA part of its signature damaged", level, build.damaged(text, "ecdsa"),
                  False),
                 (f"the same batch read at level {level + 1}, where the registry holds another key of its "
-                 "sequencer", level + 1, text, False)):
+                 "sequencer", level + 1, text, False),
+                ("a batch signed by its sequencer with its hybrid key, read at the last level before an emergency",
+                 crisis["level"] - 1, own, True),
+                ("the same batch read at the first level of the emergency, which retires the scheme of that key",
+                 crisis["level"], own, False)):
+            on = "crisis" if signature == own else "backups"
             signed = {**batch, "signature": signature}
             schemas.check("rollup batch", signed, NETWORK)
-            key = kern_state.current_key(state, batch["sequencer"], at)
-            if key is None or schemas.verify_batch(NETWORK, signed, key) is not valid:
-                raise ValueError(f"{why}: kern.schemas does not say {'valid' if valid else 'invalid'}")
-            build.file["batches"].append({"why": why, "signed_by": program, "state": "backups", "level": at,
+            if transition.batch_signed(NETWORK, build.states[on], signed, at) is not valid:
+                raise ValueError(f"{why}: kern.transition does not say {'valid' if valid else 'invalid'}")
+            build.file["batches"].append({"why": why, "signed_by": program, "state": on, "level": at,
                                           "batch": signed, "hash": schemas.batch_hash(NETWORK, signed).hex(),
                                           "valid": valid})
 
 
 DESCRIPTION = (
-    "Vectors of structure version 1 whose signatures are real (docs/api-stability.md, section 9.11). Every state is "
-    "under `states`, by its name. `blocks`: whole blocks on a state, valid with the state they lead to and its root, "
+    "Vectors of structure version 1 whose signatures are real (docs/api-stability.md, section 9.11). A long text "
+    "that the file holds twice or more, a key, a signature or what one signs, stands once, in `texts`: `@` and a "
+    "number, where a text is awaited, is the text at that place in the list, from 0. The places named under "
+    "`signatures` are those of the file once its texts are put back. Every state is under `states`, by its name. "
+    "`blocks`: whole blocks on a state, valid with the state they lead to and its root, "
     "the operations that fail and what each report does (`did`), or invalid by the rule and at the transaction "
-    "given. `headers`, `proposals`, `votes`, `certificates`, `final_blocks`: what the consensus checks of each on "
+    "given, or at the object of an emergency given (`object`). Such a block has the form of a block of normal "
+    "operation, that of a block of an emergency where the vector says so (`form`), or none at all where that is null: "
+    "a transaction of it has a signature that no form holds beside the other one, and its rule is asked all the same. "
+    "`headers`, `proposals`, `votes`, `certificates`, "
+    "`final_blocks`: what the consensus checks of each, with the whole block of `blocks` at the place `with_block` "
+    "when it is judged with one, on "
     "the state before its block, with the header of its parent, which for a block of level 1 is the block of "
     "level 0 of the genesis of that state at `genesis_timestamp`, and the first rule broken, or none (section "
     "9.6). `state_before`: a certificate of a block that changes weights, judged on the state before it, with what "
@@ -1098,7 +1682,8 @@ DESCRIPTION = (
     "draw names, whether a set of weights holds the quorum, the backup key current at a level. `batches`: a rollup "
     "batch with its hash, verified with the key the registry of a state holds for its sequencer at the level given, "
     "valid or not (section 9.20). `signatures`: every "
-    "signature of the file, where it stands, the identity that made it, its purpose, the network of its context, "
+    "hybrid signature of the file, where it stands, the identity that made it, its purpose, the network of its "
+    "context, "
     "the bytes signed, the program that signed (`python` with kern.keys, randomized; `go` with profile_check.go, "
     "deterministic) and, for a signature damaged on purpose, the byte turned over. `identities`: the seeds, which "
     "are the numbers of tests/identities_v1.py. `fee_floor`: the two values of the fee floor of every state.")
@@ -1111,6 +1696,9 @@ def build(floor: dict = FLOOR, programs: Optional[dict[str, Sign]] = None) -> di
     first_by_go, _ = _first_transactions(made, "go")
     _rotations(made, "go", first_by_go)
     _reported(made, "python")
+    _retired(made, "python")
+    _declaring(made, "python")
+    _in_an_emergency(made, "python")
     _weights_of_a_level(made, "go", "period", [STAKE] * 4, True, [1, 2, 3], [0, 1])
     heavy = _weights_of_a_level(made, "python", "slashing_4", [4 * STAKE, STAKE, STAKE, STAKE], False, [0, 1], [])
     _weights_of_a_level(made, "python", "slashing_2", [2 * STAKE, STAKE, STAKE, STAKE], False, [], [1, 2, 3])
@@ -1162,6 +1750,57 @@ def _records(made: Build, document: dict) -> list[dict]:
     return found
 
 
+# A hybrid key is a text of 2,737 characters and a signature one of up to 47,558, and the states of the file hold the
+# same ones many times. The file writes each long text that it holds twice or more once, in the list `texts`, and `@`
+# and its place in that list wherever it stands: no other text of the file begins with that sign.
+LONG_TEXT = 1_000
+
+
+def _changed_texts(value: Any, change: Callable[[str], str]) -> Any:
+    """The same value, each of its texts changed; the names of its members are kept."""
+    if isinstance(value, dict):
+        return {name: _changed_texts(item, change) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_changed_texts(item, change) for item in value]
+    return change(value) if isinstance(value, str) else value
+
+
+def shortened(document: dict) -> dict:
+    """The document with each long text it repeats written once: what the
+    file holds. Raises ValueError unless `expanded` gives it back whole."""
+    counted: dict[str, int] = {}
+
+    def count(text: str) -> str:
+        counted[text] = counted.get(text, 0) + 1
+        return text
+
+    _changed_texts(document, count)
+    texts = [text for text, times in counted.items() if times > 1 and len(text) > LONG_TEXT]
+    places = {text: f"@{place}" for place, text in enumerate(texts)}
+    short = _changed_texts(document, lambda text: places.get(text, text))
+    whole = {name: value for name, value in short.items() if name != "description"}
+    short = {"description": document["description"], "texts": texts, **whole}
+    if any(text.startswith("@") for text in counted) or written(expanded(short)) != written(document):
+        raise ValueError("the short form does not give the document back")
+    return short
+
+
+def expanded(short: dict) -> dict:
+    """The document of a file, each of its long texts in its places: the inverse of `shortened`."""
+    texts = short["texts"]
+    return _changed_texts({name: value for name, value in short.items() if name != "texts"},
+                          lambda text: texts[int(text[1:])] if text.startswith("@") else text)
+
+
+def written(document: dict) -> str:
+    return json.dumps(document, indent=1, ensure_ascii=False) + "\n"
+
+
+def read(path: Path = FILE) -> dict:
+    """The document of the file, its long texts in their places."""
+    return expanded(json.loads(path.read_text(encoding="utf-8")))
+
+
 def half(document: dict, program: str) -> dict:
     """What a file holds that depends on no signature of the other program:
     every vector a program signed, in its place, every vector that holds
@@ -1202,20 +1841,20 @@ def main(argv: list[str]) -> int:
     given = parser.parse_args(argv)
     floor = {"fee_floor_base": given.fee_floor_base, "fee_floor_per_byte": given.fee_floor_per_byte}
     if given.check:
-        floor = json.loads(FILE.read_text(encoding="utf-8"))["fee_floor"]
+        floor = read()["fee_floor"]
     go = Go(given.go)
     try:
         document = build(floor, {"python": Python(), "go": go})
     finally:
         go.close()
     if given.check:
-        held = json.loads(FILE.read_text(encoding="utf-8"))
+        held = read()
         same = json.dumps(half(document, "go"), indent=1, ensure_ascii=False) == \
             json.dumps(half(held, "go"), indent=1, ensure_ascii=False)
         print(f"{FILE}: the half signed in Go is {'the same, to the byte' if same else 'NOT the same'}, "
               f"{sum(record['by'] == 'go' for record in document['signatures'])} signatures")
         return 0 if same else 1
-    text = json.dumps(document, indent=1, ensure_ascii=False) + "\n"
+    text = written(shortened(document))
 
     def judge() -> bool:
         # The second judge: the Go program reads the whole file, every signature verified, with tables of its own.

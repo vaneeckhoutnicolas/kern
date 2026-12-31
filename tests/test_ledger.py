@@ -319,6 +319,27 @@ def test_a_block_built_ends_where_a_transaction_does_not_fit_or_at_the_most_it_h
 # The door of a mempool
 # ---------------------------------------------------------------------------
 
+def test_the_earliest_moment_of_a_block_follows_the_regime_of_its_level(links):
+    """The interval of section 9.7: the first emergency block follows its
+    parent by the one of normal operation, the blocks of an emergency and
+    of the exit from one by theirs."""
+    chain = ledger.Ledger(links["genesis"])
+    chain.state = {**chain.state, "constants": {**chain.state["constants"], "min_block_seconds": 2,
+                                                "emergency_min_block_seconds": 15}}
+    after = {level: [{"regime": "normal", "level": 0, "crisis": 0}, {"regime": regime, "level": level, "crisis": 1}]
+             for level, regime in ((1, "emergency"), (2, "exit"))}
+    for regimes, apart in ((chain.state["regimes"], 2), (after[1], 15), (after[2], 2)):
+        chain.state = {**chain.state, "regimes": regimes}
+        assert chain.earliest() == chain.head["timestamp"] + apart
+        dated = {"timestamp": chain.earliest()}
+        for moment, rule in ((0, None), (-1, "too_soon")):
+            assert transition.cadence_of(chain._regime(), chain.state["constants"], chain.head,
+                                         {"timestamp": dated["timestamp"] + moment}) == rule
+    chain.head = {**chain.head, "level": 1}                                     # the level after the first of the exit
+    chain.state["level"] = 1
+    assert chain.earliest() == chain.head["timestamp"] + 15
+
+
 def _malformed(sender, recipient: str, validator: str) -> dict:
     """Six transactions that are not of their schema, written in
     structure version 1, and a fee and an amount below zero."""

@@ -561,7 +561,9 @@ def test_the_signer_of_a_vote_is_judged_whatever_the_level_of_the_vote(world, mo
         vote = chain_v1.vote(world.others[0], "preendorse", level, 0, world.hashes[1])
         given = Read(first)
         assert transition.vote_signer_rule(NETWORK, given, vote) is None, level
-        assert set(given.read) == {"consensus_set", "keys"}                      # the level of the state is not read
+        # The level of the state is not read; the record of an emergency is, for a validator that has declared,
+        # and the status of the schemes, for the one that signs (section 9.14).
+        assert set(given.read) == {"consensus_set", "keys", "emergency", "schemes"}
         assert transition.vote_rule(NETWORK, first, vote) == (None if level == 1 else "not_this_level")
         assert transition.vote_signer_rule(NETWORK, first, {**vote, "round": 1}) == "wrong_message_signature"
         stranger = chain_v1.vote(world.outsider, "preendorse", level, 0, world.hashes[1])
@@ -660,17 +662,19 @@ def test_a_vote_is_verified_with_the_key_the_registry_holds_for_its_level(world)
     vote = chain_v1.vote(one, "endorse", 1, 0, world.hashes[1])
     given = Read(first)
     assert transition.vote_rule(NETWORK, given, vote) is None
-    assert set(given.read) == {"level", "consensus_set", "keys"}
+    assert set(given.read) == {"level", "consensus_set", "keys", "emergency", "schemes"}
     # A validator that has no key at that level, which no state holds: nothing verifies its signature.
     for registry in ({}, {one.address: []}, {one.address: [{"from": 2, **chain_v1.carried(one)}]}):
-        keyless = {"level": 0, "consensus_set": first["consensus_set"], "keys": registry}
+        keyless = {"level": 0, "consensus_set": first["consensus_set"], "keys": registry,
+                   "emergency": first["emergency"], "schemes": first["schemes"]}  # a record without a declaration
         assert transition.vote_rule(NETWORK, keyless, vote) == "wrong_message_signature"
     # A registry that runs ahead, which no state holds either: an entry current from a level above the vote
     # is not the key of the vote, even when it is the last one of its address.
     later = world.newer
     brought = {"public_key": keys.public_key_text(later.public_key), "backup_key": chain_v1.carried(one)["backup_key"]}
-    ahead = {"level": 0, "consensus_set": first["consensus_set"], "keys": {one.address: [
-        {"from": 0, **chain_v1.carried(one)}, {"from": 2, **brought}]}}
+    ahead = {"level": 0, "consensus_set": first["consensus_set"], "emergency": first["emergency"],
+             "schemes": first["schemes"],
+             "keys": {one.address: [{"from": 0, **chain_v1.carried(one)}, {"from": 2, **brought}]}}
     assert transition.vote_rule(NETWORK, ahead, vote) is None
     assert transition.vote_rule(NETWORK, ahead, chain_v1.vote(one, "endorse", 1, 0, world.hashes[1], signer=later)) == \
         "wrong_message_signature"
@@ -705,7 +709,8 @@ def test_a_certificate_is_judged_on_the_state_before_its_block(world, monkeypatc
             counted = _verifications(monkeypatch)
             assert transition.certificate_rule(NETWORK, given, whole) is None
             # Every signature is verified, and not only those of a quorum: four of them, where three hold it.
-            assert counted == [schemas.PURPOSES[kind]] * 4 and set(given.read) == {"level", "consensus_set", "keys"}
+            assert counted == [schemas.PURPOSES[kind]] * 4
+            assert set(given.read) == {"level", "consensus_set", "keys", "emergency", "schemes"}
             monkeypatch.undo()
             # Any three of the four validators hold more than two thirds.
             for left_out in world.pairs:
@@ -1047,7 +1052,8 @@ def test_a_header_is_judged_on_the_state_before_its_block_and_on_its_parent(worl
         given = Read(value)
         counted = _verifications(monkeypatch)
         assert transition.header_rule(NETWORK, given, parent, header) is None, level
-        assert counted == ["kern.header"] and set(given.read) == {"level", "draw_weights", "draw_seed", "keys"}
+        assert counted == ["kern.header"]
+        assert set(given.read) == {"level", "draw_weights", "draw_seed", "keys", "emergency", "schemes"}
         monkeypatch.undo()
         assert transition.header_rule(OTHER, value, parent, header) is not None
     # The parent of the block of level 1 is the block of level 0, which nobody signs: its ten fields.
@@ -1168,7 +1174,8 @@ def test_a_propose_message_is_the_one_of_the_proposer_of_its_round(world, monkey
     given = Read(first)
     counted = _verifications(monkeypatch)
     assert transition.propose_rule(NETWORK, given, zero, message) is None
-    assert counted == ["kern.propose"] and set(given.read) == {"level", "draw_weights", "draw_seed", "keys"}
+    assert counted == ["kern.propose"]
+    assert set(given.read) == {"level", "draw_weights", "draw_seed", "keys", "emergency", "schemes"}
     assert transition.propose_rule(OTHER, first, zero, message) is not None
     del counted[:]
     # A proposal of another level than the next one.
@@ -1336,9 +1343,10 @@ def _endorsed(world, block: dict) -> dict:
 
 def test_a_final_block_is_judged_in_one_go_by_its_header_its_moment_and_its_certificate(world, monkeypatch):
     """`final_block_rule` asks that the certificate is the one of the
-    block, then `header_rule`, `cadence` and `certificate_rule`, in that
-    order, of a block and of the certificate that makes it final: what a
-    block is judged by before it is applied, and without a clock."""
+    block, then what `header_rule`, `cadence` and `certificate_rule` ask
+    without a signature, in that order, then the signature of the header
+    and those of the certificate: what a block is judged by before it is
+    applied, and without a clock."""
     kept = _same((world.states, world.headers, world.blocks))
     for level in (1, 2, 3):
         value, parent, final = world.states[level - 1], world.headers[level - 1], _final(world, level)
@@ -1346,7 +1354,8 @@ def test_a_final_block_is_judged_in_one_go_by_its_header_its_moment_and_its_cert
         counted = _verifications(monkeypatch)
         assert transition.final_block_rule(NETWORK, given, parent, final) is None, level
         assert counted == ["kern.header"] + ["kern.endorse"] * 4
-        assert set(given.read) == {"level", "consensus_set", "draw_weights", "draw_seed", "keys", "constants"}
+        assert set(given.read) == {"level", "consensus_set", "draw_weights", "draw_seed", "keys", "constants",
+                                   "emergency", "schemes", "regimes"}
         monkeypatch.undo()
         # It is the three, and nothing else: what each one says of its part.
         header, certificate = final["block"]["header"], final["certificate"]
@@ -1376,15 +1385,20 @@ def test_a_final_block_is_judged_in_one_go_by_its_header_its_moment_and_its_cert
                             *transition.CADENCE_RULES, *transition.CONSENSUS_RULES[4:7]]
     for rule, (value, parent, given) in broken.items():
         assert transition.final_block_rule(NETWORK, value, parent, given) == rule, rule
-    # The order is the one of this module: the header, then the moment, then the certificate. A block dated
-    # too soon whose certificate no validator signed is dated too soon, and one signature was verified, that
-    # of its header; a block whose header its proposer did not sign is not looked at any further.
+    # What costs no signature is looked at first: the header, then the moment, then the certificate. A block
+    # dated too soon, whose header its proposer did not sign and whose certificate no validator signed, is
+    # dated too soon, and no signature was verified. Then the header, and its certificate only if it holds.
     soon = _final(world, 1, timestamp=zero["timestamp"])
-    unendorsed = {**soon, "certificate": chain_v1.certificate(soon["block"], [world.outsider])}
+    unsigned = {**soon["block"], "header": _signed(stranger, soon["block"]["header"])}
+    forged = {**final["block"], "header": _signed(stranger, final["block"]["header"])}
     counted = _verifications(monkeypatch)
-    assert transition.final_block_rule(NETWORK, first, zero, unendorsed) == "too_soon" and counted == ["kern.header"]
-    unsigned = {**unendorsed, "block": {**soon["block"], "header": _signed(stranger, soon["block"]["header"])}}
-    assert transition.final_block_rule(NETWORK, first, zero, unsigned) == "wrong_header_signature"
+    for block, signers, rule, signatures in (
+            (soon["block"], [world.outsider], "too_soon", []), (unsigned, [world.outsider], "too_soon", []),
+            (forged, [world.outsider], "signer_not_a_validator", []), (forged, world.pairs[:2], "no_quorum", []),
+            (forged, world.pairs, "wrong_header_signature", ["kern.header"])):
+        counted.clear()
+        given = {"block": block, "certificate": chain_v1.certificate(block, signers)}
+        assert transition.final_block_rule(NETWORK, first, zero, given) == rule and counted == signatures, rule
     monkeypatch.undo()
     # It applies nothing and reads no clock. A block that commits to another state passes, and `apply`
     # refuses it; a block dated a year after its parent passes too: `ahead` is asked with a clock.
@@ -1406,24 +1420,28 @@ GIVEN = {
     "draw_entry": ("state",),
     "proposer_draw": ("network_id", "entry", "round_"),
     "proposer": ("network_id", "state", "entry", "round_"),
-    "header_rule": ("network_id", "state", "parent", "header"),
-    "propose_rule": ("network_id", "state", "parent", "message"),
-    "vote_signer_rule": ("network_id", "state", "vote"),
-    "vote_rule": ("network_id", "state", "vote"),
+    "lifted_by": ("network_id", "state", "block"),
+    "header_rule": ("network_id", "state", "parent", "header", "lifted"),
+    "propose_rule": ("network_id", "state", "parent", "message", "lifted"),
+    "vote_signer_rule": ("network_id", "state", "vote", "lifted"),
+    "vote_rule": ("network_id", "state", "vote", "lifted"),
     "weight_held": ("state", "validators"),
     "two_thirds": ("state", "validators"),
-    "certificate_rule": ("network_id", "state", "certificate"),
+    "certificate_rule": ("network_id", "state", "certificate", "lifted"),
     "smallest_certificate": ("state", "certificate"),
     "final_block_rule": ("network_id", "state", "parent", "final_block"),
 }
 # The rules each function that judges can name, in the order in which it looks at them.
 NAMED = {
-    "header_rule": ("not_this_level", "wrong_parent", "not_the_proposer", "wrong_header_signature"),
+    "_header_but_its_signature": ("not_this_level", "wrong_parent", "not_the_proposer"),
+    "header_rule": ("wrong_header_signature",),                    # after those above
     "propose_rule": ("not_this_level", "not_the_proposer", "wrong_message_signature"),
     "vote_signer_rule": ("signer_not_a_validator", "wrong_message_signature"),
     "vote_rule": ("not_this_level",),
-    "certificate_rule": ("not_this_level", "signer_not_a_validator", "no_quorum", "wrong_message_signature"),
-    "final_block_rule": ("not_the_certificate_of_the_block",),     # then what the three it asks name
+    "_certificate_but_its_signatures": ("not_this_level", "signer_not_a_validator", "no_quorum"),
+    "certificate_rule": ("wrong_message_signature",),              # after those above
+    # Then what the three it asks name without a signature, then the signatures.
+    "final_block_rule": ("not_the_certificate_of_the_block", "wrong_header_signature", "wrong_message_signature"),
 }
 SOURCE = (ROOT / "kern" / "transition.py").read_text(encoding="utf-8")
 
@@ -1442,8 +1460,13 @@ def test_the_module_holds_what_the_consensus_asks_of_a_state_under_these_names()
         parameters = inspect.signature(function).parameters
         assert tuple(parameters) == given, name
         # No argument turns a verification off: every one is required and has its place, and none is a
-        # switch. What is verified does not depend on how a function is called.
+        # switch. What is verified does not depend on how a function is called. The one that can be left out is
+        # `lifted`, what `lifted_by` says of a block: left out, it is nobody, and the rule refuses more.
         for parameter in parameters.values():
+            if parameter.name == "lifted":
+                assert parameter.default is transition.NOBODY and not transition.NOBODY.validators, name
+                assert parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD and list(parameters)[-1] == "lifted"
+                continue
             assert parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD, (name, parameter.name)
             assert parameter.default is inspect.Parameter.empty, (name, parameter.name)
             assert parameter.annotation not in ("bool", bool), (name, parameter.name)
@@ -1460,11 +1483,14 @@ def test_the_module_holds_what_the_consensus_asks_of_a_state_under_these_names()
                                           "wrong_message_signature", "not_the_certificate_of_the_block")
     returned = {}
     for name, rules in NAMED.items():
-        returned[name] = tuple(node.value.value for node in ast.walk(part[name]) if isinstance(node, ast.Return)
-                               and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str))
+        returned[name] = tuple(dict.fromkeys(
+            node.value.value for node in ast.walk(part[name]) if isinstance(node, ast.Return)
+            and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)))
         assert returned[name] == rules, name
         said = " ".join((getattr(transition, name).__doc__ or "").split())
-        assert all(f"`{rule}`" in said for rule in rules), name
+        before = NAMED.get({"header_rule": "_header_but_its_signature",
+                            "certificate_rule": "_certificate_but_its_signatures"}.get(name, ""), ())
+        assert all(f"`{rule}`" in said for rule in before + rules), name
     assert {rule for rules in returned.values() for rule in rules} == set(transition.CONSENSUS_RULES)
     # No other function of the part names a rule, and none names a rule of another family.
     for name, function in part.items():
@@ -1510,18 +1536,20 @@ def test_section_9_6_gives_each_function_its_rules_in_the_order_it_looks_at_them
     """Section 9.6 names, for each object, the rules of the function that
     judges it, in its order. A vote is judged by `vote_rule`, then by
     `vote_signer_rule`, and a final block by its first rule, then by what
-    `header_rule`, `cadence` and `certificate_rule` name."""
+    `header_rule`, `cadence` and `certificate_rule` name before a
+    signature, then by its signatures."""
     document = (ROOT / "docs" / "api-stability.md").read_text(encoding="utf-8")
     section = document[document.index("### 9.6 "):document.index("### 9.7 ")]
     orders = {line[2:].partition(":")[0]: [word.strip("`,;.") for word in line.partition(":")[2].split()
                                            if word.startswith("`")]
               for line in section.splitlines() if line.startswith("- a ")}
     assert orders == {
-        "a header (section 9.7)": list(NAMED["header_rule"]),
+        "a header (section 9.7)": list(NAMED["_header_but_its_signature"] + NAMED["header_rule"]),
         "a propose message": list(NAMED["propose_rule"]),
         "a vote": list(NAMED["vote_rule"] + NAMED["vote_signer_rule"]),
-        "a certificate": list(NAMED["certificate_rule"]),
-        "a final block (section 9.7)": list(NAMED["final_block_rule"] + transition.CADENCE_RULES)}
+        "a certificate": list(NAMED["_certificate_but_its_signatures"] + NAMED["certificate_rule"]),
+        "a final block (section 9.7)": [NAMED["final_block_rule"][0], *transition.CADENCE_RULES,
+                                        *NAMED["final_block_rule"][1:]]}
     for rule in transition.CONSENSUS_RULES:
         assert sum(line.startswith(f"- `{rule}`: ") for line in section.splitlines()) == 1, rule
     said = " ".join(section.split())

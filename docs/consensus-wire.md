@@ -91,6 +91,16 @@ it applies one, and it asks again for the blocks it lacks. The votes and
 the transactions left out do not come back by this connection. A peer that
 asked for nothing, and whose queue is full, is closed.
 
+**What a validator that has declared signs costs its peers nothing.** From
+the level after the block that includes the declaration of a validator, to
+the block that includes its withdrawal, no hybrid signature of it counts
+(section 9.14 of [api-stability.md](api-stability.md)). A node that has not
+that block yet takes its votes and its transactions, and relays them in good
+faith. A node that has it drops them before it verifies any signature, and
+counts none against the connection. A proposal of such a validator is
+counted, unless its block carries the withdrawal: the peers of a node judge
+a proposal of the level on the same state as the node does.
+
 **A transaction whose signature does not hold closes nothing.** The key
 of an account is that of a level: a node that has not applied the block of
 a rotation, and a peer that has, disagree on what the new key signs, and
@@ -122,7 +132,9 @@ after these checks, in this order (`Node._take_proposal`):
    round inside the window of the engine, 8 rounds on each side.
 2. The PROPOSE message holds on the state before the block: its signer is
    the validator that the draw names for its round, and its signature is
-   that of the key of its level.
+   that of the key of its level. While a declaration of that validator
+   stands, its signature counts only when the block carries its
+   withdrawal: the node reads that once the signature verifies.
 3. The first signed PROPOSE of the round occupies it (below).
 4. For a block proposed again, `proof` verifies: a certificate of
    pre-endorsements for that block, at the valid round, on the state
@@ -243,7 +255,8 @@ after the last block was applied:
 Every validator, on a valid proposal or a vote:
 
 1. A vote received from a peer is taken only if the engine can use it
-   (`BftEngine.wants`): a vote of a validator of the set, for a level and
+   (`BftEngine.wants`): a vote of a validator of the set, a signature of
+   which counts for that block (below), for a level and
    a round inside the window, that is the first vote of that validator
    for that kind, level and round, or another one while the node keeps no
    more than one, or, when neither is for the round's proposal, the one
@@ -275,7 +288,8 @@ Every validator, on a valid proposal or a vote:
 the node knows for its validator. If it does not verify, it is forgotten,
 and not marked as seen: another peer can bring it again. When the node
 reaches that level, what it kept is verified once more with the key of the
-level, since a rotation may have changed it. Until then it takes two votes
+level, since a rotation may have changed it, or a declaration of the
+validator may have its signatures count no more. Until then it takes two votes
 of a validator for one kind and round of that level, and no third one. If
 those two are for two blocks and verify with the key of the level, the node
 reports them once that level is in progress, and not before: a report of a
@@ -285,6 +299,22 @@ level after the one of its block fails.
 and signs at each level with the key that the registry names for that
 level. A node that holds only the new one signs nothing until the block of
 the rotation is final.
+
+**A validator that has declared** signs nothing that counts from the level
+after the block that includes its declaration, until a block includes its
+withdrawal, and its weight still counts in the total: the others need more
+than two thirds without it. No node takes a vote of it, puts one in a
+certificate, or counts it for a quorum, whatever the order in which the
+votes come. Its own node says so on one line, proposes no block, casts no
+vote, files no report and writes nothing in its journal. One block of these
+levels is apart, the one that carries the withdrawal (section 9.6): a node
+that holds it, judged, counts the votes of that validator for it, and the
+node of that validator casts them. A vote for that block that comes before
+the block is dropped. From the level after it the validator signs as before,
+which its node says on one line too. The signatures of the withdrawals and
+of the declarations that blocks carry are verified once: a node keeps the
+last 96 that held (`kern/emergency.py`). No node of this version puts such an
+object in the blocks it builds.
 
 Followers (no validator key) have no engine. They relay valid proposals,
 transactions and final blocks, and take only final blocks. They take no
@@ -553,7 +583,15 @@ for the proposal when neither of the two is. Two pre-endorsements of one
 block under two valid rounds are kept in the same way, and are no
 equivocation. The engine turns the first pair for two blocks into
 `SlashingEvidence` once per offence; the validator's node files a
-`slash_consensus_equivocation` transaction carrying both signed votes.
+`slash_consensus_equivocation` transaction carrying both signed votes,
+once the next block would take it. A report that fails is paid all the same:
+before it files one, the node asks the rule of the block what it would do of
+it on the state of its head, after its own reports that wait
+(`reported_next`, in `kern/transition.py`). What can still hold later waits in the
+engine, within a bound for each validator: for want of a place among
+the slashes that wait, or, while the block of its level is not final,
+because a slash would take nothing or the two votes do not count yet. The
+rest is forgotten.
 Its operation slashes when both votes are of one validator, of one kind,
 of one level and of one round, for two blocks, are signed with the key
 that validator had at their level, are not from a future level nor older

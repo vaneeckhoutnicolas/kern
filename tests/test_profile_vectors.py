@@ -233,13 +233,16 @@ def test_key_derivation_is_hkdf_sha512_with_the_stated_info():
 def test_contexts_are_purpose_zero_byte_network():
     contexts = {c["purpose"]: H(c["context"]) for c in VECTORS["contexts"]}
     assert list(contexts) == ["kern.tx", "kern.header", "kern.propose", "kern.preendorse",
-                              "kern.endorse", "kern.batch", "kern.rotate", "kern.rescue", "kern.emergency"]
-    # The first seven are those of a hybrid key, the last two those of a backup key.
-    assert ref.HYBRID_PURPOSES == ref.PURPOSES[:7] and ref.BACKUP_PURPOSES == ("kern.rescue", "kern.emergency")
+                              "kern.endorse", "kern.batch", "kern.rotate", "kern.rescue", "kern.emergency",
+                              "kern.withdraw", "kern.exit", "kern.possess"]
+    # The first seven are those of a hybrid key, the next two and the last those of a backup key; an
+    # emergency key of scheme 3 signs in the two others, a withdrawal and a vote for the exit.
+    assert ref.HYBRID_PURPOSES == ref.PURPOSES[:7]
+    assert ref.BACKUP_PURPOSES == ("kern.rescue", "kern.emergency", "kern.possess")
     for purpose, context in contexts.items():
         assert context == purpose.encode() + b"\x00" + NETWORK and len(context) <= 48
         assert ref.signing_context(purpose, OTHER) != context
-    assert len(set(contexts.values())) == 9
+    assert len(set(contexts.values())) == 12
     for bad in (("kern.consensus", NETWORK), ("kern.tx", NETWORK + b"\x00"), ("", NETWORK)):
         with pytest.raises(ValueError):
             ref.signing_context(*bad)
@@ -883,10 +886,9 @@ def test_the_note_writes_the_wait_of_a_backup_key_as_the_constant_wherever_it_st
     """The wait of a new backup key is `backup_key_delay_blocks`, the
     constant of the state, and 1,209,600 levels its value in this note for
     a network that holds value (section 6.4). Sections 6.5 and 6.6 state
-    that wait three times, each time as the constant."""
+    that wait twice, each time as the constant."""
     for stated in ("replaced with it by a rotation, current only `backup_key_delay_blocks` levels after the new hybrid "
                    "key (sections 4.5, 6.1 and 6.4)",
-                   "and the new one waits its own `backup_key_delay_blocks` levels (section 6.4)",
                    "counts for nothing before its `backup_key_delay_blocks` levels (section 6.4)"):
         assert stated in NOTE, stated
 
@@ -933,8 +935,11 @@ def test_the_note_states_what_the_vectors_were_computed_with():
                    "tests/vectors/kern/profile_check.go", "`KERN-KEY-DERIVATION-V2`",
                    "`0x" + ref.ADDRESS_PREFIX.hex() + "`", "SHA3-384( len(domain) || domain || network_id || data )"):
         assert stated in NOTE, stated
-    for purpose in ref.PURPOSES:
+    # The table of contexts of the note holds the nine purposes of its seventh version. The
+    # three of the eighth follow them (tests/test_hash_keys.py).
+    for purpose in ref.PURPOSES[:9]:
         assert re.search(rf"^\| `{re.escape(purpose)}` \|", NOTE, re.M), purpose
+    assert ref.PURPOSES[9:] == ("kern.withdraw", "kern.exit", "kern.possess")
     for component in ref.COMPONENTS + ref.BACKUP_COMPONENTS + ref.EMERGENCY[3][1]:
         assert f"`{component}`" in NOTE, component
     # Every domain the reference hashes under is in the table of domains of the note.

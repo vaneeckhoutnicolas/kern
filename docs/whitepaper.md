@@ -14,9 +14,9 @@ Kern is a Layer-1 blockchain protocol designed around one idea, which we call **
 
 This document describes the design, says what the code of the repository does today, and says what is a target. The chain has a BFT consensus with bonded Proof-of-Stake delegation, a small contract language with declared invariants, a governance in two tracks, and attestations with a bond. Beside the chain, the repository holds a model of optimistic rollups and a verifier of zero-knowledge claims, which no block uses.
 
-Every signature the node makes or checks is a composite of ML-DSA-65 and ECDSA on P-384, valid only if both are. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum computers until one has ([`cryptographic-inventory.md`](cryptographic-inventory.md)).
+Every signature the node makes or checks is a composite of ML-DSA-65 and ECDSA on P-384, valid only if both are. One exception: an object of an emergency that a block carries is signed with SLH-DSA, which the node checks and never makes. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum computers until one has ([`cryptographic-inventory.md`](cryptographic-inventory.md)).
 
-The reference implementation is open-source under Apache-2.0 and ships with 5347 passing tests, none skipped. It has had no professional audit. A review by a cryptographer and a professional security audit come before any network that holds value.
+The reference implementation is open-source under Apache-2.0 and ships with 6095 passing tests, none skipped. It has had no professional audit. A review by a cryptographer and a professional security audit come before any network that holds value.
 
 ### Table of contents
 
@@ -507,7 +507,7 @@ If you are about to write code: [`setup-developer.md`](setup-developer.md), then
 git clone https://github.com/vaneeckhoutnicolas/kern
 cd kern
 pip install -e ".[dev,explorer,docs]"
-pytest tests/                # 5347 tests should pass in several minutes
+pytest tests/                # 6095 tests should pass in several minutes
 python networks/devnet_bootstrap.py    # local 3-validator devnet
 python scripts/kern_wallet.py keygen --out ~/.kern/my-wallet.json --genesis networks/devnet/genesis.json
 ```
@@ -546,7 +546,7 @@ The Kern reference implementation is open-source under Apache-2.0, at https://gi
 - About 24,000 lines of code, and 80,000 of tests
 - About 70 markdown specifications and guides
 - 10 Skald example contracts (vault, counter, 3 STOs, QF, RPGF, 3 oracle/marketplace)
-- **5347 passing tests**, none skipped
+- **6095 passing tests**, none skipped
 
 Run the test suite:
 ```bash
