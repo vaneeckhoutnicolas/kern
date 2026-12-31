@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import chain_v1
 import schema_reference as sch
 import schema_vectors as sv
-from kern import schemas, transition
+from kern import emergency, keys, schemas, transition
 from kern import state as kern_state
 from test_transition import read  # noqa: F401  (the vectors, read once)
 
@@ -595,6 +595,48 @@ def test_every_tranche_that_backed_an_offence_is_found_whenever_its_end_was_aske
             back = world.balance("acc") - (UNIT - PART) if held is None else held["amount"]
             found[(asked, reported)] = PART - back
     assert found == {(asked, reported): 0 if asked == 1 else 180_000_000 for asked, reported in found}
+
+
+@pytest.mark.parametrize("withdrawn", [True, False])
+def test_every_tranche_that_backed_an_offence_is_found_though_its_validator_declares_an_emergency(withdrawn):
+    """The same offence of level 4, with a declaration of its validator
+    included at each level from that of the offence on, and withdrawn two
+    levels later or never. The queue reads no declaration: the report enters
+    it, the slash bites at its boundary, and the delegation is there."""
+    for declared in range(4, 9):
+        for asked, reported in ((4, 6), (5, 5), (6, 6), (None, 4)):
+            world, due = World(backup_key_delay_blocks=2), {4: 6, 5: 9, 6: 9}[reported]
+            assert world.block(("delegate", "acc", "F", PART)) == [True]
+            for level in range(2, 15):
+                events = [("undelegate", "acc")] * (level == asked) + [("report", "r", "F", 4)] * (level == reported)
+                assert world.block(*events) == [True] * len(events), (declared, asked, reported, level)
+                assert (world.stake("F") < UNIT) is (level >= due)
+                if level == declared:
+                    _declares(world, "F", level)
+                if withdrawn and level == declared + 2:
+                    _withdraws(world, "F", level)
+            held = world.delegated("acc")
+            back = world.balance("acc") - (UNIT - PART) if held is None else held["amount"]
+            assert PART - back == 180_000_000, (declared, asked, reported)
+
+
+def _declares(world: "World", name: str, level: int) -> None:
+    """What the block of a level leaves in the record when it includes a
+    declaration of a validator. Its signature is a filler: no rule of a
+    report reads the record."""
+    holder = world.address[name]
+    emergency.record_declaration(world.state["emergency"], {
+        "kind": "declaration", "validator": holder, "crisis": 1, "sequence": 0,
+        "anchor": {"level": 0, "round": 0, "block_hash": "aa" * 48},
+        "emergency_key": keys.emergency_key_text(3, bytes(48)),
+        "signature": keys.hash_signature_text(2, bytes(keys.HASH_SIGNATURE_BYTES[2]))}, level, bytes(48))
+
+
+def _withdraws(world: "World", name: str, level: int) -> None:
+    (entry,) = world.state["emergency"]["declarations"][world.address[name]]
+    emergency.record_withdrawal(world.state["emergency"], {
+        "kind": "withdrawal", "validator": world.address[name], "crisis": 1, "sequence": 0,
+        "declaration": entry["declaration"], "new_backup_key": keys.backup_key_text(bytes([1]) * 48)}, level, bytes(48))
 
 
 # ---------------------------------------------------------------------------

@@ -12,8 +12,9 @@ What these tests hold, beside those of tests/test_keys.py:
 - the backup key is the key FIPS 205 builds from three outputs of the
   derivation, and the address commits to it;
 - a key pair builds it once, and only when it is asked for;
-- kern.keys takes one thing from kern.slhdsa, the key generation: nothing
-  signs with a backup key, and no key of an emergency is derived.
+- kern.keys takes from kern.slhdsa the key generation, for the backup key
+  and for the two keys of an emergency, and the signature and the
+  verification of the standard, in the purposes of each key alone.
 
 The node uses these modules.
 """
@@ -103,10 +104,11 @@ def test_the_address_of_an_identity_commits_to_its_two_keys():
     assert sixth != here.address and len(sixth) == len(here.address) == 75
 
 
-def test_the_two_keys_of_an_emergency_are_in_the_vectors_and_not_in_the_module():
+def test_the_two_keys_of_an_emergency_are_those_of_the_vectors():
     """The same seed gives two more keys, for an emergency: the vectors
     fix them, with the scheme numbers 2 and 3 in the info of their
-    expansion. kern.keys derives neither of them yet."""
+    expansion, and kern.keys derives them under those numbers alone
+    (tests/test_emergency_keys.py)."""
     for d in VECTORS["derivation"]:
         network = H(d["network_id"])
         assert [(e["scheme"], e["parameter_set"]) for e in d["emergency_keys"]] == [(2, S), (3, F)]
@@ -123,12 +125,13 @@ def test_the_two_keys_of_an_emergency_are_in_the_vectors_and_not_in_the_module()
         assert all(H(c["info"])[22] == 3 for c in validator["components"])
         public_keys = [d["backup_public_key"], account["public_key"], validator["public_key"]]
         assert len(set(public_keys)) == 3 and all(len(H(key)) == 48 for key in public_keys)
-        # The module knows the six components of scheme 1, and no other.
+        # Under scheme 1 the module knows the six components of scheme 1, and no other.
         for name in ("slhdsa192f-sk-seed", "slhdsa192f-sk-prf", "slhdsa192f-pk-seed", "slhdsa192s", "slhdsa192s-sk"):
             with pytest.raises(ValueError):
                 keys._info(network, name)
         assert all(keys._info(network, c["name"])[22] == keys.SCHEME == 1 for c in d["components"])
-    assert not [name for name in vars(keys) if "emergency" in name.lower() or "192f" in name.lower()]
+        for emergency in (account, validator):
+            assert keys.emergency_public_key(H(d["seed"]), network, emergency["scheme"]) == H(emergency["public_key"])
 
 
 # ---------------------------------------------------------------------------
@@ -177,26 +180,32 @@ def test_a_backup_key_that_cannot_be_built_is_an_error_and_not_another_key(monke
 # What kern.keys takes from kern.slhdsa
 # ---------------------------------------------------------------------------
 
-def test_the_module_takes_the_key_generation_of_fips_205_and_nothing_else():
-    """Read from its source. No function of kern.keys signs or verifies
-    with a backup key: the key sleeps while all is well."""
+def test_the_module_takes_the_functions_of_fips_205_and_signs_in_the_purposes_of_each_key():
+    """Read from its source. kern.keys takes from kern.slhdsa its two
+    parameter sets, the key generation, the signature and the verification
+    of the pure mode, and nothing else. A hybrid key signs in no purpose
+    of a backup key, and no hybrid signature verifies there."""
     tree = ast.parse(Path(keys.__file__).read_text(encoding="utf-8"))
     taken = sorted({node.attr for node in ast.walk(tree)
                     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
                     and node.value.id == "slhdsa"})
-    assert taken == ["SLH_DSA_SHAKE_192S", "keygen"]
+    assert taken == ["SLH_DSA_SHAKE_192F", "SLH_DSA_SHAKE_192S", "keygen", "sign", "verify"]
     assert keys._BACKUP_PARAMETER_SET == slhdsa.SLH_DSA_SHAKE_192S == S == ref.BACKUP_PARAMETER_SET
     assert keys._BACKUP_COMPONENTS == NAMES == ref.BACKUP_COMPONENTS
-    # One place calls it: the property that builds the backup key.
-    callers = [function.name for function in ast.walk(tree) if isinstance(function, ast.FunctionDef)
-               for node in ast.walk(function)
-               if isinstance(node, ast.Attribute) and node.attr == "keygen"]
-    assert callers == ["backup_key"]
-    # A hybrid key signs in none of the two purposes of a backup key, and the profile
+    # Three places build a key pair: the property that builds the backup key, the public key of an
+    # emergency, and the key pair of a key that signs. One signs, and one verifies.
+    def callers(name: str) -> list[str]:
+        return sorted(function.name for function in ast.walk(tree) if isinstance(function, ast.FunctionDef)
+                      for node in ast.walk(function)
+                      if isinstance(node, ast.Attribute) and node.attr == name
+                      and isinstance(node.value, ast.Name) and node.value.id == "slhdsa")
+    assert callers("keygen") == ["_pair", "backup_key", "emergency_public_key"]
+    assert callers("sign") == ["sign"] and callers("verify") == ["_verify_hash"]
+    # A hybrid key signs in none of the three purposes of a backup key, and the profile
     # verifies no signature there.
     pair = keys.Keypair(SEED, NETWORK)
     for purpose in keys.BACKUP_PURPOSES:
         with pytest.raises(ValueError):
             pair.sign(b"a statement", purpose)
     text = keys.__doc__ or ""
-    assert "Nothing signs\nwith a backup key here" in text and "the only one that imports that module" in text
+    assert "A backup key sleeps while all is well" in text and "the only one that imports that module" in text

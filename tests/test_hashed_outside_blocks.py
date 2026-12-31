@@ -43,6 +43,7 @@ sys.path.insert(0, str(ROOT))
 
 import chain_v1
 import identities_v1
+import signed_vectors
 from kern import keys, schemas
 from kern import state as kern_state
 
@@ -131,7 +132,7 @@ def test_a_sequencer_whose_key_rotated_signs_its_batch_with_the_key_the_registry
     the state `backups` of the signed vectors, whose account 20 holds the
     key of identity 24 at level 4."""
     from kern import rollup
-    signed = json.loads((ROOT / "tests" / "vectors" / "kern" / "signed.json").read_text(encoding="utf-8"))
+    signed = signed_vectors.read()
     assert bytes.fromhex(signed["network_id"]) == NETWORK
     registry = signed["states"]["backups"]
     level = registry["level"]

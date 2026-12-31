@@ -41,9 +41,10 @@ FROZEN = ("profile.json", "ed25519_edge_cases.json", "composite_signatures.json"
 # signatures are real (docs/api-stability.md, section 9.11). Their program draws the signatures it makes, so the
 # test suite does not build them again; tests/test_signed_vectors.py sees that the file is what tests/signed_vectors.py
 # writes from the signatures it holds. A file built again, for another fee floor, takes changing its digest here.
+# Built again with what every state holds of an emergency, of its regimes and of its schemes (section 9.12).
 # And what precompile 0x01 answers (docs/hybrid-signatures.md, sections 2.5 and 8), whose program draws nothing:
 # tests/test_precompile_0x01.py builds that file again.
-KEPT = {"signed.json": "718f9bd0ab4c328983691d12444026608eb80f123172de8d908fa16f8dfd07ce",
+KEPT = {"signed.json": "736d1b8f751d16686a1ed824ac8ca711ddc40b098e42b68f856c6fa6c2f23280",
         "precompile_0x01.json": "181142315ba1aea072e1312e00eb06a86c858f166e0be64fe734f1b51d446872"}
 
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -370,20 +371,22 @@ def test_no_value_frozen_with_the_profile_has_changed_but_those_the_seventh_vers
         for where, digests in listed.items():
             assert set(digests) == {"was", "is"}
             assert _at(FREEZE["files"][name], where) == digests["was"] != digests["is"], (name, where)
-    # What was added since, for rules that exist: text forms, public keys under rule 2 alone,
-    # and what the seventh version says of this file.
+    # What was added since, for rules that exist: text forms, public keys under rule 2 alone, and what the
+    # seventh version says of this file; then the objects of an emergency, what outlives it, and what the
+    # eighth version says.
     added = {name: sorted(set(_vectors(name)) - set(FREEZE["files"][name])) for name in FROZEN}
-    assert added == {"profile.json": ["seventh_version", "text_forms"],
+    assert added == {"profile.json": ["eighth_version", "emergency", "exit", "seventh_version", "text_forms"],
                      "ed25519_edge_cases.json": ["public_keys", "public_keys_rule"],
                      "composite_signatures.json": []}
-    # Two lists have grown: the contexts, by the two of a backup key, and the cases a verifier must refuse,
-    # by two that P-384 brings: a high s, and DER that is not the shortest. Every other addition is a new member.
+    # Two lists have grown: the contexts, by the two of a backup key and by the three of the eighth version, and
+    # the cases a verifier must refuse, by two that P-384 brings: a high s, and DER that is not the shortest. Every
+    # other addition is a new member.
     grown = {}
     for name in FROZEN:
         document = _vectors(name)
         grown[name] = {member: len(document[member]) for member, expected in FREEZE["files"][name].items()
                        if isinstance(expected, list) and len(document[member]) != len(expected)}
-    assert grown == {"profile.json": {"contexts": 9}, "ed25519_edge_cases.json": {},
+    assert grown == {"profile.json": {"contexts": 12}, "ed25519_edge_cases.json": {},
                      "composite_signatures.json": {"invalid": 19}}
     assert seventh["grown"] == {"profile.json": {"contexts": 9}, "composite_signatures.json": {"invalid": 19}}
 
@@ -467,7 +470,7 @@ def test_the_guard_sees_a_change_and_lets_an_addition_pass():
     moved = after(lambda d: d["not_canonical"].insert(0, {"why": "a new case in front", "bytes": "00"}))
     assert moved == [f"not_canonical[{i}]: changed" for i in range(24)]
     swapped = after(lambda d: d["contexts"].reverse())
-    assert swapped == [f"contexts[{i}]: changed" for i in (0, 1, 2, 3, 5, 6)]      # nine now: the fifth stays in place
+    assert swapped == [f"contexts[{i}]: changed" for i in range(7)]        # there are twelve: none stays in place
     # Additions pass: a new member, a new case at the end of a list.
     assert after(lambda d: d.__setitem__("a_new_rule_covered", [1, 2, 3])) == []
     assert after(lambda d: d["not_canonical"].append({"why": "one more refusal", "bytes": "00"})) == []

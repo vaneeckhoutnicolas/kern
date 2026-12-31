@@ -46,7 +46,7 @@ python3 -c "from cryptography.hazmat.backends.openssl.backend import backend; pr
 
 ```bash
 pytest tests/ -v
-# Expected: 5347 passed, none skipped — record exact counts in your audit notes
+# Expected: 6095 passed, none skipped — record exact counts in your audit notes
 # Record the test run time and resource usage too
 
 python -c "import kern; print(kern.__file__)"
@@ -109,6 +109,7 @@ The rules of the protocol are written in [api-stability.md](api-stability.md), s
 | `kern/schemas.py` | The form of everything signed, stored or received | The door of the node |
 | `kern/state.py` | The state, its rules, the key registry, the genesis, the state root | What a node holds true |
 | `kern/transition.py` | What a block does to the state: fees, operations, rewards, slashing, governance, treasury | The heart of the protocol |
+| `kern/emergency.py`, `kern/continuity.py` | The objects of an emergency and the rules of its record, the regimes of the levels and the schemes. No node of this version conducts an emergency | What a block and a state can hold of one, and which key counts at a level |
 | `kern/ledger.py` | The chain a node holds, the building of a block, the door of the mempool | Where every rule is applied |
 | `kern/bft.py`, `kern/consensus.py` | The three phases of a round, votes, locks, certificates, the dates of blocks | Safety and liveness |
 | `kern/signing_journal.py` | What a validator remembers of what it signed | A validator that forgets can vote twice |

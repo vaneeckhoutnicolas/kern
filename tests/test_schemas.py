@@ -169,7 +169,8 @@ def test_the_module_reads_neither_the_reference_nor_a_file():
         elif isinstance(node, ast.ImportFrom):
             imported.setdefault("." * node.level + (node.module or ""), set()).update(a.name for a in node.names)
     assert set(imported) == {"__future__", "re", "typing", ".", ".nesting"}
-    assert imported["."] == {"keys"} and imported[".nesting"] == {"json_depth", "nests_beyond"}
+    # kern.emergency, whose objects a block carries (section 9.7), is read only while a block is judged.
+    assert imported["."] == {"keys", "emergency"} and imported[".nesting"] == {"json_depth", "nests_beyond"}
     assert "open(" not in source and "import_module" not in source and "__import__" not in source
     assert "schema_reference" not in source and "schema_vectors" not in source
 

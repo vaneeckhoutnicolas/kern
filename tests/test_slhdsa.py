@@ -568,22 +568,28 @@ def test_the_pages_say_what_the_module_is_and_what_the_node_takes_of_it():
     assert " composite.py " in lines[position - 1] and " keys.py " in lines[position + 1]
     inventory = (ROOT / "docs" / "cryptographic-inventory.md").read_text(encoding="utf-8")
     section = inventory[inventory.index("\n### 1.7 "):inventory.index("\n## 2. ")]
-    assert ("`kern/keys.py` alone imports it, to build the backup key of an identity, and nothing in the node calls "
-            "its `sign` or its `verify`.") in section
+    assert ("`kern/keys.py` alone imports it, to build the backup key of an identity and to verify what the keys of an "
+            "emergency signed; no node of this version calls its `sign`.") in section
     assert "[`kern/slhdsa.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/kern/slhdsa.py)" in section
     for said in ("SLH-DSA-SHAKE-192s and SLH-DSA-SHAKE-192f", "not the pre-hash mode", "SHAKE256",
                  "It draws no randomness and derives no key", "it is not constant time",
                  "computes a signature twice", "it returns no signature",
-                 "The Go program runs their twenty keys", "it does not sign or verify with it", "in three extracts"):
+                 "The Go program runs their twenty keys, their 56 verdicts and their 56 signatures",
+                 "a key generation and a verification written with its standard library",
+                 "it signs nothing with it", "in three extracts"):
         assert said in section, said
     # What the inventory says of the sizes is what the module answers.
     assert "16,224 bytes" in section and "35,664 bytes" in section
     assert (slhdsa.sizes(S)[2], slhdsa.sizes(F)[2]) == (16224, 35664)
-    # The status of the page says that a backup key signs nothing.
-    assert "the backup key of an account is recorded by the chain and signs nothing in this version" in inventory
+    # The status of the page says that no node signs with a backup key.
+    assert "the backup key of an account is recorded by the chain, and no node of this version signs with it" \
+        in inventory
     vectors = (ROOT / "tests" / "vectors" / "README.md").read_text(encoding="utf-8")
     assert "`tests/test_slhdsa.py`" in vectors and "`kern.slhdsa`" in vectors and "`kern/slhdsa.py`" in vectors
-    assert "The Go program runs their twenty keys" in vectors and "does not sign or verify with it" in vectors
+    said = " ".join(vectors.split())
+    assert "The Go program runs their twenty keys, their 56 verdicts and their 56 signatures" in said
+    assert "a key generation and a verification written with its standard library" in said
+    assert "it signs nothing with it" in said
     # The module says it of itself.
     text = slhdsa.__doc__ or ""
     assert "The node uses this module" in text

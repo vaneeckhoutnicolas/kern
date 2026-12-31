@@ -13,9 +13,13 @@ address to one network.
 - canonical JSON: one sequence of bytes per value (section 4.3);
 - Merkle trees built as in RFC 6962 (section 4.4);
 - key derivation: one 32-byte seed gives, for one network, one account
-  key, its backup key and one key for contracts (section 3.2);
+  key, its backup key, one key for contracts and the two keys of an
+  emergency, of schemes 2 and 3 (section 3.2);
 - signing contexts: a purpose and the network (section 6.2);
-- the text forms of public keys, backup keys and signatures (section 5);
+- the text forms of public keys, backup keys and signatures, and those of
+  the keys and signatures of an emergency (section 5);
+- the table of the schemes, by which a text is read and a signature
+  verified (section 5);
 - addresses of accounts and of contracts (section 5): the address of an
   account commits to its two keys.
 
@@ -33,8 +37,14 @@ a component key or the composite private key.
 
 The backup key of an identity is a public key of SLH-DSA-SHAKE-192s (FIPS
 205), which rests on the hash function alone. This module builds it with
-kern.slhdsa, and is the only one that imports that module. Nothing signs
-with a backup key here: it sleeps while all is well (section 6.5).
+kern.slhdsa, and is the only one that imports that module. The two keys of
+an emergency are public keys of FIPS 205 too, of SLH-DSA-SHAKE-192s for
+scheme 2 and of SLH-DSA-SHAKE-192f for scheme 3: the same seed gives them,
+under their scheme numbers. A backup key sleeps while all is well (section
+6.5): it authorizes once, a declaration of an emergency or the rescue of an
+account, and an emergency key signs in an emergency (section 6.6).
+`BackupKey` and `EmergencyKey` make those signatures, each in its own
+purposes, and `verify_backup` and `verify_emergency` verify them.
 """
 
 from __future__ import annotations
@@ -43,7 +53,9 @@ import base64
 import hashlib
 import hmac
 import json
-from typing import Iterable
+import os
+from functools import partial
+from typing import Callable, Iterable, NamedTuple
 
 from . import composite, slhdsa
 from .nesting import json_depth
@@ -223,17 +235,26 @@ def merkle_root(network_id: bytes, items: Iterable[bytes]) -> bytes:
 # --- Section 6.2: signing contexts ------------------------------------------
 
 PURPOSES = ("kern.tx", "kern.header", "kern.propose", "kern.preendorse",
-            "kern.endorse", "kern.batch", "kern.rotate", "kern.rescue", "kern.emergency")
-# The first seven are those of a hybrid key. The last two are those of a
-# backup key and of nothing else: a hybrid key never signs in them, and a
-# signature of a hybrid key never verifies in them.
-HYBRID_PURPOSES, BACKUP_PURPOSES = PURPOSES[:7], PURPOSES[7:]
+            "kern.endorse", "kern.batch", "kern.rotate", "kern.rescue", "kern.emergency",
+            "kern.withdraw", "kern.exit", "kern.possess")
+# The first seven are those of a hybrid key. The next two, and the last,
+# are those of a backup key and of nothing else: a hybrid key never signs in
+# them, and a signature of a hybrid key never verifies in them. In the last
+# a backup key signs the proof that whoever records it holds it, which
+# authorizes nothing. An emergency key signs in the first seven; the
+# emergency key of a validator, of scheme 3, signs in the tenth and the
+# eleventh as well, the withdrawal of its declaration and its vote for the
+# exit, and nothing else does. In which regime a rotation signed by an
+# emergency key counts is a rule of the state.
+HYBRID_PURPOSES = PURPOSES[:7]
+BACKUP_PURPOSES = ("kern.rescue", "kern.emergency", "kern.possess")
+EMERGENCY_PURPOSES = {2: PURPOSES[:7], 3: PURPOSES[:7] + ("kern.withdraw", "kern.exit")}
 
 
 def signing_context(purpose: str, network_id: bytes) -> bytes:
     """The context a signature is made in: the purpose in ASCII, one zero
     byte, the network identifier. Raises ValueError on a purpose that is
-    not one of the nine, or on a network identifier that is not 32 bytes."""
+    not one of the twelve, or on a network identifier that is not 32 bytes."""
     if not isinstance(purpose, str) or purpose not in PURPOSES:
         raise ValueError(f"not a signing purpose: {purpose!r}")
     _check_network_id(network_id)
@@ -342,6 +363,62 @@ def backup_key_from_text(text: str) -> bytes:
     return _from_text(BACKUP_KEY_TEXT_PREFIX, BACKUP_KEY_BYTES, BACKUP_KEY_TEXT_CHARACTERS, text)
 
 
+# The keys and the signatures of an emergency (section 5): one prefix per scheme and per kind, the
+# construction of the others. A backup key and an emergency key of scheme 2 are both public keys of
+# SLH-DSA-SHAKE-192s, and two things: they have two prefixes. The one signature of a backup key is a
+# signature of that parameter set, and is written as one, with `ksig2.`.
+EMERGENCY_SCHEMES = (2, 3)
+EMERGENCY_KEY_BYTES = 48                               # PK.seed and PK.root, for both parameter sets
+HASH_SIGNATURE_BYTES = {2: 16_224, 3: 35_664}
+EMERGENCY_KEY_TEXT_PREFIXES = {2: "kpk2.", 3: "kpk3."}
+HASH_SIGNATURE_TEXT_PREFIXES = {2: "ksig2.", 3: "ksig3."}
+EMERGENCY_KEY_TEXT_CHARACTERS = 69
+HASH_SIGNATURE_TEXT_CHARACTERS = {2: 21_638, 3: 47_558}
+
+
+def _emergency_scheme(scheme: object) -> int:
+    """2 or 3, the two schemes of an emergency; ValueError on anything
+    else, a boolean or a number that only compares equal included."""
+    if type(scheme) is not int or scheme not in EMERGENCY_SCHEMES:
+        raise ValueError(f"not a scheme of an emergency: {scheme!r}")
+    return scheme
+
+
+def emergency_key_text(scheme: int, emergency_key: bytes) -> str:
+    """`kpk2.` or `kpk3.` and the 48 bytes in base64url: 69 characters.
+    48 bytes fill 64 characters, so there is no padding to leave out."""
+    return _to_text(EMERGENCY_KEY_TEXT_PREFIXES[_emergency_scheme(scheme)], EMERGENCY_KEY_BYTES, emergency_key)
+
+
+def emergency_key_from_text(scheme: int, text: str) -> bytes:
+    """The 48 bytes of an emergency key of `scheme` written as `kpk2.` or
+    `kpk3.`. Raises ValueError on any other spelling, the prefix of the
+    other scheme and that of a backup key included: keys of the same size
+    that are other things."""
+    prefix = EMERGENCY_KEY_TEXT_PREFIXES[_emergency_scheme(scheme)]
+    return _from_text(prefix, EMERGENCY_KEY_BYTES, EMERGENCY_KEY_TEXT_CHARACTERS, text)
+
+
+def hash_signature_text(scheme: int, signature: bytes) -> str:
+    """`ksig2.` and the 16,224 bytes of a signature of SLH-DSA-SHAKE-192s,
+    21,638 characters, or `ksig3.` and the 35,664 bytes of one of
+    SLH-DSA-SHAKE-192f, 47,558 characters. Both sizes fill their
+    characters: no padding to leave out. The signature of a backup key is
+    written `ksig2.`."""
+    scheme = _emergency_scheme(scheme)
+    return _to_text(HASH_SIGNATURE_TEXT_PREFIXES[scheme], HASH_SIGNATURE_BYTES[scheme], signature)
+
+
+def hash_signature_from_text(scheme: int, text: str) -> bytes:
+    """The bytes of a signature of `scheme` written as `ksig2.` or
+    `ksig3.`. Raises ValueError on any other spelling. Whether the bytes
+    are a signature is another question: `verify_backup` and
+    `verify_emergency`."""
+    scheme = _emergency_scheme(scheme)
+    return _from_text(HASH_SIGNATURE_TEXT_PREFIXES[scheme], HASH_SIGNATURE_BYTES[scheme],
+                      HASH_SIGNATURE_TEXT_CHARACTERS[scheme], text)
+
+
 def backup_key_is_valid(backup_key: bytes) -> bool:
     """What is checked before a backup key is recorded (section 4.5): its
     length. Any 48 bytes are a public key of SLH-DSA-SHAKE-192s, and the
@@ -405,17 +482,27 @@ def hash_from_address(network_id: bytes, address: str) -> bytes:
     return body[len(ADDRESS_PREFIX):]
 
 
-def account_address(network_id: bytes, public_key: bytes, backup_key: bytes) -> str:
+# The schemes of a first pair of keys, each with the length of its public key.
+_FIRST_KEY_BYTES = {SCHEME: PUBLIC_KEY_BYTES, 2: EMERGENCY_KEY_BYTES}
+
+
+def account_address(network_id: bytes, public_key: bytes, backup_key: bytes, scheme: int = SCHEME) -> str:
     """The address of the account of an identity: the hash, under
-    `kern.addr`, of the scheme number, the 2,049 bytes of its public key
-    and the 48 bytes of its backup key. The address commits to both: an
-    account that never sent anything can still present them, and nobody
-    can present others for it."""
-    if not isinstance(public_key, bytes) or len(public_key) != PUBLIC_KEY_BYTES:
-        raise ValueError("a public key is 2,049 bytes")
+    `kern.addr`, of the scheme number, its public key and the 48 bytes of
+    its backup key. The address commits to both: an account that never
+    sent anything can still present them, and nobody can present others
+    for it. The first pair of an address is of scheme 1, with a public key
+    of 2,049 bytes, or of scheme 2, with one of 48; the scheme number says
+    which, so the data has one reading. A key of scheme 3 is the one a
+    validator declares or rotates to, and opens no address."""
+    size = _FIRST_KEY_BYTES.get(scheme) if type(scheme) is int else None
+    if size is None:
+        raise ValueError(f"no first pair of keys is of scheme {scheme!r}")
+    if not isinstance(public_key, bytes) or len(public_key) != size:
+        raise ValueError(f"a public key of scheme {scheme} is {size:,} bytes")
     if not isinstance(backup_key, bytes) or len(backup_key) != BACKUP_KEY_BYTES:
         raise ValueError("a backup key is 48 bytes")
-    return address_from_hash(network_id, H("kern.addr", network_id, bytes([SCHEME]) + public_key + backup_key))
+    return address_from_hash(network_id, H("kern.addr", network_id, bytes([scheme]) + public_key + backup_key))
 
 
 def contract_address(network_id: bytes, transaction_id: bytes) -> str:
@@ -452,12 +539,19 @@ def public_key_is_valid(public_key: bytes) -> bool:
 # The third is another secret, for contracts. The last three are the values
 # from which FIPS 205 builds the key pair of the backup key
 # (slh_keygen_internal), whose `n` is 24 bytes.
+#
+# The two keys of an emergency are three more expansions each, of the same
+# PRK, with the scheme number 0x02 or 0x03 in place of 0x01 and the
+# components of their parameter set.
 
 _DERIVATION_LABEL = b"KERN-KEY-DERIVATION-V2"
 _COMPONENTS = ("mldsa65", "ecdsap384", "ed25519-standalone")
 _P384_MATERIAL_BYTES = 56
 _BACKUP_COMPONENTS = ("slhdsa192s-sk-seed", "slhdsa192s-sk-prf", "slhdsa192s-pk-seed")
 _BACKUP_PARAMETER_SET = slhdsa.SLH_DSA_SHAKE_192S
+EMERGENCY_PARAMETER_SETS = {2: slhdsa.SLH_DSA_SHAKE_192S, 3: slhdsa.SLH_DSA_SHAKE_192F}
+_EMERGENCY_COMPONENTS = {2: _BACKUP_COMPONENTS,
+                         3: ("slhdsa192f-sk-seed", "slhdsa192f-sk-prf", "slhdsa192f-pk-seed")}
 
 
 def _prk(seed: bytes) -> bytes:
@@ -466,11 +560,18 @@ def _prk(seed: bytes) -> bytes:
     return hmac.new(bytes(64), seed, hashlib.sha512).digest()
 
 
-def _info(network_id: bytes, component: str) -> bytes:
+def _info(network_id: bytes, component: str, scheme: int = SCHEME) -> bytes:
+    """The info of one expansion: the label, the scheme number, the
+    network, the component. Each scheme knows its own components."""
     _check_network_id(network_id)
-    if component not in _COMPONENTS and component not in _BACKUP_COMPONENTS:
-        raise ValueError(f"not a component of the derivation: {component!r}")
-    return _DERIVATION_LABEL + bytes([SCHEME]) + network_id + component.encode("ascii")
+    known: tuple[str, ...]
+    if type(scheme) is int and scheme == SCHEME:
+        known = _COMPONENTS + _BACKUP_COMPONENTS
+    else:
+        known = _EMERGENCY_COMPONENTS[_emergency_scheme(scheme)]
+    if component not in known:
+        raise ValueError(f"not a component of the derivation under scheme {scheme}: {component!r}")
+    return _DERIVATION_LABEL + bytes([scheme]) + network_id + component.encode("ascii")
 
 
 def _output(prk: bytes, info: bytes, size: int = 32) -> bytes:
@@ -541,15 +642,35 @@ class Keypair:
     def sign(self, message: bytes, purpose: str) -> bytes:
         """A composite signature of `message` for `purpose` on the network
         of the key: 3,317 to 3,412 bytes. Raises ValueError on a purpose
-        that is not one of the seven of a hybrid key: the two of a backup
-        key are not its own. Two calls return different bytes in the ML-DSA
-        part."""
-        if purpose in BACKUP_PURPOSES:
+        that is not one of the seven of a hybrid key: those of a backup
+        key, the one of a withdrawal and the one of a vote for the exit are
+        not its own. Two calls return different bytes in the ML-DSA part."""
+        if not isinstance(purpose, str) or purpose not in HYBRID_PURPOSES:
             raise ValueError(f"not a purpose of a hybrid key: {purpose!r}")
         return self._key.sign(message, signing_context(purpose, self._network_id))
 
     def __repr__(self) -> str:
         return f"<Keypair {self.address}>"
+
+
+def _emergency_values(seed: bytes, network_id: bytes, scheme: int) -> tuple[bytes, ...]:
+    """The three values FIPS 205 builds the key pair of an emergency key
+    from: SK.seed, SK.prf, PK.seed, 24 bytes each."""
+    prk = _prk(seed)
+    return tuple(_output(prk, _info(network_id, component, scheme), 24)
+                 for component in _EMERGENCY_COMPONENTS[_emergency_scheme(scheme)])
+
+
+def emergency_public_key(seed: bytes, network_id: bytes, scheme: int) -> bytes:
+    """The 48 bytes of the public key of the emergency key of `scheme`
+    that a seed gives on one network (section 3.2): a key of
+    SLH-DSA-SHAKE-192s for scheme 2, the key of an account in an
+    emergency, and of SLH-DSA-SHAKE-192f for scheme 3, the key of a
+    validator. Raises ValueError on a scheme that is not 2 or 3, on a seed
+    that is not 32 bytes, or on a network identifier that is not 32
+    bytes."""
+    values = _emergency_values(seed, network_id, scheme)
+    return slhdsa.keygen(EMERGENCY_PARAMETER_SETS[scheme], *values)[1]
 
 
 def contract_key(seed: bytes, network_id: bytes) -> bytes:
@@ -574,6 +695,213 @@ def verify(public_key: bytes, message: bytes, signature: bytes, purpose: str, ne
         context = signing_context(purpose, network_id)
     except ValueError:
         return False
-    if purpose in BACKUP_PURPOSES:
-        return False                    # the purposes of a backup key: no hybrid signature holds there
+    if purpose not in HYBRID_PURPOSES:
+        return False                    # those of a backup key, of a withdrawal, of an exit: no hybrid signature
     return composite.verify(public_key, message, signature, context)
+
+
+# --- Sections 6.5 and 6.6: the signatures of a backup key and of an emergency key ---
+#
+# A signature of FIPS 205 is made in the pure mode, with the context of its
+# purpose (section 6.2). It is made with 24 bytes drawn from the generator
+# of the operating system each time, the variant of the standard that adds
+# randomness, or, when `deterministic` is asked for, in the deterministic
+# variant, which the vectors are made with so that another program makes
+# them again to the byte. kern.slhdsa computes each signature twice,
+# compares the two and verifies the result before it returns it (section
+# 6.6, reinforcement 2).
+
+
+class _HashKey:
+    """A key pair of FIPS 205 that one seed gives on one network, for the
+    purposes of one kind of key. It keeps the three values it is built
+    from, builds its key pair the first time it is asked for, and hands
+    out its public key alone."""
+
+    __slots__ = ("_name", "_values", "_purposes", "_network_id", "_secret_key", "_public_key")
+
+    def __init__(self, name: str, values: tuple[bytes, ...], purposes: tuple[str, ...], network_id: bytes) -> None:
+        self._name, self._values, self._purposes, self._network_id = name, values, purposes, network_id
+        self._secret_key: bytes | None = None
+        self._public_key: bytes | None = None
+
+    def _pair(self) -> tuple[bytes, bytes]:
+        if self._secret_key is None or self._public_key is None:
+            self._secret_key, self._public_key = slhdsa.keygen(self._name, *self._values)
+        return self._secret_key, self._public_key
+
+    @property
+    def network_id(self) -> bytes:
+        return self._network_id
+
+    @property
+    def public_key(self) -> bytes:
+        """The 48 bytes of the public key: PK.seed, then PK.root."""
+        return self._pair()[1]
+
+    def sign(self, message: bytes, purpose: str, deterministic: bool = False) -> bytes:
+        """The signature of `message` for `purpose` on the network of the
+        key. Raises ValueError on a purpose that is not one of this key,
+        and TypeError on a message that is not bytes."""
+        if not isinstance(purpose, str) or purpose not in self._purposes:
+            raise ValueError(f"not a purpose of this key: {purpose!r}")
+        if not isinstance(message, bytes):
+            raise TypeError("what is signed is a string of bytes")
+        context = signing_context(purpose, self._network_id)
+        randomness = None if deterministic else os.urandom(24)
+        return slhdsa.sign(self._name, message, context, self._pair()[0], randomness)
+
+
+class BackupKey(_HashKey):
+    """The backup key of one seed on one network: the key that
+    `Keypair(seed, network_id).backup_key` is the public key of. It signs
+    in the three purposes of a backup key, `kern.emergency`, `kern.rescue`
+    and `kern.possess`, and in no other: 16,224 bytes, written `ksig2.`
+    (section 5). That a backup key authorizes once is a rule of the chain,
+    not of this object."""
+
+    __slots__ = ()
+
+    def __init__(self, seed: bytes, network_id: bytes) -> None:
+        prk = _prk(seed)
+        values = tuple(_output(prk, _info(network_id, component), 24) for component in _BACKUP_COMPONENTS)
+        super().__init__(_BACKUP_PARAMETER_SET, values, BACKUP_PURPOSES, network_id)
+
+    def __repr__(self) -> str:
+        return f"<BackupKey {backup_key_text(self.public_key)}>"
+
+
+class EmergencyKey(_HashKey):
+    """The emergency key of `scheme` that one seed gives on one network:
+    of SLH-DSA-SHAKE-192s for scheme 2, which signs 16,224 bytes, and of
+    SLH-DSA-SHAKE-192f for scheme 3, which signs 35,664 bytes, faster. It
+    signs in the seven purposes of normal operation; a key of scheme 3 signs
+    the withdrawal of a declaration as well, in `kern.withdraw`, and a vote
+    for the exit, in `kern.exit`."""
+
+    __slots__ = ("_scheme",)
+
+    def __init__(self, seed: bytes, network_id: bytes, scheme: int) -> None:
+        values = _emergency_values(seed, network_id, scheme)
+        super().__init__(EMERGENCY_PARAMETER_SETS[scheme], values, EMERGENCY_PURPOSES[scheme], network_id)
+        self._scheme = scheme
+
+    @property
+    def scheme(self) -> int:
+        return self._scheme
+
+    def __repr__(self) -> str:
+        return f"<EmergencyKey {emergency_key_text(self._scheme, self.public_key)}>"
+
+
+def _verify_hash(name: str, purposes: tuple[str, ...], public_key: object, message: object, signature: object,
+                 purpose: object, network_id: object) -> bool:
+    if not (isinstance(purpose, str) and purpose in purposes and isinstance(public_key, bytes)
+            and isinstance(message, bytes) and isinstance(signature, bytes) and isinstance(network_id, bytes)
+            and len(network_id) == NETWORK_ID_BYTES):
+        return False
+    return slhdsa.verify(name, message, signing_context(purpose, network_id), signature, public_key)
+
+
+def verify_backup(backup_key: bytes, message: bytes, signature: bytes, purpose: str, network_id: bytes) -> bool:
+    """True if `signature` is the signature of `message` by the backup key
+    `backup_key`, made for `purpose`, one of the three of a backup key, on
+    the network `network_id`. Never raises: another purpose, a key or a
+    signature of another length, anything that is not bytes, all of it
+    answers no."""
+    return _verify_hash(_BACKUP_PARAMETER_SET, BACKUP_PURPOSES, backup_key, message, signature, purpose, network_id)
+
+
+def verify_emergency(scheme: int, emergency_key: bytes, message: bytes, signature: bytes, purpose: str,
+                     network_id: bytes) -> bool:
+    """True if `signature` is the signature of `message` by the emergency
+    key of `scheme` `emergency_key`, made for `purpose`, one of the
+    purposes of that scheme, on the network `network_id`. Never raises: a
+    scheme that is not 2 or 3, another purpose, a key or a signature of
+    another length, anything that is not bytes, all of it answers no."""
+    if type(scheme) is not int or scheme not in EMERGENCY_SCHEMES:
+        return False
+    return _verify_hash(EMERGENCY_PARAMETER_SETS[scheme], EMERGENCY_PURPOSES[scheme], emergency_key, message,
+                        signature, purpose, network_id)
+
+
+# --- Section 5: the schemes, one table ---------------------------------------
+#
+# What each scheme number says of a key and of a signature: how their texts
+# are read, how a signature is verified, and the family of the scheme. The
+# types of kern.schemas and every verification of a signature written as a
+# text read this table, so a scheme that it does not hold is read nowhere.
+
+EVERYDAY = "everyday"               # a scheme of normal operation: an emergency retires it
+HASH = "hash"                       # a scheme built on hash functions alone: no emergency retires it
+
+
+class Scheme(NamedTuple):
+    """One scheme of the profile: its number, its family, the prefix of its
+    keys and of its signatures, and the four functions that read a key
+    from its text, read a signature from its text, verify a signature and
+    check a key before it is recorded."""
+
+    number: int
+    family: str
+    key_prefix: str
+    signature_prefix: str
+    key_from_text: Callable[[str], bytes]
+    signature_from_text: Callable[[str], bytes]
+    verify: Callable[[bytes, bytes, bytes, str, bytes], bool]
+    key_is_valid: Callable[[bytes], bool]
+
+
+def _hash_scheme(number: int) -> Scheme:
+    return Scheme(number, HASH, EMERGENCY_KEY_TEXT_PREFIXES[number], HASH_SIGNATURE_TEXT_PREFIXES[number],
+                  partial(emergency_key_from_text, number), partial(hash_signature_from_text, number),
+                  partial(verify_emergency, number), backup_key_is_valid)
+
+
+SCHEMES: dict[int, Scheme] = {
+    SCHEME: Scheme(SCHEME, EVERYDAY, PUBLIC_KEY_TEXT_PREFIX, SIGNATURE_TEXT_PREFIX, public_key_from_text,
+                   signature_from_text, lambda *given: verify(*given), public_key_is_valid),
+    2: _hash_scheme(2),
+    3: _hash_scheme(3),
+}
+
+
+def _scheme_of(text: object, prefix: Callable[[Scheme], str]) -> Scheme:
+    for scheme in SCHEMES.values():
+        if isinstance(text, str) and text.startswith(prefix(scheme)):
+            return scheme
+    raise ValueError("not a text that begins with the prefix of a scheme")
+
+
+def scheme_of_key(text: str) -> Scheme:
+    """The scheme that the text of a public key names by its prefix.
+    Raises ValueError when no scheme has it, that of a backup key
+    included. The rest of the text is not read."""
+    return _scheme_of(text, lambda scheme: scheme.key_prefix)
+
+
+def scheme_of_signature(text: str) -> Scheme:
+    """The scheme that the text of a signature names by its prefix. Raises
+    ValueError when no scheme has it. The rest of the text is not read."""
+    return _scheme_of(text, lambda scheme: scheme.signature_prefix)
+
+
+def key_of_text(text: str) -> tuple[int, bytes]:
+    """The scheme number and the bytes of a public key of any scheme,
+    from its one text form. Raises ValueError on any other spelling."""
+    scheme = scheme_of_key(text)
+    return scheme.number, scheme.key_from_text(text)
+
+
+def verify_text(public_key: bytes, message: bytes, signature: str, purpose: str, network_id: bytes) -> bool:
+    """True if `signature`, a text, is the signature of `message` under
+    `public_key`, made for `purpose` on the network `network_id`, by the
+    scheme that the text names. Never raises: a text that is no signature
+    of a scheme, and whatever `verify` and `verify_emergency` answer no
+    to, answer no."""
+    try:
+        scheme = scheme_of_signature(signature)
+        made = scheme.signature_from_text(signature)
+    except ValueError:
+        return False
+    return scheme.verify(public_key, message, made, purpose, network_id)

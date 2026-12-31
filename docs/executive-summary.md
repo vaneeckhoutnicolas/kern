@@ -25,7 +25,7 @@ Beside these:
 
 ## 3. What signs, and what does not
 
-Every signature the node makes or checks is a composite of ML-DSA-65 and ECDSA on P-384, valid only if both are. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum computers until one has. The [cryptographic inventory](cryptographic-inventory.md) says what each part of the software uses.
+Every signature the node makes or checks is a composite of ML-DSA-65 and ECDSA on P-384, valid only if both are. One exception: an object of an emergency that a block carries is signed with SLH-DSA, which the node checks and never makes. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum computers until one has. The [cryptographic inventory](cryptographic-inventory.md) says what each part of the software uses.
 
 ## 4. What the design is after
 

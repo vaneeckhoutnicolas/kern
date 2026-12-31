@@ -766,12 +766,14 @@ def test_the_commands_of_the_guide_build_a_genesis_that_a_node_takes(tmp_path):
     printed = _Shell(here, PYTHONPATH=str(here), PYTHONDONTWRITEBYTECODE="1").run("\n".join(blocks))
     assert (here / "genesis.json").read_bytes() == (ROOT / "genesis.json").read_bytes()
     constants = json.loads((here / "my-genesis.json").read_bytes())["state"]["constants"]
-    bounds = {name: constants[name] for name in ("calls_per_block", "contract_bytes_per_block", "creations_per_block")}
+    bounds = {name: constants[name] for name in ("calls_per_block", "contract_bytes_per_block", "creations_per_block",
+                                                 "rescues_per_block")}
     assert str(bounds) in printed
     said = " ".join(steps.split())
     most, least = kern.node.MOST_CONTRACT_BYTES_PER_BLOCK, kern.node.LEAST_EPOCH_BLOCKS
     assert f"The program gives them 1, 1 and {most:,} unless a run gives others" in said
-    assert list(bounds.values()) == [kern.node.MEASURED_CALLS_PER_BLOCK, most, kern.node.MEASURED_CREATIONS_PER_BLOCK]
+    assert list(bounds.values())[:3] == [kern.node.MEASURED_CALLS_PER_BLOCK, most,
+                                         kern.node.MEASURED_CREATIONS_PER_BLOCK]
     assert (f"takes no more of any of the three, and its epochs last {least:,} levels at least: `init` and `start` "
             "refuse its genesis otherwise, and so does the program") in said
     assert f"and {least:,} at least on a network that holds value" in _page("consensus.md")
@@ -1370,7 +1372,8 @@ def test_the_page_of_the_trie_describes_the_root_a_node_computes():
     assert set(state.account(network_id, held, holders[0])) == set(re.findall(r"^\| `(\w+)` \|", (
         ROOT / "docs" / "merkle-trie.md").read_text(encoding="utf-8"), re.M))
     assert "No format of proof is defined, and the node serves none." in page
-    assert not [name for name in dir(state) if "proof" in name.lower() or "prove" in name.lower()]
+    # `proved` says whether a key signed what recorded it: it proves nothing of an account.
+    assert [name for name in dir(state) if "proof" in name.lower() or "prove" in name.lower()] == ["proved"]
 
 
 # ---------------------------------------------------------------------------

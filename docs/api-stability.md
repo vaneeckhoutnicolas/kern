@@ -339,7 +339,7 @@ A vote of structure version 1 handles the fourth case alone, for the nine parame
 
 ## 9. Structure version 1
 
-> **Status.** Draft for review, in three chapters: what is signed and what travels, what is kept, and what is hashed outside blocks. The node runs on this structure version, and no network beyond the devnet does. The schemas of the first and the third chapters are written in `kern/schemas.py`, the state, its accounts, the key registry and the genesis (sections 9.12 to 9.15) in `kern/state.py`, and what a block does to the state (sections 9.16 to 9.18), with the rules on the moment of a block (section 9.7), in `kern/transition.py` ([cryptographic inventory](cryptographic-inventory.md), section 1.7). The objects of the third chapter are outside blocks: libraries build them, and no block holds one.
+> **Status.** Draft for review, in three chapters: what is signed and what travels, what is kept, and what is hashed outside blocks. The node runs on this structure version, and no network beyond the devnet does. The schemas of the first and the third chapters are written in `kern/schemas.py`, the state, its accounts, the key registry and the genesis (sections 9.12 to 9.15) in `kern/state.py`, with the regimes and the schemes in `kern/continuity.py`, and what a block does to the state (sections 9.16 to 9.18), with the rules on the moment of a block (section 9.7), in `kern/transition.py` ([cryptographic inventory](cryptographic-inventory.md), section 1.7). The objects of the third chapter are outside blocks: libraries build them, and no block holds one. The objects and the blocks of an emergency (sections 9.24 to 9.36) are written in `kern/emergency.py` and `kern/transition.py`, and no node of this version conducts an emergency: it declares none, builds no block of one, and has no frame that carries one.
 
 Structure version 1 is not version 1.0 of the software. It is the value of the field `version` of a block header in release 1.2, the release that implements the [signature profile](hybrid-signatures.md), called the note in this section. The note fixes what every object shares: canonical JSON, the hash function `H`, Merkle trees, the text forms of keys and signatures, addresses. It leaves one thing to this document (its section 4.3): the fields of each object, their types and their bounds, each with its vectors.
 
@@ -395,6 +395,7 @@ A table lists the fields of an object.
 | `hash` | string | 96 characters: the digits and the letters a to f |
 | `draw salt` | string | 32 characters: the digits and the letters a to f |
 | `key` | string | `kpk1.` and 2,732 characters: the one text form of a public key (note, section 5) |
+| `scheme key` | string | `kpk1.` and 2,732 characters, or `kpk2.` or `kpk3.` and 64 characters: the one text form of a public key of scheme 1, 2 or 3 (note, section 5) |
 | `backup_key` | string | `kbk1.` and 64 characters: the one text form of a backup key (note, section 5) |
 | `signature` | string | `ksig1.` and 4,423 to 4,550 characters: the one text form of a signature (note, section 5), framed as section 6.3 of the note says |
 | `network` | string | 64 characters: the digits and the letters a to f |
@@ -456,7 +457,7 @@ Where they come from:
 - **64 and 32** are the two limits the node applies since November 2026 ([consensus-wire.md](consensus-wire.md)). They become rules of the structure version, the same in every client: the JSON library of Go reads 10,000 levels, so a client in Go measures by itself.
 - **16,777,216 bytes** is the cap of a frame, counted the same way: on the bytes that follow the four bytes of length, which are not part of it (section 9.8).
 - **131,072 bytes per transaction.** A transfer weighs 4,843 bytes, 7,681 when it carries the two keys of its account, and a change of keys 12,178: these are the sizes with the longest signatures, whose ECDSA part has a length that varies (note, section 2.6). The largest example contract of the repository is 14,896 bytes of source.
-- **8,388,608 bytes per block** is the largest value the parameter `max_block_bytes` can take, not its default, which is chosen from measurements (note, section 7). It is set so that a block and a certificate always fit in one frame (section 9.8).
+- **8,388,608 bytes per block** is the largest value the parameter `max_block_bytes` can take, not its default, which is chosen from measurements (note, section 7). It is set so that a block and a certificate always fit in one frame (section 9.8). The least it can take is the size of one transaction, which a network of tests can want. A network that holds value keeps it at 1,048,576 or more: a chain that declarations have stopped starts again by one block that carries enough withdrawals (section 9.26), 69,895 bytes each at most, and the least value has room for one. A schema does not ask that, since it does not know what a network is for.
 - **1,024 signatures per certificate** is a bound of the format of a certificate. That a network of structure version 1 has at most 1,024 validators is another rule, of the validator set, which chapter 2 states (section 9.12): the two go together, and neither follows from the other. The note measures up to 100 validators and projects beyond; these bounds are limits of the format, not a claim about performance.
 - **65,536 bytes of code, 4,096 bytes per text, 256 fields.** The example contracts declare 32 fields at most, and their longest name has 39 characters.
 - **64 pending slashes for a validator** (section 9.12). A slash takes 30 parts in 100 of what the one before left: after 56 of them a stake of 1,000 KRN is down to 3 mukrn, and the next one takes nothing. The bound is that of each validator, and never one for the whole network: the reports against one validator hold no place that a report against another needs. An entry weighs 269 bytes at most.
@@ -782,13 +783,15 @@ A header, a propose message, a vote and a certificate are judged on the state be
 
 **Two seeds that differ by their last bits.** The level is combined with the last 8 bytes of the seed, where the bits of the latest blocks stand, and is meant to be. The entry of level `n` under a seed is the entry of level `n` XOR `d` under the seed that differs from it by `d` in these 8 bytes. The seeds among which those `k` blocks choose therefore name the same proposers in each group of 2^`k` levels that starts at a multiple of 2^`k`, in another order. Who proposes them chooses that order, and hardly how many levels each validator has: older bits have settled it, which other proposers wrote. What it costs is that this number can be read a few blocks before the seed is written, within a few levels, where the whole epoch is public as soon as it is. By simulation, on epochs drawn apart from one another, which leave more to choose than these seeds do, a validator that holds 1 % of the weights gets at most 1.0 % of the levels of an epoch of 120, one that holds 10 % at most 10.1 %, and one that holds 30 % at most 31.0 %. The gain falls as the epoch grows. This holds because the weights are fixed before those bits: what a hybrid signature does to a weight waits `backup_key_delay_blocks` levels (section 9.16), so that what a snapshot counts is known that many levels before it, and nobody tries delegations in the place of blocks. A network whose wait is of a few levels has that much less of it, and an epoch of one block gives its draws one new bit a level.
 
+**The block of a withdrawal.** The hybrid signature of a validator counts for the block that carries its valid withdrawal, although the state before that block holds a declaration of it that stands (section 9.14): for the header of that block, for the propose messages and the votes that name it and for its certificate, and for no other block of that level. Which validators a block does this for is read in its withdrawals, and never in their form alone: each one is judged on the state before the block, at the level of the block, by the rules of a withdrawal (section 9.31); one withdrawal that is refused makes the block invalid, and nobody counts for it. A second withdrawal of one validator is refused in every block, and here before any signature is verified. The withdrawals of one block count together. A vote that is judged without the block it names is refused while the declaration of its validator stands, and counts with that block.
+
 An object that breaks several of its rules is answered by the first one, in this order:
 
 - a header (section 9.7): `not_this_level`, `wrong_parent`, `not_the_proposer`, `wrong_header_signature`;
 - a propose message: `not_this_level`, `not_the_proposer`, `wrong_message_signature`;
 - a vote: `not_this_level`, `signer_not_a_validator`, `wrong_message_signature`;
 - a certificate: `not_this_level`, `signer_not_a_validator`, `no_quorum`, `wrong_message_signature`;
-- a final block (section 9.7): `not_the_certificate_of_the_block`, then the rules of its header, then the rule of its moment, `too_soon` (section 9.7), then the rules of its certificate.
+- a final block (section 9.7): `not_the_certificate_of_the_block`, then what costs no signature, the rules of its header, the rule of its moment, `too_soon` (section 9.7), and the rules of its certificate, then the signature of its header, `wrong_header_signature`, and those of its certificate, `wrong_message_signature`.
 
 The order says which name is given, not what is refused: an object that breaks several rules is refused whatever the name, and a client that looks at them in another order refuses the same objects.
 
@@ -803,7 +806,7 @@ What each rule holds:
 - `wrong_message_signature`: the signature of a propose message or of a vote verifies with the key of its validator at its level, in the context of its kind. Every signature of a certificate verifies, as the signature of the vote made of its other fields and of its address, and not only those of a quorum.
 - `not_the_certificate_of_the_block`: the certificate of a final block is of the kind `endorse`, for the level and the hash of its block, at a round that is not lower than its `payload_round`. It is the rule of the form of a final block, asked again before any signature is verified.
 
-The quorum costs no verification and is looked at before the signatures, which are verified last. Which block a vote or a certificate is for is not looked at: the form of a final block and of a frame ties a certificate to its block. The vectors whose signatures are real hold each of these rules (section 9.11), and the key of a level for a validator that rotates its key: the header of the block that holds its rotation is signed with the key the rotation replaces, and its header, its propose message, its votes and its signatures in a certificate of the level after it with the new key.
+The quorum costs no verification and is looked at before the signatures, which are verified last. Which block a vote or a certificate is for is not looked at, save for the validators whose withdrawals its block carries: the form of a final block and of a frame ties a certificate to its block. The withdrawals that a final block carries are read only when a declaration of its proposer, or of a signer of its certificate, stands at its level: for any other block they change none of these answers, and no signature of them is verified. They are read last, once all that costs no signature holds and the header verifies with the hybrid key of its proposer: for a block that its proposer did not sign, no signature of a withdrawal is verified either. The vectors whose signatures are real hold each of these rules (section 9.11), and the key of a level for a validator that rotates its key: the header of the block that holds its rotation is signed with the key the rotation replaces, and its header, its propose message, its votes and its signatures in a certificate of the level after it with the new key.
 
 ### 9.7 Headers and blocks
 
@@ -821,9 +824,10 @@ The quorum costs no verification and is looked at before the signatures, which a
 | `witness_root` | `hash` | required | The root of their witness leaves |
 | `draw_salt` | `draw salt` | required | 16 bytes that its proposer draws for this block alone (below; section 9.6) |
 | `proposer` | `address` | required | The proposer of the round `payload_round` |
+| `emergency_root` | `hash` | optional | The root of the objects of an emergency the block carries: absent when it carries none |
 | `signature` | `signature` | required | Its signature, in the context `kern.header` |
 
-**What is signed.** The header without `signature`, the ten fields of section 6.3 of the note, as canonical JSON. The hash of the block is `H("kern.block", ...)` of the same bytes.
+**What is signed.** The header without `signature`, the ten fields of section 6.3 of the note, and `emergency_root` when the block carries objects of an emergency, as canonical JSON. The hash of the block is `H("kern.block", ...)` of the same bytes.
 
 **`draw_salt`.** Drawn afresh for each block that is built, from the generator of the system, and never derived from anything: until it is drawn, nobody knows the hash of the block, nor the bit that the block writes in the seeds of the draws (section 9.6). A block that is proposed again, at a later round, keeps its header, and this member with it. A proposer that builds the block of one level and round twice, after it stopped for instance, has two blocks of two hashes, and proposes the first alone: its journal holds what it proposed, and refuses to sign the proposal of the other one. No rule of a block reads the member, and none can say how it was drawn: a proposer that writes zeros there, or anything that others can work out, makes the bit of its own block one that others can foresee.
 
@@ -833,10 +837,15 @@ The quorum costs no verification and is looked at before the signatures, which a
 |---|---|---|---|
 | `header` | `header` | required | The header |
 | `transactions` | list of any number of `transaction` | required | The transactions, in the order in which they are applied |
+| `emergency` | list of 1 or more `object of an emergency` | optional | The declarations, withdrawals and pairs of declarations it carries, in the order in which they are applied |
 
 - The sizes of its transactions add up to 8,388,608 bytes at most.
 - `txs_root` is the root of the identifiers of its transactions, in the order of the list.
 - `witness_root` is the root of their witness leaves, in the same order.
+- `emergency_root` and `emergency` are present together, and the root is a tree of section 4.4 of the note over the canonical JSON of each object, in the order of the list.
+- With the canonical JSON of its objects of an emergency, the sizes of its transactions still add up to 8,388,608 bytes at most.
+
+A block that carries nothing of an emergency has neither member, and keeps the form and the hash it has without them. An object of an emergency is a declaration, a withdrawal or a pair of declarations, each of its own form (sections 9.25 and 9.26).
 
 A block is what its header commits to, and nothing else. Both roots are trees of section 4.4 of the note, and are checked by hashing alone, before any signature is verified: a copy of a block in which a signature was replaced, a public key removed or a transaction repeated is not that block. The state lowers the bound on the sizes with its parameter `max_block_bytes`.
 
@@ -857,7 +866,7 @@ The certificate is not in the block and not under its hash: it is gathered after
 
 A header says when its proposer built the block, in `timestamp`. Three rules tie that moment to the block before it, and to the clock of whoever receives the block:
 
-- The `timestamp` of a block is at least the `timestamp` of its parent plus `min_block_seconds`.
+- The `timestamp` of a block is at least the `timestamp` of its parent plus `min_block_seconds`, or plus `emergency_min_block_seconds` in an emergency and in the exit from one.
 - A node does not apply a block whose `timestamp` is more than 10 seconds ahead of its clock, and a validator does not vote for one.
 - A validator does not vote for the block of a first proposal whose `timestamp` is more than `behind_seconds` behind its clock.
 
@@ -866,6 +875,8 @@ The first is a rule of a block: one that breaks it is invalid, for every node an
 The second is what a node does, as the rules that answer a request for blocks are (section 9.8). It reads the clock of that node, and says nothing of the block itself: a block that a node does not apply is not invalid, and the same node applies it once its clock has caught up. A node that catches up with a chain finds every block behind its clock. A clock is read in whole seconds since 1 January 1970, as a `timestamp` is written: a block dated 10 seconds ahead is applied, and one dated 11 seconds ahead is not. The 10 seconds are neither a parameter nor a constant: they are written here, the same for every node, and no proposal changes them.
 
 The third is what a validator does, and it says nothing of the block itself either. It reads the clock of that validator and one constant of the network, `behind_seconds`, which the genesis fixes and which is 1 at least (section 9.12): with the 30 seconds the genesis program gives it, a block dated 30 seconds behind the clock is voted for, and one dated 31 seconds behind is not. It judges the block of a first proposal, one that no certificate of pre-endorsements of an earlier round carries (section 9.6). A block proposed again under such a certificate keeps the moment of its first proposal, at whatever round it is voted, and this rule does not read it. A node applies a final block whatever its date: a node that catches up applies blocks of an hour ago. A proposer dates the block it builds with its own clock, once that clock has reached the earliest moment the first rule allows, so the block that starts a chain again after it stopped is dated with the clock of its proposer, and the validators vote for it.
+
+In an emergency and in the exit from one, the interval of the first rule is another constant, `emergency_min_block_seconds`: a signature by a key built on hash functions is longer to make and to carry, and the blocks may have to come further apart. The regime is that of the level of the block (section 9.12). The first emergency block still follows its parent by `min_block_seconds` (section 9.31), and the block after it is the first that follows the interval of the emergency. What follows is said with `min_block_seconds`, and holds in the same way with the interval of the emergency for the levels of an emergency.
 
 Together the first two rules tie the level a node has reached to its clock, counted from the date a block carries. By the first, the block of level `n` + `k` is dated `k` times `min_block_seconds` after the block of level `n`, or later. By the second, a node applies no block dated more than 10 seconds ahead of its clock. A node that keeps both therefore does not apply the block of level `n` + `k` before its clock says the `timestamp` of the block of level `n` plus `k` times `min_block_seconds`, less 10 seconds, whoever builds the blocks and however fast. The bound is counted from the `timestamp` of the block of level `n`: the date that block carries. It is what the two rules give for every period that a state counts in levels, and for the wait of a new backup key, `backup_key_delay_blocks` (section 9.12): with the value the note gives that wait for `k` and a `min_block_seconds` of 1, it is 14 days after the date that block carries, less 10 seconds. The first rule alone bounds the dates that blocks carry, and not the moment at which a node takes them.
 
@@ -1058,17 +1069,18 @@ The column *The devnet* is about the formats of v1.1.0-rc2 and of the versions b
 
 This part states no rule.
 
-Structure version 1 has one signature scheme, scheme 1, and refuses everything else: a key written `kpk2.` or a signature written `ksig2.` is refused wherever a key or a signature is expected, and the vectors hold both cases. The note says how another scheme would come: as a new number, introduced by a protocol amendment (its section 2.4).
+Structure version 1 has one signature scheme in normal operation, scheme 1: in the objects of sections 9.5 to 9.8, a key written `kpk2.` or a signature written `ksig2.` is refused, and the vectors hold both cases. Schemes 2 and 3 are those of an emergency and of what follows it: the key registry takes their keys (section 9.14), and the state says from which level each scheme signs, or signs nothing more (section 9.12). The note says how another scheme would come: as a new number, introduced by a protocol amendment (its section 2.4).
 
 What structure version 1 already holds for that day:
 
 - the address of an account survives a change of key, since `rotate_key` replaces the two keys and keeps the address (note, section 6.4);
 - the registry keeps every key an address has had, with the level from which it was current, so what was signed before a change can still be verified (note, sections 6.1 and 6.4);
+- the state holds the status of each scheme and the history of the regimes, and a scheme that is retired never signs again (section 9.12);
 - a key and a signature state their scheme in their text form, and the scheme number enters the derivation of keys and every address (note, sections 3.2 and 5);
 - a block states its structure version, and another structure is another number (note, section 6.3);
 - a genesis names its signature scheme, and one that names another is refused (section 9.15).
 
-What it does not hold, and cannot without new rules: `rotate_key` takes a key of scheme 1 only, the witness leaf is read with the lengths of scheme 1, and nothing says from which level a key of another scheme could be recorded, what a key of scheme 1 could still sign afterwards, or how the validators would pass from one scheme to the other. Those rules belong to the amendment that would introduce the scheme, in a new version of the profile, reviewed as this one was.
+What it does not hold, and cannot without new rules: `rotate_key` takes a key of scheme 1 only, the witness leaf is read with the lengths of scheme 1, and nothing says how a new scheme would sign beside the others, or how the validators would pass to it. Those rules belong to the amendment that would introduce the scheme, in a new version of the profile, reviewed as this one was.
 
 ### 9.11 Vectors
 
@@ -1099,6 +1111,8 @@ For chapter 2 it holds:
 - **contracts** (`contracts`): originations and calls of one block, as whole transactions, with what the language says of each (`language`), what each one does or the rule that makes it fail (`contract_rules`), and the balances and the contracts afterwards. Neither program executes a contract: section 9.16 says what the vectors hold of the language, and what they do not;
 - **whole blocks** (`transitions`): a state, a block, and the state the block leads to, with its root; or the rule that makes the block invalid, one of `whole_block_rules`, of `block_rules` or of `key_rules`;
 - **the moments of blocks** (`cadences`, `clocks`): blocks with their parents, as headers, and the constant that sets the least time between them, among them blocks of level 1 on a genesis, each with the rule that makes it invalid where there is one (`cadence_rules`); and blocks as a node sees them when its clock says a given second, with whether they are dated too far ahead of it (section 9.7);
+- **first emergency blocks** (`departures`): a state after P, a first emergency block of its form, and the state the departure leads to (section 9.35), among them a state in which every table holds something, one whose record holds a declaration and a withdrawal of block P, one in which something is due at that level for every step, payments that wait for a guardian, a second crisis and the last level there is;
+- **blocks of an emergency** (`emergency_blocks`, `regime_cadences`): the blocks that follow a first emergency block, with the state each leads to and its root, or the rule that a transaction of it breaks, one of `rescue_rules`, of `regime_rules`, of `block_rules` or of `key_rules` (section 9.36); and the moments of two blocks in each regime (section 9.7);
 - **exchanges** (`exchanges`, `served`): what happens on a connection as the node that asks for blocks sees it, step by step, and what a node sends when two requests reach it.
 
 For chapter 3 it holds:
@@ -1119,11 +1133,11 @@ Neither is the node.
 
 `tests/vectors/kern/signed.json` holds the vectors whose signatures are real, which a schema cannot hold. It is built by [`tests/signed_vectors.py`](https://github.com/vaneeckhoutnicolas/kern/blob/main/tests/signed_vectors.py), which signs half of its vectors with `kern.keys`; `tests/vectors/kern/profile_check.go` signs the other half, in its deterministic mode. Its keys are those of numbered seeds, its states have the fee floor on, and each of its objects is a valid one or one change away from one, with the verdict that change gives; an object that holds the order of the rules is two changes away, breaks two rules, and names both in its member `breaks`:
 
-- **whole blocks**, with the state they lead to and its root, or `wrong_signature` and the transaction that breaks it (section 9.16): the first transaction of an account and the next one, a rotation and what its account signs in that block and in the next one, and reports of offences whose votes are signed with the key of their level or not, or sign a valid round, with what each one does (section 9.17);
-- **headers, propose messages, votes, certificates and final blocks**, each with the first rule of section 9.6 it breaks on the state before its block, among them the vote and the certificate of an account that has a key and is no validator, the header of the block that takes a snapshot, whose draw names another validator with the `draw_weights` of the state after it, those of blocks that follow a slash and the end of a delegation in the same epoch, whose draw names another validator with the weights of `consensus_set`, those of a validator that rotates its key, each signed with the key of its level and with the other one, certificates of a block that changes the weights, which hold on the state before it and not on the state after it, or the other way round, and certificates at the edge of 64 bits;
+- **whole blocks**, with the state they lead to and its root, or `wrong_signature` and the transaction that breaks it (section 9.16): the first transaction of an account and the next one, a rotation and what its account signs in that block and in the next one, and reports of offences whose votes are signed with the key of their level or not, or sign a valid round, with what each one does (section 9.17); blocks that carry declarations, withdrawals and pairs, each rule of section 9.31 that such an object can break in a block that breaks it alone, the transactions of a validator that has declared, and the reports against it (sections 9.14, 9.16 and 9.17); blocks of an emergency, with the rescue of an account and what its new key signs in the next block, a declaration that comes late, a pair, the evidence of a fault, and blocks of an emergency that have not the form of their regime, each with the rule that this form names (section 9.33);
+- **headers, propose messages, votes, certificates and final blocks**, each with the first rule of section 9.6 it breaks on the state before its block, among them the vote and the certificate of an account that has a key and is no validator, the header of the block that takes a snapshot, whose draw names another validator with the `draw_weights` of the state after it, those of blocks that follow a slash and the end of a delegation in the same epoch, whose draw names another validator with the weights of `consensus_set`, those of a validator that rotates its key, each signed with the key of its level and with the other one, those of a validator whose declaration stands, those of the block that includes it, and those of the block that includes its withdrawal, each judged with that block and without it, those that a key of the retired scheme signs once an emergency has retired it, certificates of a block that changes the weights, which hold on the state before it and not on the state after it, or the other way round, and certificates at the edge of 64 bits;
 - **certificates a node keeps**, of which a reader checks the property, not the choice; the validator a **draw** names, **quorums**, and the **backup key** of a level at both ends of its wait (note, section 6.4).
 
-Every signature comes with what it signs, the identity that made it, its purpose and the network of its context. The signatures made in Python are drawn at random, so the file is kept as it was built: from the signatures it holds, its program writes it again, to the byte, and the Go program makes its own half again. `tests/test_signed_vectors.py` reads the file with `kern/transition.py` and `kern/state.py`, and the Go program with tables of its own; both verify every signature. The program that builds the file runs the Go program on it, and keeps it only if the Go program gives the verdicts and the roots it holds; the continuous integration runs it on every pull request:
+Every hybrid signature comes with what it signs, the identity that made it, its purpose and the network of its context. A long text that the file holds twice or more, a key, a signature or what one signs, stands in it once, in the list `texts`, and `@` and its place in that list stand for it everywhere else: a reader puts the texts back before it reads a vector. The signatures made in Python are drawn at random, so the file is kept as it was built: from the signatures it holds, its program writes it again, to the byte, and the Go program makes its own half again. `tests/test_signed_vectors.py` reads the file with `kern/transition.py` and `kern/state.py`, and the Go program with tables of its own; both verify every signature. The program that builds the file runs the Go program on it, and keeps it only if the Go program gives the verdicts and the roots it holds; the continuous integration runs it on every pull request:
 
 ```
 go run profile_check.go -signed signed.json
@@ -1173,6 +1187,9 @@ Section 9.3 bounds every list and every map of an object that travels. A state i
 | `governance` | `governance` | required | The proposals of the two tracks |
 | `parameters` | `state parameters` | required | The nine parameters a protocol proposal can change |
 | `constants` | `constants` | required | What the genesis fixes for the life of the network |
+| `emergency` | `emergency record` | required | What the state retains of an emergency (section 9.31) |
+| `regimes` | list of 1 to 3,073 `regime` | required | The history of the regimes of the network, the oldest first |
+| `schemes` | list of 3 `scheme` | required | The status of each signature scheme |
 
 - `validators` holds an address once, and `consensus_set`, `previous_consensus_set` and `draw_weights` hold the same addresses in the same order.
 - The weight of a validator in `consensus_set` is its stake plus, in each delegation to it, the tranches whose level is not above that of the last snapshot less `backup_key_delay_blocks`. The last snapshot is of the last boundary that is not above `level`.
@@ -1184,10 +1201,10 @@ Section 9.3 bounds every list and every map of an object that travels. A state i
 - Every address of `nonces` is in `keys`, and every address of `keys` is in `nonces` or is a validator.
 - In `keys`, the levels `from` of an address grow, and none is above `level` plus 1.
 - The first pair of keys of an address is the pair whose hash is that address.
-- A public key stands once in `keys`, and no key of an address has the ML-DSA part or the ECDSA part of an earlier key of that address. No address has the same backup key twice; two addresses may have the same one.
+- A public key stands once among the entries of an address, and once among all those of `keys` that have a `backup_key`, but for those of scheme 1 `from` a level above that of the first `emergency` of `regimes`. No key of an address has the ML-DSA part or the ECDSA part of an earlier key of that address. No address has the same backup key twice; two addresses may have the same one. No entry of `keys` of an address has a backup key that `backup_keys` of `emergency` holds for that address with a `level` below its `from`.
 - `total_supply` is the sum of `balances`, of the stakes of `validators`, of the amounts of `delegations` and of `delegation_unbonding`, of the bonds of `attestations` and of the bonds of the proposals of `governance`.
 - A delegation names a validator other than its delegator, and so does a delegation that is unbonding.
-- Nothing happened after `level`: the level of a tranche, `unbonding_from`, `issued_at`, `revoked_at`, the level of a slashed vote, `ended_at` and the level of a double vote are not above it.
+- Nothing happened after `level`: the level of a tranche, `unbonding_from`, `issued_at`, `revoked_at`, the level of a slashed vote, `ended_at`, the level of a double vote and the levels that `emergency` keeps of declarations, of withdrawals, of backup keys and of punished votes are not above it.
 - The level `unbonding_from` of a delegation that is unbonding is a boundary, and its `release_at` is `delegation_unbonding_blocks` levels after. The list is in the order in which the delegations ended, and of their delegators where they ended at one level.
 - A delegation that is unbonding, and whose `release_at` is not above `level`, is one that a pending slash reaches: a slash of its `validator` that takes its share of one of its tranches when it bites (section 9.17), even where that share is rounded down to 0.
 - The level `ends_at` of a delegation is a boundary above `level`, and not above the boundary of `level`.
@@ -1197,18 +1214,31 @@ Section 9.3 bounds every list and every map of an object that travels. A state i
 - The `ended_from` of a pending slash is the level of its report less `report_window_blocks`, or 0 where that is less than 0: the level of a report that the rule of `due` allows.
 - An attestation revoked `attestation_unbonding_blocks` levels before `level`, or earlier, holds no bond.
 - No two slashed votes are of the same validator, kind, level and round, and none is `report_window_blocks` levels old or more.
+- Each slashed vote is of a level above that of the last `emergency` of `regimes`, when there is one.
 - The proposals of a track are in the order of their submission, and no two have the same `proposal_id`.
 - The bond of a proposal is `protocol_bond` or `treasury_bond`, as its track says.
 - A proposal that is not over is in the phase of its level: that phase started at `level` or before, and ends above it.
 - `released_by` is a guardian other than the first.
 - When `released_by` is present, the end of `voting` plus `guardian_delay_blocks` is not above `level`.
-- A protocol proposal that is over ended when a vote did: at the end of `adoption` if it is activated, of `exploration` or of `adoption` if it is rejected. A treasury proposal that is over ended at the end of `voting` or while it waited: after the end of `voting` if it is executed, and not after the end of `passed`.
+- A protocol proposal that is `activated` or `rejected` ended when a vote did: at the end of `adoption` if it is activated, of `exploration` or of `adoption` if it is rejected. A treasury proposal that is `executed` or `rejected` ended at the end of `voting` or while it waited: after the end of `voting` if it is executed, and not after the end of `passed`.
+- A proposal that is `closed` ended at the level of an `emergency` of `regimes`, above `submitted_at` and not above the end of its last phase.
+- Every proposal is over when the last of `regimes` is `emergency`.
 - A proposal that is over ended less than `report_window_blocks` levels before `level`.
 - A vote, a slashed vote and a pending slash are those of a validator.
+- The first of `regimes` is `normal`, of level 0 and of crisis 0. After it, an `emergency` follows a `normal` and is of the next crisis, an `exit` follows an `emergency` and a `normal` an `exit`, of the same crisis; their levels grow, and none is above `level`.
+- `first_block` is present in an `emergency` whose `level` is below the `level` of the state, and in no other regime.
+- `schemes` holds schemes 1, 2 and 3, in this order. Before the first `emergency` of `regimes`, scheme 1 is `active` and schemes 2 and 3 are `emergency_only`; from it on, scheme 1 is `retired` at its level and schemes 2 and 3 are `active`.
+- The `crisis` of `emergency` is the one of the last of `regimes`, plus 1 when that regime is `normal`.
+- An entry of `keys` of scheme 1 is `from` the level of the first `emergency` of `regimes` at most, or is the first of its address, followed by one of scheme 2 at the next level; and one of scheme 2 or 3 is `from` a level above that of the first `emergency`: of scheme 3 for a validator, and of scheme 2 for any other address.
+- Each of `declarations` of `emergency` has a `signed` line of its `level` and its `backup_key` in the `backup_keys` of its address there. Each of `withdrawals` has a `named` line of its `level` and its `new_backup_key`, and a `signed` line of its `backup_key` of that `level` or of one below.
 
-The rules on `contracts`, `nonces` and `keys` are those of the note for addresses and keys (sections 4.5, 6.1 and 6.4), read on a state: an address is an account or a contract and never both, a key is recorded once, and a rotation takes no part of an earlier key of its address. A contract has no key, and so no nonce, since an address that has sent a transaction has a key. A part of the key of another address is not refused, for the reason the note gives (its section 6.4). A schema reads a key as a text (section 9.2): that its ECDSA part passes rule 1 of section 2.6 of the note is checked when the key is recorded, by a transaction or from a genesis (section 9.15).
+The rules on `contracts`, `nonces` and `keys` are those of the note for addresses and keys (sections 4.5, 6.1 and 6.4), read on a state: an address is an account or a contract and never both, a key that signs what records it is recorded once (section 9.14), and a rotation takes no part of an earlier key of its address. A contract has no key, and so no nonce, since an address that has sent a transaction has a key. A part of the key of another address is not refused, for the reason the note gives (its section 6.4). A schema reads a key as a text (section 9.2): that its ECDSA part passes rule 1 of section 2.6 of the note is checked when the key is recorded, by a transaction or from a genesis (section 9.15).
 
 `total_supply` is not a counter kept beside the tables: it is what they add up to. What a block mints enters a balance, what it burns leaves one, and a stake, a delegation or a bond is an amount that left a balance and has not come back. Every amount of a state is therefore a part of its supply, and the supply never passes 2^63 - 1 (section 9.16).
+
+**The regimes.** A network is in one regime at each level: `normal`, in which scheme 1 signs; `emergency`, from the first emergency block of a crisis on; and `exit`, once the validators have left the emergency. `regimes` holds one entry for each passage, with the level from which it holds and the crisis it belongs to, which is the number of the last emergency that has started: 0 before the first. The history only grows, and nothing leaves it: which backup key counts for an address reads it (section 9.31). It never comes back to a regime of a crisis that is over. Its bound is one entry for the genesis and three for each of 1,024 crises. The first emergency block of a crisis is named by `first_block`, which the block after it writes, since no state can name the block that commits to it: it is the checkpoint from which the crisis after it is read.
+
+**The schemes.** `schemes` says which scheme signs: one that is `active` does, one that is `emergency_only` will from the first emergency on, and one that is `retired` signs nothing from the level of its retirement on, `retired_at`. A scheme that is retired never signs again. The status of a scheme at an earlier level is read in the history: what a key of scheme 1 signed below `retired_at` was signed by a scheme that was active, and authorizes nothing any more (section 9.14).
 
 **The treasury.** `treasury_address` holds what the protocol sets aside: its share of each reward, and the half of a lost bond that is not burned. It has no key, and no transaction is sent by it (section 9.16). One thing moves what it holds: a treasury proposal that the validators voted and that a guardian released. It is therefore never a validator, and whoever must sign to spend funds of its own, a foundation for instance, holds another address. It can be the address of a contract, which has no key either, and anyone can send funds to it. Being a contract opens no other way out: the execution of a contract takes nothing from what `treasury_address` holds, whatever its code says.
 
@@ -1298,7 +1328,7 @@ An attestation stays in the state after it is revoked: it can still be one half 
 | `level` | `level` | required | Their level |
 | `round` | `round` | required | Their round |
 
-Two votes of a validator, of the same kind, level and round and for two blocks, are punished once (`slash_consensus_equivocation`, section 9.5), and the entry is what refuses a second report of them, from the block that holds the first. A report of two votes of level `L` is applied at level `L` plus `report_window_blocks` at the latest. The block of that level takes the entry out of the state.
+Two votes of a validator, of the same kind, level and round and for two blocks, are punished once (`slash_consensus_equivocation`, section 9.5), and the entry is what refuses a second report of them, from the block that holds the first. A report of two votes of level `L` is applied at level `L` plus `report_window_blocks` at the latest. The block of that level takes the entry out of the state. A first emergency block takes them all (section 9.35): the votes of before it are hybrid, no report of two of them takes anything from that block on, and there is no second report to refuse. The faults of an emergency are kept in its record instead (section 9.31), so that the list is empty until the network is back in a normal regime.
 
 #### Pending slash
 
@@ -1310,7 +1340,7 @@ Two votes of a validator, of the same kind, level and round and for two blocks, 
 | `due` | `level` | required | The level whose block makes it bite |
 | `ended_from` | `level` | optional | Held by a slash that took one of the last two places of its validator: a delegation that weighed, and stopped at this level or after, answers for it |
 
-A slash that a report asks for waits here `backup_key_delay_blocks` levels, then until the next boundary, `due`, at which it bites (section 9.16). Until then nothing is taken and nobody is paid: the validator keeps its stake and its whole weight, votes and is counted, though the offence is proven. An operator who sees a pending slash against its own validator, for votes that its key never signed, sees the sign of a forged signature while there is still time to act (note, section 6.6): this list is where a node reads it.
+A slash that a report asks for waits here `backup_key_delay_blocks` levels, then until the next boundary, `due`, at which it bites (section 9.16). Until then nothing is taken and nobody is paid: the validator keeps its stake and its whole weight, votes and is counted, though the offence is proven. An operator who sees a pending slash against its own validator, for votes that its key never signed, sees the sign of a forged signature while there is still time to act (note, section 6.6): this list is where a node reads it. A declaration of an emergency by that validator changes nothing here: its slashes wait like those of any other, and bite if no emergency starts. A first emergency block has them all fall (section 9.35).
 
 A validator has 64 pending slashes at most. A report that finds as many fails, records nothing, and can be made again as long as its window is open. What this leaves is a limit: whoever signs with the key of a validator can fill its places, and a true report against that validator fails until one of them bites. The places of another validator are its own.
 
@@ -1335,14 +1365,14 @@ The proposals of a track are a list, in the order in which the chain applied the
 | `submitter` | `address` | required | The validator that submitted it and posted its bond |
 | `payload` | `protocol payload` | required | What it would do |
 | `submitted_at` | `level` | required | The level of the block that recorded it |
-| `phase` | `"submitted"`, `"exploration"`, `"cooldown"`, `"adoption"`, `"activated"` or `"rejected"` | required | Where it stands |
-| `ended_at` | `level` | optional | The level at which it was activated or rejected |
+| `phase` | `"submitted"`, `"exploration"`, `"cooldown"`, `"adoption"`, `"activated"`, `"rejected"` or `"closed"` | required | Where it stands |
+| `ended_at` | `level` | optional | The level at which it was activated, rejected or closed |
 | `exploration_votes` | map of `address` to `"yes"`, `"no"` or `"abstain"`, 0 to 1,024 entries | required | The first vote, by validator |
 | `adoption_votes` | map of `address` to `"yes"`, `"no"` or `"abstain"`, 0 to 1,024 entries | required | The second vote, by validator |
 | `double_votes` | list of 0 to 2,048 `double vote` | required | The validators that voted two ways in a phase |
 | `bond` | `amount` | optional | What it holds until it is over |
 
-- `ended_at` is present exactly when `phase` is `activated` or `rejected`, and `bond` exactly when it is not.
+- `ended_at` is present exactly when `phase` is `activated`, `rejected` or `closed`, and `bond` exactly when it is not.
 - A voter has one double vote in a phase at most, and a vote in that phase.
 
 #### Double vote
@@ -1362,13 +1392,13 @@ The proposals of a track are a list, in the order in which the chain applied the
 | `submitter` | `address` | required | The account that submitted it and posted its bond |
 | `payload` | `treasury payload` | required | Who it would pay, and how much |
 | `submitted_at` | `level` | required | The level of the block that recorded it |
-| `phase` | `"submitted"`, `"voting"`, `"passed"`, `"executed"` or `"rejected"` | required | Where it stands |
-| `ended_at` | `level` | optional | The level at which it was executed or rejected |
+| `phase` | `"submitted"`, `"voting"`, `"passed"`, `"executed"`, `"rejected"` or `"closed"` | required | Where it stands |
+| `ended_at` | `level` | optional | The level at which it was executed, rejected or closed |
 | `votes` | map of `address` to `"yes"`, `"no"` or `"abstain"`, 0 to 1,024 entries | required | The vote, by validator |
 | `released_by` | `address` | optional | The guardian, other than the first, that has released it. Absent while none has |
 | `bond` | `amount` | optional | What it holds until it is over |
 
-- `ended_at` is present exactly when `phase` is `executed` or `rejected`, and `bond` exactly when it is not.
+- `ended_at` is present exactly when `phase` is `executed`, `rejected` or `closed`, and `bond` exactly when it is not.
 - `released_by` is present only when `phase` is `passed`.
 
 A protocol proposal waits, is voted on, rests, and is voted on again. A treasury proposal waits, is voted on once and, when its vote passes, waits again, for a guardian: it is then a payment that waits, in the phase `passed`. The length of each phase is a constant of the network, and a phase ends at a level:
@@ -1385,7 +1415,9 @@ A protocol proposal waits, is voted on, rests, and is voted on again. A treasury
 | treasury | `voting` | the end of `submitted` plus `treasury_vote_blocks` |
 | treasury | `passed` | the end of `voting` plus `treasury_release_blocks` |
 
-The block of the level at which a phase ends moves the proposal on. A proposal that is not over is therefore in the phase of its level. A protocol proposal that is over ended when a vote did. So did a treasury proposal that its vote rejected; one whose vote passed ended in a later block, when a guardian released it or cancelled it, or at the end of `passed`, when none had.
+The block of the level at which a phase ends moves the proposal on. A proposal that is not over is therefore in the phase of its level. But for a proposal that a first emergency block closed, a protocol proposal that is over ended when a vote did. So did a treasury proposal that its vote rejected; one whose vote passed ended in a later block, when a guardian released it or cancelled it, or at the end of `passed`, when none had.
+
+**Closed.** A first emergency block closes every proposal that waits for a decision, on both tracks, in whatever phase it is (section 9.35). What would have decided it, the votes of the validators and the release of a guardian, are signatures of every day, which count for nothing from that block on and which a forger could have made before it. A proposal that is `closed` was neither accepted nor rejected: its bond returns whole to its submitter, nothing it proposed happens, and it can be submitted again once the network has left the emergency. What a vote activated and what a guardian paid before that block stays.
 
 **Votes.** Only a validator votes, `yes`, `no` or `abstain`, and only while a vote of the proposal is open. On the protocol track its first vote of a phase stands. A later vote of that validator in that phase that says something else does not replace it: it is recorded as a double vote, once for that validator and that phase, with the level of the block that holds it, and a `slash_equivocation` (section 9.5) reports it, once. A later vote that says the same thing changes nothing. A double vote is therefore that of a validator that has a vote in the same phase. On the treasury track a later vote replaces the earlier one.
 
@@ -1441,6 +1473,9 @@ The two values of the fee floor are tied too: no transaction pays more than 100 
 | `creations_per_block` | integer, 1 to 2^32 - 1, in a block | required | The most transactions of the kind `originate` a block holds (section 9.18) |
 | `calls_per_block` | integer, 1 to 2^32 - 1, in a block | required | The most transactions of the kind `call` a block holds (section 9.18) |
 | `contract_bytes_per_block` | integer, 1 to 2^32 - 1, in bytes | required | The most bytes the creations and the calls of a block add to the contracts of the state (section 9.18) |
+| `rescue_fee` | `positive amount` | required | What the rescue of an account costs, burned (section 9.36) |
+| `rescues_per_block` | integer, 1 to 2^32 - 1 | required | How many rescues a block holds at most (section 9.36) |
+| `emergency_min_block_seconds` | integer, 1 to 2^32 - 1, in seconds | required | The least time between a block and its parent in an emergency and in the exit from one (section 9.7) |
 
 - `weight_period_blocks` is a multiple of `epoch_blocks`.
 - `weight_period_blocks` is not lower than `epoch_blocks` plus `backup_key_delay_blocks`, nor than `epoch_blocks` plus `declaration_blocks`.
@@ -1451,7 +1486,7 @@ A network fixes these numbers at its genesis and never changes them: no proposal
 
 `guardian_delay_blocks` is how long after a vote only the first guardian can release a payment, and `treasury_release_blocks` the whole wait of that payment. The first is not above the second: past the delay the other guardians can release, in the last block of the wait at the latest.
 
-`backup_key_delay_blocks` is the wait of section 9.14. A rotation is authorized by the hybrid key alone, and the backup key it records counts only that many levels later, so that whoever forges hybrid signatures cannot replace a backup key just before an emergency (note, section 6.4). The value of the note is 1,209,600, about 14 days at one level per second. The schema takes any period: it does not know what a network is for. A genesis with a lower number gives a network whose backup keys are protected for that many levels and no more: a network of tests can want that, a network that holds value cannot. The same wait is the one of the weights: what a hybrid signature does to the weight of a validator, a delegation, its end, or a slash that two of its votes prove, counts only that many levels later, at the boundary that follows (section 9.16). A forged signature is therefore no quicker to move the weights of a network than to replace its backup keys, and one constant says for both how long an operator has to see it. The wait is counted in levels, and a level carries a date (section 9.7).
+`backup_key_delay_blocks` is the wait of section 9.14. Before any emergency, a rotation is authorized by the hybrid key alone, and the backup key it records counts only that many levels later, so that whoever forges hybrid signatures cannot replace a backup key just before an emergency (note, section 6.4). The value of the note is 1,209,600, about 14 days at one level per second. The schema takes any period: it does not know what a network is for. A genesis with a lower number gives a network whose backup keys are protected for that many levels and no more: a network of tests can want that, a network that holds value cannot. The same wait is the one of the weights: what a hybrid signature does to the weight of a validator, a delegation, its end, or a slash that two of its votes prove, counts only that many levels later, at the boundary that follows (section 9.16). A forged signature is therefore no quicker to move the weights of a network than to replace its backup keys, and one constant says for both how long an operator has to see it. The wait is counted in levels, and a level carries a date (section 9.7).
 
 **Boundaries.** A boundary is a level that is a multiple of `weight_period_blocks`. The boundary of a level is the first one that is not below that level plus `backup_key_delay_blocks`: what the block of a level asks of the weights, a delegation, its end or a slash, is done there, and the weights of the consensus move at boundaries alone. Two levels of one period can therefore have two boundaries. The last level whose boundary is the level `b` is `b` less `backup_key_delay_blocks`: what is asked up to that level is done at `b`, and what is asked at the next one a whole period later. A wallet can work that date out before it signs, and should show it. An effect waits `backup_key_delay_blocks` levels at least, and less than one period more. A period is a whole number of epochs, so that a boundary opens an epoch too: the draws are given new weights and a new seed at each epoch, and the weights of the consensus keep a calendar of their own, much slower. It is longer than `backup_key_delay_blocks`, and than `declaration_blocks`, by one epoch at least. These two relations are for the emergency, which no rule here describes; the epoch is a margin and not a guarantee, for two branches that part by less than one epoch. The longer the period, the later a slash bites after its report, by one period at most beyond the wait, and its validator votes with its whole weight until then: a network that holds value has periods of 2,419,200 levels at most (section 9.15). An epoch of a network that holds value lasts 14,400 levels at least (section 9.15), four hours at one level per second: what the choice of a seed gives falls as the epoch grows (section 9.6).
 
@@ -1469,7 +1504,38 @@ With the wait of the note, a period of 1,224,000 levels and a window of 86,400, 
 
 The three bound what a block costs, and price nothing. The fee of a transaction follows its size alone, not what its execution computes, nor what its storage leaves in the state: a price of computation is for a later structure version.
 
+`rescue_fee`, `rescues_per_block` and `emergency_min_block_seconds` are read once an emergency has started. The first is what the rescue of an account costs, burned (section 9.36): a network that holds value fixes it so that a forger who has spread funds over many addresses pays for each one, and an address that holds less, and has not delegated as much, has no rescue. The second bounds the rescues of a block, so that they leave a place to the transactions. The third is the interval of section 9.7 in an emergency and in the exit from one. No vote changes any of them once the genesis is written, and an emergency stops the votes: a network chooses them for the largest set of validators it expects, not for that of its first day.
+
+Two of them have a value to start from, for a network of about a hundred validators at most whose blocks hold 1,048,576 bytes: `rescues_per_block` at 32 and `emergency_min_block_seconds` at 15. The table gives the calculations they come from, on lengths and times measured with the Python modules, on one core of a loaded machine.
+
+| What | Measured | Calculated |
+|---|---|---|
+| A rescue | 21,923 bytes, or 24,761 with the two keys that a first one carries; 1.9 milliseconds to verify | 32 of them: 701,536 to 792,352 bytes, two thirds to three quarters of the block, and 62 milliseconds |
+| 100,000 accounts that pay, with no attacker and with every place taken | | Rescued in 13 hours, at 32 rescues every 15 seconds |
+| A vote of an emergency | A signature of 47,558 characters, 5.7 milliseconds to verify | Two votes of each validator for a block: 9.5 million bytes and 1.14 seconds for 100 validators, 28.5 million bytes and 3.4 seconds for 300 |
+
+The rule behind the second value: the interval is at least four times the time that verifying the votes of a block takes, and long enough for fewer than a million bytes of votes a second. That rule is a choice and not a measurement. It gives 15 seconds up to about 150 validators, and 30 seconds at 300.
+
+A node measures its own times before it relies on these: a client in another language verifies faster.
+
 The sharing of a reward, the weights and the thresholds of a vote and the rates of a slash are not in the state. They are rules of the structure version, written in section 9.17: no proposal changes them. Section 9.16 states the order in which a block applies them.
+
+#### Regime
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `regime` | `"normal"`, `"emergency"` or `"exit"` | required | The regime |
+| `level` | `level` | required | The level from which it holds: for an emergency, that of its first emergency block |
+| `crisis` | integer, 0 to 2^32 - 1 | required | The number of the last emergency that has started |
+| `first_block` | `hash` | optional | The hash of the first emergency block of the crisis |
+
+#### Scheme
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `scheme` | integer, 1 to 255 | required | The number of the scheme (note, section 5) |
+| `status` | `"active"`, `"emergency_only"` or `"retired"` | required | Whether it signs |
+| `retired_at` | `level` | optional | The level from which it signs nothing |
 
 ### 9.13 Accounts and the state trie
 
@@ -1505,20 +1571,46 @@ The vectors of the note fix the two computations on small examples of six or sev
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
 | `from` | `level` | required | The level from which the public key is current |
-| `public_key` | `key` | required | The public key |
-| `backup_key` | `backup_key` | required | The backup key that goes with it (note, section 6.5) |
+| `public_key` | `scheme key` | required | The public key |
+| `backup_key` | `backup_key` | optional | The backup key that goes with it (note, section 6.5) |
 
-The public key that is current at a level is that of the last entry whose `from` is not above that level. The backup key that is current at a level is that of the first entry from its `from`, and that of a later entry only from `backup_key_delay_blocks` levels after its `from`, the constant of the state (section 9.12): the last of those not above that level (note, section 6.4). This is the backup key as rotations give it, and nothing else: what an emergency does to a backup key that still waits when it starts (note, section 6.6) is not a rule of this section. A signature made for level `n` is verified with the key that was current at level `n` (note, section 6.1): the key of the block for what the block holds, an earlier one for a vote quoted as evidence.
+- An entry without `backup_key` holds a key of scheme 2 or 3.
 
-Keys enter the registry in three ways, a public key and a backup key together each time:
+A key of scheme 1 is a key of normal operation. A key of scheme 2 is the key of an account, and a key of scheme 3 that of a validator, once an emergency has retired scheme 1 (section 9.10): a key of FIPS 205, which has no parts. An entry without a backup key is one that a backup key opened: the key that a declaration or a rescue names.
+
+**A key that nothing proves its address to hold.** A first transaction and a rotation are signed by the public key they record. Such a key stands once in the registry, whatever its address, as those of a genesis do (note, section 4.5, rule 6). A declaration and a rescue record keys that sign nothing then: the emergency key that each one names, and the hybrid key that the rescue of an account which has never sent anything carries (section 9.36). Nothing proves that whoever records such a key holds it, so it is compared with the keys of its own address alone. Compared with those of all, it would let whoever sees it in a waiting declaration or rescue record it first and keep its holder out for good: a backup key signs once, and an address is the hash of its hybrid key. It is what the note says of backup keys (its section 6.5). It also lets one owner rescue two addresses that have one backup key, and so one emergency key.
+
+| The regime of the block | Keys recorded by what they sign | Keys recorded without a proof |
+|---|---|---|
+| `normal`, before any emergency | The first key of an account and the new key of a rotation, of scheme 1: compared with every key of the registry, which all signed | None |
+| The first emergency block | None: it holds no transaction | The emergency key of each declaration of D: compared with the keys of its address |
+| `emergency` | None: rotations are stopped, and no key of scheme 1 signs a first transaction | The emergency key of a late declaration and of a rescue: compared with the keys of its address. The hybrid key that a rescue carries: with none, since its address has no key yet |
+| `exit`, and `normal` after it | The new key of a rotation, of scheme 2 or 3, and the first key of an account of scheme 2: compared with the keys of its address, and with those of every address that signed what recorded them | The same as in an emergency, where a block holds a rescue or a declaration |
+
+No key that signs what records it is compared with a key that another address recorded without a proof: whoever sees a rotation that waits could otherwise name its new key first, in a rescue, and make it fail. An entry says by itself which it is. One without a backup key was opened by a declaration or by a rescue. One of scheme 1 `from` a level above that of the first `emergency` was carried by a rescue, since no hybrid signature counts there; one `from` that level itself is that of a rotation of the block before, which the key signed.
+
+Two addresses that have one key are never taken for each other: everything that a key of scheme 2 or 3 signs names the address it signs for, among the bytes that are signed. A validator whose declaration names the key of another one hands its own stake to that one, which votes for it, can have it punished, and withdraws its declaration.
+
+The public key that is current at a level is that of the last entry whose `from` is not above that level. The backup key that is current at a level is that of the first entry from its `from`, and that of a later entry, which a rotation of a key of scheme 1 recorded, only from `backup_key_delay_blocks` levels after its `from`, the constant of the state (section 9.12): the last recorded of those that count at that level (note, section 6.4). A new backup key waits when the key that authorizes its rotation is of a scheme that an emergency can retire, and only then: whoever forged the signatures of that scheme could otherwise replace a backup key before an emergency is declared. The key that authorizes a rotation is that of the entry before it, and when that key is of scheme 2 or 3, which rests on a hash function alone, the backup key is current with the public key it comes with, from its `from`. An entry without a backup key leaves the address without one from its `from`, until a later entry brings one: the backup key that opened it has authorized a declaration or a rescue, and authorizes nothing more, in that crisis or in any after it. This is the backup key as rotations give it, and nothing else: what an emergency does to a backup key that still waits when it starts (note, section 6.6) is not a rule of this section. A signature made for level `n` is verified with the key that was current at level `n` (note, section 6.1): the key of the block for what the block holds, an earlier one for a vote quoted as evidence.
+
+**The scheme that signs.** A signature counts only when the scheme of its key signs for its address at its level, as `regimes` and `schemes` say (section 9.12), and when it is written in the text form of that scheme. Until the first emergency, a key of scheme 1 signs, and a key of scheme 2 or 3 signs nothing. From the level of the first departure on, no signature of scheme 1 counts, in any regime: a key of scheme 3 signs for a validator, and a key of scheme 2 for any other address. A signature of a retired scheme can still be verified with the key of its level, as history, and authorizes nothing more: in a block of a level at which scheme 1 is retired, a report that quotes votes of scheme 1 fails, whatever the level of the votes, and so does the second signature of a `rotate_key` whose new key is of scheme 1. The rule names nothing new: each of these is refused under the name it has when a signature does not verify (sections 9.6, 9.16 and 9.17).
+
+Keys enter the registry in five ways. In the first three a public key and a backup key come together:
 
 1. The genesis records the two keys of each validator, from level 0.
 2. The first transaction of an account carries its two keys, whose hash is the address. They are recorded from the level of that block, and the public key is the one that transaction is verified with. Section 9.16 states, as five rules of a block, when a transaction carries keys and which ones.
-3. A `rotate_key` in the block of level `H` records the new public key and the new backup key with the level `H` + 1: the public key is current from that level, the backup key from `H` + 1 + `backup_key_delay_blocks` (note, section 6.4).
+3. A `rotate_key` in the block of level `H` records the new public key and the new backup key with the level `H` + 1: the public key is current from that level, the backup key from `H` + 1 + `backup_key_delay_blocks` (note, section 6.4) when the key of scheme 1 of its sender authorized the rotation, and from `H` + 1 when a key of scheme 2 or 3 did.
 
-A key is checked before it is recorded (note, section 4.5, rule 4), and nothing ever leaves the registry. The rules of section 9.12 are those of the note, read on a state: the first pair of keys of an address is the one whose hash is the address; a public key stands once in the whole registry; a key of an address takes no part of an earlier key of that address; no address has the same backup key twice, while two addresses may have the same one, since nothing proves that a sender holds the backup key it records (note, section 6.5); and since one rotation of an address takes effect in a block, the last `from` of an address is `level` plus 1 at most.
+In the two others the key of an emergency comes alone, without a backup key, since a backup key has opened it:
 
-**A rotation that fails.** A `rotate_key` fails, and pays its fee, when its new public key is or has been the key of an address, when it takes a part of an earlier key of its sender, when its new backup key is one its sender has had, or when a rotation of its sender is already due at the next level. It records nothing, and the first rotation of an address that succeeds in a block is the one that is applied (note, section 6.4). Section 9.16 states these rules, and one more for the last level there is. A `rotate_key` whose second signature does not verify is another matter: the block that holds it is invalid (section 9.16).
+4. A declaration that an emergency takes records the emergency key it names for its validator, from the level after the block: each of those of D, in the first emergency block, and a late one, in a block after it (section 9.36).
+5. A rescue records the emergency key it names for its account from the level after its block. That of an account which has never sent anything records before it the two keys it carries, whose hash is the address, from the level of its block (section 9.36).
+
+A key is checked before it is recorded (note, section 4.5, rule 4), and nothing ever leaves the registry. The rules of section 9.12 are those of the note, read on a state: the first pair of keys of an address is the one whose hash is the address, a public key of scheme 1 or of scheme 2 with a backup key, since the number of the scheme is hashed with the two; a public key that signs what records it stands once among those of the whole registry; a key of an address takes no part of an earlier key of that address; no address has the same backup key twice, while two addresses may have the same one, since nothing proves that a sender holds the backup key it records (note, section 6.5), and no entry of an address records a backup key that the record of an emergency holds for that address, as one that signed a declaration or that a withdrawal named, before it (section 9.16); and since one rotation of an address takes effect in a block, the last `from` of an address is `level` plus 1 at most.
+
+**A rotation that fails.** A `rotate_key` fails, and pays its fee, when its new public key is one its sender has had, or one that a genesis, a first transaction or a rotation recorded for any address, when it takes a part of an earlier key of its sender, when its new backup key is one its sender has had, in the registry or in the table of backup keys of the record of an emergency (section 9.16), or when a rotation of its sender is already due at the next level. It records nothing, and the first rotation of an address that succeeds in a block is the one that is applied (note, section 6.4). Section 9.16 states these rules, and one more for the last level there is. A `rotate_key` whose second signature does not verify is another matter: the block that holds it is invalid (section 9.16).
+
+**A validator that has declared.** From the level after the block that includes a declaration of a validator (section 9.25) to the block that includes its withdrawal (section 9.26), no hybrid signature of that validator counts, whatever key the registry holds for it: no key verifies a header of it, a message of it, its signature under its address in a certificate, a vote of it that a report quotes, or a transaction of its address, at those levels. One block of those levels is apart, the one that includes the withdrawal: the hybrid signature of its validator counts for that block, for its header, its messages and its certificate (section 9.6), and two votes of that level that it signed are an offence, as those of the next level are (section 9.17). For its transactions the rule holds from the block that includes the declaration itself, which takes the objects it carries before its transactions: a block that includes the declaration of a validator and a transaction of its address is invalid. For the header, the messages and the certificate of that block it does not: its validator signs that block still. The withdrawal gives nothing back to a transaction of that block: a block that includes the withdrawal of a validator whose declaration stood and a transaction of its address is invalid, and its transactions count from the next level. Nothing else of it counts at those levels. A header of it is refused and its round passes; a certificate that holds its signature is refused, and one that needs its weight has no quorum; a block with a transaction of its address is invalid; a report that quotes its votes fails. The state says which declarations and withdrawals blocks have included in its record of an emergency (section 9.12), and only a declaration of the crisis that this record names has this effect. The rule names nothing new: each of these is refused under the name it has when a signature does not verify (sections 9.6, 9.16 and 9.17).
 
 ### 9.15 The genesis and the block of level 0
 
@@ -1537,6 +1629,7 @@ A genesis is the first state of a network, four values that are not in the state
 
 - The `level` of `state` is 0.
 - `nonces`, `contracts`, `delegations`, `delegation_unbonding`, `attestations`, `consensus_slashes`, `pending_slashes` and the two lists of `governance` are empty.
+- `emergency` is the record before the first crisis: crisis 1, no checkpoint before it, and nothing declared, withdrawn, silenced or punished.
 - Each validator has one key, current from level 0.
 - The `draw_seed` of `state` is 48 bytes of zeros.
 - The `draw_bits` of `state` is 48 bytes of zeros.
@@ -1577,7 +1670,7 @@ A block of level `n` takes the state of level `n` - 1 to the state of level `n`.
 
 The steps of a block, in this order:
 
-1. `level` becomes the level of the block. Its transactions see that level. When it is a boundary, a multiple of `weight_period_blocks`, `previous_consensus_set` becomes the `consensus_set` of the state before the block. When it is a multiple of `epoch_blocks`, `draw_weights` is taken again: for each validator, its stake and what the last snapshot, the one of this level when it is a boundary, counts of the delegations to it in the state before the block. They are the weights of the draws of the next epoch, and nothing that the block does is in them.
+1. `level` becomes the level of the block. When it is a boundary, a multiple of `weight_period_blocks`, `previous_consensus_set` becomes the `consensus_set` of the state before the block. When it is a multiple of `epoch_blocks`, `draw_weights` is taken again: for each validator, its stake and what the last snapshot, the one of this level when it is a boundary, counts of the delegations to it in the state before the block. They are the weights of the draws of the next epoch, and nothing that the block does is in them. Then the objects of an emergency that the block carries are judged and recorded, in their order. The transactions of the block see that level, and that record.
 2. The transactions are applied, in the order of the block.
 3. What matures at this level is done, as said below.
 4. The reward of the block is minted and shared (section 9.17).
@@ -1589,6 +1682,16 @@ The steps of a block, in this order:
 
 **The ends of the ranges.** No state holds a number outside its range, so no block writes one. A reward never takes `total_supply` beyond 2^63 - 1: where the full reward would, the block mints what is left under that bound. A sender whose nonce is 2^63 - 1 sends nothing more (below). An operation that would have to write a level above 2^63 - 1, the release of a delegation whose end is asked at one of the last levels for instance, or the slash of an offence reported there, fails. No network reaches these numbers. They are stated so that two clients do the same thing with the same state, whatever it holds.
 
+#### What a block does with the objects of an emergency
+
+A block of normal operation may carry declarations, withdrawals and pairs of declarations (section 9.7). Each object is judged on the state as the objects before it left it, at the level of the block, by the rules of section 9.31, then recorded in the record of an emergency of the state (section 9.31). A block that carries an object that breaks one of those rules is invalid, under the name of that rule, at the place of the object.
+
+- A declaration is recorded with the level of its block and the backup key that signed it, and the table of backup keys takes the line of that key. From the transactions of that block on, no transaction of its validator signed by its hybrid key counts, and from the next level no hybrid signature of it at all (section 9.14). The same declaration, carried again, changes nothing.
+- A withdrawal is recorded with the new backup key it names, which is current from the next level, without the wait of a rotation, with the backup key that signed the declaration it withdraws and with the emergency key that declaration named; a declaration that a block had included keeps its place without its signature. The table of backup keys takes the line of the key that signed, when no block had included the declaration, then the line of the key named. From that level the hybrid signature of its validator counts again for everything it signs, and in the block of the withdrawal for the header, the messages and the certificate of that block alone (section 9.6). The new key signs, from the next level, the declaration of the next sequence: not in the block of the withdrawal, where it is not current yet, and where the key before it has signed the declaration withdrawn and signs no other.
+- A pair of declarations of one backup key silences the emergency key of its validator for the crisis of the pair, which the record keeps with the validator: in that crisis, no declaration, withdrawal or message of the instance of it counts any more. It takes at once 30 parts of 100 of the stake of its validator and of the tranches that back it (section 9.17): the slash of a report waits because whoever forges hybrid signatures can make its proof, and nobody makes with them two signatures of a backup key. All of it is burned, the tenth a report pays its sender included: an object of an emergency has no author to pay.
+
+The canonical JSON of the objects counts with the transactions against `max_block_bytes`. Which objects a proposer carries is the conduct of a node, not a rule of this section. Whoever builds a block takes its objects before any transaction, and leaves out the transactions that they make invalid. It takes every valid withdrawal it holds first, as far as the block has room: the withdrawals of one block count together for its certificate.
+
 #### What a block charges
 
 A block holds only transactions it charges. It is valid only if all of the following hold, each transaction being looked at in the order of the block, on the state as the transactions before it left it:
@@ -1599,7 +1702,7 @@ A block holds only transactions it charges. It is valid only if all of the follo
 - The `nonce` of each transaction is the nonce of its sender when its turn comes: the number of transactions of that sender applied before it. A sender whose nonce is 2^63 - 1 sends nothing more: its nonce could not go up.
 - The sender of each transaction holds its `fee` when its turn comes.
 - No transaction is sent by `treasury_address`.
-- The sender of each transaction has a key: the one `keys` holds for it, in which case the transaction carries no `public_key` and no `backup_key`, or the pair the transaction carries, whose hash is the sender and whose `public_key` no address has had.
+- The sender of each transaction has a key: the one `keys` holds for it, in which case the transaction carries no `public_key` and no `backup_key`, or the pair the transaction carries, whose hash is the sender and whose `public_key` no genesis, no first transaction and no rotation has recorded.
 - Every signature verifies: `signature` with the key of the sender, and in a `rotate_key` `second_signature` with the new key.
 
 A block that breaks one of them is invalid: this is the rule that section 9.1 announced. A transaction that cannot be charged has no place in a block, so every transaction of a block has paid its fee. The proposer of the node builds its blocks that way.
@@ -1616,23 +1719,23 @@ An account that a state funds has no key until it sends: its first transaction c
 - A sender that has a key in `keys` carries none.
 - The hash of the two keys a transaction carries is the address of its sender.
 - Those keys pass the check the note makes of keys before they are recorded (its section 4.5, rule 4).
-- No address has had that `public_key`.
+- No genesis, no first transaction and no rotation has recorded that `public_key`.
 
 A block that breaks one of them is invalid. When they hold, a transaction that carries keys adds an entry to `keys` for its sender: `from` is the level of the block, and the two keys are the ones it carries (section 9.14). They are recorded before the operation is applied and whatever the operation does: a first transaction whose operation fails has recorded its keys, as it has paid its fee. Any kind of transaction can be the first of its account, and that of a guardian can be the release of a payment.
 
-The second rule holds whatever the keys: a sender that has a key carries none, not even its own. The fourth is rule 1 of section 2.6 of the note, on the ECDSA part of the public key: an uncompressed point of P-384. It reads the bytes of the key, and verifies no signature. A backup key has nothing to check but its length, which its text form fixes. The fifth looks at every public key of the registry, the earlier keys of an address among them: a public key that a rotation recorded for another address can no longer be the first public key of an address. It does not look at backup keys: two addresses may have the same one (note, section 6.5). The vectors hold the transactions of a block as the registry sees them, with the registry they leave, or the rule that makes the block invalid and the transaction that breaks it. A transaction that breaks several rules breaks the block all the same: the vectors name the first one, in the order of the list. Their keys are fillers, like every key of these vectors: the ECDSA part of some is a point of the curve and passes the check, and that of others is not.
+The second rule holds whatever the keys: a sender that has a key carries none, not even its own. The fourth is rule 1 of section 2.6 of the note, on the ECDSA part of the public key: an uncompressed point of P-384. It reads the bytes of the key, and verifies no signature. A backup key has nothing to check but its length, which its text form fixes. The fifth looks at every public key of the registry that signed what recorded it (section 9.14), the earlier keys of an address among them: a public key that a rotation recorded for another address can no longer be the first public key of an address. It does not look at backup keys: two addresses may have the same one (note, section 6.5). The vectors hold the transactions of a block as the registry sees them, with the registry they leave, or the rule that makes the block invalid and the transaction that breaks it. A transaction that breaks several rules breaks the block all the same: the vectors name the first one, in the order of the list. Their keys are fillers, like every key of these vectors: the ECDSA part of some is a point of the curve and passes the check, and that of others is not.
 
 #### What a rotation does
 
 A `rotate_key` replaces the two keys of its sender, the public key and the backup key together, and keeps its address (note, section 6.4). A rotation that succeeds in the block of level `H` adds an entry to `keys` for its sender: `from` is `H` + 1, and the two keys are its `new_public_key` and its `new_backup_key` (section 9.14). The key that signs for the sender does not change in that block: every signature of the block of level `H` is verified with the key that is current at level `H`, that of the `rotate_key` itself and those of the transactions its sender sends after it included, and the new key signs from level `H` + 1. The new backup key is current later still, from `H` + 1 + `backup_key_delay_blocks` (section 9.14). Such a transaction is charged like any other, and its operation fails, changing nothing else, unless all of the following hold:
 
-- No address has had its `new_public_key`.
+- Its sender has not had its `new_public_key`, and no genesis, no first transaction and no other rotation has recorded it.
 - That key has neither the ML-DSA part nor the ECDSA part of a key its sender has had.
 - Its sender has not had its `new_backup_key`.
 - No key of its sender is due at the next level.
 - The level from which the new keys are current, the level of the block plus 1, is not above 2^63 - 1.
 
-The first rule looks at every public key of the registry, as the fifth rule of the part before does: the keys of every address, the earlier ones among them, and those the transactions before it recorded in the same block, by a first transaction or by a rotation. The two rules answer each other: a key that a rotation gave to an address can no longer open the account it hashes to, whose first transaction would make its block invalid, and a key that a first transaction recorded can no longer be taken by a rotation, which fails. The second and the third look at the keys of the sender alone: a part of the key of another address is not refused, and neither is the backup key of another address, for the reasons the note gives (its sections 6.4 and 6.5). The fourth is the rule of one rotation in a block: the first rotation of an address that succeeds in a block is applied, and a later one of that address in that block fails. A rotation that failed does not count: its sender can send another one after it, and from the next block on the address can rotate again. The fifth is an end of a range (above): the block of the last level records no key for a level that does not exist.
+The first rule looks at every public key that its sender has had, and, as the fifth rule of the part before does, at every one of the registry that signed what recorded it (section 9.14), whatever its address: the earlier ones among them, and those the transactions before it recorded in the same block, by a first transaction or by a rotation. A key that a declaration or a rescue recorded for another address is not one of them, and makes no rotation fail. The two rules answer each other: a key that a rotation gave to an address can no longer open the account it hashes to, whose first transaction would make its block invalid, and a key that a first transaction recorded can no longer be taken by a rotation, which fails. The second and the third look at the keys of the sender alone: a part of the key of another address is not refused, and neither is the backup key of another address, for the reasons the note gives (its sections 6.4 and 6.5). The third reads the withdrawals of `emergency` as well: a backup key that a withdrawal of the record named for the sender, of any crisis the record keeps, is one its sender has had (section 9.31). The fourth is the rule of one rotation in a block: the first rotation of an address that succeeds in a block is applied, and a later one of that address in that block fails. A rotation that failed does not count: its sender can send another one after it, and from the next block on the address can rotate again. The fifth is an end of a range (above): the block of the last level records no key for a level that does not exist.
 
 Two things are no rule of this list, since they make the block invalid and not the operation fail: the signature of the transaction, which the key that is current makes, and its `second_signature`, which the new key makes over the same bytes in the context `kern.rotate` (the eighth rule of what a block charges). A new public key that does not pass the check the note makes of a key before it is recorded (its section 4.5, rule 4) verifies no signature: a block holds no rotation to such a key. The new backup key signs nothing and proves nothing, and its text form is all there is to check of it.
 
@@ -1843,6 +1946,16 @@ The first rule is that of a `slash_equivocation`, the five after it are those of
 
 Two votes of level `L` are reported in the block of level `L` plus `report_window_blocks` at the latest, which is the block that takes their slashed vote out of the state (section 9.16). A double vote on a proposal is reported for as long: a `slash_equivocation` names no phase, and one that finds two double votes that are not reported reports the first one it still can, so that an old double vote never hides the other. Two claims differ when their canonical JSON does: `true` and 1 are two claims, and the same members written in another order are one. An attestation revoked at the very level at which the other was issued stood at that level, and the two are a contradiction. A report whose slash would take nothing fails, and so does one against a validator that has 64 pending slashes: nothing is marked, nothing waits, and the offence can be reported again. A validator that has 64 pending slashes has no place left, whoever filled them: an offence of it that happened waits for a place as long as its window is open, and cannot be reported after that. Once the block of an offence is over, what answers for it only goes down: a slash that would take nothing when it is reported then would take nothing later. A slash that would hold `ended_from` is looked at with all that it reaches: the last snapshot before it bites is that of the boundary before `due`, and what it will count is known at the report, since it counts no tranche bonded there or later.
 
+**A report against a validator that has declared.** A declaration changes nothing for a report. One of two votes, or of a double vote that the state holds, is made of hybrid signatures, and whoever forges them could have made it in the name of a validator that declares: its slash waits `backup_key_delay_blocks` levels before it takes anything, and a first emergency block has it fall, the true ones with the false ones. A validator that stays declared longer than that wait, with no emergency that starts, is no safer from a forged report than any other. Two votes of a level between the block that includes the declaration and the one that includes its withdrawal are not signed, as a report asks: the hybrid signature of that validator counts for each of the two blocks, and for none between them (section 9.14). Two votes of the level of either block are, since they counted there.
+
+**A report across a departure.** Two reports quote no signature: the double vote of a `slash_equivocation` and the two attestations of a `slash_attestation_equivocation` stand in the state, where transactions wrote them. What a transaction wrote before an emergency was authorized by a signature of every day, and a forger could have made it in the name of an honest validator or of an honest issuer. Such a report fails under one more rule:
+
+> Neither of the two things that a `slash_equivocation` or a `slash_attestation_equivocation` compares dates from before the last departure: the `level` of the double vote, and the `issued_at` of both attestations, are not below the level of the last `emergency` of `regimes`.
+
+It holds against any validator and any issuer, one that has a declaration in D like the others, in the emergency and in every regime after it. No signature stops these two reports after a departure, and nothing else does: this rule is the only gate. The two votes of a double vote are on the same side of a departure, which closes every proposal whose vote is open (section 9.12). `kern/transition.py` names the rule `before_a_departure`, and looks at it after the rules that are those of the report alone, and before those that every report against a validator shares with the others. The vectors give it apart, in `departure_rules`.
+
+An offence that two hybrid votes prove is punished before the departure or never: a slash that still waits there falls (section 9.35). From the first emergency block on, no hybrid signature authorizes anything, a vote that a report quotes included (section 9.14), and the bound is P, the parent of that block (section 9.28): what a block above P took leaves with that block. The evidence of two votes signed by an emergency key (section 9.30) is another object, and holds whether a declaration stands or not.
+
 ### 9.18 A whole block
 
 The vectors of the sections before hold each rule on a part of a state. Those of this section apply whole blocks to whole states: the nine steps of section 9.16 in their order, on a state of section 9.12, with the arithmetic of section 9.17. A block is valid only if the rules of section 9.16 hold and the four following do:
@@ -1856,9 +1969,9 @@ A block that breaks several rules is named by the first one, in this order: its 
 
 The state a block leads to keeps every rule of section 9.12, the one that ties `total_supply` to its tables among them: what a block mints and what it burns is in that sum, and nowhere else. When a block activates a proposal that changes `state_root_function`, the root of its header is computed by the new function: a header commits to the state as the nine steps leave it, and that state names its function.
 
-Each vector gives a state, a block, and the state the block leads to: the members that leave the state and the values put in place, the root of that state, and the pin of its encoding; or the rule that makes the block invalid. The vectors hold an empty block on a first state; the block of a level at which every step has something to do, and the block after it, whose reward reads the parameters the first one activated; a block that changes the function of the state root, and the same block under the root of the old function, which is invalid; reports of offences in the block of a proposer they name; a block in which slashes bite and a delegation stops weighing, and in which a report finds no place for one more slash; a block in which two slashes bite, each on a delegation that it held past its `release_at`, and in which both return; a block in which a slash that holds `ended_from` takes from a delegation bonded after its offence and from one that had stopped weighing before it; a block in which a slash bites and a delegation stops weighing right before it counts a vote and takes a snapshot; transactions of guardians; a supply 100 mukrn under the end of its range, on a first state and in a block that burns before it mints; blocks that are invalid, two of them for one creation or one call more than the constants of their state allow, next to a block at those bounds, and two for a byte more in its contracts, next to blocks at that bound, in one of which the sum goes past it on the way, and blocks whose creation or whose call adds more by itself, and fails; two blocks that are too large and break another rule too, one by the number of its calls and one by the nonces of its transactions, each named by its size; and a chain of eight blocks from a first state whose periods are a few blocks long. That chain holds ten kinds of transactions: the eight whose operation section 9.16 states in its last four parts, a `release_payment` and a `slash_equivocation`. In it accounts send their first transaction with their key, a delegation is made, weighs from a snapshot and stops weighing, a proposal of each track goes from its submission to its end, a vote is sent at the last level of its phase, a vote contradicts another, is reported, and the slash bites at the next boundary, an attestation is recorded and revoked and its bond returns, a contract is created and called, and the first transaction of a guardian releases a payment. Five blocks that a key makes invalid follow, one for each of the five rules of the key a first transaction carries (section 9.16), and then the last of them on a state that makes it valid. Five blocks hold a `rotate_key`: seven rotations in one block, three of which fail, and the block after it, in which an address rotates again; the first transaction of an account that is a `rotate_key`; and a rotation and a first transaction that name the same key, in one order, which makes the block invalid, and in the other, in which the rotation fails. Seven blocks follow on the first state of that chain with every constant at the lowest value of its range (section 9.12): periods and phases of one block, an epoch of one block, a period of the weights of two and a delegation held for three, a bond of an attestation that is held no block at all, and no bond for a proposal. In them the bond of an attestation returns in the block of its revocation, a delegation weighs from the boundary that follows the block that makes it, stops weighing at the one that follows the block that asks for its end and returns three levels later, with what a slash left of it, each vote is open at one level, two guardians release a payment at the one level at which they can, and a slashed vote is recorded and forgotten by one block: the same report finds it later in that block, and at the next level the offence is too old.
+Each vector gives a state, a block, and the state the block leads to: the members that leave the state and the values put in place, the root of that state, and the pin of its encoding; or the rule that makes the block invalid. The vectors hold an empty block on a first state; the block of a level at which every step has something to do, and the block after it, whose reward reads the parameters the first one activated; a block that changes the function of the state root, and the same block under the root of the old function, which is invalid; reports of offences in the block of a proposer they name; a block in which slashes bite and a delegation stops weighing, and in which a report finds no place for one more slash; a block in which two slashes bite, each on a delegation that it held past its `release_at`, and in which both return; a block in which a slash that holds `ended_from` takes from a delegation bonded after its offence and from one that had stopped weighing before it; a block in which a slash bites and a delegation stops weighing right before it counts a vote and takes a snapshot; transactions of guardians; a supply 100 mukrn under the end of its range, on a first state and in a block that burns before it mints; blocks that are invalid, two of them for one creation or one call more than the constants of their state allow, next to a block at those bounds, and two for a byte more in its contracts, next to blocks at that bound, in one of which the sum goes past it on the way, and blocks whose creation or whose call adds more by itself, and fails; two blocks that are too large and break another rule too, one by the number of its calls and one by the nonces of its transactions, each named by its size; and a chain of eight blocks from a first state whose periods are a few blocks long. That chain holds ten kinds of transactions: the eight whose operation section 9.16 states in its last four parts, a `release_payment` and a `slash_equivocation`. In it accounts send their first transaction with their key, a delegation is made, weighs from a snapshot and stops weighing, a proposal of each track goes from its submission to its end, a vote is sent at the last level of its phase, a vote contradicts another, is reported, and the slash bites at the next boundary, an attestation is recorded and revoked and its bond returns, a contract is created and called, and the first transaction of a guardian releases a payment. Five blocks that a key makes invalid follow, one for each of the five rules of the key a first transaction carries (section 9.16), and then the last of them on a state that makes it valid. Six blocks hold a `rotate_key`: seven rotations in one block, three of which fail, and the block after it, in which an address rotates again; the first transaction of an account that is a `rotate_key`; and a rotation and a first transaction that name the same key, in one order, which makes the block invalid, and in the other, in which the rotation fails; and a rotation to the backup key that a withdrawal of its address named, on a state whose record of an emergency holds that withdrawal, which fails. Seven blocks follow on the first state of that chain with every constant at the lowest value of its range (section 9.12): periods and phases of one block, an epoch of one block, a period of the weights of two and a delegation held for three, a bond of an attestation that is held no block at all, and no bond for a proposal. In them the bond of an attestation returns in the block of its revocation, a delegation weighs from the boundary that follows the block that makes it, stops weighing at the one that follows the block that asks for its end and returns three levels later, with what a slash left of it, each vote is open at one level, two guardians release a payment at the one level at which they can, and a slashed vote is recorded and forgotten by one block: the same report finds it later in that block, and at the next level the offence is too old.
 
-The blocks of these vectors hold every kind of transaction. Where a block creates or calls a contract, its vector carries what the language says of it (section 9.16). Like every vector of the schemas they verify no signature, and they do not check what the consensus checks of a block: its parent, and that its proposer is the one the draw names. Nor do they read its moment, whose rule has vectors of its own (section 9.7). Their proposer is a validator.
+The blocks of these vectors hold every kind of transaction. Where a block creates or calls a contract, its vector carries what the language says of it (section 9.16). Like every vector of the schemas they verify no signature, and they do not check what the consensus checks of a block: its parent, and that its proposer is the one the draw names. Nor do they read its moment, whose rule has vectors of its own (section 9.7). None of them carries an object of an emergency: what a block does with those, the first of its steps, is held by whole blocks whose signatures are real (section 9.11). Their proposer is a validator.
 
 ### 9.19 What is hashed outside blocks
 
@@ -1886,7 +1999,7 @@ A batch commits a rollup to a state: the state before, the state after, and the 
 | `sequencer` | `address` | required | The address of the sequencer |
 | `signature` | `signature` | required | The signature of the sequencer |
 
-The hash of a batch is `H("kern.batch", ...)` of the canonical JSON of the batch without its `signature`, and that text is what the sequencer signs, in the context `kern.batch` (note, sections 4.1 and 6.2). The key is the one the registry holds for `sequencer` (section 9.14): a batch carries no key. Like every schema, this one verifies no signature.
+The hash of a batch is `H("kern.batch", ...)` of the canonical JSON of the batch without its `signature`, and that text is what the sequencer signs, in the context `kern.batch` (note, sections 4.1 and 6.2). The key is the one a signature of `sequencer` verifies with at the level at which the batch is read (section 9.14): a batch carries no key. The general rule of the schemes holds for it as for every signature, so a batch of a sequencer whose scheme is retired counts no more, and neither does one of a validator while a declaration of it stands (sections 9.14 and 9.28). Its signature is a hybrid one: a sequencer whose key is built on hash functions signs no batch of this form. Like every schema, this one verifies no signature: `batch_signed` of `kern/transition.py` answers for a batch, a state and a level.
 
 The protocol does not read the transactions of a rollup. `tx_hashes` keeps their order and the schema says nothing more of them, and `tx_data_hash` is a hash the schema does not compute again: the program is not in the batch.
 
@@ -1961,6 +2074,611 @@ A verifier key is what the verifier of Groth16 proofs holds for one circuit: fou
 | `ic` | list of 1 to 257 lists of 2 `field element` | required | Points of the first group, one more than the public inputs |
 
 The identifier of a key is `H("kern.zk_claims.vk", ...)` of its canonical JSON (note, section 4.1). The schema checks the form and the range of each coordinate. Whether a point is on the curve, and in the right subgroup, is checked where a proof is verified, as a signature is: a schema verifies neither.
+
+### 9.24 What an emergency signs and carries
+
+An emergency is the state of a network on which the hybrid signature is no longer trusted ([note](hybrid-signatures.md), section 6.6). This chapter gives the objects that an emergency signs and carries: the declaration of a validator and its withdrawal, the pair of declarations of one backup key, the messages and the certificate of the instance that makes the first emergency block final, that block and its short fingerprint, the evidence of a fault of the instance, and the header, the messages, the certificate and the witness leaves of a block of an emergency after the first. They follow version 8 of the signature profile. No node of this version conducts an emergency: the node judges the declarations, the withdrawals and the pairs of declarations that a block of normal operation carries, and makes none. The objects are written in `kern/emergency.py`, which `kern/schemas.py`, `kern/state.py`, `kern/transition.py` and `kern/ledger.py` import, and which nothing else does ([cryptographic inventory](cryptographic-inventory.md), section 1.7).
+
+What section 9.2 says of every object holds here: canonical JSON, exactly the members of the table, none of them `null`, no default value. A refusal of a form names one of the rules of section 9.4. A key or a signature of an emergency is a key or a signature of FIPS 205, written in the text forms of section 5 of the note: a schema checks the text, and a rule of section 9.31 verifies the signature.
+
+#### Types of an emergency
+
+| Type | JSON | Values |
+|---|---|---|
+| `crisis` | integer | 1 to 2^32 - 1: the number of a crisis, 1 for the first emergency of a network |
+| `sequence` | integer | 0 to 2^32 - 1: the place of a declaration among those of its validator in one crisis |
+| `validator emergency key` | string | `kpk3.` and 64 characters: the one text form of an emergency key of scheme 3, a public key of SLH-DSA-SHAKE-192f |
+| `hash signature` | string | `ksig2.` and 21,632 characters: the one text form of a signature of SLH-DSA-SHAKE-192s, made by a backup key |
+| `validator signature` | string | `ksig3.` and 47,552 characters: the one text form of a signature of SLH-DSA-SHAKE-192f, made by an emergency key of scheme 3 |
+| `header body` | object | A header of section 9.7 without its `signature`: its ten fields, and `emergency_root` when its block carried objects of an emergency, with their types |
+| `object of an emergency` | object | A `declaration`, a `withdrawal` or a `declaration pair`, by its `kind`: what a block of normal operation carries of an emergency (section 9.7) |
+
+#### Bounds of an emergency
+
+| Limit | Value | What it bounds |
+|---|---|---|
+| `instance_certificate_signatures` | 1,024 | The signatures of a certificate of the instance, as those of a certificate (section 9.3) |
+| `first_block_declarations` | 1,024 | The declarations of a first emergency block: one per validator |
+| `first_block_headers` | 16,384 | The headers a first emergency block carries |
+| `record_declarations` | 65 | The declarations of one validator that the record of an emergency keeps: one more than its withdrawals |
+| `record_withdrawals` | 64 | The withdrawals of one validator that the record of an emergency keeps |
+| `record_backup_keys` | 256 | The lines of the table of backup keys of one address |
+| `record_punished` | 16,384 | The punished offences that the record of an emergency keeps |
+| `record_punished_of_one` | 16 | Those of one validator: 1,024 validators, the most that a network has, reach the bound above and never pass it |
+
+### 9.25 The declaration and its anchor
+
+A validator declares an emergency by one object, signed by the backup key that is current for its address and by nothing else, in the context `kern.emergency` (note, section 6.6). It carries no fee and no nonce. It names the emergency key it signs with in the crisis, a key of scheme 3, and the last block its node holds as sure, its anchor.
+
+#### Anchor
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `level` | `level` | required | The level of the block the node of the validator holds as the last sure one |
+| `round` | `round` | required | The round at which the validator endorsed that block, or at which it became final for its node |
+| `block_hash` | `hash` | required | The hash of that block |
+
+#### Declaration
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `kind` | `"declaration"` | required | A declaration |
+| `validator` | `address` | required | The validator that declares |
+| `crisis` | `crisis` | required | The crisis it declares: the one the state gives |
+| `sequence` | `sequence` | required | 0 for its first declaration in the crisis, one more after each of its withdrawals |
+| `anchor` | `anchor` | required | The last block its node holds as sure |
+| `emergency_key` | `validator emergency key` | required | The key of scheme 3 it signs with in this crisis |
+| `signature` | `hash signature` | required | The signature of the backup key that is current for `validator`, in the context `kern.emergency` |
+
+What a declaration signs is the declaration without its `signature`, as canonical JSON. A declaration is named by its validator, its crisis and its sequence: no object of an emergency is named by a hash, and the bytes of a signature are compared nowhere. The tool that declares takes one seed, the backup seed of the validator, which the validator keeps apart from the machine that signs: from it come both the backup key that signs and the emergency key that the declaration names.
+
+### 9.26 The withdrawal, and the pair of declarations
+
+A withdrawal withdraws one declaration before an emergency starts. It is signed by the emergency key that the declaration names, in the context `kern.withdraw`, and it names a new backup key, which is current from the level after the block that includes the withdrawal, without the wait of a rotation: a key of FIPS 205 signs it.
+
+#### Withdrawal
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `kind` | `"withdrawal"` | required | A withdrawal |
+| `validator` | `address` | required | The validator whose declaration is withdrawn |
+| `crisis` | `crisis` | required | The crisis of that declaration |
+| `sequence` | `sequence` | required | Its sequence |
+| `new_backup_key` | `backup_key` | required | The backup key of the validator from the level after the block that includes the withdrawal |
+| `declaration` | `declaration` | required | The declaration it withdraws |
+| `signature` | `validator signature` | required | The signature of the emergency key that `declaration` names, in the context `kern.withdraw` |
+
+- `declaration` has the `validator`, the `crisis` and the `sequence` of the withdrawal.
+
+What a withdrawal signs is the withdrawal without `declaration` and `signature`, as canonical JSON: it names its declaration by its validator, its crisis and its sequence, and is the same withdrawal with any copy of it. It carries the declaration so that a node judges it alone, on a state: the key that signs it is known by the declaration, and counts only if the backup key of the validator signed that declaration. The new backup key signs the declaration of the next sequence of the crisis.
+
+**Destroy the seed of a declaration that is withdrawn.** Whoever holds it can still do two things to its validator, for as long as the crisis lasts. It signs a second declaration with the old backup key: the two make a pair, which takes 30 parts of 100 of the stake once and silences the validator for the crisis. And it holds the emergency key that the old declaration named: if the D of the first emergency block, or a later block, takes the old declaration before the new one, that key is the one of the validator, and whoever holds the seed signs in its place. It does nothing else with it: a vote by an emergency key that the registry does not give the validator is no fault (section 9.30).
+
+**What a withdrawal gives back.** The block that includes it is one its validator signs again: its hybrid signature counts for that block, and from the next level for everything (sections 9.6 and 9.14). While the declarations that stand hold a third of the weights or more, no block becomes final, save one whose withdrawals bring them under a third. A block carries a finite number of withdrawals, as many as `max_block_bytes` holds, each of them 69,895 bytes at most (section 9.31): where it takes more to come under a third, the network starts again by the emergency alone. A withdrawal that is published is not taken back: any block of its crisis may carry it until one has, whatever its validator decides afterwards.
+
+A validator makes 64 withdrawals at most in one crisis (section 9.31), and withdrawals do not end a crisis: its number changes only when the network returns from an emergency. The bound is that of the record, which keeps every withdrawal of the crisis. A validator that has made them all and declares once more is silent in normal operation from then on, until a first emergency block is final: that declaration is not withdrawn.
+
+A return by withdrawals can itself be undone. When the declarations that have been published, withdrawn since or not, have weighed more than two thirds, a first block of the emergency may have gathered endorsements (section 9.27), and it can still become final later, for as long as the crisis is open: the blocks above its parent, those that the withdrawals made final and all that follows them, are then no longer part of the chain. No node of this version votes for a first block of the emergency.
+
+A backup key signs once. Two declarations of one backup key are a fault: they take its authority from the emergency key of their validator, whatever they name.
+
+#### Declaration pair
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `kind` | `"declaration_pair"` | required | Two declarations of one backup key |
+| `backup_key` | `backup_key` | required | The backup key both declarations verify with |
+| `first` | `declaration` | required | One of them |
+| `second` | `declaration` | required | The other |
+
+- `first` and `second` have the same `validator`, and what `first` signs comes before what `second` signs, byte after byte: one pair has one form.
+
+A pair is evidence: it signs nothing, and its two declarations carry the signatures. Two declarations of two sequences, signed by two backup keys, are no pair.
+
+### 9.27 The instance: its messages, its certificate, its proposers
+
+One instance of the consensus makes the first emergency block of a crisis final. Its messages name the crisis, the round and the hash of the block they are for, and no level: the instance is the same whatever the height of the parent of each candidate. They are signed by the emergency key that the declaration of their validator in D names, in the contexts of the messages of the consensus, `kern.propose`, `kern.preendorse` and `kern.endorse`, and their member `crisis`, where a message of the consensus has `level`, sets them apart: no canonical JSON of one is that of the other.
+
+#### Instance vote
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `kind` | `"preendorse"` or `"endorse"` | required | Which of the two votes |
+| `crisis` | `crisis` | required | The crisis of the instance |
+| `round` | `round` | required | The round of the vote |
+| `block_hash` | `hash` | required | The hash of the first emergency block it is for |
+| `validator` | `address` | required | The validator that votes |
+| `valid_round` | `round` | optional | The `valid_round` of the proposal that a pre-endorsement answers. Absent when that proposal has none |
+| `signature` | `validator signature` | required | Its signature, in the context of its kind |
+
+- An endorsement has no `valid_round`, and neither has a certificate of endorsements.
+- `valid_round` is lower than `round`.
+
+#### Instance propose message
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `kind` | `"propose"` | required | A proposal |
+| `crisis` | `crisis` | required | The crisis of the instance |
+| `round` | `round` | required | The round at which the block is proposed |
+| `block_hash` | `hash` | required | The hash of the first emergency block |
+| `validator` | `address` | required | The proposer of that round |
+| `valid_round` | `round` | optional | The round whose pre endorsements justify proposing this block again |
+| `signature` | `validator signature` | required | Its signature, in the context `kern.propose` |
+
+- `valid_round` is lower than `round`.
+
+#### Instance certificate
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `kind` | `"preendorse"` or `"endorse"` | required | The kind of the votes it gathers |
+| `crisis` | `crisis` | required | Their crisis |
+| `round` | `round` | required | Their round |
+| `block_hash` | `hash` | required | The block they are for |
+| `valid_round` | `round` | optional | The one that every pre-endorsement of the certificate signs. Absent when they sign none |
+| `signatures` | map of `address` to `validator signature`, 1 to 1,024 entries | required | For each validator, the signature of its vote |
+
+- An endorsement has no `valid_round`, and neither has a certificate of endorsements.
+- `valid_round` is lower than `round`.
+
+The signature under an address is the one of the instance vote made of the other fields of the certificate, `valid_round` when it has one, and of that address as `validator`. A pre-endorsement of a block proposed again signs the valid round of the proposal it answers, as in a vote of section 9.6. What a message signs is the message without its `signature`, as canonical JSON.
+
+The proposer of round r of the instance of crisis c is the validator at place (crisis - 1 + round) modulo their number in `validators`, the list of the genesis, which every state names in the same order (section 9.12). No weight counts and no hash is drawn. A proposer that has no declaration in D proposes nothing: its turn passes.
+
+### 9.28 The first emergency block, D and its headers
+
+The first emergency block of a crisis names its parent P and its crisis in clear, commits to D, the declarations that start the emergency, by a root, and carries no transaction and no rescue. It carries the headers that link to P the anchors above it.
+
+#### First emergency header
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `version` | integer, 1 | required | The structure version |
+| `profile` | integer, 8 | required | The version of the signature profile |
+| `network_id` | `network` | required | The identifier of the network |
+| `crisis` | `crisis` | required | The number of the crisis |
+| `previous_checkpoint` | `hash` | required | The hash of the checkpoint before: for the first crisis, 96 zeros, as the block of level 0 names no parent |
+| `level` | integer, 1 to 2^63 - 1 | required | The level of P, plus one |
+| `payload_round` | `round` | required | The round of the instance at which this block was first proposed |
+| `timestamp` | `time` | required | When its proposer built it |
+| `parent_hash` | `hash` | required | The hash of P |
+| `state_root` | `hash` | required | The root of the state after the block |
+| `declarations_root` | `hash` | required | The root of D |
+| `headers_root` | `hash` | required | The root of the headers it carries |
+| `weights` | `weights reference` | required | The weight sets the instance counts with |
+| `proposer` | `address` | required | The proposer of the round `payload_round` |
+| `signature` | `validator signature` | required | Its signature, in the context `kern.header`, by the emergency key its declaration in D names |
+
+- `network_id` is the network the header is read on.
+
+#### Weights reference
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `levels` | list of 1 to 64 `level` | required | The levels whose weights the thresholds of the instance hold under, in increasing order |
+| `root` | `hash` | required | The root of the list of those weight sets |
+
+- `levels` grow.
+
+#### First emergency block
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `header` | `first emergency header` | required | The header |
+| `declarations` | list of 1 to 1,024 `joined declaration` | required | D, in the order of the addresses of their validators |
+| `headers` | list of 0 to 16,384 `header body` | required | The headers that link to P the anchors above it, by level, then by hash |
+
+- Each declaration is of the crisis of the header.
+- D holds one declaration of a validator at most, in the order of their addresses.
+- The headers come by level, then by hash, and none twice.
+- `declarations_root` is the root of D, `headers_root` the root of the headers.
+
+Both roots are trees of section 4.4 of the note over the canonical JSON of each object, the signatures of the declarations and the withdrawals joined to them included: they commit to the bytes the block carries, and name nothing. A header without its signature links: its hash is the hash of the block, and it names its parent.
+
+The hash of a first emergency block is `H("kern.block", ...)` of its header without the signature, which is what the proposer signs: the messages of the instance and the block after it name it by that hash, as any block. The two forms of a header do not have the same members, so they never have the same canonical JSON.
+
+#### Joined declaration
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `kind` | `"declaration"` | required | A declaration |
+| `validator` | `address` | required | The validator that declares |
+| `crisis` | `crisis` | required | As in a `declaration` |
+| `sequence` | `sequence` | required | As in a `declaration` |
+| `anchor` | `anchor` | required | As in a `declaration` |
+| `emergency_key` | `validator emergency key` | required | As in a `declaration` |
+| `signature` | `hash signature` | required | As in a `declaration` |
+| `withdrawal` | `withdrawal` | optional | The withdrawal that names the backup key which signs this declaration, when the state it is judged on does not hold it |
+
+- The `validator` of `withdrawal` is the one of the declaration.
+
+**A withdrawal joined to its declaration.** A validator withdraws its declaration, its new backup key signs the next one, and the emergency starts from a P below the block that included the withdrawal: the state after P has not opened the sequence of the new declaration, and the old one is no longer what its validator holds. Its entry in D joins the withdrawal to the new declaration, and stands over that P as over a later one. The declaration is the same with the withdrawal and without it: its backup key does not sign the withdrawal, which its own signature authorizes. All of it is judged on the state after P, the withdrawal first, then the declaration, with the backup key that the withdrawal names (section 9.31).
+
+- An entry joins one withdrawal at most. A validator that has made two withdrawals that the state after P does not hold has no entry over that P.
+- A withdrawal that the state after P holds is not joined: the declaration stands without it.
+- The root of D covers the withdrawal: two first blocks that differ by a withdrawal alone have two hashes.
+- Two withdrawals of one declaration that name two backup keys are no fault. An entry of D can be made with each, and a first block has one of them: a validator judges the block it is given.
+- An entry with its withdrawal is of 91,974 bytes at most, where a declaration alone is of 22,065, and it asks for three verifications of a signature in place of one. A frame of 16,777,216 bytes (section 9.3) has room for 182 of them at their largest, and for 760 declarations alone.
+- What it opens: the validators that withdrew and declared again count in the D of a first block whose P is below their withdrawals. Such a block can leave out the blocks that those withdrawals made final, as section 9.26 says of a return by withdrawals.
+
+### 9.29 The final first block and its short fingerprint
+
+A first emergency block and the certificate that makes it final are one object: the checkpoint from which a new node starts in an emergency.
+
+#### Final first emergency block
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `block` | `first emergency block` | required | A first emergency block |
+| `certificate` | `instance certificate` | required | The endorsements that make it final |
+
+- The certificate is of the kind `endorse`, of the crisis and the hash of the block, at a round that is not lower than `payload_round`.
+
+The short fingerprint of a first emergency block is what an operator reads aloud and compares: the first 20 bytes of its hash in the base32 alphabet of RFC 4648, in lower case, the letters a to z and the digits 2 to 7, 32 characters in eight groups of four separated by a space. The hash holds the network identifier: one fingerprint is of one network.
+
+### 9.30 The evidence of a fault of the instance
+
+A fault of the instance is two votes of one validator, of one kind, of one crisis and of one round, for two first emergency blocks. Two endorsements at two rounds, for two blocks, are no fault. Two votes of a block of an emergency after the first, of one validator, one kind, one level and one round, for two blocks, are a fault in the same way, and an evidence holds them as it holds two votes of the instance (section 9.33).
+
+The two votes of an evidence are by one key, that which `keys` gives the validator at the level of the votes. A vote of the instance is read at the level after the first emergency block, where `keys` gives the key that D names (section 9.31).
+
+#### Emergency evidence
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `kind` | `"emergency_evidence"` | required | Two votes of one validator |
+| `vote_a` | `instance vote` or `emergency vote` | required | One vote |
+| `vote_b` | `instance vote` or `emergency vote` | required | The other |
+
+- A vote that names a level is an `emergency vote`, any other an `instance vote`, and the two votes are of one form.
+- Two instance votes are of one validator, of one kind, of one crisis and of one round, two emergency votes of one validator, of one kind, of one level and of one round, and `vote_a` is for the lower of the two hashes: one pair of votes has one form.
+
+**What this version does not punish.** A validator that has withdrawn a declaration and declared again holds two emergency keys. If it votes for two first emergency blocks with the two, the chain takes nothing from it: no rule tells its two votes from those that a thief of the old seed makes with a true vote of the validator and a false one. Its signatures, its declarations and its withdrawal stay public, and name it to whoever starts the network again after two blocks have become final.
+
+### 9.31 What is judged on a state
+
+A rule of this section reads a state of section 9.12, the state the object is judged on, and what that state retains of the emergency, the record. It names the first rule an object breaks, in the order this section lists for its kind of object: what costs no signature comes first for a first emergency block, then the declaration of its proposer and the signature of its header, and the rest of D last. So whoever sends a block that its proposer did not sign has at most four signatures verified, three for an entry of D with its withdrawal and one for the header, and none of those of the rest of D.
+
+#### Emergency record
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `crisis` | `crisis` | required | The crisis that declarations name: 1 at first |
+| `checkpoint` | `hash` | required | The hash of the checkpoint before this crisis: 96 zeros before the first, the record a genesis holds (section 9.15) |
+| `declarations` | map of `address` to list of 1 to 65 `included declaration` | required | For each validator, the declarations a block included |
+| `withdrawals` | map of `address` to list of 1 to 64 `included withdrawal` | required | For each validator, the withdrawals a block included |
+| `backup_keys` | map of `address` to list of 1 to 256 `backup key line` | required | For each address, the backup keys that signed a declaration a block took or that a withdrawal named, in every crisis |
+| `silenced` | list of 0 to 1,024 `silence` | required | The validators whose emergency key a pair of declarations deprived of its authority, each with the crisis of its pair |
+| `punished` | list of 0 to 16,384 `offence` | required | The faults of the emergency already punished |
+
+- A declaration is kept under the address of its validator.
+- `silenced` names a validator once for a crisis.
+- Each of `declarations` and of `withdrawals` is of the crisis of the record.
+- A declaration has its signature until a withdrawal of the record withdraws it, and none from then on. One declaration of a validator at most has it: the one that stands.
+- The withdrawals of a validator have the sequences 0, 1, 2 and so on, in this order, one of each, each at a level above the one before it. Its declarations come in the order of their sequences, one of each at most, and none has a sequence above the number of its withdrawals: no withdrawal is of a level below that of the declaration it withdraws, and no declaration is of a level below that of the withdrawal of the sequence before its own.
+- The lines of an address come in the order of their levels. At one level there is one line, or a `signed` line then a `named` one, and after the `named` one there can be the `signed` line of the key it names, which signed the declaration that a first emergency block took with the withdrawal joined to it. A level has one `named` line at most, so that no two keys of an address are recorded at one moment.
+
+#### Included declaration
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `level` | `level` | required | The level of the block that included it |
+| `backup_key` | `backup_key` | required | The backup key that signed it |
+| `declaration` | `kept declaration` | required | The declaration: the members of section 9.25, its `signature` as long as it stands |
+
+#### Included withdrawal
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `level` | `level` | required | The level of the block that included it |
+| `crisis` | `crisis` | required | The crisis of the declaration it withdrew |
+| `sequence` | `sequence` | required | The sequence of that declaration |
+| `backup_key` | `backup_key` | required | The backup key that signed that declaration |
+| `emergency_key` | `validator emergency key` | required | The emergency key that declaration named |
+| `new_backup_key` | `backup_key` | required | The backup key it named |
+
+#### Backup key line
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `level` | `level` | required | The level of the block that wrote it |
+| `backup_key` | `backup_key` | required | The backup key |
+| `role` | `"signed"` or `"named"` | required | Whether it signed a declaration that the block took, or a withdrawal of the block named it |
+
+#### Silence
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `validator` | `address` | required | The validator a pair of declarations silenced |
+| `crisis` | `crisis` | required | The crisis of the pair: the silence holds in that crisis, and not in the ones after it |
+
+#### Offence
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `validator` | `address` | required | The validator at fault |
+| `kind` | `"preendorse"` or `"endorse"` | required | The kind of its two votes |
+| `crisis` | `crisis` | optional | Their crisis, for two votes of the instance |
+| `level` | `level` | optional | Their level, for two votes of a block of an emergency after the first |
+| `round` | `round` | required | Their round |
+
+- An offence has a `crisis` or a `level`, and not both.
+
+The record is of one crisis, the one it names: each rule below reads the declarations, the withdrawals, the silences and the faults of that crisis, and those of another count for nothing in it. During an emergency and after the exit from it, the record is still that of its crisis. When the network goes back from the exit to a normal regime, the record passes to the next crisis: its `crisis` is one more, its `checkpoint` is the first emergency block of the crisis that is over, as `regimes` names it (section 9.12), and it holds no declaration, no withdrawal, no silence and no fault.
+
+**The table of backup keys.** The table of backup keys stays through every change of crisis. A state whose record keeps a declaration or a withdrawal without its lines is refused (section 9.12). Each declaration a block takes writes the line of the key that signed it, whether the block includes the declaration or the withdrawal that carries it; each withdrawal writes the line of the key it names. Which backup key counts, has counted or has signed is read in this table and in the key registry, and nowhere else, in the crisis of the record as in those after it. At 256 lines the next one takes the place of the oldest: the table refuses nothing. One crisis writes 129 lines at most for a validator, 64 for the keys its withdrawals name and 65 for the keys that sign its declarations, so that the lines of a crisis never leave during that crisis. What a line that leaves takes with it is the memory of a very old key of the address, which a rotation or a withdrawal could then name again.
+
+The backup key of an address at a level, in an emergency as before and after it: the keys that can count are those the key registry gives, the first entry of an address from its own level and each later one from the end of its wait, when it waits (section 9.14), and those the table holds as named by a withdrawal, each from the level after the block that included it. A key that a rotation recorded, and that did not count yet when the scheme of the key that authorized the rotation was retired, never counts, in any regime after it. An emergency retires a scheme of every day at its first level, the level after P, which `schemes` gives as `retired_at` (section 9.12): neither a key whose wait ends at that level or later counts, nor one recorded at that level. The same holds of a block that took a declaration of the address, included or carried by its withdrawal, which the table keeps: a key that a rotation recorded in that block or before it, and that did not count yet at its level, never counts for that address. The declaration says that the everyday key is broken, and what that key authorized before it was in force counts for nothing. A validator that rotated its keys just before it declared keeps its earlier seed: the key of that rotation never counts, and a withdrawal gives it a new backup key. Of those that count, the one recorded last is the one: a rotation records its key in the block of the rotation, a withdrawal in the block that includes it, before the transactions of that block. An entry of the registry without a backup key is recorded as any other, by the first emergency block or by the block of a rescue, and when it is the one recorded last the address has no backup key. A key that a withdrawal names thus comes before every key that a rotation recorded before the block of that withdrawal, even once the wait of that rotation is over; a rotation recorded in that block or after it follows the rule of a rotation. When none counts, the address has no backup key, and never the key of another. Once a backup key has signed a declaration that a block took, it authorizes nothing new for that address, in that crisis or in any after it, and the declaration it signed stays valid in its crisis.
+
+Each object is judged by its rules, in this order:
+
+- a declaration: `outside_the_validators`, `not_this_crisis`, `after_the_exit`, `silenced`, `wrong_sequence`, `no_backup_key`, `backup_key_spent`, `declared_already`, `wrong_backup_signature`.
+- a withdrawal: `outside_the_validators`, `not_this_crisis`, `in_emergency`, `withdrawals_full`, `withdrawn_already`, `wrong_sequence`, `known_backup_key`, then the rules of its declaration, then `wrong_withdrawal_signature`.
+- a pair of declarations: `outside_the_validators`, `not_this_crisis`, `not_its_backup_key`, `silenced_already`, `wrong_backup_signature`.
+- a message of the instance: `not_this_crisis`, `not_its_block`, `silenced`, `not_its_turn`, `not_in_d`, `wrong_instance_signature`.
+- an evidence: `not_this_crisis`, `punished_already`, `faults_full`, `wrong_instance_signature`.
+- a first emergency block: `not_after_p`, `not_on_p`, `not_this_crisis`, `wrong_checkpoint`, `too_close_to_p`, `not_its_turn`, `not_in_d`, then, for the declaration of its proposer in D, the rules of the withdrawal joined to it when there is one, its own and `known_emergency_key`, then `wrong_first_header_signature`, then the rules of each other declaration of D in its order, as for the first.
+- a final first emergency block: `not_its_certificate`, then the rules of its block, then `silenced`, `not_in_d` for each signer, then `wrong_instance_signature` for each signature.
+
+What each rule holds:
+
+- `outside_the_validators`: the validator of the object is one of `validators`.
+- `not_this_crisis`: its crisis is the one of the record. For a pair of declarations, both name it, in normal operation as in an emergency: a pair of an earlier crisis holds no more. An evidence is judged once the first emergency block of the crisis is final, in the emergency or in the exit from it. Two votes of a block of an emergency after the first name no crisis: their level is one of the crisis, above that of its first emergency block and not above the level of the block that carries their evidence.
+- `after_the_exit`: the last of `regimes` is not `exit` (section 9.12): once the network has left the emergency, no scheme is left for a declaration of that crisis to retire.
+- `silenced`: no pair of declarations has deprived the emergency key of its validator of its authority in the crisis of the record. A pair silences for its own crisis, and not for the ones after it.
+- `wrong_sequence`: the sequence of a declaration, or the one a withdrawal withdraws, is the number of withdrawals of its validator in this crisis that the record holds. Below it, a declaration is withdrawn; above it, no key signs it yet.
+- `no_backup_key`: its validator has a backup key at the level its key is read at. A declaration a block of normal operation includes, or that travels alone, is read at the level after the state. Its backup key is read at the level of P for a declaration of D, judged on the state after P, and at the level after P for a validator whose withdrawal block P included: the new backup key of that withdrawal is then its key, and the declaration of the next sequence, which that key signs, is in D. When a withdrawal is joined to a declaration of D, the state after P with that withdrawal recorded is what the declaration is judged on, and its backup key is the one the withdrawal names, read at no level.
+- `backup_key_spent`: that key has signed no other declaration that a block took, as the table says, in this crisis or in one before it. The same declaration, presented again, is not refused.
+- `declared_already`: the record holds no other declaration of that validator that stands. A validator with no declaration that stands is never refused here, however many it has withdrawn. A block of an emergency after the first asks one more thing by that name, before every other rule of a declaration: the last key that `keys` holds for its validator, at the level of the block or from the next one, is no emergency key (section 9.36).
+- `wrong_backup_signature`: the signature verifies with that key, in the context `kern.emergency`.
+- `in_emergency`: no first emergency block of the crisis is final: the last of `regimes` is `normal` (section 9.12). A withdrawal that a late declaration joins is not asked it (section 9.36).
+- `withdrawals_full`: the record holds fewer than 64 withdrawals of its crisis of the validator of a withdrawal, `record_withdrawals`. At this bound it is the withdrawal that the bound refuses, and never the declaration: a validator that has made its 64 withdrawals declares once more, that declaration is not withdrawn, and it is one of D.
+- `withdrawn_already`: the record holds no withdrawal of that declaration: a second withdrawal of one declaration is refused, and is no fault.
+- `known_backup_key`: the new backup key is no backup key that has counted for the address at a level at most the one the withdrawal is judged at, as for a rotation (note, section 6.4). A key has counted when it was the first entry of the key registry, a key that a rotation recorded, once its wait ended with no departure in it, or at once when it does not wait, or a key that a withdrawal names, from the level at which it counts; the key of a rotation that still waits, or that was waiting when the scheme that authorized it was retired or when a block took a declaration of the address, has not counted, and a key that a rotation has since replaced has counted all the same.
+- `wrong_withdrawal_signature`: the signature verifies with the emergency key the declaration names, in the context `kern.withdraw`.
+- `not_its_backup_key`: the backup key of a pair is one that has counted for its validator at a level at most the one the pair is judged at, the level after the state, as for `known_backup_key`. The key of a rotation that still waits, or that was waiting when the scheme that authorized it was retired or when a block took a declaration of the address, makes no pair. A key that counts no more at that level makes one only when the record holds, of its crisis, a declaration that this key signed: one a block included, or one that a withdrawal withdrew.
+- `silenced_already`: no pair has deprived the emergency key of that validator of its authority in the crisis of the record yet: a fault is punished once.
+- `not_its_block`: a message of the instance names the hash of the first emergency block it is judged with, the block it is for, which the node holds.
+- `not_its_turn`: a proposal, or a first emergency block, is of the proposer of its round (section 9.27).
+- `not_in_d`: its validator, or its proposer, or a signer of its certificate, has a declaration in the D of the first emergency block it is for.
+- `wrong_instance_signature`: each signature of the instance verifies with the emergency key that the declaration of its validator names, in the context of its kind. For an evidence, each vote verifies with the one key that `keys` gives its validator at the level of the vote, a key of scheme 3; a vote of the instance is read at the level after the first emergency block. A vote by another key, such as that of a declaration withdrawn, is no fault, and whoever stole its seed has nobody punished with it. Two votes signed by the keys of two declarations of one sequence, signed by one backup key, make no evidence either. The two declarations are then the fault, and make a pair (section 9.26), which silences their validator for the crisis and slashes it once, however many votes the two keys signed.
+- `punished_already`: the record holds no punished offence of that validator, kind and round, of that crisis for two votes of the instance, or of that level for two votes of a block.
+- `faults_full`: the record holds fewer than 16 punished offences of that validator, `record_punished_of_one`.
+- `not_after_p`: the first emergency block is of the level after P, the level of the state after P plus one.
+- `not_on_p`: its `parent_hash` is the hash of P.
+- `wrong_checkpoint`: its `previous_checkpoint` is the checkpoint of the record.
+- `known_emergency_key`: the validator of a declaration of D, or of one that comes late (section 9.36), has not had the emergency key it names. The block records that key in `keys`, where an address has a key once (section 9.12). It is compared with no key of another address, in `keys` or in D (section 9.14).
+- `wrong_first_header_signature`: its signature verifies with the emergency key that the declaration of its proposer in D names, in the context `kern.header`.
+- `too_close_to_p`: its moment is at least that of P plus `min_block_seconds`, the rule of the cadence (section 9.7).
+- `not_its_certificate`: the certificate of a final first block is of endorsements, of the crisis and the hash of its block, at its payload round or after it.
+
+#### The longest text of each object
+
+A node that receives an object of an emergency alone, from outside, first refuses its bytes `too_long` when they are more than the longest text of its schema, before their nesting is measured and anything is decoded. Each length is a calculation on the canonical JSON of the largest value of the schema: every member at its largest, every list and map at its bound.
+
+| Object | Bytes |
+|---|---|
+| `declaration` | 22,065 |
+| `withdrawal` | 69,895 |
+| `declaration pair` | 44,261 |
+| `instance vote` | 47,860 |
+| `instance propose message` | 47,857 |
+| `instance certificate` | 48,782,548 |
+| `emergency evidence` | 95,785 |
+| `first emergency header` | 49,862 |
+| `first emergency block` | 107,372,270 |
+| `final first emergency block` | 156,154,815 |
+| `emergency record` | 116,366,544 |
+| `emergency header` | 48,374 |
+| `emergency propose message` | 47,865 |
+| `emergency vote` | 47,868 |
+| `emergency certificate` | 48,782,556 |
+| `emergency transaction` | 131,072 |
+
+A message of the instance and a first emergency block are judged on the state after P. These rules do not judge the parent that the declarations of D give, the weight D holds, the thresholds of the instance and the weight sets its header names, nor the root of the state the departure gives: they are rules to come, written with the objects they need. What a block of normal operation does with a declaration, a withdrawal or a pair is said in section 9.16.
+
+### 9.32 Vectors
+
+The vectors of this chapter are the member `emergency` of `kern/profile.json`, with the vectors of the signature profile, of which this chapter is version 8. `tests/emergency_reference.py` builds that member for `tests/profile_reference.py`, from the tables of this chapter and without `kern/emergency.py`: the text forms of an emergency, signatures of each key of an emergency in its contexts, signatures drawn from a fixed seed with their changes of one byte, the objects of a network of four validators with what each signs, the roots, the hash and the short fingerprint of a first emergency block, the proposers of the instance, the header, the messages and the certificate of a block after it with its hash, witness leaves of transactions of an emergency with their root, forms that are refused and objects judged on a state, each with its rule. Every signature is made in the deterministic variant of FIPS 205, so that the file is made again to the byte.
+
+`tests/test_emergency_vectors.py` runs them through `kern.keys` and `kern.emergency`, and the Go program reads them with tables of its own and verifies every signature with its own verification of SLH-DSA, in the command the continuous integration runs on every pull request:
+
+```
+go run profile_check.go profile.json ed25519_edge_cases.json composite_signatures.json
+```
+
+### 9.33 The blocks of an emergency after the first
+
+After the first emergency block, the validators that declared make the blocks of the emergency with the emergency keys of scheme 3 their declarations name. The header, the proposals, the votes and the certificates of those blocks are those of sections 9.6 and 9.7, with the same members in the same order and a `validator signature` where those have a `signature`: what each signs is what the object of normal operation signs, in the same context ([note](hybrid-signatures.md), section 6.2). The hash of such a block is the one of section 9.7, `H("kern.block", ...)` of its header without the signature, and its proposals and its votes name it by that hash. Their member `level` sets them apart from the messages of the instance, which have `crisis` and no `level`, and a first emergency header has members that their header has not: no canonical JSON of one is that of another.
+
+#### Emergency header
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `version` | 1 | required | The structure version |
+| `level` | `level` | required | The height of the block |
+| `payload_round` | `round` | required | The round at which this block was first proposed |
+| `timestamp` | `time` | required | When its proposer built it |
+| `parent_hash` | `hash` | required | The hash of the block of the level before |
+| `state_root` | `hash` | required | The root of the state after the block |
+| `txs_root` | `hash` | required | The root of the identifiers of its transactions |
+| `witness_root` | `hash` | required | The root of their witness leaves |
+| `draw_salt` | `draw salt` | required | 16 bytes that its proposer draws for this block alone, as in a header of section 9.7 |
+| `proposer` | `address` | required | The proposer of the round `payload_round` |
+| `emergency_root` | `hash` | optional | The root of the objects of an emergency the block carries: absent when it carries none |
+| `signature` | `validator signature` | required | The signature of its proposer, in the context `kern.header` |
+
+#### Emergency propose message
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `kind` | `"propose"` | required | A proposal |
+| `level` | `level` | required | The level of the block |
+| `round` | `round` | required | The round at which the block is proposed |
+| `block_hash` | `hash` | required | The hash of the block |
+| `validator` | `address` | required | The proposer of that round |
+| `valid_round` | `round` | optional | The round whose pre-endorsements justify proposing this block again |
+| `signature` | `validator signature` | required | Its signature, in the context `kern.propose` |
+
+- `valid_round` is lower than `round`.
+
+#### Emergency vote
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `kind` | `"preendorse"` or `"endorse"` | required | Which of the two votes |
+| `level` | `level` | required | The level of the block |
+| `round` | `round` | required | The round of the vote |
+| `block_hash` | `hash` | required | The hash of the block |
+| `validator` | `address` | required | The validator that votes |
+| `valid_round` | `round` | optional | The `valid_round` of the proposal that a pre-endorsement answers. Absent when that proposal has none |
+| `signature` | `validator signature` | required | Its signature, in the context of its kind |
+
+- An endorsement has no `valid_round`, and neither has a certificate of endorsements.
+- `valid_round` is lower than `round`.
+
+#### Emergency certificate
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `kind` | `"preendorse"` or `"endorse"` | required | The kind of the votes it gathers |
+| `level` | `level` | required | Their level |
+| `round` | `round` | required | Their round |
+| `block_hash` | `hash` | required | The block they are for |
+| `valid_round` | `round` | optional | The one that every pre-endorsement of the certificate signs. Absent when they sign none |
+| `signatures` | map of `address` to `validator signature`, 1 to 1,024 entries | required | For each validator, the signature of its vote |
+
+- An endorsement has no `valid_round`, and neither has a certificate of endorsements.
+- `valid_round` is lower than `round`.
+
+The signature under an address is the one of the `emergency vote` made of the other fields of the certificate, `valid_round` when it has one, and of that address as `validator`, as in a certificate of section 9.6, and an address stands once.
+
+#### The witness leaf of a transaction of an emergency
+
+A transaction that a key of FIPS 205 signs in an emergency has a witness leaf of its own (note, section 6.3):
+
+```
+leaf = H("kern.witness", transaction_id || flags || [public key || backup key] || signature || [second signature])
+```
+
+`flags` is one byte: bit 0 is set when the transaction carries the two keys of its sender, the public key and then the backup key, as in normal operation; bit 1 when it carries a second signature, that of the new key of a `rotate_key`; bit 2 when its signature is one of SLH-DSA-SHAKE-192s, 16,224 bytes, the parameter set of an emergency key of scheme 2 and of a backup key; bit 3 when it is one of SLH-DSA-SHAKE-192f, 35,664 bytes, by an emergency key of scheme 3. One of bits 2 and 3 is set, and the bits above them are zero. The second signature is of the parameter set of the first. The keys and each signature have fixed lengths, so the leaf has one reading, and a leaf of normal operation, whose bits 2 and 3 are zero, never has its flags. The `witness_root` of a block of an emergency is the root of these leaves, in the order of its transactions, as in section 9.7.
+
+#### The transactions of an emergency
+
+A transaction that a key of an emergency signs is one of section 9.5: the same kinds, the same members and the same bound of 131,072 bytes, what it signs included. Four things differ in its form:
+
+- its `signature`, and the `second_signature` of a `rotate_key`, are signatures of scheme 2, `ksig2.`, or of scheme 3, `ksig3.` (note, section 5);
+- the `new_public_key` of a `rotate_key` is a key of scheme 2, `kpk2.`, or of scheme 3, `kpk3.`;
+- the two signatures of a `rotate_key` are of the scheme of its new public key: an account keeps scheme 2, and a validator scheme 3;
+- it has one kind more, `rescue_key`, whose `params` have one member, `emergency_key`, a key of scheme 2, `kpk2.`, and whose `signature` is `ksig2.`: the backup key of the sender makes it, over what any transaction signs, in the context `kern.rescue` (section 9.36).
+
+#### Emergency block
+
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `header` | `emergency header` | required | Its header |
+| `transactions` | list of transactions of an emergency, any number | required | Its transactions, in the order they are applied |
+| `emergency` | list of 1 or more `object of a block of an emergency` | optional | The objects of an emergency it carries, taken before its transactions |
+
+- The sizes of its transactions, with the canonical JSON of its objects of an emergency, add up to 8,388,608 bytes at most, as in section 9.7.
+- `txs_root` is the root of the identifiers of its transactions, `witness_root` the root of their witness leaves above, and `emergency_root`, present with `emergency`, the root of the canonical JSON of each object, all in the order of their list.
+- It carries one `emergency evidence` against a validator at most.
+
+An object of a block of an emergency is a `joined declaration`, a `declaration pair` or an `emergency evidence`, by its `kind`. No `withdrawal` is one: an emergency that has started is not withdrawn from (section 9.31), and a withdrawal comes there joined to the declaration that follows it (section 9.36). A block of an emergency travels in a frame, as a block of normal operation does, and has no longest text of its own in section 9.31. The frames that carry it are not said here.
+
+An evidence of a fault (section 9.30) holds two emergency votes as it holds two instance votes. The rules of section 9.31 judge both.
+
+These forms do not judge a block on a state. What a block of an emergency admits, with which key each of its signatures verifies and what it does to the state are said in section 9.36. The proposer of a level is the one that the draw of section 9.6 names, on the seed and the weights that the state holds (section 9.35). The weight a certificate holds in an emergency is a rule to come. No node of this version conducts an emergency: none builds, sends or takes one of these blocks.
+
+### 9.34 The regimes, and the passages between them
+
+A network goes from one regime to another by a passage, which adds one entry to `regimes` (section 9.12). The passages are the five lines of this table, and there is no other: the table is closed. Its lines, and the thresholds of the objects that authorize them, change with a version of the clients, and never by a vote. It is written in `kern/continuity.py`.
+
+| Passage | From | To | Authorized by | When | What it does to the schemes |
+|---|---|---|---|---|---|
+| `departure` | `normal` | `emergency` | `final_first_block` | Before any crisis | Retires the scheme of normal operation; schemes 2 and 3 sign |
+| `exit` | `emergency` | `exit` | `exit_votes` | In a crisis | None: schemes 2 and 3 go on signing |
+| `renewal` | `exit` | `normal` | reserved | After an exit | Brings a scheme that no network has had |
+| `replacement` | `normal` | `normal` | reserved | In normal operation | Retires a scheme of normal operation once another has taken its place |
+| `later_departure` | `normal` | `emergency` | `final_first_block` | After a crisis | As `departure`, in a new crisis |
+
+`final_first_block` is a final first emergency block (section 9.29), and `exit_votes` the votes by which the validators leave an emergency. The two lines that are reserved wait for a scheme that does not exist yet: no object of this version authorizes them, and the version of the clients that brings the scheme writes what does.
+
+Whether the table admits a passage is asked of a state, of the regime the passage leads to, of the object that authorizes it, and of the schemes it would retire or make sign. The first rule it breaks refuses it:
+
+- `retired_scheme`: it makes no scheme sign again that `schemes` holds as `retired`.
+- `not_in_the_table`: a line of the table leads from the last of `regimes` to the regime asked, under the authority given, and retires every scheme it is asked to retire.
+- `reserved`: that line is not reserved.
+- `history_full`: `regimes` holds fewer than 3,073 regimes.
+
+What the table refuses by its lines alone: to come back to an earlier regime, from an emergency to normal operation or from an exit to the emergency of the same crisis; a second first emergency block in one crisis; an emergency that a vote of the governance starts, or stops; a scheme retired by its own signatures; and any passage that would retire scheme 2 or 3, since no passage is safe once the hash function is broken. Two more things are no passage:
+
+- The withdrawal of a declaration leads from no regime to another: it is refused once a first emergency block of the crisis is final (`in_emergency`, section 9.31).
+- No passage gives back the quorum once the validators that have not declared weigh more than a third: no line changes who the validators are, or what one of them weighs.
+
+This is one of the guards of a passage. That the object which authorizes it is valid is another, and so are the rules that hold across a passage; what a departure does to the state is said in section 9.35.
+
+### 9.35 What the first emergency block does to the state
+
+A final first emergency block leads from the state after P to the state of the first level of the emergency, the level after P. The table of the passages is asked first (section 9.34), then the rules of the final first block (section 9.31), all on the state after P. The block carries no transaction: what it does is this, in this order.
+
+1. **What waited to weigh, and the level.** What hybrid signatures asked for, and that still waits in the state after P, is cancelled. Every pending slash falls. A delegation whose end is asked stands, without `ends_at`. A tranche that the last snapshot did not count returns to its delegator, and a delegation that keeps none leaves `delegations`. A delegation that a slash held past its `release_at` returns. No weight moves by any of this: what returns was counted by no snapshot. Then `level` is the one of the block.
+2. **The declarations of D.** Each one is recorded in `emergency` as a block of this level included it (section 9.31), with the backup key that signed it, the one its rules read, and the line of that key. A withdrawal joined to it is recorded first, at the same level, with its two lines, and the backup key of the declaration is then the one it names. A declaration that the record holds already, because a block of normal operation included it, stays as it is, with the level of that block.
+3. **The keys of the validators of D.** Each one gains an entry in `keys`: the emergency key its declaration names, `from` the level after the first emergency block, without a backup key. It signs with that key from that level on, the one of the second block of the emergency; no rule reads it in the registry at the level of the first block, whose messages and whose header verify with the keys that D names. The backup key that signed the declaration has authorized it and authorizes nothing more, and the validator has none until a rotation of an emergency key brings one. An entry that a rotation of block P recorded for the level of the first emergency block stays, and signs nothing: its scheme is retired there. After the last level there is, no level comes, and no entry is written.
+4. **What waited for a decision.** Every proposal that is not over is `closed` at that level, `submitted`, `exploration`, `cooldown` and `adoption` on the protocol track, `submitted`, `voting` and `passed` on the treasury track, even when its phase ends there: its votes decide nothing, its bond returns whole to its submitter, and a payment that a guardian had released is not made (section 9.12). What is over stays as it is, with the double votes it notes, which no report takes anything for any more (section 9.17).
+5. **The votes that were punished.** `consensus_slashes` is empty (section 9.12).
+6. **The regimes and the schemes.** `regimes` gains an `emergency` of that level and of the crisis of the record, without `first_block`, which the block after it writes (section 9.12). In `schemes`, scheme 1 is `retired` at that level if it was `active`, and schemes 2 and 3 are `active`.
+7. **The steps of a block.** Steps 3 to 6 and 8 of section 9.16 are done as in any block, with the proposer of the header: the reward, the bonds of attestations and the delegations that return at that level, whatever declaration stands, and what leaves the state. No slash bites and no delegation stops weighing: nothing waits any more.
+8. **The draw.** A first emergency block starts the draw again, as a genesis does: `draw_seed` and `draw_bits` are zeros, and `draw_weights` is `consensus_set`. Whoever could forge the blocks up to P chose the bits that those had written, and both members would carry them. The root of D would be chosen too, by the last validator to declare: a signature can be made again. The weights are those of every validator, and not of those of D alone, so that nobody chooses the order of the proposers by choosing whom D holds: the round of a validator that has not declared passes.
+
+A validator that has no declaration in D keeps its entries in `keys`. They are of a retired scheme and sign nothing; its backup key signs a declaration that a later block can carry.
+
+No weight moves at the departure. `consensus_set` and `previous_consensus_set` are those of the state after P, even when the level of the first emergency block is a boundary, and so is `validators`.
+
+Two things are said by rules to come, with the objects they need: the thresholds that the signers of the certificate hold together, and the root of the state that the header of the first block names. In an emergency, no block takes the snapshot of the weights: no weight moves there but by a slash, which writes it in `consensus_set` itself. The function of `kern/transition.py` that judges a departure, `depart`, says what it has not looked at. No node of this version calls it: none conducts an emergency.
+
+### 9.36 What a block of an emergency does to the state
+
+A block of an emergency after the first does the nine steps of section 9.16 on the state before it, as a block of normal operation does, with what this section says. `apply` and `transition` of `kern/transition.py` take both kinds of block: the last of `regimes` says in which regime they stand.
+
+**Step 1, the level and the objects.** The block after the first emergency block writes `first_block` in the last of `regimes`: the hash of its parent, which no state could name before (section 9.12). The next crisis reads it as its checkpoint. Then the block takes the objects it carries, in their order, each judged by the rules of section 9.31 at the level of the block; an object that breaks a rule makes the block invalid.
+
+- A **declaration** is that of a validator that had none in D. It is recorded as in section 9.16, and its validator gains an entry in `keys`, the emergency key it names, `from` the level after the block, without a backup key: it signs from that level on. A key that its validator has had already is refused, `known_emergency_key`, and that of another one is not (section 9.14). A late declaration may join the withdrawal that names the key which signs it, as an entry of D does, and is judged in the same way. A validator that has an emergency key in `keys`, from this level or the next one, has declared: it neither declares nor withdraws again. This is asked before the rules of section 9.31, `declared_already`: the first declaration of a validator that a block takes, alone or with its withdrawal, is its only one in the crisis, and the declaration withdrawn, the new one and any other are refused after it, in that block as in the next ones. The withdrawal is recorded first, at the level of the block, and the declaration then has the backup key that it names, as in the first emergency block (section 9.35).
+- A **pair of declarations** silences its validator for the crisis, as in section 9.16: from that block on, its transactions included, nothing its emergency key signs counts. It takes what a slash takes, for an offence of the level of the block.
+- An **evidence** of a fault takes at once what a slash takes (section 9.17) from the validator it accuses, for an offence of the level of its two votes, or of the level of the first emergency block for two votes of the instance. The record keeps the fault, which is punished once. No level of it is too old for an evidence: nothing leaves the stake of a validator in an emergency. So nothing leaves the list of the faults either, and each validator has a share of it, 16 of them: whoever signs two votes for as many rounds as it wants, which nothing prevents, fills its own share and no other. After 16 slashes, 0.33 parts in 100 of its stake are left, by a calculation: what comes after takes nothing worth taking.
+
+What a pair or an evidence takes is burned whole: the tenth that a report pays its sender is burned with the rest, since such an object has no author to pay.
+
+**Step 2, the transactions.** No hybrid signature authorizes anything. A transaction verifies with the key that `keys` holds for its sender at the level of the block, of scheme 3 for a validator and of scheme 2 for any other address (section 9.14). An emergency stops the operations on stakes, `delegate_stake` and `undelegate_stake`, on the governance, `governance_propose` and `governance_vote`, those of the guardians, `release_payment` and `cancel_payment`, and `rotate_key`. A block of an emergency that holds one of them is invalid: `not_in_this_regime`. That rule is looked at before any other rule of a transaction: such an operation has no meaning while the emergency lasts, it does not fail as another one could, and nobody pays for it. The transfers, the contracts and the attestations go on. So do the reports of section 9.17, which take nothing for what dates from before the emergency.
+
+**The rescue of an account.** An account signs nothing with its hybrid key once an emergency has started. Its backup key saves it once, by a transaction of the kind `rescue_key` (section 9.33), which names an emergency key of scheme 2: the account signs with that key from the level after the block on. The rescue is open from the first emergency of a network on, without an end: an account that sent nothing during an emergency is rescued after it. No first emergency block holds one, since it holds no transaction. A rescue that breaks one of the following rules makes its block invalid. They are looked at in this order, after `wrong_chain` and `wrong_nonce`, which are those of any transaction, and the rules of the two keys (section 9.16) come after the first of them:
+
+#### The rules of a rescue
+
+- Its sender is not a validator.
+- No key of its sender signs at the level of the block (section 9.14).
+- Its sender has a backup key at the level of the block (section 9.31), or carries it, and no rescue before it in the block is of its sender.
+- Its sender has not had the emergency key it names.
+- The level after the one of the block is not above 2^63 - 1.
+- Its `fee` is `rescue_fee`.
+- The rescues before it in the block are fewer than `rescues_per_block`.
+
+`kern/transition.py` and the vectors name them, in this order, `rescue_of_a_validator`, `rescue_not_needed`, `no_key_for_a_rescue`, `rescue_key_recorded`, `rescue_out_of_range`, `wrong_rescue_fee` and `too_many_rescues`. A rescue of an account that has neither a delegation in force of `rescue_fee` nor that amount in its balance breaks `unpaid_fee`, looked at after `wrong_rescue_fee`. The last thing looked at is its signature, which verifies with that backup key in the context `kern.rescue`, `wrong_signature`: that key signed the rescue, and nothing else makes one. For a validator the declaration is the rescue.
+
+A rescue is for an account whose keys sign nothing. In the exit from an emergency, an account that has rotated its emergency key has a backup key again, and a key that signs: it is not rescued, `rescue_not_needed`, and rotates as on any other day. Without this rule it would be rescued for nothing once for each rotation, for as long as its delegation is in force. An account that loses that new key once the emergency is over is as one that loses its key on any other day: a backup key saves it in a crisis alone. `rescue_key_recorded` is for the crisis that retires a scheme after this one: no state of this version has an account whose last key signs nothing after an emergency key.
+
+An account that has never sent anything is in no entry of `keys`. Its rescue carries its public key and its backup key, as a first transaction does, and the two are checked against the address, which commits to them: nobody rescues an account before the one that holds its keys. They are recorded from the level of the block, and the emergency key from the level after: the hybrid key is there because the address is its hash, and signs nothing. Nothing proves that whoever sends the rescue holds it, and it is compared with no key of the registry: another account that has carried it before locks nobody out (section 9.14).
+
+A rescue costs `rescue_fee` exactly, whatever the floor of the fees, which a vote could have set out of reach. Every rescue names that fee, the most that its account accepts to pay, and the state says what its block takes, when its turn comes. From an account that has a delegation in force of that amount at least, it takes nothing. From any other, the amount leaves the balance of the account and is burned: the proposer receives nothing, so that it gains nothing by a rescue it makes itself, and `total_supply` goes down by what is taken.
+
+The balance of an account that has delegated the price is not read. Anyone can send 1 mukrn to an address: were its balance read, that would be enough to make its rescue pay, or be refused. Nobody but its holder touches a delegation, save for a slash of its validator, which can bring it under the price: its rescue then waits for the balance to hold the price, and its text stays good. A delegation that has ended does not count, and neither does a balance below the price: whoever spread 1 mukrn over a million addresses before the emergency would have a million rescues for nothing. An address that holds less than `rescue_fee`, and has not delegated as much, has no rescue: this is a limit of the rule, which the price of a rescue draws.
+
+The operation of a rescue does not fail. It takes the next nonce of its account, and records the emergency key it names `from` the level after the block, without a backup key: the one that signed has signed once, and the account has none until a rotation brings one. **The order of the rescues.** Which rescues a block takes is no rule of a block. `rescue_order` of `kern/transition.py` gives the order an honest proposer follows. Those that pay and those that cost nothing come in turn, one that pays first: each sort has half of the places, and one that it leaves empty is for the other. The state of the block says which of the two a rescue is, since all name the same fee. Each sort is ordered by what its address held on the state after P, the parent of the first emergency block, the most first: its balance, its delegation, and what of it is on its way back. Then by what it holds on the state of the block, then by address. An honest proposer keeps the state after P for that: whoever fills new addresses once the emergency has started, or carries the key of a rescue that it has seen waiting, passes after those who had something before. A forger that had spread what it holds before the emergency passes before those who hold less, and no further: the rescue stays open, and nobody loses anything by waiting.
+
+Three limits come with that bound. `rescues_per_block` is chosen once, for the largest network expected (section 9.12). It says nothing once `max_block_bytes`, which a vote changes, has been lowered under what that many rescues weigh: the size of the block then bounds them alone. And the price of a rescue is burned, so a proposer gains nothing by taking one, and nothing makes a dishonest one do it.
+
+**Steps 3 to 9.** The reward goes to the proposer of the block, which has declared since it signs, and to its delegators, and the treasury has its share. The bonds of attestations and the delegations that return do so at their level, whatever declaration stands: what they give back waits for the rescue of its account to be spent. No proposal changes phase: a first emergency block has closed them all. What leaves the state leaves it. No snapshot of the weights is taken (section 9.35): at a boundary, `consensus_set` and `previous_consensus_set` stay as they are. The draw goes on: each block writes its bit in `draw_bits`, and a level that is a multiple of `epoch_blocks` takes `draw_weights` at step 1 and `draw_seed` at step 9.
 
 ---
 

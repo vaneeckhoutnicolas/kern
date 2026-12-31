@@ -38,7 +38,7 @@ If you're building **alternative client software** → [API stability spec](api-
 | Attestations | Signed claims with a bond, which a contradiction puts at risk ([attestations](attestations.md)) |
 | EVM | A model of optimistic rollups, outside the chain, with a Mini-EVM ([rollups](rollups.md)) |
 
-Every signature the node makes or checks is a composite of ML-DSA-65 and ECDSA on P-384, valid only if both are. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum computers until one has. The [cryptographic inventory](cryptographic-inventory.md) says what each part of the software uses.
+Every signature the node makes or checks is a composite of ML-DSA-65 and ECDSA on P-384, valid only if both are. One exception: an object of an emergency that a block carries is signed with SLH-DSA, which the node checks and never makes. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum computers until one has. The [cryptographic inventory](cryptographic-inventory.md) says what each part of the software uses.
 
 ---
 
@@ -71,7 +71,7 @@ This documentation follows the code of this repository, a release candidate. No 
 - ✅ Two-track governance, treasury with guardians, slashing of double votes
 - ✅ Bonded delegation, adaptive issuance
 - ✅ Outside the blocks, Mini-EVM with fraud-proof bisection (one program at a time: [what it executes](api-stability.md#28-kvm-evm-rollup-opcode-set), and [its gas](api-stability.md#29-gas-pricing)) and BN254 pairing, through `py_ecc`
-- ✅ 5347 tests passing, none skipped
+- ✅ 6095 tests passing, none skipped
 
 What remains before mainnet (Midgard):
 
@@ -99,7 +99,7 @@ git clone https://github.com/vaneeckhoutnicolas/kern.git
 cd kern
 pip install -e ".[dev]"
 pytest tests/
-# 5347 passed in several minutes
+# 6095 passed in several minutes
 ```
 
 For a multi-node devnet:

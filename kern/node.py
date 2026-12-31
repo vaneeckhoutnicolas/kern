@@ -60,7 +60,7 @@ from . import state as kern_state
 from .bft import (BftEngine, ConsensusMessage, Keyring, MAX_ROUND_DISTANCE, MsgKind,
                   QuorumCertificate, SlashingEvidence)
 from .consensus import BakerConfig, DEFAULT_BLOCK_TIME_S, HeadWatch, moment, round_reached, round_timeout
-from .ledger import (AHEAD, DROP, Clock, GenesisRefused, Ledger, Refused as BlockRefused, Waiting, door,
+from .ledger import (AHEAD, DROP, NOT_COUNTED, Clock, GenesisRefused, Ledger, Refused as BlockRefused, Waiting, door,
                      mempool_pass, proof_rule, read_genesis, verdict, wall_clock)
 from .network import Network, StoredTexts
 from .rpc import build_app, runner as rpc_runner, serve
@@ -115,8 +115,10 @@ SIGNATURE_RULES = (transition.SIGNATURE_RULE, "wrong_header_signature", "wrong_m
 
 def _a_false_signature(rule: Optional[str]) -> bool:
     """Whether a rule, or a reason that starts with its rule, is the one of
-    a signature that does not hold."""
-    return rule is not None and rule.split(":", 1)[0] in SIGNATURE_RULES
+    a signature that does not hold. A transaction whose sender has a
+    declaration that stands is refused by that name, and is not one: nobody
+    looked at its signature (kern.ledger.NOT_COUNTED)."""
+    return rule is not None and rule != NOT_COUNTED and rule.split(":", 1)[0] in SIGNATURE_RULES
 
 
 def _not_judged(what: str, level: int, error: Exception) -> None:
@@ -336,6 +338,13 @@ _NOT_A_CHAIN = ("the stored blocks are not one chain from level 0 to the head. T
                 "a copy of its data directory.")
 
 
+# How load_chain ends when this version does not read the genesis stored.
+_NOT_THIS_GENESIS = ("the node does not start on it. When an earlier version wrote this data "
+                     "directory, its network starts again from a new genesis: run `init` with "
+                     "that one on a new directory. Otherwise it is damaged: synchronise it again "
+                     "from its peers, or restore a copy of it.")
+
+
 def _final_of_row(level: int, text: str, network_id: bytes) -> dict:
     """The final block of a stored row, read as a text received from outside
     (section 9.4) on the network of the genesis: its form, its two roots,
@@ -385,6 +394,9 @@ def _walked(storage: Storage, keep: int) -> _Walked:
             data = text.encode("utf-8") if isinstance(text, str) else bytes(text)
             try:
                 genesis = read_genesis(data)
+            except ValueError as exc:
+                raise Refusal(f"the genesis stored at level 0 cannot be read ({exc}): {_NOT_THIS_GENESIS}") from None
+            try:
                 check_genesis_safety(genesis)
             except ValueError as exc:
                 raise Refusal(f"the genesis stored at level 0 cannot be read ({exc}): {_NOT_A_CHAIN}") from None
@@ -424,11 +436,13 @@ def _signed_under(network_id: bytes, snapshot: Mapping[str, object], finals: Lis
     """The signatures of stored blocks that a restart does not apply again,
     the head of a node stopped cleanly, whose snapshot is at its head: the
     header of each, and every signature of its certificate, verified with
-    the key the registry of the snapshot holds for its signer at the level
-    of the block. The registry keeps every key an address has had, with
-    the level from which it is current (section 9.14), and a signature
-    made for a level is verified with the key current at that level (note,
-    section 6.1).
+    the key of its signer that counted at the level of the block
+    (kern.transition.past_key). The registry keeps every key an address has
+    had, with the level from which it is current (section 9.14), and a
+    signature made for a level is verified with the key current at that
+    level (note, section 6.1). The record of the emergency keeps the levels
+    of the blocks that included a declaration and its withdrawal, between
+    which no signature of a validator counted.
 
     The quorum is not counted: it is read against the validators of the
     state each block was applied to, which the snapshot does not keep. Nor
@@ -438,13 +452,13 @@ def _signed_under(network_id: bytes, snapshot: Mapping[str, object], finals: Lis
     for final in finals:
         header = final["block"]["header"]
         level = header["level"]
-        key = kern_state.current_key(snapshot, header["proposer"], level)
+        key = transition.past_key(snapshot, header["proposer"], level, header["signature"])
         if key is None or not schemas.verify_header(network_id, header, key):
             raise Refusal(f"the header of the stored block {level} carries a signature that does not hold: "
                           f"{_NOT_A_CHAIN}")
         certificate = final["certificate"]
-        for address in certificate["signatures"]:
-            key = kern_state.current_key(snapshot, address, level)
+        for address, signature in certificate["signatures"].items():
+            key = transition.past_key(snapshot, address, level, signature)
             if key is None or not schemas.verify_message(network_id, schemas.vote_of(certificate, address), key):
                 raise Refusal(f"the certificate of the stored block {level} carries a signature of {address} that "
                               f"does not hold: {_NOT_A_CHAIN}")
@@ -800,10 +814,13 @@ class Node:
         # once the clock has caught up.
         self._ahead_kept: Dict[str, dict] = {}
         self._relayed_conflicts: Set[Tuple[int, int]] = set()
-        # The offence that each report of this validator that waits in the
-        # mempool is about, or None for another transaction, by its
-        # identifier (_evidence_with_a_place).
-        self._reported: Dict[str, Optional[Tuple[str, str, int, int]]] = {}
+        # What each report of this validator that waits in the mempool quotes,
+        # or None for another transaction, by its identifier
+        # (_evidence_with_a_place).
+        self._reported: Dict[str, Optional[dict]] = {}
+        # What the last question on the evidence of the engine was asked of,
+        # and the evidence it said that a report can be filed of.
+        self._asked: Tuple[Optional[tuple], List[SlashingEvidence]] = (None, [])
         # (level, round) the engine was last told about.
         self._engine_pos: Tuple[int, int] = (-1, -1)
         # Advisory dedup sets (see MAX_SEEN_ENTRIES note above).
@@ -826,10 +843,13 @@ class Node:
         # What the node says of blocks dated behind its clock (_after_block_applied).
         self._watch = HeadWatch(chain.head["timestamp"], self._last_block_at)
         self._last_sync_request: float = 0.0
+        # Whether a declaration of this validator stands at the level in progress (_say_if_it_signs).
+        self._declared: bool = False
         # Phase E: the signing journal is opened last, once every structure
         # it restores into (the pending blocks) exists.
         if self.bft is not None:
             self._open_signing_journal()
+            self._say_if_it_signs()
 
     # ------------------------------------------------------------ lifecycle
 
@@ -1093,12 +1113,17 @@ class Node:
         if rec.max_round < 0 and not self.journal.blocks(level):
             return
         self._refresh_engine()
-        if self.bft.restore_lock(level, rec.locked_round, rec.locked_hash,
-                                 rec.valid_round, rec.valid_hash, rec.valid_qc, rec.locked_qc, rec.endorsed):
+        held = (level, rec.locked_round, rec.locked_hash, rec.valid_round, rec.valid_hash, rec.valid_qc,
+                rec.locked_qc, rec.endorsed)
+        if self.bft.restore_lock(*held):
             LOG.info("restored the pre-endorsement certificate of round %d at level %d "
                      "from the signing journal", rec.valid_round, level)
         self._round = max(0, rec.max_round)
         self._restore_kept_blocks(level, rec.locked_hash)
+        if self.bft.lifted:
+            # A kept block carries the withdrawal of a declaration: a vote of its validator counts for it, and the
+            # certificate that holds one checks once the block is at hand.
+            self.bft.restore_lock(*held)
         if rec.locked_hash is not None and (level, rec.locked_hash) not in self._pending \
                 and rec.locked_hash not in self._ahead_kept:
             LOG.error("level %d: locked in round %d on a block that this node no longer holds (hash %s): it votes for "
@@ -1170,7 +1195,7 @@ class Node:
                 LOG.warning("kept block at level %d no longer valid: %s", level, rule)
                 continue
             h = self.chain.block_hash(d["header"])
-            self._pending[(level, h)] = d
+            self._hold(level, h, d)
             LOG.info("restored kept block %d (hash %s) from the signing journal", level, h[:12])
 
     def _leave_unjudged(self, what: str, level: int, h: str, error: Exception) -> None:
@@ -1213,6 +1238,36 @@ class Node:
                           block["header"]["level"])
             return False
         return True
+
+    def _say_if_it_signs(self) -> None:
+        """Tell the operator of this validator, once each time, that a
+        declaration of it stands, so that nothing its key signs counts
+        (section 9.14), and that it signs again, from the level after the
+        block that includes the withdrawal. In between its node proposes
+        nothing, votes for nothing but the block that carries that
+        withdrawal, and files no report (kern.bft.Keyring)."""
+        if self.baker is None:
+            return
+        address, level = self.baker.address, self.chain.height + 1
+        declared = (address in self.chain.state["emergency"]["declarations"]
+                    and transition.signing_key(self.chain.state, address, level) is None)
+        if declared == self._declared:
+            return
+        self._declared = declared
+        if declared:
+            LOG.warning("a declaration of this validator stands at level %d: until a block includes its withdrawal "
+                        "nothing that its key signs counts, and it signs no block, no vote and no transaction, save "
+                        "its votes for that block", level)
+        else:
+            LOG.warning("the declaration of this validator is withdrawn: it signs again from level %d on", level)
+
+    def _hold(self, level: int, h: str, block: dict) -> None:
+        """Hold a block of the level in progress that this node judged, and
+        tell the engine whose votes count for it though a declaration of
+        them stands (kern.ledger.Ledger.lifted)."""
+        self._pending[(level, h)] = block
+        if self.bft is not None:
+            self.bft.lift(self.chain.lifted(block))
 
     def _own_address(self) -> Optional[str]:
         return self.baker.address if self.baker is not None else None
@@ -1368,6 +1423,7 @@ class Node:
         self._round = 0
         self._proposed_this_round = False
         self._refresh_engine()
+        self._say_if_it_signs()
         if self.journal is not None:
             # What this validator signed at the level it enters, if its
             # database went back: its lock, its round and its kept blocks.
@@ -1393,7 +1449,7 @@ class Node:
         execution are looked at by their start, which every block meets
         first, whatever its kind.
 
-        Of what the door read, a block changes three things for a
+        Of what the door read, a block changes four things for a
         transaction that it does not hold: the floor, or what the sender
         holds, which its facts say (kern.ledger.verdict); the public keys of
         the registry, for a first transaction that carries one; and the key
@@ -1401,7 +1457,10 @@ class Node:
         that sender leaves then, wherever it stands: the door took each with
         the key that is replaced, and no part of the new one is a part of an
         earlier one (section 9.16), so that not one of them verifies any
-        more. No signature is verified here."""
+        more. And whether the key of a validator signs: from the block that
+        includes its declaration, nothing it signed counts (section 9.14),
+        and all that waits of it leaves, though it sent nothing in that
+        block. No signature is verified here."""
         state = self.chain.state
         kinds = tuple(transition.EXECUTED)
         queued = [row for kind in kinds for row in self.storage.waiting_of_kind(kind)]
@@ -1414,6 +1473,9 @@ class Node:
                     gone += [held.hash_hex for held in self.storage.first_with(entry["public_key"])]
                 if entry["from"] > state["level"]:
                     gone += [held.hash_hex for held in self.storage.waiting_of(sender)]
+        for holder in state["emergency"]["declarations"]:
+            if transition.signing_key(state, holder, state["level"] + 1) is None:
+                gone += [held.hash_hex for held in self.storage.waiting_of(holder)]
         self._drop(gone)
         self._let_go_behind_a_gap()
 
@@ -1577,7 +1639,7 @@ class Node:
                     self._leave_unjudged("a kept block", level, h, error)
                     continue
                 if rule is None:
-                    self._pending[(level, h)] = kept
+                    self._hold(level, h, kept)
                     LOG.info("restored kept block %d (hash %s) from the signing journal", level, h[:12])
                 else:
                     LOG.warning("kept block at level %d no longer valid: %s", level, rule)
@@ -1609,16 +1671,18 @@ class Node:
         level, r = self.chain.height + 1, self._round
         if self.bft.signing_withheld or level <= self.bft.no_signing_through_level:
             return                      # it does not sign at this level: it builds no block to sign there
-        pair = self.baker.keyring.at(self.chain.state, level)
+        proof = self.bft.proposes_again(level, r, lambda block_hash: (level, block_hash) in self._pending)
+        lifted = self.bft.lifted_for(proof.block_hash) if proof is not None else transition.NOBODY
+        pair = self.baker.keyring.at(self.chain.state, level, self.baker.address in lifted.validators)
         if pair is None:
-            LOG.error("not proposing at level %d: this node holds no key that the registry names for %s at "
-                      "that level", level, self.baker.address)
+            if not self._declared:      # said once, with the block of its declaration (_say_if_it_signs)
+                LOG.error("not proposing at level %d: this node holds no key that the registry names for %s at "
+                          "that level", level, self.baker.address)
             self._proposed_this_round = True
             return
         if moment(self.chain, self.clock()) is None:
             return                      # the clock has not reached the earliest moment of the block yet
         self._proposed_this_round = True
-        proof = self.bft.proposes_again(level, r, lambda block_hash: (level, block_hash) in self._pending)
         if proof is not None:
             block, valid_round = self._pending[(level, proof.block_hash)], proof.round
         else:
@@ -1646,7 +1710,7 @@ class Node:
                         "journal", level, r)
             return
         failpoints.hit("after_proposal_signed")
-        self._pending[(level, h)] = block
+        self._hold(level, h, block)
         envelope = self._envelope(block, proposal, proof)
         self._round_proposal.setdefault((level, r), (h, proposal, envelope))
         self._seen_proposals.add((level, r, h, proposal.validator, valid_round))
@@ -1740,10 +1804,10 @@ class Node:
         from .observability import REGISTRY
         address = self.baker.address
         state = self.chain.state
+        ready = self._evidence_with_a_place()
         pair = self.baker.keyring.at(state, state["level"] + 1)
         if pair is None:
-            return
-        ready = self._evidence_with_a_place()
+            return                      # a report it signed would count for nothing: the evidence waits, in its bound
         reports = [self._report(ev.msg_a, ev.msg_b, 0) for ev in ready]
         # A report pays its fee like any transaction, and a transaction whose
         # sender cannot pay is taken by no mempool and removed by every
@@ -1784,45 +1848,53 @@ class Node:
                 LOG.exception("could not submit slashing evidence against %s", ev.offender)
 
     def _evidence_with_a_place(self) -> List[SlashingEvidence]:
-        """The evidence of the engine that a report can be filed of now. A
-        validator has a bounded number of slashes that wait (section 9.12):
-        the chain takes a report beyond them, which fails, `pending_full`,
-        and is paid. The reports of this validator that wait here take their
-        places too, except those of an offence that is slashed already, which
-        fail. The rest stays in the engine: of each validator the latest, as
-        much as it has places. What no block takes any more, its window over,
-        leaves it. This runs at each vote received: a report is read once."""
+        """The evidence of the engine that a report can be filed of now: the
+        chain takes a report that fails, and it is paid. So the node asks
+        what the next block would do of it (kern.transition.reported_next),
+        after the reports of this validator that wait here: a validator has
+        a bounded number of slashes that wait (section 9.12), and those
+        that the block would take have their places first.
+
+        What would fail and can still hold stays in the engine: for want of
+        a place, `pending_full`; and while the block of its level is not
+        final, for a slash that would take nothing, or for two votes that
+        count for blocks which carry the withdrawal of a declaration
+        (section 9.14). Of each validator the latest stays, as much as it
+        has places. The rest leaves: its window is over, its offence is
+        slashed, or nothing answers for it any more. This runs at each vote
+        received, and verifies no signature: a report is read once, and the
+        question is asked again only when what it reads has changed, the
+        head, the reports that wait or the evidence."""
         assert self.bft is not None and self.baker is not None
         state, places = self.chain.state, kern_state.LIMITS["pending_slashes_per_validator"]
-        held = [ev for ev in self.bft.pending_evidence
-                if ev.msg_a.level + state["constants"]["report_window_blocks"] > state["level"]]
-        taken = Counter(slash["validator"] for slash in state["pending_slashes"])
-        if any(taken[ev.offender] < places for ev in held):
-            slashed = {(vote["validator"], vote["kind"], vote["level"], vote["round"])
-                       for vote in state["consensus_slashes"]}
-            read, self._reported = self._reported, {}
-            for row in self.storage.waiting_of(self.baker.address):
-                if row.kind not in ("slash_consensus_equivocation", ""):
-                    continue
-                if row.hash_hex not in read:
-                    tx = row.transaction(self.network_id)
-                    vote = tx["params"]["msg_a"] if tx and tx["kind"] == "slash_consensus_equivocation" else None
-                    read[row.hash_hex] = vote and (vote["validator"], vote["kind"], vote["level"], vote["round"])
-                offence = self._reported[row.hash_hex] = read[row.hash_hex]
-                if offence is not None and offence not in slashed:
-                    taken[offence[0]] += 1
-        ready = []
-        for ev in held:
-            if taken[ev.offender] < places:
-                taken[ev.offender] += 1
-                ready.append(ev)
+        kind, address, held = "slash_consensus_equivocation", self.baker.address, self.bft.pending_evidence
+        read, self._reported = self._reported, {}
+        for row in self.storage.waiting_of(address):
+            if row.kind not in (kind, ""):
+                continue
+            if row.hash_hex not in read:
+                tx = row.transaction(self.network_id)
+                read[row.hash_hex] = tx["params"] if tx and tx["kind"] == kind else None
+            self._reported[row.hash_hex] = read[row.hash_hex]
+        asked = (state["level"], len(state["pending_slashes"]), len(state["consensus_slashes"]),
+                 list(self._reported), held)
+        if asked == self._asked[0]:
+            return self._asked[1]
+        waiting = [params for params in self._reported.values() if params is not None]
+        quoted = [{"msg_a": ev.msg_a.to_dict(), "msg_b": ev.msg_b.to_dict()} for ev in held]
+        reports = [{"sender": address, "kind": kind, "params": params} for params in (*waiting, *quoted)]
+        answers = transition.reported_next(state, reports)[len(waiting):]
+        ready = [ev for ev, answer in zip(held, answers) if answer == "reported"]
         later: Counter[str] = Counter()
         kept = []
-        for ev in reversed([ev for ev in held if ev not in ready]):
-            later[ev.offender] += 1
-            if later[ev.offender] <= places:
-                kept.append(ev)
+        for ev, answer in reversed([*zip(held, answers)]):
+            in_progress = ev.msg_a.level > state["level"]
+            if answer == "pending_full" or in_progress and answer in ("nothing_to_take", transition.EVIDENCE_RULE):
+                later[ev.offender] += 1
+                if later[ev.offender] <= places:
+                    kept.append(ev)
         self.bft.pending_evidence = ready + kept[::-1]
+        self._asked = (*asked[:-1], [*self.bft.pending_evidence]), ready
         return ready
 
     def _report(self, vote_a: ConsensusMessage, vote_b: ConsensusMessage, nonce: int) -> dict:
@@ -1880,7 +1952,7 @@ class Node:
         the proof to its valid round; the level; the PROPOSE message on the
         state before the block, its signer being the proposer of the round
         and its signature that of the key of its level
-        (kern.transition.propose_rule); the first signed proposal of the
+        (kern.ledger.Ledger.propose_rule); the first signed proposal of the
         round is then recorded (a different later one is only evidence);
         the valid round (none for a new payload, whose payload round is then
         the round of the proposal; otherwise the certificate of the
@@ -1927,7 +1999,7 @@ class Node:
             return False
         if not self._in_window(level, r):
             return False
-        rule = transition.propose_rule(self.network_id, self.chain.state, self.chain.head, pmsg.to_dict())
+        rule = self.chain.propose_rule(pmsg.to_dict(), block)
         if rule is not None:
             LOG.warning("proposal at level %d round %d from %s refused: %s", level, r, pmsg.validator, rule)
             return _a_false_signature(rule)
@@ -1974,7 +2046,7 @@ class Node:
                             "valid round %d", level, r, block["header"]["payload_round"], vr)
                 return False
             rule = None if proof is None else proof_rule(self.network_id, self.chain.state, pmsg.to_dict(),
-                                                         proof.to_dict())
+                                                         proof.to_dict(), self.chain.lifted(block))
             if proof is None or rule is not None:
                 LOG.warning("re-proposal at level %d round %d without a valid proof "
                             "for valid round %d", level, r, vr)
@@ -2015,7 +2087,7 @@ class Node:
                 self._invalid_proposals.add((level, h))
                 LOG.warning("invalid proposal at level %d: %s", level, rule)
                 return False
-            self._pending[(level, h)] = block
+            self._hold(level, h, block)
         else:
             # A copy of a block this node validated: what it keeps and relays
             # is the block it validated, whatever header signature the copy
@@ -2084,7 +2156,7 @@ class Node:
             return False
         if not self.bft.wants(msg):
             return await self._take_vote_from_afar(msg)
-        if not msg.signed_by(self.network_id, self.chain.state):
+        if not msg.signed_by(self.network_id, self.chain.state, self.bft.lifted_for(msg.block_hash)):
             return msg.level == self.chain.height + 1
         await self._ingest_consensus(msg, from_wire=True)
         return False
@@ -2102,7 +2174,7 @@ class Node:
         farthest = round_reached(base, self.clock() - int(self.chain.head["timestamp"])) + MAX_ROUND_DISTANCE
         if self.stopping or not self.bft.wants_from_afar(msg, now, base, farthest):
             return False
-        if not msg.signed_by(self.network_id, self.chain.state):
+        if not msg.signed_by(self.network_id, self.chain.state, self.bft.lifted_for(msg.block_hash)):
             return True
         self.bft.take_from_afar(msg, now)
         if self.network:

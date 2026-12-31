@@ -127,8 +127,10 @@ def test_the_module_has_the_functions_of_the_reference_under_their_names():
     for name, theirs in RULES.items():
         assert getattr(transition, name) == tuple(theirs), name
     assert transition.SIGNATURE_RULE == "wrong_signature" and transition.EVIDENCE_RULE == "votes_not_signed"
+    assert ["before_a_departure"] == [transition.DEPARTURE_RULE] == list(sch.DEPARTURE_RULES)
     named = {rule for theirs in RULES.values() for rule in theirs}
-    assert not {transition.SIGNATURE_RULE, transition.EVIDENCE_RULE} & (named | set(schemas.RULES))
+    apart = {transition.SIGNATURE_RULE, transition.EVIDENCE_RULE, transition.DEPARTURE_RULE}
+    assert not apart & (named | set(schemas.RULES))
     assert transition.CLOCK_SECONDS == sch.CLOCK_SECONDS == 10
     assert (transition.MILLION, transition.YEAR_MS) == (sch.MILLION, sch.YEAR_MS) == (10**6, 31_557_600_000)
     assert transition.DEFAULTS == sch.DEFAULTS and "address" not in transition.DEFAULTS
@@ -148,7 +150,10 @@ def test_the_module_reads_neither_the_reference_nor_a_file():
         elif isinstance(node, ast.ImportFrom):
             imported.setdefault("." * node.level + (node.module or ""), set()).update(a.name for a in node.names)
     assert set(imported) == {"__future__", "bisect", "copy", "math", "typing", ".", ".skald.typecheck"}
-    assert imported["."] == {"keys", "schemas", "skald", "state"} and imported[".skald.typecheck"] == {"type_check"}
+    # kern.emergency says which validators sign nothing while a declaration of them stands, and kern.continuity
+    # which scheme signs at a level (section 9.14).
+    assert imported["."] == {"continuity", "emergency", "keys", "schemas", "skald", "state"}
+    assert imported[".skald.typecheck"] == {"type_check"}
     assert "open(" not in source and "import_module" not in source and "__import__" not in source
     assert "schema_reference" not in source and "schema_vectors" not in source and "profile_reference" not in source
     # No clock, no randomness and nothing of the process: what it answers depends on what it is given.
@@ -195,7 +200,7 @@ def test_the_key_a_first_transaction_carries_is_recorded_as_the_vectors_say(read
         else:
             assert answer == {"valid": True, "keys": vectors.expand(record["then"])["keys"]}, record["why"]
         assert (before, sent) == kept, record["why"]
-    assert set(seen) == set(transition.KEY_RULES) and len(FILE["first_transactions"]) == 22
+    assert set(seen) == set(transition.KEY_RULES) and len(FILE["first_transactions"]) == 24
 
 
 def test_what_a_rotation_does_is_what_the_vectors_say(read):
@@ -207,8 +212,8 @@ def test_what_a_rotation_does_is_what_the_vectors_say(read):
         assert answer == vectors.expand(record["then"]) == sch.rotate(NETWORK, before, sent), record["why"]
         assert (before, sent) == kept, record["why"]
         seen.update(answer["did"])
-    assert set(seen) == {"rotated"} | set(transition.ROTATING_RULES) and len(FILE["rotations"]) == 23
-    assert seen == {"rotated": 15, "key_recorded": 6, "earlier_part": 5, "earlier_backup_key": 3,
+    assert set(seen) == {"rotated"} | set(transition.ROTATING_RULES) and len(FILE["rotations"]) == 27
+    assert seen == {"rotated": 16, "key_recorded": 7, "earlier_part": 5, "earlier_backup_key": 5,
                     "rotated_already": 1, "level_out_of_range": 1}
     # What no block holds is refused loudly, as the reference refuses it: a sender that has no key at all, and
     # a new key that passes no check, whose second signature could verify nothing.
@@ -380,7 +385,8 @@ def test_the_arithmetic_of_a_block_is_what_the_vectors_say():
         assert answer == record["then"] == sch.slash(*given), record["why"]
         assert (record["before"], record["operations"]) == given, record["why"]
         seen.update(answer["did"])
-    assert set(seen) == {"slashed", "reported"} | set(transition.SLASH_RULES) and len(FILE["slashes"]) == 73
+    assert set(seen) == {"slashed", "reported", transition.DEPARTURE_RULE} | set(transition.SLASH_RULES)
+    assert len(FILE["slashes"]) == 79
     # No number is cut to 64 bits on the way: the vectors hold supplies near the end of the range.
     assert max(record["before"]["total_supply"] for record in FILE["rewards"]) == INT_MAX
     assert any(record["before"]["total_supply"] * 10**6 > 2**64 for record in FILE["rewards"])
@@ -401,7 +407,8 @@ def test_votes_nobody_signed_make_a_report_fail_after_the_five_rules_of_its_kind
     seen: Counter = Counter()
     for record in FILE["slashes"]:
         before = record["before"]
-        tables = _same({name: before[name] for name in transition.SLASHED_TABLES})
+        tables = _same({name: before[name] for name in (*transition.SLASHED_TABLES, "emergency", "regimes")
+                        if name in before})
         for operation, did in zip(record["operations"], record["then"]["did"]):
             given = lambda found, operation=operation: (                                      # noqa: E731
                 found, found["protocol"], before["level"], before, transition._Backers(found), operation)
@@ -652,7 +659,7 @@ def test_a_whole_block_leads_to_the_state_and_to_the_root_the_vectors_give(read)
         assert spoken.language == language, record["why"]
         spoken_of += bool(language)
         kinds |= {tx["kind"] for tx in block["transactions"]}
-    assert len(FILE["transitions"]) == 58 and kinds == set(schemas.KINDS) and spoken_of == 7
+    assert len(FILE["transitions"]) == 59 and kinds == set(schemas.KINDS) and spoken_of == 7
     assert invalid == {"wrong_level": 2, "wrong_state_root": 2, "wrong_nonce": 1, "block_too_large": 3,
                        "too_many_executions": 2, "contracts_grow_too_much": 1, "key_missing": 1,
                        "key_carried_again": 1, "key_of_another": 1,
@@ -682,7 +689,7 @@ def test_the_signatures_of_a_block_are_verified_unless_a_caller_gives_another_ve
         else:
             assert answer == {"valid": False, "rule": "wrong_signature", "at": 0}, record["why"]
             answers["wrong_signature"] += 1
-    assert answers == {"no signature to look at": 22, "an earlier rule": 4, "wrong_signature": 32}
+    assert answers == {"no signature to look at": 22, "an earlier rule": 4, "wrong_signature": 33}
 
 
 # The order in which the rules that make a block invalid are looked at, for one transaction.
@@ -883,7 +890,7 @@ def test_the_two_rules_of_the_moment_bound_a_clock_from_the_date_a_block_carries
     assert transition.cadence(before["constants"], parent, {**block["header"], "timestamp": 0}) == "too_soon"
     said = " ".join((transition.__doc__ or "").split())
     assert "Nor does `apply` read the moment of a block" in said
-    assert "The rule of validity that ties that moment to the one of its parent is held by `cadence`" in said
+    assert "The rule of validity that ties that moment to the one of its parent is held by `cadence_of`" in said
 
 
 # ---------------------------------------------------------------------------

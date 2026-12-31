@@ -34,18 +34,26 @@ import chain_v1
 import identities_v1
 import schema_vectors as sv
 import signed_vectors
-from kern import keys, schemas, transition
+from kern import emergency, keys, schemas, transition
 from kern import state as kern_state
 
 ROOT = Path(__file__).resolve().parent.parent
 FILE = signed_vectors.FILE
 NETWORK = signed_vectors.NETWORK
+# The rules of section 9.31 that an object of a block can break, each in a block that it alone refuses, the last one in
+# a block of an emergency; the others are of the instance, or of an object that no such block carries.
+CARRIED = {"outside_the_validators", "not_this_crisis", "after_the_exit", "silenced", "wrong_sequence", "no_backup_key",
+           "backup_key_spent", "declared_already", "wrong_backup_signature", "withdrawals_full",
+           "withdrawn_already", "known_backup_key", "wrong_withdrawal_signature", "not_its_backup_key",
+           "silenced_already"}
+# The rules of a form that a block of another form than that of its regime breaks (section 9.33), and how often.
+UNFORMED = {"bad_signature": 2, "bad_text": 1, "bad_key": 1}
 CONSENSUS_FAMILIES = ("headers", "proposals", "votes", "certificates", "final_blocks", "state_before")
 
 
 @pytest.fixture(scope="module")
 def document() -> dict:
-    return json.loads(FILE.read_text(encoding="utf-8"))
+    return signed_vectors.read()
 
 
 def _parent(document: dict, vector: dict) -> dict:
@@ -60,6 +68,15 @@ def _parent(document: dict, vector: dict) -> dict:
     else:
         schemas.check("header", vector["parent"], NETWORK)
     return vector["parent"]
+
+
+def _with_its_block(document: dict, vector: dict) -> transition.Lifted:
+    """What the block a vector is judged with gives back (section 9.6): the whole block at the place it names."""
+    if "with_block" not in vector:
+        return transition.NOBODY
+    whole = document["blocks"][vector["with_block"]]
+    assert whole["from"] == vector["state"], vector["why"]
+    return transition.lifted_by(NETWORK, document["states"][vector["state"]], whole["block"])
 
 
 class _Votes(transition.Verifier):
@@ -79,6 +96,7 @@ def _without_signatures(value: dict, tx: dict) -> Any:
     read: the engine of section 9.17, `slash`."""
     tables = {name: value[name] for name in transition.SLASHED_TABLES if name != "protocol"}
     tables.update(level=value["level"] + 1, protocol=value["governance"]["protocol"],
+                  regimes=value["regimes"],
                   **{name: value["constants"][name] for name in ("report_window_blocks", "weight_period_blocks",
                                                                  "backup_key_delay_blocks")})
     return transition.slash(tables, [{"sender": tx["sender"], "kind": tx["kind"], "params": tx["params"]}])["did"][0]
@@ -103,7 +121,31 @@ def test_the_file_is_what_its_program_writes_from_the_signatures_it_holds(docume
     The Go program makes its half of the signatures again (`-signed`)."""
     rebuilt = signed_vectors.build(document["fee_floor"], {program: signed_vectors.Replay(document, program)
                                                             for program in signed_vectors.PROGRAMS})
-    assert json.dumps(rebuilt, indent=1, ensure_ascii=False) + "\n" == FILE.read_text(encoding="utf-8")
+    assert signed_vectors.written(signed_vectors.shortened(rebuilt)) == FILE.read_text(encoding="utf-8")
+
+
+def test_a_long_text_that_the_file_repeats_stands_once_and_every_other_one_in_its_place(document):
+    """The short form gives the document back to the byte, and holds no
+    text for nothing: each one is long, held once, and named twice or
+    more."""
+    short = json.loads(FILE.read_text(encoding="utf-8"))
+    texts, named, long = short.pop("texts"), Counter(), Counter()
+
+    def seen(text: str) -> str:
+        if text.startswith("@"):
+            named[text] += 1
+        elif len(text) > signed_vectors.LONG_TEXT:
+            long[text] += 1
+        return text
+
+    signed_vectors._changed_texts(short, seen)
+    assert set(named) == {f"@{place}" for place in range(len(texts))} and min(named.values()) >= 2
+    assert len(set(texts)) == len(texts) and min(len(text) for text in texts) > signed_vectors.LONG_TEXT
+    assert set(long.values()) == {1} and not set(long) & set(texts)
+    assert signed_vectors.expanded({**short, "texts": texts}) == document
+    assert signed_vectors.shortened(document) == {**short, "texts": texts}
+    with pytest.raises(ValueError):
+        signed_vectors.shortened({**document, "description": "@0"})
 
 
 def test_the_document_the_ci_and_the_program_that_builds_the_file_run_the_go_program_on_it():
@@ -189,17 +231,52 @@ def test_every_state_is_a_state_with_the_fee_floor_of_the_file_turned_on(documen
 # What a block does, its signatures verified (section 9.16)
 # ---------------------------------------------------------------------------
 
+def _forms(block: dict) -> set[str]:
+    """The schemas of a block that hold this one: that of normal operation, that of an emergency, or none."""
+    held = set()
+    for schema, check in (("block", schemas.check), ("emergency block", emergency.check)):
+        try:
+            check(schema, block, NETWORK)
+            held.add(schema)
+        except schemas.Refused:
+            pass
+    return held
+
+
 def test_every_whole_block_leads_where_the_file_says_with_its_signatures_verified(document):
     states, seen = document["states"], Counter()
     for vector in document["blocks"]:
         why, before, block = vector["why"], states[vector["from"]], vector["block"]
-        schemas.check("block", block, NETWORK)
+        assert _forms(block) == {vector.get("form", "block")} - {None}, why
         answer = transition.apply(NETWORK, before, block)
         if "rule" in vector:
-            assert answer == {"valid": False, "rule": vector["rule"], "at": vector["at"]}, why
-            assert "then" not in vector, why
-            # One change away from a valid block: every signature taken for verified, it breaks no rule.
-            assert transition.transition_verified_by(sv.FILLERS, NETWORK, before, block)["valid"], why
+            if vector["rule"] in UNFORMED:
+                # The form of its regime refuses it, before anything else is looked at.
+                normal = before["regimes"][-1]["regime"] == "normal"
+                assert vector.get("form", "block") != ("block" if normal else "emergency block"), why
+                named = {name: vector[name] for name in ("rule", "at") if name in vector}
+                assert answer == {"valid": False, **named}, why
+                assert "then" not in vector and "object" not in vector, why
+                seen[vector["rule"]] += 1
+                continue
+            place = "at" if vector["rule"] == transition.SIGNATURE_RULE else "object"
+            assert answer == {"valid": False, "rule": vector["rule"], place: vector[place]}, why
+            assert "then" not in vector and len({"at", "object"} & set(vector)) == 1, why
+            if place == "object":
+                # The objects before it break nothing, and a block that carries those alone is valid.
+                assert vector["rule"] in emergency.RULES, why
+                carried = block["emergency"][:vector["object"]]
+                header = {name: item for name, item in block["header"].items() if name != "emergency_root"}
+                kept = {"header": header, "transactions": block["transactions"]}
+                if carried:
+                    header["emergency_root"] = schemas.emergency_root(NETWORK, carried).hex()
+                    kept["emergency"] = carried
+                assert transition.transition(NETWORK, before, kept)["valid"], why
+            elif not emergency.declared_in(
+                    states[vector["from"]]["emergency"], block["transactions"][vector["at"]]["sender"],
+                    block["header"]["level"]) and "emergency" not in block:
+                # One change away from a valid block: every signature taken for verified, it breaks no rule.
+                assert transition.transition_verified_by(sv.FILLERS, NETWORK, before, block)["valid"], why
             seen[vector["rule"]] += 1
             continue
         then = vector["then"]
@@ -227,8 +304,13 @@ def test_every_whole_block_leads_where_the_file_says_with_its_signatures_verifie
                 assert position in answer["failed"] and position in trusted["failed"] and votes.asked == 0, why
             seen[did] += 1
         seen["valid"] += 1
-    assert seen == {"valid": 27, transition.SIGNATURE_RULE: 18, "reported": 5, transition.EVIDENCE_RULE: 3,
-                    "too_old": 2, "not_an_offence": 1}
+    # A hybrid object of a block of an emergency is refused by its form, before any signature is looked at: its key is
+    # none of the emergency, or its signature has not the length of one.
+    assert seen == {"valid": 52, transition.SIGNATURE_RULE: 25, "bad_key": 1, "bad_signature": 2, "bad_text": 1,
+                    "reported": 10, transition.EVIDENCE_RULE: 5,
+                    "too_old": 3, "not_an_offence": 1, **dict.fromkeys(CARRIED, 1), "wrong_sequence": 3,
+                    "backup_key_spent": 2, "wrong_backup_signature": 3, "declared_already": 6,
+                    "wrong_withdrawal_signature": 2}
 
 
 # ---------------------------------------------------------------------------
@@ -240,18 +322,21 @@ def test_every_header_message_vote_certificate_and_final_block_breaks_the_rule_t
     for vector in document["headers"]:
         schemas.check("header", vector["header"], NETWORK)
         assert transition.header_rule(NETWORK, states[vector["state"]], _parent(document, vector),
-                                      vector["header"]) == vector["rule"], vector["why"]
+                                      vector["header"], _with_its_block(document, vector)) == vector["rule"], \
+            vector["why"]
     for vector in document["proposals"]:
         schemas.check("propose message", vector["message"], NETWORK)
         assert transition.propose_rule(NETWORK, states[vector["state"]], _parent(document, vector),
-                                       vector["message"]) == vector["rule"], vector["why"]
+                                       vector["message"], _with_its_block(document, vector)) == vector["rule"], \
+            vector["why"]
     for vector in document["votes"]:
         schemas.check("vote", vector["vote"], NETWORK)
-        assert transition.vote_rule(NETWORK, states[vector["state"]], vector["vote"]) == vector["rule"], vector["why"]
+        assert transition.vote_rule(NETWORK, states[vector["state"]], vector["vote"],
+                                    _with_its_block(document, vector)) == vector["rule"], vector["why"]
     for vector in document["certificates"]:
         schemas.check("certificate", vector["certificate"], NETWORK)
-        assert transition.certificate_rule(NETWORK, states[vector["state"]], vector["certificate"]) == \
-            vector["rule"], vector["why"]
+        assert transition.certificate_rule(NETWORK, states[vector["state"]], vector["certificate"],
+                                           _with_its_block(document, vector)) == vector["rule"], vector["why"]
     for vector in document["final_blocks"]:
         final_block = vector["final_block"]
         schemas.check("block", final_block["block"], NETWORK)
@@ -276,8 +361,9 @@ def test_an_object_that_breaks_two_rules_is_named_for_the_first_in_the_order_of_
     the second."""
     orders = {"headers": transition.CONSENSUS_RULES[:4], "proposals": transition.CONSENSUS_RULES,
               "votes": transition.CONSENSUS_RULES, "certificates": transition.CONSENSUS_RULES,
-              "final_blocks": ("not_the_certificate_of_the_block",) + transition.CONSENSUS_RULES[:4]
-              + transition.CADENCE_RULES + transition.CONSENSUS_RULES[4:7]}
+              "final_blocks": ("not_the_certificate_of_the_block",) + transition.CONSENSUS_RULES[:3]
+              + transition.CADENCE_RULES + ("signer_not_a_validator", "no_quorum", "wrong_header_signature",
+                                            "wrong_message_signature")}
     for family, order in orders.items():
         twice = [vector for vector in document[family] if len(vector.get("breaks", ())) >= 2]
         assert twice, family
@@ -504,7 +590,10 @@ def test_a_batch_is_verified_with_the_key_the_registry_holds_for_its_sequencer(d
         batch = vector["batch"]
         schemas.check("rollup batch", batch, NETWORK)
         assert schemas.batch_hash(NETWORK, batch).hex() == vector["hash"], vector["why"]
-        key = kern_state.current_key(document["states"][vector["state"]], batch["sequencer"], vector["level"])
+        state = document["states"][vector["state"]]
+        assert transition.batch_signed(NETWORK, state, batch, vector["level"]) is vector["valid"], vector["why"]
+        found = transition.signing_key(state, batch["sequencer"], vector["level"])
+        key = None if found is None else found[1]
         assert rollup.Batch.from_dict(batch).verify_signature(NETWORK, key) is vector["valid"], vector["why"]
         posted = rollup.RollupState(rollup=rollup.Rollup(rollup_id=batch["rollup_id"],
                                                          bridge_address=chain_v1.address("the bridge"),
@@ -514,7 +603,8 @@ def test_a_batch_is_verified_with_the_key_the_registry_holds_for_its_sequencer(d
         answer = posted.post_batch(rollup.Batch.from_dict(batch), vector["level"], batch["timestamp"], key)
         assert answer == ((True, "ok") if vector["valid"] else (False, "invalid sequencer signature")), vector["why"]
     # For each program: a valid batch, the same batch with its ML-DSA part or its ECDSA part turned over, and the
-    # same batch read at a level whose key is another one.
+    # same batch read at a level whose key is another one; then a batch at the last level before an emergency, and
+    # the same one at the level that retires the scheme of its key.
     changed = {record["at"]: record.get("changed") for record in document["signatures"]}
     for program in signed_vectors.PROGRAMS:
         seen = []
@@ -523,11 +613,14 @@ def test_a_batch_is_verified_with_the_key_the_registry_holds_for_its_sequencer(d
                 place = changed[f"batches.{position}.batch.signature"]
                 part = None if place is None else "mldsa" if place < signed_vectors.MLDSA_BYTES else "ecdsa"
                 seen.append((part, vector["valid"]))
-        assert sorted(seen, key=str) == sorted([(None, True), ("mldsa", False), ("ecdsa", False), (None, False)],
-                                               key=str), program
-    valid = [vector for vector in vectors if vector["valid"]]
-    later = [vector for vector in vectors if not vector["valid"] and vector["level"] != valid[0]["level"]]
-    assert later and all(vector["batch"] in [other["batch"] for other in valid] for vector in later)
+        assert sorted(seen, key=str) == sorted([(None, True), ("mldsa", False), ("ecdsa", False), (None, False),
+                                                (None, True), (None, False)], key=str), program
+    for state in ("backups", "crisis"):
+        valid = {vector["level"]: vector["batch"] for vector in vectors if vector["valid"] and vector["state"] == state}
+        later = [vector for vector in vectors if vector["state"] == state and vector["level"] not in valid]
+        assert len(valid) == 1 and len(later) == 2
+        assert all(not vector["valid"] and vector["batch"] in [
+            other["batch"] for other in vectors if other["valid"]] for vector in later)
 
 
 # ---------------------------------------------------------------------------
@@ -538,7 +631,10 @@ def test_the_rules_the_file_names_are_those_of_the_module_and_each_rule_of_the_c
     named = Counter(vector["rule"] for family in CONSENSUS_FAMILIES for vector in document[family])
     assert set(named) - {None} <= set(transition.CONSENSUS_RULES) | set(transition.CADENCE_RULES)
     assert set(transition.CONSENSUS_RULES) <= set(named)
-    assert {vector.get("rule") for vector in document["blocks"]} == {None, transition.SIGNATURE_RULE}
+    assert CARRIED <= set(emergency.RULES)
+    assert {vector.get("rule") for vector in document["blocks"]} == \
+        {None, transition.SIGNATURE_RULE} | CARRIED | set(UNFORMED)
+    assert set(UNFORMED) <= set(schemas.RULES)
     assert {did for vector in document["blocks"] for did in vector.get("then", {}).get("did", {}).values()} == {
         "reported", transition.EVIDENCE_RULE, "too_old", "not_an_offence"}
 

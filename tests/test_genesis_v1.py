@@ -6,7 +6,7 @@ scripts/genesis_v1.py builds a genesis in the order that section 9.15 of
 docs/api-stability.md and the note ask for: the network identifier
 first, the keys of the validators derived for that network, the
 addresses of the funded accounts and of the guardians, the first state
-with its nine parameters and its twenty three constants, checked, and the
+with its nine parameters and its twenty six constants, checked, and the
 hash of the block of level 0. What holds it here:
 
 - a genesis it writes is the canonical JSON of a genesis that kern.state
@@ -71,7 +71,7 @@ ROOT = Path(__file__).resolve().parent.parent
 NETWORK = identities_v1.NETWORK
 OTHER = bytes(range(0xC0, 0xE0))                # another network
 STAKE = chain_v1.STAKE
-# The eight parameters a run gives, the fee floor being on unless a run says otherwise, and the twenty three
+# The eight parameters a run gives, the fee floor being on unless a run says otherwise, and the twenty six
 # constants: those of the helpers of the tests.
 EIGHT = {name: value for name, value in chain_v1.PARAMETERS.items() if name != "fee_floor_enabled"}
 # The hash inside the address of the treasury of the helpers: an address nobody holds a key for, on any network.
@@ -89,7 +89,7 @@ def _key_file(directory: Path, number: int, seed: bytes | None = None) -> Path:
 
 
 def _values(parameters: dict = EIGHT, constants: dict = chain_v1.CONSTANTS) -> list[str]:
-    """The arguments that give the eight parameters and the twenty three constants."""
+    """The arguments that give the eight parameters and the twenty six constants."""
     out: list[str] = []
     for name, value in {**parameters, **constants}.items():
         out += [f"--{name.replace('_', '-')}", str(value)]
@@ -313,7 +313,7 @@ def test_the_fee_floor_is_on_and_only_an_argument_that_says_nobody_else_joins_tu
 def test_every_value_a_network_fixes_is_an_argument_for_which_the_program_has_no_value_of_its_own(
         tmp_path, capsys):
     """The moment, the name of the chain, the function of the root, the
-    eight parameters and seventeen of the twenty three constants, the treasury,
+    eight parameters and twenty of the twenty six constants, the treasury,
     the validators and the guardians are given, and the program has no
     value of its own for any of them: without one it writes nothing, and
     names what is missing. The network identifier alone has a way of its
@@ -332,7 +332,7 @@ def test_every_value_a_network_fixes_is_an_argument_for_which_the_program_has_no
     assert {name: default for name, default in defaults.items() if default not in (None, False, [])} == {
         "backup_key_delay_blocks": 1_209_600, "declaration_blocks": 1_209_600, "behind_seconds": 30,
         "creations_per_block": 1, "calls_per_block": 1, "contract_bytes_per_block": 81_920} == genesis_v1.DEFAULTS
-    assert {"emergency_round_ms", "report_window_blocks", "weight_period_blocks"} <= set(given) and len(given) == 17
+    assert {"emergency_round_ms", "report_window_blocks", "weight_period_blocks"} <= set(given) and len(given) == 20
     whole = _given(tmp_path)
     flags = [f"--{name.replace('_', '-')}" for name in [*EIGHT, *given]]
     for flag in flags + ["--out", "--timestamp", "--chain-id", "--state-root-function", "--treasury", "--validator"]:
