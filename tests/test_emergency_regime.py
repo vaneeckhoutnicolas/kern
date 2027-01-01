@@ -52,11 +52,12 @@ def filled(tx: dict, scheme: int = 3, **more) -> dict:
 
 def rotation(scheme: int, new: int, first: int | None = None, second: int | None = None) -> dict:
     """A `rotate_key` whose new public key is of scheme `new`, with two
-    signatures of zero bytes of the schemes given, `scheme` by default."""
+    signatures of zero bytes of the schemes given, `scheme` by default, and
+    that of its new backup key when it is of a validator (section 9.38)."""
     written = keys.emergency_key_text(new, keys.emergency_public_key(backup_seed(9), NETWORK, new))
     params = {"new_public_key": written, "new_backup_key": keys.backup_key_text(backup_public_key(backup_seed(9)))}
     return filled(sent_by(1, "rotate_key", 0, params=params), first or scheme,
-                  second_signature=ZEROS[second or scheme])
+                  second_signature=ZEROS[second or scheme], **({"backup_signature": ZEROS[2]} if new == 3 else {}))
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +94,7 @@ def test_the_witness_leaf_of_a_rotation_holds_its_two_signatures():
     parameter set: the leaf has one reading."""
     for scheme, bit in ((2, 4), (3, 8)):
         tx = rotation(scheme, scheme)
+        tx.pop("backup_signature", None)                    # tests/test_exit_regime.py holds the leaf with that one
         tx["second_signature"] = keys.hash_signature_text(scheme, b"\x07" * keys.HASH_SIGNATURE_BYTES[scheme])
         first, second = (keys.hash_signature_from_text(scheme, tx[name]) for name in ("signature", "second_signature"))
         assert emergency.emergency_witness_leaf(NETWORK, tx) == keys.H(

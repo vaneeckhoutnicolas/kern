@@ -76,7 +76,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import chain_v1  # noqa: E402
 import emergency_world  # noqa: E402
 import identities_v1  # noqa: E402
-from kern import emergency, keys, schemas, transition  # noqa: E402
+from kern import continuity, emergency, keys, schemas, transition  # noqa: E402
 from kern import state as kern_state  # noqa: E402
 from kern.evm import Op, execute  # noqa: E402
 
@@ -833,6 +833,7 @@ def _declaring(build: Build, program: str) -> None:
         value["regimes"] += [
             {"regime": "emergency", "level": 500, "crisis": 1, "first_block": "cd" * 48},
             {"regime": "exit", "level": 700, "crisis": 1}]
+        value["emergency"].update(exit_votes={value["validators"][0]["address"]: 501}, exit_level=700)
         value["schemes"] = [{"scheme": 1, "status": "retired", "retired_at": 500}, {"scheme": 2, "status": "active"},
                             {"scheme": 3, "status": "active"}]
 
@@ -1109,6 +1110,84 @@ def _in_an_emergency(build: Build, program: str) -> None:
     holds("a transfer of a validator that a pair silences in the same block", crisis, [
         sent(1, 3, "kern.tx", "transfer", value["nonces"].get(silent, 0), silent, **paying)], objects=[pair],
         rule="wrong_signature", at=0)
+    # The votes for the exit (section 9.37), the block where they pass two thirds, and the first one of the exit.
+    asked = [{"kind": "exit_vote", "validator": validators[number].address, "crisis": 1,
+              "exit_rules": continuity.EXIT_RULES, "fingerprint": continuity.exit_fingerprint(NETWORK)}
+             for number in range(3)]
+    for_it = [{**vote, "signature": _signed_by_hash(number, 3, emergency.signed_exit_vote(vote), "kern.exit")}
+              for number, vote in enumerate(asked)]
+    holds("two votes for the exit: they do not weigh more than two thirds", crisis, [], objects=for_it[:2],
+          after="two_votes_for_the_exit")
+    holds("a third one, in the next block: the exit starts `exit_delay_blocks` levels after it",
+          "two_votes_for_the_exit", [], objects=[for_it[2]], after="voted_for_the_exit")
+    holds("a second vote of a validator for the exit", "two_votes_for_the_exit", [], objects=[for_it[2], for_it[0]],
+          rule="voted_already", object_at=1)
+    holds("a vote for the exit signed by the key of another validator", crisis, [],
+          objects=[{**for_it[0], "signature": for_it[1]["signature"]}], rule="wrong_exit_signature", object_at=0)
+    # What the count reads: the weights as the objects of the block leave them, of validators that all declared.
+    everyone = copy.deepcopy(build.states["crisis"])
+    emergency.record_declaration(everyone["emergency"], declaration, 1_000, _backup_key(identities_v1.seed(late)))
+    everyone["keys"][validators[late].address].append({"from": 1_001, "public_key": _hash_key_text(late, 3)})
+
+    def weighing(name: str, weights: tuple, delegated: int = 0) -> str:
+        """That state with these weights, the last of the validators of the votes having `delegated` of its own from
+        a delegation that the last snapshot counted, and the rest of it from its stake."""
+        weighed = copy.deepcopy(everyone)
+        backed = validators[2].address
+        for entry, weight in zip(weighed["consensus_set"], weights, strict=True):
+            entry["stake"] = weight
+        for entry, weight in zip(weighed["validators"], weights, strict=True):
+            entry["stake"] = weight - (delegated if entry["address"] == backed else 0)
+        weighed["delegations"] = {other.address: {"validator": backed, "amount": delegated, "tranches": [
+            {"level": 7, "amount": delegated}]}} if delegated else {}
+        weighed["total_supply"] = kern_state.held(weighed)
+        return build.keep(name, weighed)
+
+    def silencing(number: int) -> dict:
+        return emergency.declaration_pair(_backup_key(identities_v1.seed(number)), _declared(number),
+                                          _declared(number, tag="b"))
+
+    even = 1_000_000
+    holds("two votes for the exit, of validators that weigh as much as each of the two others",
+          weighing("even_weights", (even, even, even, even)), [], objects=for_it[:2], after="even_two_votes")
+    holds("a pair that silences a validator that has voted for the exit: its vote stays, for the weight it has left",
+          "even_two_votes", [], objects=[silencing(0)], after="even_one_silenced")
+    holds("a third vote for the exit: with what is left of the weight of the silenced validator, whose vote counts, "
+          "they pass two thirds, and without it they would not", "even_one_silenced", [], objects=[for_it[2]],
+          after="even_voted")
+    holds("two votes for the exit, and a pair that silences a validator that has not voted: what is left of its "
+          "weight counts in the sum, and the votes do not pass two thirds; without it they would",
+          weighing("one_lighter", (even, even, 900_000, even)), [], objects=[*for_it[:2], silencing(late)],
+          after="one_lighter_voted")
+    twice_voted = [{"kind": "endorse", "level": 1_001, "round": 0, "block_hash": digit * 96,
+                    "validator": validators[2].address} for digit in "12"]
+    twice_voted = [{**vote, "signature": _signed_by_hash(2, 3, schemas.signed_message(vote), "kern.endorse")}
+                   for vote in twice_voted]
+    late_fault = copy.deepcopy(build.states[weighing("one_heavier", (even, even, even, 1_400_000))])
+    late_fault["level"] = 1_001
+    late_fault["regimes"][-1]["first_block"] = "ab" * 48
+    holds("three votes for the exit that pass two thirds, then the evidence of a fault of one of the three: the count "
+          "is made once the block has taken all its objects, and they do not pass any more",
+          build.keep("one_heavier_a_level_later", late_fault), [],
+          objects=[*for_it, emergency.emergency_evidence(*twice_voted)], after="one_heavier_voted")
+    holds("three votes for the exit that pass two thirds of the weights, and not of the stakes: a part of the weight "
+          "of the third is delegated to it", weighing("backed_by_a_delegation", (even, even, even, 1_400_000), 200_000),
+          [], objects=for_it, after="backed_voted")
+    started = {name: build.states[name]["emergency"].get("exit_level") for name in (
+        "even_one_silenced", "even_voted", "one_lighter_voted", "one_heavier_voted", "backed_voted")}
+    delay = value["constants"]["exit_delay_blocks"]
+    if started != {"even_one_silenced": None, "even_voted": 1_003 + delay, "one_lighter_voted": None,
+                   "one_heavier_voted": None, "backed_voted": 1_001 + delay}:
+        raise ValueError(f"the counts of the votes for the exit give {started}")
+    leaving = copy.deepcopy(build.states["voted_for_the_exit"])
+    leaving["level"] = leaving["emergency"]["exit_level"] - 1
+    before_it = build.keep("leaving", leaving)
+    ends = sent(0, 3, "kern.tx", "undelegate_stake", value["nonces"].get(validators[0].address, 0),
+                validators[0].address)
+    holds("the first block of the exit: it opens the regime, and holds an operation that the emergency stopped, by a "
+          "validator that has nothing to end", before_it, [ends], after="left_by_votes")
+    holds("a vote for the exit once the exit has started", before_it, [], objects=[for_it[0]], rule="after_the_exit",
+          object_at=0)
     # The keys of the retired scheme: in a first transaction, which carries one, and as the new key of a rotation.
     parent = {"version": 1, "level": 1_000, "payload_round": 0, "timestamp": chain_v1.MOMENT + 1_000,
               "parent_hash": "ab" * 48, "state_root": kern_state.state_root(NETWORK, value).hex(),
@@ -1119,6 +1198,9 @@ def _in_an_emergency(build: Build, program: str) -> None:
                 "emergency", program, crisis,
                 chain_v1.block(value, parent, build.identity(2, program), [first]), "bad_signature")
     gone = copy.deepcopy(build.states["rescued"])
+    gone["level"] += 1                               # the first level at which a network can leave its emergency
+    gone["emergency"].update(exit_votes={gone["validators"][0]["address"]: gone["level"] - 1},
+                             exit_level=gone["level"])
     gone["regimes"].append({"regime": "exit", "level": gone["level"], "crisis": 1})
     left = build.keep("rescued_then_left", gone)
     newer = build.identity(ROTATED, program)
@@ -1128,6 +1210,141 @@ def _in_an_emergency(build: Build, program: str) -> None:
     turned["second_signature"] = schemas.sign_transaction(newer, turned, "kern.rotate")
     holds("a rotation signed by the key of scheme 2 of its account, whose new key is of the retired scheme and signs "
           "it too: no form holds that transaction", left, [turned], form=None, rule="bad_key", at=0)
+    _in_the_exit(build, holds, sent, left, votes)
+
+
+def _in_the_exit(build: Build, holds: Callable[..., None], sent: Callable[..., dict], left: str, votes: list) -> None:
+    """Section 9.38: what the exit from an emergency opens again. `left` is
+    a state of its first level, where validators 0 to 2 have a key of
+    scheme 3 and an account one of scheme 2 by its rescue, and `votes` are
+    two votes of validator 0 for one level of the emergency. `holds` and
+    `sent` are those of `_in_an_emergency`."""
+    state = build.states[left]
+    account, other = (build.identity(number, "python").address for number in (ACCOUNT, RECIPIENT))
+    validators, late = [build.identity(number, "python").address for number in VALIDATORS], VALIDATORS[-1]
+    nonces = state["nonces"]
+    paying: dict[str, Any] = {"recipient": other, "amount": 5}
+
+    def rotation(number: int, sender: str, scheme: int, new: int, backup: int, purpose: str = "kern.possess",
+                 prover: Optional[int] = None) -> dict:
+        """The rotation of an address to the key of a scheme of the seed `new` and the backup key of the seed `backup`,
+        signed by the key of the seed `number`, by the new one, and for a validator by the new backup key."""
+        # The fee of the longest transaction there is, under any floor of the file.
+        tx = sent(number, scheme, "kern.tx", "rotate_key", nonces.get(sender, 0), sender, fee=10_000_000, params={
+            "new_public_key": _hash_key_text(new, scheme),
+            "new_backup_key": keys.backup_key_text(_backup_key(identities_v1.seed(backup)))})
+        message = schemas.signed_transaction(tx)
+        tx["second_signature"] = _signed_by_hash(new, scheme, message, "kern.rotate")
+        if scheme == 3:
+            tx["backup_signature"] = _signed_by_hash(backup if prover is None else prover, None, message, purpose)
+        return tx
+
+    of_account, of_validator = rotation(ACCOUNT, account, 2, 905, 906), rotation(0, validators[0], 3, 907, 908)
+    holds("in the exit, the rotation of an account between two keys of scheme 2", left, [of_account],
+          after="account_turned_in_the_exit")
+    holds("in the exit, the rotation of a validator between two keys of scheme 3, with the signature of its new backup "
+          "key, then a transfer by the key it leaves, which signs to the end of that block", left, [
+              of_validator, sent(0, 3, "kern.tx", "transfer", nonces.get(validators[0], 0) + 1, validators[0],
+                                 **paying)], after="validator_turned_in_the_exit")
+    holds("a transfer of that validator by its new key, in the next block", "validator_turned_in_the_exit",
+          [sent(907, 3, "kern.tx", "transfer", nonces.get(validators[0], 0) + 2, validators[0], **paying)],
+          after="validator_paid_in_the_exit")
+    holds("the same transfer by the key it has left", "validator_turned_in_the_exit",
+          [sent(0, 3, "kern.tx", "transfer", nonces.get(validators[0], 0) + 2, validators[0], **paying)],
+          rule="wrong_signature", at=0)
+    holds("the rotation of a validator whose new backup key is proved by another backup key", left,
+          [rotation(0, validators[0], 3, 907, 908, prover=906)], rule="wrong_signature", at=0)
+    holds("the rotation of a validator whose new backup key signs in the context of a rescue", left,
+          [rotation(0, validators[0], 3, 907, 908, "kern.rescue")], rule="wrong_signature", at=0)
+    holds("the rotation of a validator without the signature of its new backup key: it has not its form", left,
+          [{name: item for name, item in of_validator.items() if name != "backup_signature"}], form=None,
+          rule="missing_field", at=0)
+    holds("the rotation of an account to a key of the scheme of a validator", left,
+          [rotation(ACCOUNT, account, 3, 905, 906)], rule="wrong_signature", at=0)
+    # An address that is the hash of a key of scheme 2 and of a backup key.
+    pair = keys.emergency_public_key(identities_v1.seed(909), NETWORK, 2), _backup_key(identities_v1.seed(909))
+    opened = keys.account_address(NETWORK, *pair, 2)
+
+    def funded(name: str, start: str) -> str:
+        value = copy.deepcopy(build.states[start])
+        value["balances"][opened] = 5_000_000
+        value["total_supply"] = kern_state.held(value)
+        return build.keep(name, value)
+
+    def first_of(backup: int = 909) -> dict:
+        return {**sent(909, 2, "kern.tx", "transfer", 0, opened, **paying), "public_key": _hash_key_text(909, 2),
+                "backup_key": keys.backup_key_text(_backup_key(identities_v1.seed(backup)))}
+
+    ready = funded("left_with_a_new_address", left)
+    holds("the first transaction of an address whose first pair is of scheme 2, in the exit", ready, [first_of()],
+          after="opened_in_the_exit")
+    holds("the same with another backup key than the one of its address", ready, [first_of(906)],
+          rule="key_of_another", at=0)
+    holds("the same in an emergency, which opens no such address", funded("crisis_with_a_new_address", "crisis"),
+          [first_of()], rule="not_in_this_regime", at=0)
+    # The validator that had no declaration in D.
+    said: list[dict] = []
+    for named in (late, 910):
+        unsigned = {"kind": "late_declaration", "validator": validators[late],
+                    "emergency_key": _hash_key_text(named, 3)}
+        said.append({**unsigned, "signature": _signed_by_hash(late, None, keys.canonical_json(unsigned),
+                                                              "kern.emergency")})
+    holds("the declaration of a validator that had made none, in the exit: it signs from the next level on", left, [],
+          objects=said[:1], after="declared_after_the_exit")
+    holds("a transfer of that validator, in the next block", "declared_after_the_exit",
+          [sent(late, 3, "kern.tx", "transfer", nonces.get(validators[late], 0), validators[late], **paying)],
+          after="paid_after_its_declaration")
+    holds("a second declaration of that validator in the same block", left, [], objects=said, rule="declared_already",
+          object_at=1)
+    holds("the declaration of a validator after the exit, in an emergency", "crisis", [], objects=said[:1],
+          rule="not_in_the_exit", object_at=0)
+    holds("the same with the signature of another one", left, [],
+          objects=[{**said[0], "signature": said[1]["signature"]}], rule="wrong_backup_signature", object_at=0)
+    twins = emergency.declaration_pair(_backup_key(identities_v1.seed(late)), *said)
+    holds("the pair of two such declarations: their validator is silenced, and what it loses is burned", left, [],
+          objects=[twins], after="silenced_after_the_exit")
+    holds("the same pair, once a block took one of the two", "declared_after_the_exit", [], objects=[twins],
+          after="silenced_after_it_declared")
+    # An account that did nothing during the emergency.
+    slept = copy.deepcopy(build.states["crisis"])
+    slept.update({name: copy.deepcopy(state[name]) for name in ("level", "regimes", "emergency")})
+    holds("a rescue in the exit, by the backup key that its account had at the departure",
+          build.keep("left_unrescued", slept),
+          [sent(ACCOUNT, None, "kern.rescue", "rescue_key", slept["nonces"][account], account,
+                params={"emergency_key": _hash_key_text(ACCOUNT, 2)})], after="rescued_in_the_exit")
+
+    # The governance: a proposal of a validator and its first vote in a phase pay no floor.
+    def governed(kind: str, number: int, sequence: int, **params: Any) -> dict:
+        tx = {**sent(number, 3, "kern.tx", kind, nonces.get(validators[number], 0) + sequence, validators[number],
+                     params=params), "fee": 0}
+        del tx["signature"]
+        return {**tx, "signature": _signed_by_hash(number, 3, schemas.signed_transaction(tx), "kern.tx")}
+
+    asks = governed("governance_propose", 0, 0, track="protocol", salt=1,
+                    payload={"params": {"fee_floor_enabled": False}})
+    holds("a proposal of a validator that pays nothing, on a network whose fee floor is on", left, [asks],
+          after="proposed_in_the_exit")
+    voting = copy.deepcopy(build.states["proposed_in_the_exit"])
+    asked = voting["governance"]["protocol"][-1]
+    asked["phase"] = "exploration"
+    voting["level"] = asked["submitted_at"] + voting["constants"]["protocol_proposal_blocks"]
+    explored = build.keep("voting_in_the_exit", voting)
+    cast = [governed("governance_vote", number, sequence, track="protocol", proposal_id=asked["proposal_id"],
+                     vote="yes") for number, sequence in ((0, 1), (1, 0), (1, 1))]
+    holds("the first votes of two validators in a phase, which pay nothing", explored, cast[:2],
+          after="voted_in_the_exit")
+    holds("a second vote of one of them in that phase", explored, cast[1:], rule="fee_under_floor", at=1)
+    # The last block that takes the evidence of a fault of the emergency, and the next one.
+    window = state["constants"]["report_window_blocks"]
+    for level, last in ((state["level"] + window - 1, True), (state["level"] + window, False)):
+        aged = copy.deepcopy(state)
+        aged["level"] = level
+        start = build.keep("left_for_a_window" if last else "left_for_longer", aged)
+        verdict: dict[str, Any] = {"after": "punished_at_the_last_level"} if last else {
+            "rule": "evidence_too_old", "object_at": 0}
+        holds("the evidence of a fault of the emergency, in the last block that takes it: its validator is punished, "
+              "and the record keeps nothing of it" if last else "the same evidence one level later", start, [],
+              objects=[emergency.emergency_evidence(*votes)], **verdict)
 
 
 def _certified(build: Build, program: str, pairs: list, block: dict, signing: list, kind: str = "endorse",

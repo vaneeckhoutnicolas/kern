@@ -5,8 +5,9 @@
 No node of this version builds, sends or takes a block of an emergency
 (docs/api-stability.md, sections 9.33 and 9.36). Whatever a peer sends of
 one, a first emergency block with its certificate, a block of a level
-after it, a vote of its instance or of its levels, a rescue, or the
-evidence of a fault of an emergency in a block of every day, is of no form
+after it, a vote of its instance or of its levels, a vote for the exit from
+it, a rescue, or the evidence of a fault of an emergency in a block of
+every day, is of no form
 that the node reads: it is refused by a rule, on a connection that stays,
 nothing raises, and the node takes the next block of every day after them.
 """
@@ -24,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import declared_world as world
 from declared_world import NETWORK
 from emergency_world import backup_seed, validator
-from kern import emergency, keys, schemas
+from kern import continuity, emergency, keys, schemas
 from kern import state as kern_state
 from kern.ledger import door
 from test_emergency_instance import final_of, first_block
@@ -51,6 +52,11 @@ def _sent_of_an_emergency(chain: world.Chain) -> dict:
     votes = [_by_a_hash_key({"kind": "endorse", "crisis": 1, "level": 2, "round": 0, "block_hash": tag * 48,
                              "validator": validator(1)}) for tag in ("aa", "bb")]
     proof = {"kind": "emergency_evidence", "vote_a": votes[0], "vote_b": votes[1]}
+    leaving = _by_a_hash_key({"kind": "exit_vote", "validator": validator(1), "crisis": 1,
+                              "exit_rules": continuity.EXIT_RULES, "fingerprint": continuity.exit_fingerprint(NETWORK)})
+    late = {"kind": "late_declaration", "validator": validator(1), "emergency_key": keys.emergency_key_text(
+        3, keys.emergency_public_key(backup_seed(1), NETWORK, 3)),
+        "signature": keys.hash_signature_text(2, bytes(keys.HASH_SIGNATURE_BYTES[2]))}
     instance = {name: value for name, value in first_final["certificate"].items() if name != "signatures"}
     instance = {**instance, "validator": validator(0), "signature": first_final["certificate"]["signatures"][
         validator(0)]}
@@ -68,6 +74,18 @@ def _sent_of_an_emergency(chain: world.Chain) -> dict:
             "kind": "block", "certificate": certificate, "block": {
                 **day["block"], "emergency": [proof],
                 "header": {**header, "emergency_root": schemas.emergency_root(NETWORK, [proof]).hex()}}},
+        "a block of a level after it that carries a vote for the exit": {
+            "kind": "block", "certificate": {**certificate, "signatures": signed}, "block": {
+                **later, "emergency": [leaving], "header": {
+                    **later["header"], "emergency_root": schemas.emergency_root(NETWORK, [leaving]).hex()}}},
+        "a block of every day that carries a declaration made after an exit": {
+            "kind": "block", "certificate": certificate, "block": {
+                **day["block"], "emergency": [late],
+                "header": {**header, "emergency_root": schemas.emergency_root(NETWORK, [late]).hex()}}},
+        "a block of every day that carries a vote for the exit": {
+            "kind": "block", "certificate": certificate, "block": {
+                **day["block"], "emergency": [leaving],
+                "header": {**header, "emergency_root": schemas.emergency_root(NETWORK, [leaving]).hex()}}},
         "a vote of its instance": {"kind": "consensus", "msg": instance},
         "a vote of a level of it": {"kind": "consensus", "msg": level_vote},
         "a rescue": {"kind": "transaction", "tx": _rescue(chain)},
@@ -155,7 +173,9 @@ def test_each_door_of_a_node_answers_what_is_of_an_emergency_by_a_rule(tmp_path)
 def test_no_part_of_the_node_conducts_an_emergency():
     """The node makes none of the objects of an emergency, asks for no
     departure, and offers no object to the blocks it builds."""
-    conducts = {"depart", "declare", "withdraw", "declaration_pair", "emergency_evidence", "sign_instance_message",
+    conducts = {"depart", "declare", "withdraw", "declaration_pair", "emergency_evidence", "exit_vote",
+                "exit_vote_rule", "exit_fingerprint", "declare_after_the_exit", "exit_declaration_rule",
+                "exit_pair_rule", "sign_instance_message",
                 "sign_first_header", "sign_emergency_message", "sign_emergency_header", "sign_rescue",
                 "first_block_rule", "final_first_block_rule", "instance_proposer"}
     for name in ("bft", "consensus", "ledger", "network", "node", "rpc", "storage"):

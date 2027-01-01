@@ -88,7 +88,7 @@ The genesis distribution is specified: **100 000 000 KRN** genesis supply, broad
 
 ## What's in this repository
 
-This is a **working reference implementation** in Python: **about 24 000 lines of code and 80 000 of tests, ~70 markdown specifications, 6095 tests passing.**
+This is a **working reference implementation** in Python: **about 25 000 lines of code and 100 000 of tests, ~70 markdown specifications, 6273 tests passing.**
 
 ```
 kern/
@@ -142,7 +142,7 @@ kern/
 │   ├── generate_keys.py
 │   ├── kern_wallet.py
 │   └── devnet.py               # The Docker devnet in one command
-├── tests/                      # 6095 tests, none skipped
+├── tests/                      # 6273 tests, none skipped
 ├── docker/
 ├── genesis.json                # Table of the planned distribution, 100M KRN; no node starts from it
 └── genesis_vesting.json        # Off-chain vesting schedules
@@ -212,7 +212,7 @@ Run the test suite:
 
 ```bash
 pytest tests/
-# 6095 passed in several minutes (the multi-process consensus tests start real nodes)
+# 6273 passed in several minutes (the multi-process consensus tests start real nodes)
 ```
 
 ### A multi-node devnet in one command (Docker)
@@ -375,7 +375,7 @@ G2_X_R = 10857046999023057135944570762232829481370756359578518086990519993285655
 G2_X_I = 11559732032986387107991004021392285783925812861821192530917403151452391805634
 G2_Y_R = 8495653923123431417604973247489272438418190587263600148770280649306958101930
 G2_Y_I = 4082367875863433681332203403145435568316851327593401208105741076214120093531
-P = 21888242871839275222246405745257275088696311157297823662689037894645226208583
+P = 21888242871839275222246405745257275088696311157297823662739037894645226208583
 
 g2 = (G2_X_I.to_bytes(32, "big") + G2_X_R.to_bytes(32, "big")
       + G2_Y_I.to_bytes(32, "big") + G2_Y_R.to_bytes(32, "big"))

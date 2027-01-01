@@ -210,9 +210,11 @@ def test_the_record_of_the_next_crisis():
     state["emergency"] = record(declarations={HOLDER: [included(declared(0), 20)]},
                                 withdrawals={validator(1): [withdrawn(0, 30, key_of(6))]},
                                 silenced=[{"validator": validator(2), "crisis": 1}],
-                                punished=[{"validator": validator(3), "kind": "endorse", "crisis": 1, "round": 0}])
+                                punished=[{"validator": validator(3), "kind": "endorse", "crisis": 1, "round": 0}],
+                                exit_votes={validator(3): 100})
+    state["emergency"]["exit_level"] = state["regimes"][-1]["level"]
     assert emergency.next_record(state) == {"crisis": 2, "checkpoint": FIRST_BLOCK, "declarations": {},
-                                            "withdrawals": {}, "silenced": [], "punished": [],
+                                            "withdrawals": {}, "silenced": [], "punished": [], "exit_votes": {},
                                             "backup_keys": state["emergency"]["backup_keys"]}
     assert set(state["emergency"]["backup_keys"]) == {HOLDER, validator(1)}
     emergency.check("emergency record", emergency.next_record(state), NETWORK)

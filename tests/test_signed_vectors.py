@@ -45,9 +45,11 @@ NETWORK = signed_vectors.NETWORK
 CARRIED = {"outside_the_validators", "not_this_crisis", "after_the_exit", "silenced", "wrong_sequence", "no_backup_key",
            "backup_key_spent", "declared_already", "wrong_backup_signature", "withdrawals_full",
            "withdrawn_already", "known_backup_key", "wrong_withdrawal_signature", "not_its_backup_key",
-           "silenced_already"}
+           "silenced_already", "voted_already", "wrong_exit_signature", "not_in_the_exit", "evidence_too_old"}
+# The rules other than that of a signature that a transaction of the exit from an emergency breaks (section 9.38).
+CHARGED = {"key_of_another", "not_in_this_regime", "fee_under_floor"}
 # The rules of a form that a block of another form than that of its regime breaks (section 9.33), and how often.
-UNFORMED = {"bad_signature": 2, "bad_text": 1, "bad_key": 1}
+UNFORMED = {"bad_signature": 2, "bad_text": 1, "bad_key": 1, "missing_field": 1}
 CONSENSUS_FAMILIES = ("headers", "proposals", "votes", "certificates", "final_blocks", "state_before")
 
 
@@ -259,12 +261,13 @@ def test_every_whole_block_leads_where_the_file_says_with_its_signatures_verifie
                 assert "then" not in vector and "object" not in vector, why
                 seen[vector["rule"]] += 1
                 continue
-            place = "at" if vector["rule"] == transition.SIGNATURE_RULE else "object"
+            place = "at" if vector["rule"] in {transition.SIGNATURE_RULE, *CHARGED} else "object"
             assert answer == {"valid": False, "rule": vector["rule"], place: vector[place]}, why
             assert "then" not in vector and len({"at", "object"} & set(vector)) == 1, why
             if place == "object":
                 # The objects before it break nothing, and a block that carries those alone is valid.
-                assert vector["rule"] in emergency.RULES, why
+                assert vector["rule"] in {*emergency.RULES, *emergency.EXIT_VOTE_RULES,
+                                          *emergency.EXIT_DECLARATION_RULES}, why
                 carried = block["emergency"][:vector["object"]]
                 header = {name: item for name, item in block["header"].items() if name != "emergency_root"}
                 kept = {"header": header, "transactions": block["transactions"]}
@@ -272,6 +275,12 @@ def test_every_whole_block_leads_where_the_file_says_with_its_signatures_verifie
                     header["emergency_root"] = schemas.emergency_root(NETWORK, carried).hex()
                     kept["emergency"] = carried
                 assert transition.transition(NETWORK, before, kept)["valid"], why
+            elif vector["rule"] in CHARGED:
+                # Whoever signed it, the block is invalid by that rule, and the transactions before it break none.
+                assert transition.transition_verified_by(sv.FILLERS, NETWORK, before, block) == answer, why
+            elif why == "the rotation of an account to a key of the scheme of a validator":
+                # Whoever signed it too: no rotation goes to the scheme of the other role.
+                assert transition.transition_verified_by(sv.FILLERS, NETWORK, before, block) == answer, why
             elif not emergency.declared_in(
                     states[vector["from"]]["emergency"], block["transactions"][vector["at"]]["sender"],
                     block["header"]["level"]) and "emergency" not in block:
@@ -305,12 +314,13 @@ def test_every_whole_block_leads_where_the_file_says_with_its_signatures_verifie
             seen[did] += 1
         seen["valid"] += 1
     # A hybrid object of a block of an emergency is refused by its form, before any signature is looked at: its key is
-    # none of the emergency, or its signature has not the length of one.
-    assert seen == {"valid": 52, transition.SIGNATURE_RULE: 25, "bad_key": 1, "bad_signature": 2, "bad_text": 1,
+    # none of the emergency, its signature has not the length of one, or the rotation of a validator lacks one of its
+    # three.
+    assert seen == {"valid": 73, transition.SIGNATURE_RULE: 29, **UNFORMED, **dict.fromkeys(CHARGED, 1),
                     "reported": 10, transition.EVIDENCE_RULE: 5,
                     "too_old": 3, "not_an_offence": 1, **dict.fromkeys(CARRIED, 1), "wrong_sequence": 3,
-                    "backup_key_spent": 2, "wrong_backup_signature": 3, "declared_already": 6,
-                    "wrong_withdrawal_signature": 2}
+                    "backup_key_spent": 2, "wrong_backup_signature": 4, "declared_already": 7,
+                    "wrong_withdrawal_signature": 2, "after_the_exit": 2}
 
 
 # ---------------------------------------------------------------------------
@@ -631,9 +641,10 @@ def test_the_rules_the_file_names_are_those_of_the_module_and_each_rule_of_the_c
     named = Counter(vector["rule"] for family in CONSENSUS_FAMILIES for vector in document[family])
     assert set(named) - {None} <= set(transition.CONSENSUS_RULES) | set(transition.CADENCE_RULES)
     assert set(transition.CONSENSUS_RULES) <= set(named)
-    assert CARRIED <= set(emergency.RULES)
+    assert CARRIED <= {*emergency.RULES, *emergency.EXIT_VOTE_RULES, *emergency.EXIT_DECLARATION_RULES}
+    assert CHARGED <= {*transition.BLOCK_RULES, *transition.KEY_RULES, transition.REGIME_RULE}
     assert {vector.get("rule") for vector in document["blocks"]} == \
-        {None, transition.SIGNATURE_RULE} | CARRIED | set(UNFORMED)
+        {None, transition.SIGNATURE_RULE} | CARRIED | CHARGED | set(UNFORMED)
     assert set(UNFORMED) <= set(schemas.RULES)
     assert {did for vector in document["blocks"] for did in vector.get("then", {}).get("did", {}).values()} == {
         "reported", transition.EVIDENCE_RULE, "too_old", "not_an_offence"}

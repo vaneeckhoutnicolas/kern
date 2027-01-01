@@ -277,9 +277,13 @@ def _largest() -> dict:
         "included withdrawal": {"level": LARGEST_LEVEL, "crisis": BIG, "sequence": BIG, "backup_key": backup,
                                 "emergency_key": declaration["emergency_key"], "new_backup_key": backup},
         "backup key line": {"level": LARGEST_LEVEL, "backup_key": backup, "role": "signed"},
-        # A fault of a block of an emergency, whose level is longer than the crisis of one of the instance.
+        # The offence of two votes of a block, whose level is longer than a crisis.
         "offence": {"validator": holder, "kind": "preendorse", "level": LARGEST_LEVEL, "round": BIG},
         "silence": {"validator": holder, "crisis": BIG},
+        "exit vote": {"kind": "exit_vote", "validator": holder, "crisis": BIG, "exit_rules": BIG, "fingerprint": block,
+                      "signature": signature},
+        "exit declaration": {"kind": "late_declaration", "validator": holder,
+                             "emergency_key": declaration["emergency_key"], "signature": declaration["signature"]},
     }
 
 
@@ -300,8 +304,9 @@ def _longest() -> dict:
     # The sequences of a validator are 0, 1, 2 and so on: they are written there in place of the largest number.
     numbers = [len(str(sequence)) - len(str(BIG)) for sequence in range(limits["record_declarations"])]
     declared_by_one = 2 + (bare + 1) * limits["record_withdrawals"] + size["included declaration"] + sum(numbers)
-    record = (len('{"backup_keys":,"checkpoint":"","crisis":,"declarations":,"punished":,"silenced":,'
-                  '"withdrawals":}') + 96 + len(str(BIG))
+    record = (len('{"backup_keys":,"checkpoint":"","crisis":,"declarations":,"exit_level":,"exit_votes":,"punished":,'
+                  '"silenced":,"withdrawals":}') + 96 + len(str(BIG)) + len(str(LARGEST_LEVEL))
+              + _listed(keyed + len(str(LARGEST_LEVEL)), 1_024)
               + _listed(keyed + _listed(size["backup key line"], limits["record_backup_keys"]), 1_024)
               + _listed(keyed + declared_by_one, 1_024)
               + _listed(size["offence"], limits["record_punished"]) + _listed(size["silence"], 1_024)
@@ -312,7 +317,7 @@ def _longest() -> dict:
                          + _listed(entry, schemas.LIMITS["certificate_signatures"]))
     small = ("declaration", "withdrawal", "declaration pair", "instance vote", "instance propose message",
              "emergency evidence", "first emergency header", "emergency header", "emergency vote",
-             "emergency propose message")
+             "emergency propose message", "exit vote", "exit declaration")
     # A certificate of pre-endorsements of a block proposed again has a valid round, and one of endorsements none.
     again = len("preendorse") + len(f',"valid_round":{BIG - 1}')
     return {**{name: size[name] for name in small}, "instance certificate": certificate + again,
@@ -331,7 +336,7 @@ def test_each_object_of_an_emergency_has_a_longest_text():
     assert {**_longest(), "emergency transaction": schemas.LIMITS["transaction_bytes"]} == emergency.LONGEST
     for name in ("declaration", "withdrawal", "declaration pair", "instance vote", "instance propose message",
                  "emergency evidence", "first emergency header", "emergency header", "emergency vote",
-                 "emergency propose message"):
+                 "emergency propose message", "exit vote", "exit declaration"):
         emergency.check(name, largest[name], NETWORK)
     signature = largest["instance vote"]["signature"]
     three = {"kind": "preendorse", "crisis": BIG, "round": BIG, "block_hash": "f" * 96, "valid_round": BIG - 1,
@@ -360,7 +365,8 @@ def test_each_object_of_an_emergency_has_a_longest_text():
                  backup_keys={validator(n): [{**largest["backup key line"], "level": level}
                                              for level in (LARGEST_LEVEL - 1, LARGEST_LEVEL)] for n in (0, 1)},
                  silenced=[{**silence(n), "crisis": BIG} for n in (0, 1)],
-                 punished=2 * [largest["offence"]])
+                 punished=2 * [largest["offence"]], exit_votes={validator(n): LARGEST_LEVEL - 1 for n in (0, 1)})
+    two["exit_level"] = LARGEST_LEVEL
     emergency.check("emergency record", two, NETWORK)
     keyed = len(f'"{validator(0)}":')
     size = {name: len(keys.canonical_json(largest[name])) for name in ("included declaration", "offence", "silence",
@@ -368,8 +374,9 @@ def test_each_object_of_an_emergency_has_a_longest_text():
     unsigned_one = size["included declaration"] - len(',"signature":""') - len(largest["declaration"]["signature"])
     shorter = len(str(BIG)) - 1                                       # a sequence of one digit
     assert len(keys.canonical_json(two)) == (
-        len('{"backup_keys":,"checkpoint":"","crisis":,"declarations":,"punished":,"silenced":,'
-            '"withdrawals":}') + 96 + len(str(BIG))
+        len('{"backup_keys":,"checkpoint":"","crisis":,"declarations":,"exit_level":,"exit_votes":,"punished":,'
+            '"silenced":,"withdrawals":}') + 96 + len(str(BIG)) + len(str(LARGEST_LEVEL))
+        + _listed(keyed + len(str(LARGEST_LEVEL)), 2)
         + _listed(keyed + _listed(size["backup key line"], 2), 2)
         + _listed(keyed + 4 + 2 * unsigned_one + size["included declaration"] - 3 * shorter, 2)
         + _listed(size["offence"], 2) + _listed(size["silence"], 2)
@@ -403,7 +410,7 @@ def test_a_text_longer_than_the_longest_of_its_schema_is_refused_before_it_is_re
 def test_the_record_of_an_emergency_and_its_form():
     first = emergency.first_record()
     assert first == {"crisis": 1, "checkpoint": "0" * 96, "declarations": {}, "withdrawals": {}, "backup_keys": {},
-                     "silenced": [], "punished": []} == genesis()["state"]["emergency"]
+                     "silenced": [], "punished": [], "exit_votes": {}} == genesis()["state"]["emergency"]
     emergency.check("emergency record", first, NETWORK)
     full = record(declarations={validator(0): [included(declared(0), 12)]},
                   withdrawals={validator(1): [withdrawn(0, 13, backup_public_key(backup_seed(9)))]},

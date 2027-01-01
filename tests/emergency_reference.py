@@ -50,6 +50,11 @@ MESSAGE = b'{"kind":"example","text":"a statement of an emergency"}'
 P_LEVEL = 20
 TOP = 2**63 - 1                                          # the highest level there is
 MIN_BLOCK_SECONDS = 1
+WINDOW = 12                                              # how long a fault can be shown, once the network has left
+# The rules of the exit that a vote for it names: their number, and the root of a tree without a leaf, until the texts
+# it is the root of are fixed (section 9.37).
+EXIT_RULES = 1
+EXIT_FINGERPRINT = ref.merkle_root(NETWORK, []).hex()
 BACKUP_KEY_DELAY_BLOCKS = 4                              # a wait that a rotation can end around P
 
 
@@ -147,7 +152,7 @@ def fingerprint(header: dict) -> str:
     return " ".join(written[i:i + 4] for i in range(0, 32, 4))
 
 
-WITNESS_FIELDS = ("signature", "public_key", "backup_key", "second_signature")
+WITNESS_FIELDS = ("signature", "public_key", "backup_key", "second_signature", "backup_signature")
 
 
 def witness_leaf(tx: dict) -> str:
@@ -155,13 +160,15 @@ def witness_leaf(tx: dict) -> str:
     one byte of flags, the two keys of its sender when it carries them,
     and its signature of FIPS 205. Bit 0 says that the keys are carried,
     bit 1 that a second signature follows the first, bit 2 that they are
-    of SLH-DSA-SHAKE-192s, bit 3 of SLH-DSA-SHAKE-192f."""
+    of SLH-DSA-SHAKE-192s, bit 3 of SLH-DSA-SHAKE-192f, bit 4 that the
+    signature of a new backup key, of SLH-DSA-SHAKE-192s, comes last, and
+    bit 5 that the public key carried is one of FIPS 205."""
     identifier = ref.H("kern.tx", NETWORK, ref.canonical_json(without(tx, *WITNESS_FIELDS)))
     prefix = tx["signature"][:6]
     flags = {"ksig2.": 4, "ksig3.": 8}[prefix]
     carried = b""
     if "public_key" in tx:
-        flags |= 1
+        flags |= {"kpk1.": 1, "kpk2.": 33}[tx["public_key"][:5]]
         carried = (base64.urlsafe_b64decode(tx["public_key"][5:] + "=" * (-len(tx["public_key"][5:]) % 4))
                    + base64.urlsafe_b64decode(tx["backup_key"][5:]))
     signatures = [tx["signature"]]
@@ -170,6 +177,9 @@ def witness_leaf(tx: dict) -> str:
         signatures.append(tx["second_signature"])
     raw = [base64.urlsafe_b64decode(signature[6:]) for signature in signatures if signature[:6] == prefix]
     assert [len(one) for one in raw] == [{"ksig2.": 16_224, "ksig3.": 35_664}[prefix]] * len(signatures)
+    if "backup_signature" in tx:
+        flags |= 16
+        raw.append(base64.urlsafe_b64decode(tx["backup_signature"][6:]))
     return ref.H("kern.witness", NETWORK, identifier + bytes([flags]) + carried + b"".join(raw)).hex()
 
 
@@ -184,14 +194,15 @@ class World:
     def state(self) -> dict:
         """What the rules of a state read of the state after P: its level,
         its validators in the order of the genesis, their entries in the
-        key registry, two of its constants, the history of its regimes and
+        key registry, three of its constants, the history of its regimes and
         the status of its schemes."""
         return {
             "level": P_LEVEL,
             "validators": [{"address": self.address[n], "stake": 1_000_000} for n in range(4)],
             "keys": {self.address[n]: [{"from": 0, "public_key": ref.key_text(self.hybrid[n]),
                                         "backup_key": ref.backup_key_text(self.backup[n])}] for n in range(4)},
-            "constants": {"backup_key_delay_blocks": BACKUP_KEY_DELAY_BLOCKS, "min_block_seconds": MIN_BLOCK_SECONDS},
+            "constants": {"backup_key_delay_blocks": BACKUP_KEY_DELAY_BLOCKS, "min_block_seconds": MIN_BLOCK_SECONDS,
+                          "report_window_blocks": WINDOW},
             "regimes": [{"regime": "normal", "level": 0, "crisis": 0}],
             "schemes": [{"scheme": 1, "status": "active"}, {"scheme": 2, "status": "emergency_only"},
                         {"scheme": 3, "status": "emergency_only"}],
@@ -219,6 +230,25 @@ class World:
         signer = number if signer is None else signer
         signature = sign(backup_seed(signer), 3, ref.canonical_json(unsigned), PURPOSES[kind])
         return {**unsigned, "signature": text("ksig3.", signature)}
+
+    def exit_vote(self, number: int, signer: int | None = None, purpose: str = "kern.exit", **fields: object) -> dict:
+        """The vote of a validator for the exit from the emergency (section
+        9.37), signed by its emergency key of scheme 3, or by that of the
+        validator `signer`."""
+        unsigned = {"kind": "exit_vote", "validator": self.address[number], "crisis": 1, "exit_rules": EXIT_RULES,
+                    "fingerprint": EXIT_FINGERPRINT, **fields}
+        signature = sign(backup_seed(number if signer is None else signer), 3, ref.canonical_json(unsigned), purpose)
+        return {**unsigned, "signature": text("ksig3.", signature)}
+
+    def exit_declaration(self, number: int, named: int | None = None, signer: int | None = None,
+                         purpose: str = "kern.emergency") -> dict:
+        """The declaration of a validator after the exit (section 9.38): it
+        names the emergency key of its backup seed, or of the seed `named`,
+        and its backup key signs it, or that of the validator `signer`."""
+        unsigned = {"kind": "late_declaration", "validator": self.address[number],
+                    "emergency_key": text("kpk3.", public_key(backup_seed(number if named is None else named), 3))}
+        signature = sign(backup_seed(number if signer is None else signer), 1, ref.canonical_json(unsigned), purpose)
+        return {**unsigned, "signature": text("ksig2.", signature)}
 
     def parent(self) -> dict:
         """The header of P, the ten fields its hash covers."""
@@ -274,8 +304,8 @@ def record(**members: object) -> dict:
     """What the state after P retains of the emergency: the first crisis,
     with the members given."""
     value = {"crisis": 1, "checkpoint": CHECKPOINT, "declarations": {}, "withdrawals": {}, "backup_keys": {},
-             "silenced": [], "punished": []}
-    assert set(members) <= set(value)
+             "silenced": [], "punished": [], "exit_votes": {}}
+    assert set(members) <= {*value, "exit_level"}
     return {**value, **members}
 
 
@@ -481,14 +511,23 @@ def build() -> dict:
     turned = {**without(by_a_validator, "signature", "recipient", "amount"), "kind": "rotate_key", "params": {
         "new_public_key": text("kpk3.", public_key(backup_seed(9), 3)), "new_backup_key": new_backup_key}}
     turned = {**turned, "signature": text("ksig3.", sign(backup_seed(0), 3, ref.canonical_json(turned), "kern.tx")),
-              "second_signature": text("ksig3.", sign(backup_seed(9), 3, ref.canonical_json(turned), "kern.rotate"))}
+              "second_signature": text("ksig3.", sign(backup_seed(9), 3, ref.canonical_json(turned), "kern.rotate")),
+              "backup_signature": text("ksig2.", sign(backup_seed(9), 1, ref.canonical_json(turned), "kern.possess"))}
+    # The first transaction of an address whose first pair is of scheme 2, that of the seed 6.
+    opening = {**without(by_a_validator, "signature"), "nonce": 0, "sender": ref.account_address(
+        NETWORK, public_key(backup_seed(6), 2), public_key(backup_seed(6), 1), 2)}
+    opening = {**opening, "signature": text("ksig2.", sign(backup_seed(6), 2, ref.canonical_json(opening), "kern.tx")),
+               "public_key": text("kpk2.", public_key(backup_seed(6), 2)),
+               "backup_key": ref.backup_key_text(public_key(backup_seed(6), 1))}
     rescue = {"kind": "rescue_key", "sender": account, "nonce": 0, "fee": 0, "gas_limit": 0,
               "chain_id": "kern-devnet", "params": {"emergency_key": text("kpk2.", public_key(SEED, 2))}}
     rescue["signature"] = text("ksig2.", sign(SEED, 1, ref.canonical_json(rescue), "kern.rescue"))
-    witnessed += [("a rotation of a validator between two emergency keys of scheme 3, which both sign: flags 10",
-                   turned, declarations[0]["emergency_key"]),
+    witnessed += [("a rotation of a validator between two emergency keys of scheme 3, which both sign, as its new "
+                   "backup key does: flags 26", turned, declarations[0]["emergency_key"]),
                   ("the rescue of an account, signed by its backup key: flags 4", rescue,
-                   ref.backup_key_text(account_keys[1]))]
+                   ref.backup_key_text(account_keys[1])),
+                  ("the first transaction of an address whose first pair is of scheme 2: flags 37", opening,
+                   opening["public_key"])]
     # A block of the level after, on that later block, with these transactions and an evidence.
     carried = [by_a_validator, by_an_account, rescue]
     x_later, y_later = sorted((digest("kern tests: later candidate x"), digest("kern tests: later candidate y")))
@@ -590,6 +629,7 @@ def build() -> dict:
         ("rotation of a validator", "emergency transaction", turned, "kern.tx", declarations[0]["emergency_key"]),
         ("rescue of an account", "emergency transaction", rescue, "kern.rescue",
          ref.backup_key_text(account_keys[1])),
+        ("vote for the exit", "exit vote", world.exit_vote(0), "kern.exit", declarations[0]["emergency_key"]),
     ]
     two_votes = {"kind": "emergency_evidence", **{f"vote_{place}": next(
         value for name, _, value, _, _ in entries if name == f"emergency vote for {block}")
@@ -608,13 +648,28 @@ def build() -> dict:
             P_LEVEL + 3, later_hash, 1, emergency_root=root([joined_d[d.index(1)]]),
             txs_root=ref.merkle_root(NETWORK, []).hex(), witness_root=ref.merkle_root(NETWORK, []).hex()),
         "transactions": [], "emergency": [{**renewed, "withdrawal": "@withdrawal"}]}, None, None))
+    entries.append(("first transaction of an address of scheme 2", "emergency transaction", opening, "kern.tx",
+                    opening["public_key"]))
+    # The declaration of validator 3 after the exit, another one by the same backup key, and the pair they make.
+    ours, other = world.exit_declaration(3), world.exit_declaration(3, named=7)
+    first_late, second_late = sorted(("declaration after the exit", "second declaration after the exit"),
+                                     key=lambda name: ref.canonical_json(without(
+                                         ours if name == "declaration after the exit" else other, "signature")))
+    entries += [("declaration after the exit", "exit declaration", ours, "kern.emergency",
+                 ref.backup_key_text(world.backup[3])),
+                ("second declaration after the exit", "exit declaration", other, "kern.emergency",
+                 ref.backup_key_text(world.backup[3])),
+                ("pair of declarations after the exit", "declaration pair", {
+                    "kind": "declaration_pair", "backup_key": ref.backup_key_text(world.backup[3]),
+                    "first": "@" + first_late, "second": "@" + second_late}, None, None)]
     objects: dict = {}
     for name, schema, value, purpose, key in entries:
         objects[name] = {"schema": schema, "object": value}
     signs = dict.fromkeys(("withdrawal", "withdrawal of validator 2", "second withdrawal of validator 1"),
                           ("signature", "declaration"))
     signs.update(dict.fromkeys(("transfer of a validator", "transfer of an account", "rotation of a validator",
-                                "rescue of an account"), WITNESS_FIELDS))
+                                "rescue of an account", "first transaction of an address of scheme 2"),
+                               WITNESS_FIELDS))
     for name, schema, value, purpose, key in entries:
         if purpose is not None:
             resolved = resolve(value, objects)
@@ -839,6 +894,61 @@ def build() -> dict:
                ((2, "signed"), (9, "named"), (9, "signed"), (8, "named"))),
               ("a key that signed twice after it was named", ((9, "named"), (9, "signed"), (9, "signed"))),
               ("two keys that signed", ((2, "signed"), (9, "signed"))))],
+        *[case(f"a record whose exit starts {why}", ("schema", "emergency record"), "record",
+               (["exit_votes"], {a[0]: P_LEVEL + 2, **more}), (["exit_level"], level), rule="inconsistent",
+               where="exit_level")
+          for why, more, level in (("at the level of a vote for it", {}, P_LEVEL + 2),
+                                   ("above the level of a vote for it, and below that of another one",
+                                    {a[1]: P_LEVEL + 9}, P_LEVEL + 8))],
+        case("a record whose exit starts without a vote for it", ("schema", "emergency record"), "record",
+             (["exit_level"], P_LEVEL + 8), rule="inconsistent", where="exit_level"),
+        case("the rotation of a validator without the signature of its new backup key", ("schema",
+             "emergency transaction"), "rotation of a validator", (["backup_signature"], _GONE), rule="missing_field",
+             where="backup_signature"),
+        case("the rotation of a validator whose new backup key signs with a signature of scheme 3", ("schema",
+             "emergency transaction"), "rotation of a validator", (["backup_signature"], turned["signature"]),
+             rule="bad_signature", where="backup_signature"),
+        case("a transfer with the signature of a new backup key", ("schema", "emergency transaction"),
+             "transfer of a validator", (["backup_signature"], turned["backup_signature"]), rule="unknown_field",
+             where="backup_signature"),
+        case("the rotation of an account with the signature of its new backup key", ("schema",
+             "emergency transaction"), "rotation of a validator", (["params", "new_public_key"], text(
+                 "kpk2.", public_key(SEED, 2))), (["signature"], rescue["signature"]),
+             (["second_signature"], rescue["signature"]), rule="unknown_field", where="backup_signature"),
+        case("a first transaction that carries a key of scheme 3", ("schema", "emergency transaction"),
+             "first transaction of an address of scheme 2", (["public_key"], declarations[0]["emergency_key"]),
+             rule="bad_key", where="public_key"),
+        case("a first transaction that carries a key of scheme 2 and no backup key", ("schema",
+             "emergency transaction"), "first transaction of an address of scheme 2", (["backup_key"], _GONE),
+             rule="inconsistent", where=""),
+        case("a rescue that carries a key of scheme 2", ("schema", "emergency transaction"), "rescue of an account",
+             (["public_key"], text("kpk2.", public_key(SEED, 2))), (["backup_key"], opening["backup_key"]),
+             rule="bad_key", where="public_key"),
+        case("a declaration after the exit that names a crisis", ("schema", "exit declaration"),
+             "declaration after the exit", (["crisis"], 1), rule="unknown_field", where="crisis"),
+        case("a declaration after the exit that names an emergency key of scheme 2", ("schema", "exit declaration"),
+             "declaration after the exit", (["emergency_key"], text("kpk2.", public_key(SEED, 2))), rule="bad_key",
+             where="emergency_key"),
+        case("a declaration after the exit signed with a signature of scheme 3", ("schema", "exit declaration"),
+             "declaration after the exit", (["signature"], turned["signature"]), rule="bad_signature",
+             where="signature"),
+        case("a pair of a declaration of the crisis and of one after the exit", ("schema", "declaration pair"),
+             "pair of declarations after the exit", (["second"], "@declaration 1"), rule="inconsistent",
+             where="second.kind"),
+        case("the same of one validator, in the order of what they sign: nothing but their kinds is wrong", (
+             "schema", "declaration pair"), "pair of declarations after the exit", (["first"], world.declaration(3)),
+             rule="inconsistent", where="second.kind"),
+        case("a pair of declarations after the exit whose second one comes first", ("schema", "declaration pair"),
+             "pair of declarations after the exit", (["first"], "@" + second_late), (["second"], "@" + first_late),
+             rule="inconsistent", where="second"),
+        case("a vote for the exit signed with a signature of scheme 2", ("schema", "exit vote"), "vote for the exit",
+             (["signature"], declarations[0]["signature"]), rule="bad_signature", where="signature"),
+        case("a vote for the exit for rules of number 0", ("schema", "exit vote"), "vote for the exit",
+             (["exit_rules"], 0), rule="out_of_range", where="exit_rules"),
+        case("a vote for the exit without the fingerprint of its rules", ("schema", "exit vote"), "vote for the exit",
+             (["fingerprint"], _GONE), rule="missing_field", where="fingerprint"),
+        case("a vote for the exit that names a fee", ("schema", "exit vote"), "vote for the exit", (["fee"], 0),
+             rule="unknown_field", where="fee"),
         case("a record that names the levels of its departures", ("schema", "emergency record"), "record",
              (["departures"], [P_LEVEL + 1]), rule="unknown_field", where="departures"),
         case("an emergency vote that names a crisis", ("schema", "emergency vote"), "emergency pre endorsement",
@@ -1114,14 +1224,31 @@ def build() -> dict:
              "evidence"), "evidence", record=kept, **{**signs_0, "keys": emergency_keys(
                  0, (after + 1, declarations[0]["emergency_key"]), (after + 2, second_of_0["emergency_key"]))},
              level=after + 3, rule=None),
+        *[case(f"the same evidence against a validator that a pair has silenced{why}", ("rule_of", "evidence"),
+               "evidence", record={**kept, "silenced": [{"validator": a[0], "crisis": 1}]}, **{**signs_0, **left},
+               level=after + 5, rule=None) for why, left in (
+                   ("", {}), (", once the network has left the emergency", since(after, after + 3)))],
         case("the same evidence when 16 faults of its validator were punished", ("rule_of", "evidence"), "evidence",
              record={**kept, "punished": faults(0, 16)}, **signs_0, level=after + 1, rule="faults_full"),
+        *[case(f"the same evidence once the network has left the emergency, {why}", ("rule_of", "evidence"), "evidence",
+               record=kept, **{**signs_0, **since(after, after + 2)}, level=after + 2 + WINDOW + more, rule=rule)
+          for why, more, rule in (
+              ("in the last block that can show a fault of it", 0, None),
+              ("one level later", 1, "evidence_too_old"))],
         case("an evidence of an offence already punished", ("rule_of", "evidence"), "evidence",
              record={**kept, "punished": [{"validator": a[0], "kind": "endorse", "crisis": 1, "round": 1}]},
              **signs_0, level=after + 1, rule="punished_already"),
         # Two votes of level P + 2, once a first emergency block of level P + 1 has started the emergency.
         case("an evidence of two votes of a block of the emergency", ("rule_of", "evidence"),
              "evidence of two emergency votes", record=kept, **signs_0, level=after + 1, rule=None),
+        *[case(f"the same evidence once the network has left the emergency at {where}, {why}", ("rule_of", "evidence"),
+               "evidence of two emergency votes", record=kept, **{**signs_0, **since(after, left)}, level=level, rule=rule)
+          for where, left, why, level, rule in (
+              ("a level above that of its votes", after + 3, "in the last block that can show it", after + 3 + WINDOW,
+               None),
+              ("a level above that of its votes", after + 3, "one level later", after + 4 + WINDOW, "evidence_too_old"),
+              ("their level", after + 1, "a window after it", after + 1 + WINDOW, None),
+              ("their level", after + 1, "one level later", after + 2 + WINDOW, "evidence_too_old"))],
         case("the same evidence in a block of a lower level than its votes", ("rule_of", "evidence"),
              "evidence of two emergency votes", record=kept, **signs_0, level=after, rule="not_this_crisis"),
         case("the same evidence when its votes are of the level of the first emergency block", ("rule_of",

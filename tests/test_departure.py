@@ -531,8 +531,8 @@ def test_the_vectors_give_what_each_block_of_an_emergency_does(read):
     # An account whose registry holds an emergency key and whose last key signs nothing is of no state of this version,
     # which retires one scheme: tests/test_rescue.py holds that rule.
     assert set(transition.RESCUE_RULES) | {transition.REGIME_RULE, "unpaid_fee"} == broken - {
-        "wrong_nonce", "wrong_chain", "key_missing", "key_carried_again", "key_of_another", "not_a_key"} | {
-        "rescue_key_recorded"}
+        "fee_under_floor", "wrong_nonce", "wrong_chain", "key_missing", "key_carried_again", "key_of_another",
+        "not_a_key", "key_known"} | {"rescue_key_recorded"}
     stopped = [given["block"]["transactions"][0]["kind"] for given in FILE["emergency_blocks"]
                if given.get("rule") == transition.REGIME_RULE]
     assert sorted(stopped) == sorted(transition.STOPPED)

@@ -128,7 +128,7 @@ def test_the_module_and_the_reference_read_every_entry_of_the_record_alike():
 def test_the_record_before_the_first_crisis_names_no_checkpoint():
     first = emergency.first_record()
     assert first == {"crisis": 1, "checkpoint": "0" * 96, "declarations": {}, "withdrawals": {}, "backup_keys": {},
-                     "silenced": [], "punished": []}
+                     "silenced": [], "punished": [], "exit_votes": {}}
     assert first["checkpoint"] == kern_state.FIRST_PARENT
     # The block of level 0 commits to the root of the genesis, record included: the genesis cannot name it.
     other = copy.deepcopy(genesis())
@@ -171,4 +171,4 @@ def test_the_page_and_the_reference_give_the_state_its_record():
     assert "| `emergency` | `emergency record` | required |" in said
     genesis_part = " ".join(PAGE[PAGE.index("\n### 9.15 "):PAGE.index("\n### 9.16 ")].split())
     assert ("`emergency` is the record before the first crisis: crisis 1, no checkpoint before it, and nothing "
-            "declared, withdrawn, silenced or punished.") in genesis_part
+            "declared, withdrawn, silenced or punished, and no vote for the exit.") in genesis_part

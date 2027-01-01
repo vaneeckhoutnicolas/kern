@@ -48,7 +48,10 @@ fee_floor_base + fee_floor_per_byte × size
 where the size is the length of the canonical JSON of the whole transaction, its
 signatures and its keys included (`transaction_size`, in `kern/schemas.py`). A
 block is invalid if one of its transactions pays less, or if their sizes add up to
-more than `max_block_bytes`.
+more than `max_block_bytes`. Two transactions alone may pay less: a proposal of a
+validator, which holds its bond, and its first vote in a phase of a proposal
+([`api-stability.md`](api-stability.md), section 9.16). The door of a mempool asks
+the floor of these too.
 
 **A cap on the floor.** On any network, the floor of the largest transaction,
 131,072 bytes, is 100 KRN at most: `fee_floor_base` plus 131,072 times

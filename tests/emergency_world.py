@@ -15,6 +15,7 @@ signed once for the whole run, and a test is given a new copy of it.
     declared(n, ...), unsigned(n, ...)         a declaration of validator `n`: signed, or with zero bytes
     record(...)                                what the state retains of the first crisis, with the members given
     departed(state, *levels)                   a state whose history starts an emergency at these levels
+    left(state, level)                         a state in an emergency that its validators have left at a level
 
 This is no test file, and nothing in the node uses it.
 """
@@ -324,3 +325,13 @@ def departed(state: dict, *levels: int) -> dict:
     return {**state, "regimes": history, "schemes": [
         {"scheme": 1, "status": "retired", "retired_at": levels[0]}, {"scheme": 2, "status": "active"},
         {"scheme": 3, "status": "active"}]}
+
+
+def left(state: dict, level: int) -> dict:
+    """A state in an emergency, once its validators have left it at a level
+    (section 9.37): the exit in its history, and in its record the level it
+    started at, with the vote of one validator at the level before."""
+    last = state["regimes"][-1]
+    return {**state, "regimes": [*state["regimes"], {"regime": "exit", "level": level, "crisis": last["crisis"]}],
+            "emergency": {**state["emergency"], "exit_votes": {state["validators"][0]["address"]: level - 1},
+                          "exit_level": level}}

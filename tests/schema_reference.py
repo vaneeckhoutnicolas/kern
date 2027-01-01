@@ -735,7 +735,7 @@ def signed_message(message: dict) -> bytes:
 # Transactions
 # ---------------------------------------------------------------------------
 
-WITNESS_FIELDS = ("signature", "public_key", "backup_key", "second_signature")
+WITNESS_FIELDS = ("signature", "public_key", "backup_key", "second_signature", "backup_signature")
 KIND_FIELDS = ("recipient", "amount", "code", "initial_storage", "entry", "params")
 
 PPM = Int(0, 1_000_000)
@@ -1637,6 +1637,7 @@ CONSTANTS = Obj("constants", [
     ("rescue_fee", POSITIVE, "required"),
     ("rescues_per_block", Int(1, ROUND_MAX), "required"),
     ("emergency_min_block_seconds", SPACING, "required"),
+    ("exit_delay_blocks", PERIOD, "required"),
 ], [
     ("`weight_period_blocks` is a multiple of `epoch_blocks`.", _whole_epochs),
     ("`weight_period_blocks` is not lower than `epoch_blocks` plus `backup_key_delay_blocks`, nor than `epoch_blocks` "
@@ -2251,7 +2252,7 @@ class _EmergencyRecord(Type):
     """What a state retains of an emergency: the record of section 9.31,
     whose tables are those of the chapter of an emergency, which
     tests/test_emergency_vectors.py holds to its own module. This
-    reference reads its seven members, each entry of its maps and lists
+    reference reads its nine members, each entry of its maps and lists
     with the form that chapter writes, and the rules of that table."""
 
     json = "object"
@@ -2260,7 +2261,8 @@ class _EmergencyRecord(Type):
                "withdrawals": Map(ADDRESS, List(_IncludedWithdrawal(), 1, 64), 0, LIMITS["validators"]),
                "backup_keys": Map(ADDRESS, List(_BackupKeyLine(), 1, 256), 0, LIMITS["validators"]),
                "silenced": List(_Silence(), 0, LIMITS["validators"]),
-               "punished": List(_Offence(), 0, 16_384)}
+               "punished": List(_Offence(), 0, 16_384),
+               "exit_votes": Map(ADDRESS, LEVEL, 0, LIMITS["validators"]), "exit_level": LEVEL}
 
     def check(self, value, cx, where):
         if not isinstance(value, dict):
@@ -2269,9 +2271,10 @@ class _EmergencyRecord(Type):
             if member not in self.MEMBERS:
                 refuse("unknown_field", _join(where, member), "not a field of emergency record")
         for member, type_ in self.MEMBERS.items():
-            if member not in value:
+            if member in value:
+                type_.check(value[member], cx, _join(where, member))
+            elif member != "exit_level":
                 refuse("missing_field", _join(where, member), "required in emergency record")
-            type_.check(value[member], cx, _join(where, member))
         for holder, entries in value["declarations"].items():
             for position, entry in enumerate(entries):
                 if entry["declaration"]["validator"] != holder:
@@ -2320,6 +2323,8 @@ class _EmergencyRecord(Type):
                 if line["level"] < before["level"] or word not in ("s", "n", "sn", "ns", "sns") or named:
                     refuse("inconsistent", _join(where, f"backup_keys.{holder}.{position}"),
                            "before the line it follows")
+        if value.get("exit_level", INT_MAX + 1) <= max(value["exit_votes"].values(), default=INT_MAX):
+            refuse("inconsistent", _join(where, "exit_level"), "an exit without a vote, or before one")
 
     def words(self):
         return "the record of an emergency of section 9.31"
@@ -2330,7 +2335,7 @@ class _EmergencyRecord(Type):
 
 EMERGENCY_RECORD = Named("emergency record", _EmergencyRecord())
 FIRST_RECORD = {"crisis": 1, "checkpoint": "0" * 96, "declarations": {}, "withdrawals": {}, "backup_keys": {},
-                "silenced": [], "punished": []}
+                "silenced": [], "punished": [], "exit_votes": {}}
 
 # -- the regimes and the schemes -------------------------------------------
 
@@ -2393,6 +2398,22 @@ def _record_of_its_crisis(state, cx, where):
     regime, crisis = state["regimes"][-1]["regime"], state["regimes"][-1]["crisis"]
     if state["emergency"]["crisis"] != (crisis + 1 if regime == "normal" else crisis):
         refuse("inconsistent", _join(where, "emergency.crisis"), "not the crisis the history says")
+
+
+def _exit_of_its_votes(state, cx, where):
+    record, history = state["emergency"], state["regimes"]
+    regime, since = history[-1]["regime"], (departures(state) or [None])[-1]
+    for holder, level in record["exit_votes"].items():
+        if regime == "normal" or holder not in _listed(state) or level <= since or level > state["level"]:
+            refuse("inconsistent", _join(where, f"emergency.exit_votes.{holder}"), "not cast in this emergency")
+    window = state["constants"]["report_window_blocks"]
+    for i, offence in enumerate(record["punished"]):
+        if regime == "exit" and state["level"] - max(offence.get("level", 0), history[-1]["level"]) >= window:
+            refuse("inconsistent", _join(where, f"emergency.punished.{i}"), "a fault too old to be shown")
+    given = record.get("exit_level")
+    if given is not None and regime == "emergency" and given <= state["level"] \
+            or regime == "exit" and given != history[-1]["level"]:
+        refuse("inconsistent", _join(where, "emergency.exit_level"), "not the level of the exit")
 
 
 def _traces_have_their_lines(state, cx, where):
@@ -2537,6 +2558,12 @@ STATE = Obj("state", [
      "and 3 are `active`.", _schemes_follow_regimes),
     ("The `crisis` of `emergency` is the one of the last of `regimes`, plus 1 when that regime is `normal`.",
      _record_of_its_crisis),
+    ("Each of `exit_votes` of `emergency` is of a validator and of a level above that of the last `emergency` of "
+     "`regimes` and not above `level`, and there is none when the last of `regimes` is `normal`. `exit_level` of "
+     "`emergency` is above `level` when the last of `regimes` is `emergency`, if it is present, and is the `level` of "
+     "the last of `regimes` when that one is an `exit`. In an `exit`, each of `punished` of `emergency` is less than "
+     "`report_window_blocks` levels old, counted from its `level` or from that of the `exit`, the highest.",
+     _exit_of_its_votes),
     ("An entry of `keys` of scheme 1 is `from` the level of the first `emergency` of `regimes` at most, or is the "
      "first of its address, followed by one of scheme 2 at the next level; and one of scheme 2 or 3 is `from` a level "
      "above that of the first `emergency`: of scheme 3 for a validator, and of scheme 2 for any other address.",
@@ -2639,7 +2666,7 @@ GENESIS = Genesis("genesis", [
     ("`nonces`, `contracts`, `delegations`, `delegation_unbonding`, `attestations`, `consensus_slashes`, "
      "`pending_slashes` and the two lists of `governance` are empty.", _nothing_yet),
     ("`emergency` is the record before the first crisis: crisis 1, no checkpoint before it, and nothing declared, "
-     "withdrawn, silenced or punished.", _no_emergency_yet),
+     "withdrawn, silenced or punished, and no vote for the exit.", _no_emergency_yet),
     ("Each validator has one key, current from level 0.", _keys_of_validators),
     ("The `draw_seed` of `state` is 48 bytes of zeros.", _seed_of_zeros),
     ("The `draw_bits` of `state` is 48 bytes of zeros.", _bits_of_zeros),
@@ -2708,7 +2735,8 @@ def first_block_hash(genesis: dict) -> bytes:
 BLOCK_RULES = {
     "block_too_large": "The sizes of its transactions add up to `max_block_bytes` at most.",
     "fee_under_floor": "When `fee_floor_enabled` is `true`, the fee of each transaction is at least "
-                       "`fee_floor_base` plus `fee_floor_per_byte` times its size.",
+                       "`fee_floor_base` plus `fee_floor_per_byte` times its size, save a proposal of a validator and "
+                       "its first vote in a phase, when the governance takes them.",
     "wrong_chain": "The `chain_id` of each transaction is the `chain_id` of the state.",
     "wrong_nonce": "The `nonce` of each transaction is the nonce of its sender when its turn comes: the number of "
                    "transactions of that sender applied before it. A sender whose nonce is 2^63 - 1 sends nothing "
@@ -2721,7 +2749,8 @@ SIGNATURE_RULES = [
     "no `public_key` and no `backup_key`, or the pair the transaction carries, whose hash is the sender and whose "
     "`public_key` no genesis, no first transaction and no rotation has recorded.",
     "Every signature verifies: `signature` with the key of the sender, and in a `rotate_key` `second_signature` "
-    "with the new key.",
+    "with the new key. In the rotation of a validator between two keys built on hash functions, `backup_signature` "
+    "verifies with the new backup key (section 9.38).",
 ]
 
 
@@ -2751,13 +2780,14 @@ def _weighed(state: dict) -> int:
     return sum(len(ref.canonical_json(contract)) for contract in state["contracts"].values())
 
 
-def _charged(state: dict, balances: dict, nonces: dict, proposer: str, tx: dict) -> str | None:
+def _charged(state: dict, balances: dict, nonces: dict, proposer: str, tx: dict, free: bool = False) -> str | None:
     """Charges one transaction when its turn comes: the rule that it
     breaks, which makes its block invalid, or nothing once its fee has
-    moved to the proposer and its sender has taken its next nonce."""
+    moved to the proposer and its sender has taken its next nonce. One that
+    is `free` pays no floor (`_without_floor`)."""
     parameters = state["parameters"]
     floor = parameters["fee_floor_base"] + parameters["fee_floor_per_byte"] * transaction_size(tx)
-    if parameters["fee_floor_enabled"] and tx["fee"] < floor:
+    if parameters["fee_floor_enabled"] and tx["fee"] < floor and not free:
         return "fee_under_floor"
     if tx["sender"] == state["treasury_address"]:
         return "sent_by_treasury"
@@ -2823,10 +2853,10 @@ def _keyed(network_id: bytes, keys: dict, level: int, tx: dict, started: list[in
         return None if sender in keys else "key_missing"
     if sender in keys:
         return "key_carried_again"
-    public_key = ref.key_from_text(tx["public_key"])
-    if ref.account_address(network_id, public_key, ref.backup_key_from_text(tx["backup_key"])) != sender:
+    scheme, public_key = ref.key_of_text(tx["public_key"])
+    if ref.account_address(network_id, public_key, ref.backup_key_from_text(tx["backup_key"]), scheme) != sender:
         return "key_of_another"
-    if p384.decode_public_key(key_parts(public_key)[1]) is None:
+    if scheme == 1 and p384.decode_public_key(key_parts(public_key)[1]) is None:
         return "not_a_key"
     if tx.get("kind") != "rescue_key" and recorded_already(keys, sender, tx["public_key"], started):
         return "key_known"
@@ -2878,15 +2908,15 @@ def _rotated(keys: dict, level: int, tx: dict, record: dict | None = None, start
     sender, params = tx["sender"], tx["params"]
     if sender not in keys:
         raise ValueError("a sender without a key: no block applies its rotation")
-    new_key = ref.key_from_text(params["new_public_key"])
+    fresh, new_key = ref.key_of_text(params["new_public_key"])
     new_backup = ref.backup_key_from_text(params["new_backup_key"])
-    if p384.decode_public_key(key_parts(new_key)[1]) is None:
+    if fresh == 1 and p384.decode_public_key(key_parts(new_key)[1]) is None:
         raise ValueError("a new key that passes no check: its second signature verifies nothing, and no block holds it")
     mine = keys[sender]
     if recorded_already(keys, sender, params["new_public_key"], started):
         return "key_recorded"
     had = [key_parts(key) for scheme, key in (ref.key_of_text(entry["public_key"]) for entry in mine) if scheme == 1]
-    if any(part == earlier for parts in had for part, earlier in zip(key_parts(new_key), parts)):
+    if fresh == 1 and any(part == earlier for parts in had for part, earlier in zip(key_parts(new_key), parts)):
         return "earlier_part"
     named = (record or {}).get("backup_keys", {}).get(sender, ())
     if any(entry.get("backup_key") == params["new_backup_key"] for entry in mine) or any(
@@ -3293,6 +3323,23 @@ def _governed(network_id: bytes, tables: dict, bonds: Mapping[str, int], level: 
                                                  for double in proposal["double_votes"]):
         proposal["double_votes"].append({"voter": sender, "phase": phase, "level": level, "reported": False})
     return "voted"
+
+
+def _without_floor(network_id: bytes, state: dict, tx: dict) -> bool:
+    """Whether a transaction pays no floor: it is one of a validator, the
+    governance takes it once its fee is paid, and it is a proposal, or the
+    vote that adds its sender to those that voted in the phase."""
+    if tx["kind"] not in ("governance_propose", "governance_vote") or tx["sender"] not in _listed(state):
+        return False
+
+    def voters(tables: dict) -> int:
+        return sum(len(votes) for track in PHASES for entry in tables["governance"][track]
+                   for name, votes in entry.items() if name.endswith("votes") and isinstance(votes, dict))
+
+    tried = {name: copy.deepcopy(state[name]) for name in PROPOSING_TABLES}
+    tried["balances"][tx["sender"]] = tried["balances"].get(tx["sender"], 0) - tx["fee"]
+    did = _governed(network_id, tried, state["constants"], state["level"], tx)
+    return did == "submitted" or did == "voted" and voters(tried) > voters(state)
 
 
 def govern(network_id: bytes, before: dict, operations: list[dict]) -> dict:
@@ -3971,6 +4018,10 @@ def _ended(new: dict, proposer: str, parent_hash: str) -> None:
         new["governance"][track] = [proposal for proposal in new["governance"][track]
                                     if "ended_at" not in proposal or proposal["ended_at"] + window != level]
     new["consensus_slashes"] = [vote for vote in new["consensus_slashes"] if vote["level"] + window != level]
+    if new["regimes"][-1]["regime"] == "exit":
+        left = new["regimes"][-1]["level"]
+        new["emergency"]["punished"] = [fault for fault in new["emergency"]["punished"]
+                                        if level < max(left, fault.get("level", 0)) + window]
     # Step 9. A bit of the parent of this block enters at the end of the bits, and the oldest one leaves.
     bits = bin(int(new["draw_bits"], 16))[2:].zfill(384) + bin(int(parent_hash, 16))[-1]
     new["draw_bits"] = f"{int(bits[1:], 2):096x}"
@@ -4044,6 +4095,19 @@ def _rescued(network_id: bytes, state: dict, tx: dict, before: list[dict]) -> st
     return None
 
 
+def _exit_counted(new: dict) -> None:
+    """The votes for the exit that the record holds, counted once the block
+    has taken its objects (section 9.37): the level of the exit is written
+    once, at the block where they pass two thirds."""
+    record, weights = new["emergency"], {entry["address"]: entry["stake"] for entry in new["consensus_set"]}
+    if "exit_level" in record or not record["exit_votes"]:
+        return
+    starts = new["level"] + new["constants"]["exit_delay_blocks"]
+    against = sum(weight for address, weight in weights.items() if address not in record["exit_votes"])
+    if sum(weights[address] for address in record["exit_votes"]) > 2 * against and starts <= INT_MAX:
+        record["exit_level"] = starts
+
+
 def transition(network_id: bytes, state: dict, block: dict, language: Any = None) -> dict:
     """What a block does to a whole state, by the nine steps of section
     9.16: the state it leads to and the positions of the transactions whose
@@ -4070,19 +4134,24 @@ def transition(network_id: bytes, state: dict, block: dict, language: Any = None
     balances = new["balances"]
     language = Said() if language is None else language
     new["level"] = level                                                                 # step 1
-    _weights_opened(new)
     last = new["regimes"][-1]
     if last["regime"] == "emergency" and last["level"] < level:
         last.setdefault("first_block", header.get("parent_hash"))
+        if new["emergency"].get("exit_level") == level:
+            last = {"regime": "exit", "level": level, "crisis": last["crisis"]}
+            new["regimes"].append(last)
+    _weights_opened(new)
+    _exit_counted(new)
     failed = []
     for i, tx in enumerate(transactions):                                                # step 2
-        rule = "not_in_this_regime" if last["regime"] == "emergency" and tx["kind"] in STOPPED else None
+        opens = tx["kind"] != "rescue_key" and tx.get("public_key", "").startswith("kpk2.")
+        rule = "not_in_this_regime" if last["regime"] == "emergency" and (tx["kind"] in STOPPED or opens) else None
         if tx["kind"] == "rescue_key":
             rule = _rescued(network_id, new, tx, [one for one in transactions[:i] if one["kind"] == "rescue_key"]) \
                 if departures(new) else "not_in_this_regime"
             if rule is None:
                 continue
-        rule = rule or _charged(new, balances, new["nonces"], proposer, tx)
+        rule = rule or _charged(new, balances, new["nonces"], proposer, tx, _without_floor(network_id, new, tx))
         rule = rule or _keyed(network_id, new["keys"], level, tx, departures(new))
         if rule is not None:
             return {"valid": False, "rule": rule, "at": i}

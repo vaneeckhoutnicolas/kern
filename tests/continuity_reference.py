@@ -16,7 +16,11 @@ tests/vectors/kern/profile.json, which tests/profile_reference.py writes:
 - the address of a first pair of keys of scheme 2;
 - which key signs for an address at a level, on a registry, a history of
   the regimes and a record of an emergency;
-- which backup key an address has at a level, through two crises.
+- which backup key an address has at a level, through two crises;
+- votes for the exit from an emergency, each with the rule it breaks, and
+  the level at which the exit starts once they are counted;
+- declarations that validators make after the exit and pairs of them, each
+  with the rule it breaks.
 
 It is written with the standard library, the functions of
 tests/profile_reference.py and of tests/emergency_reference.py, and, for
@@ -330,6 +334,228 @@ def admitted(state: dict, asked: dict) -> tuple[str | None, str | None]:
     return None, "not_in_the_table"
 
 
+def _votes() -> dict:
+    """Votes for the exit (section 9.37), judged on a state in an
+    emergency whose D held the declarations of validators 0 to 2, and the
+    count of the votes of a record."""
+    world, broken = er.World(), HISTORY[:2]
+    a, level = world.address, DEPARTURE + 3
+    state = {**world.state(), "level": level - 1, "regimes": broken, "schemes": schemes_of(broken)}
+    del state["constants"]                                  # none is read here
+    entry = [{"from": DEPARTURE + 1, "public_key": er.text("kpk3.", er.public_key(er.backup_seed(n), 3))}
+             for n in range(4)]
+    state["keys"] = {a[n]: state["keys"][a[n]] + ([entry[n]] if n < 3 else []) for n in range(4)}
+    vote = {n: world.exit_vote(n) for n in (0, 1, 3)}
+    out = {"regimes": HISTORY[:3], "schemes": schemes_of(broken)}
+    cases = []
+
+    def case(why: str, given: dict, rule: str | None, at: int = level, **more: object) -> None:
+        cases.append({"why": why, "vote": given, "level": at, **more, "rule": rule})
+
+    case("a validator that declared in D", vote[0], None)
+    case("at the first level its emergency key signs at", vote[0], None, DEPARTURE + 1)
+    case("while the record holds the vote of another one", vote[0], None, record={"exit_votes": {a[1]: level}})
+    case("once the votes of the others gave the level of the exit", vote[0], None, record={
+        "exit_votes": {a[1]: level - 1, a[2]: level - 1}, "exit_level": level + 1})
+    case("of a crisis to come", {**vote[0], "crisis": 2}, "not_this_crisis")
+    case("in normal operation", vote[0], "not_this_crisis", regimes=HISTORY[:1], schemes=schemes_of(HISTORY[:1]))
+    case("in the exit", vote[0], "after_the_exit", LEAVING, **out)
+    case("of a crisis to come, in the exit", {**vote[0], "crisis": 2}, "not_this_crisis", LEAVING, **out)
+    case("of a validator that has not declared", vote[3], "no_emergency_key")
+    late = {**state["keys"], a[3]: [state["keys"][a[3]][0], {**entry[3], "from": level + 1}]}
+    case("of a validator that declares in the same block", vote[3], "no_emergency_key", keys=late)
+    case("of that validator, one level after", vote[3], None, level + 1, keys=late)
+    case("of an address that is no validator", {**vote[0], "validator": ref.account_address(NETWORK, *FIRST_PAIR, 2)},
+         "no_emergency_key")
+    case("for rules of another number", {**vote[0], "exit_rules": 2}, "not_these_rules")
+    case("for the rules of another network", {**vote[0], "fingerprint": ref.merkle_root(er.OTHER, []).hex()},
+         "not_these_rules")
+    case("that comes a second time", vote[0], "voted_already", record={"exit_votes": {a[0]: level - 1}})
+    case("for other rules, of a validator that has voted", {**vote[0], "exit_rules": 2}, "not_these_rules",
+         record={"exit_votes": {a[0]: level - 1}})
+    silent = [{"validator": a[0], "crisis": 1}]
+    case("of a validator that a pair has silenced", vote[0], "silenced", record={"silenced": silent})
+    case("of a silenced validator that has voted before", vote[0], "voted_already",
+         record={"silenced": silent, "exit_votes": {a[0]: level - 1}})
+    case("signed by the key of another validator", world.exit_vote(0, signer=1), "wrong_exit_signature")
+    case("signed in the context of a withdrawal", world.exit_vote(0, purpose="kern.withdraw"), "wrong_exit_signature")
+    case("with the signature of the vote of another validator", {**vote[0], "signature": vote[1]["signature"]},
+         "wrong_exit_signature")
+    counts = []
+
+    def count(why: str, weights: tuple, voters: tuple, starts: int | None, at: int = level, delay: int = 6,
+              **more: object) -> None:
+        counts.append({"why": why, "level": at, "constants": {"exit_delay_blocks": delay},
+                       "consensus_set": [{"address": a[n], "stake": weight} for n, weight in enumerate(weights)],
+                       "exit_votes": {a[n]: min(at, level) - 1 for n in voters}, **more, "starts": starts})
+
+    million, top = 1_000_000, er.TOP
+    count("three validators of one weight out of four", (million,) * 4, (0, 1, 2), level + 6)
+    count("two of them", (million,) * 4, (0, 1), None)
+    count("two thirds exactly", (million, million, 500_000, 500_000), (0, 1), None)
+    count("two thirds and 1 mukrn less against them", (million, million, 500_000, 499_999), (0, 1), level + 6)
+    count("no vote, and one validator that weighs all", (million, 0, 0, 0), (), None)
+    count("one validator that weighs more than two thirds", (million, 1, 1, 1), (0,), level + 6)
+    count("the same one, against three", (million, 1, 1, 1), (1, 2, 3), None)
+    count("weights whose triple passes 64 bits", (top // 3 * 2, 1, top // 3, 0), (0, 1), level + 6)
+    count("a delay of one level", (million,) * 4, (0, 1, 2), level + 1, delay=1)
+    count("the longest delay", (million,) * 4, (0, 1, 2), level + 2**32 - 1, delay=2**32 - 1)
+    count("votes that pass once more at a later level: the first one stands", (million,) * 4, (0, 1, 2), level + 2,
+          exit_level=level + 2)
+    count("an exit at the last level there is", (million,) * 4, (0, 1, 2), top, top - 6)
+    count("an exit above the last level there is", (million,) * 4, (0, 1, 2), None, top - 5)
+    return {"exit_rules": er.EXIT_RULES, "fingerprint": er.EXIT_FINGERPRINT, "state": state, "record": er.record(),
+            "cases": cases, "counts": counts}
+
+
+def _declarations() -> dict:
+    """What a validator declares once the network has left the emergency,
+    and the pairs of two such declarations (section 9.38), judged on a
+    state in the exit. D held the declarations of validators 0 to 2, and
+    validator 3, which made none, declares."""
+    world, history = er.World(), HISTORY[:3]
+    a, level = world.address, LEAVING + 2
+    state = {**world.state(), "level": level - 1, "regimes": history, "schemes": schemes_of(history)}
+    first = {n: state["keys"][a[n]][0] for n in range(4)}
+
+    def key(seed: int, since: int) -> dict:
+        return {"from": since, "public_key": er.text("kpk3.", er.public_key(er.backup_seed(seed), 3))}
+
+    def backup(seed: int) -> str:
+        return ref.backup_key_text(er.public_key(er.backup_seed(seed), 1))
+
+    signed = {a[n]: [er.line(DEPARTURE, backup(n), "signed")] for n in range(3)}
+    state["keys"] = {a[n]: [first[n]] + ([key(n, DEPARTURE + 1)] if n < 3 else []) for n in range(4)}
+    ours, other = world.exit_declaration(3), world.exit_declaration(3, named=7)
+    cases = []
+
+    def case(why: str, what: dict, rule: str | None, at: int = level, keys: tuple | None = None,
+             lines: tuple | None = None, **more: object) -> None:
+        """`keys` and `lines` are what the registry and the table of the
+        record hold of validator 3 instead."""
+        if keys is not None:
+            more["keys"] = {**state["keys"], a[3]: list(keys)}
+        if lines is not None:
+            more["record"] = {**more.get("record", {}), "backup_keys": {**signed, a[3]: list(lines)}}
+        cases.append({"why": why, "object": what, "level": at, **more, "rule": rule})
+
+    def pair(one: dict, two: dict, by: int = 3) -> dict:
+        both = sorted((one, two), key=lambda declaration: ref.canonical_json(
+            {name: value for name, value in declaration.items() if name != "signature"}))
+        return {"kind": "declaration_pair", "backup_key": backup(by), "first": both[0], "second": both[1]}
+
+    nobody = ref.account_address(NETWORK, *FIRST_PAIR, 2)
+    silent = {"silenced": [{"validator": a[3], "crisis": 1}]}
+    before = {"regimes": HISTORY[:2], "schemes": schemes_of(HISTORY[:2])}
+    after = er.line(level - 1, backup(3), "signed")
+    turned = [first[3], key(3, level), {**key(9, level + 3), "backup_key": backup(9)}]
+    # A rotation of normal operation whose backup key still waited at the departure, and one whose wait was over.
+    waiting = [first[3], {**first[1], "from": DEPARTURE - 2, "backup_key": backup(9)}]
+    waited = [first[3], {**first[1], "from": DEPARTURE - 6, "backup_key": backup(9)}]
+    case("a validator that has not declared", ours, None)
+    case("in the first block of the exit", ours, None, LEAVING)
+    case("that names the emergency key of another seed", other, None)
+    case("that names the emergency key of another validator, which signs with it: nothing proves which of the two "
+         "holds it", world.exit_declaration(3, named=0), None)
+    case("of an address that is no validator", {**ours, "validator": nobody}, "outside_the_validators")
+    case("in an emergency", ours, "not_in_the_exit", **before)
+    case("in normal operation", ours, "not_in_the_exit", regimes=HISTORY[:1], schemes=schemes_of(HISTORY[:1]))
+    case("in the normal operation that follows the exit", ours, "not_in_the_exit", RETURN + 1, regimes=HISTORY[:4],
+         schemes=schemes_of(HISTORY[:4]))
+    case("of a validator that a pair has silenced", ours, "silenced", record=silent)
+    case("of a validator that a pair has silenced after it had declared", ours, "silenced", keys=turned[:2],
+         lines=(after,), record=silent)
+    case("of a validator that declared in D", world.exit_declaration(0), "declared_already")
+    case("a second time", ours, "declared_already", keys=turned[:2], lines=(after,))
+    case("a second time in one block", other, "declared_already", keys=(first[3], key(3, level + 1)),
+         lines=(er.line(level, backup(3), "signed"),))
+    case("of a validator that has turned since", ours, "declared_already", keys=turned, lines=(after,))
+    case("of a validator that has no backup key", ours, "no_backup_key",
+         keys=({name: value for name, value in first[3].items() if name != "backup_key"},))
+    case("of a validator whose backup key has signed a declaration that no emergency key followed", ours,
+         "backup_key_spent", lines=(er.line(DEPARTURE - 3, backup(3), "signed"),))
+    # A block of normal operation took the declaration of validator 3, and the first emergency block left it out.
+    mine = world.declaration(3)
+    assert mine["emergency_key"] == ours["emergency_key"] != other["emergency_key"]
+    kept = {"declarations": {a[3]: [{"level": DEPARTURE - 3, "backup_key": backup(3), "declaration": mine}]}}
+    gone = {"declarations": {a[3]: [{**kept["declarations"][a[3]][0], "declaration": {
+        name: value for name, value in mine.items() if name != "signature"}}]}}
+    said = er.line(DEPARTURE - 3, backup(3), "signed")
+    case("of a validator whose declaration the first emergency block left out, that names the same key", ours, None,
+         lines=(said,), record=kept)
+    case("the same, that names another key", other, "backup_key_spent", lines=(said,), record=kept)
+    case("the same, whose backup key has signed one more", ours, "backup_key_spent",
+         lines=(er.line(DEPARTURE - 5, backup(3), "signed"), said), record=kept)
+    case("the same, whose declaration has been withdrawn", ours, "backup_key_spent", lines=(said,), record=gone)
+    case("the same a second time", ours, "declared_already", keys=turned[:2], lines=(said, after), record=kept)
+    case("whose key is one that its validator has had", ours, "known_emergency_key",
+         keys=(first[3], key(3, 1), {**first[3], "from": 2}))
+    case("signed by the backup key of another validator", world.exit_declaration(3, signer=1),
+         "wrong_backup_signature")
+    case("signed in the context of a possession", world.exit_declaration(3, purpose="kern.possess"),
+         "wrong_backup_signature")
+    case("with the signature of another declaration", {**ours, "signature": other["signature"]},
+         "wrong_backup_signature")
+    case("signed by the first backup key, a second one having waited at the departure", ours, None, keys=waiting)
+    case("signed by the backup key that still waited at the departure", world.exit_declaration(3, signer=9),
+         "wrong_backup_signature", keys=waiting)
+    case("signed by a backup key whose wait was over at the departure", world.exit_declaration(3, signer=9), None,
+         keys=waited)
+    both = pair(ours, other)
+    case("a pair of a validator that has not declared", both, None)
+    case("a pair, once a block of the exit took one of the two", both, None, keys=turned[:2], lines=(after,))
+    case("a pair, once its validator has turned as well", both, None, level + 4, keys=turned, lines=(after,))
+    case("a pair of an address that is no validator",
+         pair({**ours, "validator": nobody}, {**other, "validator": nobody}), "outside_the_validators")
+    case("a pair in an emergency", both, "not_in_the_exit", **before)
+    case("a pair by the backup key of another validator", pair(
+        world.exit_declaration(3, signer=1), world.exit_declaration(3, 7, 1), 1), "not_its_backup_key")
+    case("a pair by an earlier backup key, which signed a declaration before the exit", both, "not_its_backup_key",
+         level + 4, keys=turned, lines=(er.line(LEAVING - 1, backup(3), "signed"),))
+    case("the same one, which signed a declaration in the first block of the exit", both, None, level + 4,
+         keys=turned, lines=(er.line(LEAVING, backup(3), "signed"),))
+    case("a pair by an earlier backup key that a withdrawal of this exit names", both, "not_its_backup_key",
+         level + 4, keys=turned, lines=(er.line(LEAVING, backup(3), "named"),))
+    # The rotations of the exit: the key that one brings makes no pair, and those before it make one for a window
+    # after the block of the first, one level below the first level of its key.
+    last = level + 2 + state["constants"]["report_window_blocks"]
+    twice = [*turned, {**key(10, level + 8), "backup_key": backup(10)}]
+    case("a pair of a validator that has not turned, long after the exit", both, None, 5_000, keys=turned[:2],
+         lines=(after,))
+    case("a pair in the last block that takes one after the rotation of its validator", both, None, last, keys=turned,
+         lines=(after,))
+    case("the same pair one level later", both, "evidence_too_old", last + 1, keys=turned, lines=(after,))
+    case("the same one level later, a second rotation having come since: the first one counts", both,
+         "evidence_too_old", last + 1, keys=twice, lines=(after,))
+    case("a pair by the backup key of a rotation of normal operation whose wait was over at the departure, long after "
+         "the exit: that rotation is none of the exit, and the pair has no age", pair(
+             world.exit_declaration(3, signer=9), world.exit_declaration(3, 7, 9), 9), None, 5_000, keys=waited)
+    case("a pair by the backup key that the rotation brought", pair(
+        world.exit_declaration(3, signer=9), world.exit_declaration(3, 7, 9), 9), "not_its_backup_key", level + 4,
+        keys=turned, lines=(after,))
+    # The same of the declarations of the crisis, for a validator of D.
+    declared, twins = world.declaration(0), pair(world.declaration(0), world.declaration(0, tag="b"), 0)
+    of_d = {"declarations": {a[0]: [{"level": DEPARTURE, "backup_key": backup(0), "declaration": declared}]},
+            "backup_keys": signed}
+    left = {**state["keys"], a[0]: [*state["keys"][a[0]], {**key(9, level + 3), "backup_key": backup(9)}]}
+    for why, judged, at, held, rule in (
+            ("a pair of two declarations of the crisis, of a validator that has not turned, long after the exit", twins,
+             5_000, state["keys"], None),
+            ("a pair of two declarations of the crisis, in the last block that takes one after the rotation of its "
+             "validator", twins, last, left, None),
+            ("the same pair of the crisis one level later", twins, last + 1, left, "evidence_too_old"),
+            ("a pair of two declarations of the crisis by the backup key that the rotation brought", pair(
+                world.declaration(0, seed=9), world.declaration(0, seed=9, tag="b"), 9), level + 4, left,
+             "not_its_backup_key")):
+        cases.append({"why": why, "object": judged, "level": at, "keys": held, "record": of_d, "rule": rule})
+    case("a second pair against one validator", both, "silenced_already", record=silent)
+    case("a pair whose first signature is that of the second", {
+        **both, "first": {**both["first"], "signature": both["second"]["signature"]}}, "wrong_backup_signature")
+    case("a pair whose second signature is that of the first", {
+        **both, "second": {**both["second"], "signature": both["first"]["signature"]}}, "wrong_backup_signature")
+    return {"state": state, "record": er.record(backup_keys=signed), "cases": cases}
+
+
 def build() -> dict:
     """The member `exit` of the vectors of the profile."""
     return {
@@ -348,7 +574,16 @@ def build() -> dict:
                 "`backup_keys` says which backup key an address has at a level (sections 9.14 and 9.31), with the "
                 "constants of `state`: each case gives the history, the status of the schemes, the key registry and "
                 "the record of an emergency; `key` is null when the address has none, and `of_the_registry` says "
-                "whether the registry and the constant give it alone.",
+                "whether the registry and the constant give it alone. "
+                "`votes` holds votes for the exit from an emergency (section 9.37) with the number and the "
+                "fingerprint of the rules that both clients play: each of `cases` is judged on `state` and `record` "
+                "with what it puts in their place, at the `level` of its block, and `rule` is the first rule it "
+                "breaks, or null; each of `counts` gives the weights, the constant and the votes that the record "
+                "holds once the block of a `level` has taken its objects, and `starts` the level at which the exit "
+                "starts, or null. "
+                "`declarations` holds what validators declare once the network has left the emergency, and pairs of "
+                "two such declarations (section 9.38): `object` is one or the other, judged as a vote for the exit "
+                "is.",
         "message": MESSAGE.hex(),
         "signatures": [_signature("backup", "kern.possess"), _signature("account", "kern.rotate"),
                        _signature("validator", "kern.rotate"), _signature("validator", "kern.exit")],
@@ -356,6 +591,8 @@ def build() -> dict:
                            _signature("account", "kern.exit"), _signature("validator", "kern.possess")],
         "signing": _signing(),
         "backup_keys": _backup_keys(),
+        "votes": _votes(),
+        "declarations": _declarations(),
         "address": {
             "public_key_rule": "byte i is (13 * i + 7) mod 256, for 48 bytes: not a real key",
             "backup_key_rule": "byte i is (11 * i + 5) mod 256, for 48 bytes: not a real key",
