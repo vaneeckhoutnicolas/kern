@@ -14,6 +14,7 @@ venv/
 site/
 data/
 keys/
+backup/
 networks/devnet/
 docker/devnet/
 *.sqlite

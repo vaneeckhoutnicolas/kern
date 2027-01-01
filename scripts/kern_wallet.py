@@ -11,7 +11,7 @@ state of a node. Intended for developers, delegators, validators and the
 guardians of a treasury, and as a self-documenting example of the RPC.
 
 Usage:
-    kern-wallet keygen --out KEY.json (--network-id HEX | --genesis GENESIS.json) [--force]
+    kern-wallet keygen --out KEY.json --backup-out BACKUP.json (--network-id HEX | --genesis GENESIS.json)
     kern-wallet inspect KEY.json
     kern-wallet balance KEY.json|ADDRESS
     kern-wallet head
@@ -22,7 +22,7 @@ Usage:
     kern-wallet undelegate KEY.json
     kern-wallet vote KEY.json --proposal PID --track protocol|treasury --vote yes|no|abstain
     kern-wallet slash KEY.json --proposal PID --equivocator ADDR
-    kern-wallet rotate_key KEY.json --new-out NEW.json
+    kern-wallet rotate_key KEY.json --new-out NEW.json --new-backup-out NEW-BACKUP.json
     kern-wallet release_payment KEY.json --proposal PID
     kern-wallet cancel_payment KEY.json --proposal PID
 
@@ -31,9 +31,14 @@ Usage:
 Environment:
     KERN_RPC      RPC endpoint URL (default: http://127.0.0.1:8732)
 
-The key file is the one of kern.keyfile: the seed, the network identifier
-it was made for, the version of the derivation and the address of the
-account the seed signs for. The network of the key file is the reference
+An account has two seeds, and a file for each (kern.keyfile). KEY.json is
+the signing file: the seed that signs every day, the public part of the
+backup key, the network identifier it was made for, the version of the
+derivation and the address of the account. The backup file holds the
+backup seed: no command here signs with it, and it stays off this machine.
+`keygen` writes the two, neither over a file that exists. The key file of
+one seed, whose seed gives both keys, still signs; `rotate_key` passes its
+account to two seeds. The network of the key file is the reference
 (note, section 3.1): before it signs, the wallet asks the node for the
 identifier of its network, and signs nothing when the two differ. No key
 is derived from a value the node gives.
@@ -58,13 +63,15 @@ any floor its state allows: a fee found this way that is above `--max-fee`,
 nothing, even with `--yes`, and says so; a fee given by `--fee` is paid as
 it is.
 
-`rotate_key` draws a new seed and writes its key file first, for the
+`rotate_key` draws two new seeds and writes their two files first, for the
 account it rotates, never over a file that exists; then it signs the
 rotation with the key it replaces and with the key it brings. Once the
-rotation is in a block, the new key file alone signs for the account. When
-the rotation is not sent, or the node refuses it, the new key file stays
-and signs for nothing: the command says so, and how to try again. When
-nothing says whether the node took it, the command says to keep both.
+rotation is in a block, the new signing file alone signs for the account;
+its new backup key waits, and until then the backup key before it is the
+one of the account: what holds its seed is kept until that wait is over.
+When the rotation is not sent, or the node refuses it, the new files stay
+and sign for nothing: the command says so, and how to try again. When
+nothing says whether the node took it, the command says to keep them all.
 
 `release_payment` and `cancel_payment` are the transactions of a guardian
 of the treasury: the first releases a payment that passed and waits, the
@@ -89,7 +96,7 @@ import urllib.error
 import urllib.request
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Dict, NoReturn, Optional, Tuple
+from typing import Any, Callable, Dict, NoReturn, Optional, Tuple
 
 # Ensure kern package is importable when running from repo
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -192,10 +199,10 @@ def given_network(text: str) -> bytes:
     return bytes.fromhex(text)
 
 
-def load_key(path: str) -> keyfile.KeyFile:
-    """A key file, as kern.keyfile reads it."""
+def load_key(path: str, read: Callable[[str], Any] = keyfile.load) -> Any:
+    """A key file, as kern.keyfile reads it: one that signs, unless `read` is given."""
     try:
-        return keyfile.load(path)
+        return read(path)
     except FileNotFoundError:
         die(f"Key file not found: {path}")
     except OSError as e:
@@ -336,33 +343,57 @@ def confirm_and_inject(args: argparse.Namespace, tx: Dict[str, Any], lines: list
 # Commands
 # ---------------------------------------------------------------------------
 
+def what_becomes_of_a_backup_file(backup: str) -> str:
+    """What the holder of a new backup file does with it, and why."""
+    return ("IMPORTANT: the backup file is for the day the everyday signature is broken.\n"
+            f"Move {backup} off this machine now, and keep it offline, on two media in\n"
+            "two places: whoever takes this machine must not find it here. If you lose it,\n"
+            "the account has no recourse if the everyday signature is broken.")
+
+
 def cmd_keygen(args):
-    """Draw a seed and write its key file for a network."""
+    """Draw the two seeds of an account and write their two files for a network."""
     if args.network_id is None and args.genesis is None:
         die("keygen needs the network the key is for: --network-id HEX or --genesis GENESIS.json")
     network_id = network_of_genesis(args.genesis) if args.genesis is not None else given_network(args.network_id)
-    if Path(args.out).exists() and not args.force:
-        die(f"Refusing to overwrite existing file {args.out} (use --force)")
+    # The directory of the backup file is not made: a medium that is not there is refused, and not taken for the disk.
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     try:
-        address = keyfile.write(args.out, secrets.token_bytes(keys.SEED_BYTES), network_id, replace=args.force)
+        address = keyfile.write_apart(args.out, args.backup_out, secrets.token_bytes(keys.SEED_BYTES),
+                                      secrets.token_bytes(keys.SEED_BYTES), network_id)
     except keyfile.Refused as e:
         die(str(e))
-    print("Generated new keypair:")
-    print(f"  Address:    {address}")
-    print(f"  Network:    {network_id.hex()}")
-    print(f"  Saved to:   {args.out}  (chmod 600)")
+    print("Generated the two keys of a new account:")
+    print(f"  Address:      {address}")
+    print(f"  Network:      {network_id.hex()}")
+    print(f"  Signing file: {args.out}  (chmod 600)")
+    print(f"  Backup file:  {args.backup_out}  (chmod 600)")
     print()
-    print("IMPORTANT: back up this file securely. If you lose the seed,")
-    print("the funds at this address are permanently lost.")
+    print("IMPORTANT: keep a copy of the signing file in a safe place. If you lose its seed,")
+    print("nobody can spend the funds at this address.")
+    print()
+    print(what_becomes_of_a_backup_file(args.backup_out))
 
 
 def cmd_inspect(args):
-    """Print the address, the network and the public key of a key file."""
+    """Print which file of an account a key file is, its address, its
+    network and its public keys. The seed of a backup file is checked
+    against the backup key it names."""
+    if load_key(args.keyfile, keyfile.is_backup):
+        kept = load_key(args.keyfile, keyfile.load_backup)
+        print("File:       backup file: its seed gives the backup key below. Keep it off the machine that signs")
+        print(f"Address:    {kept.address}")
+        print(f"Network:    {kept.network_id.hex()}")
+        print(f"Backup key: {keys.backup_key_text(kept.backup_key)}")
+        return
     pair, address = identity(args.keyfile, args.genesis)
+    two = load_key(args.keyfile).backup_key is not None
+    print("File:       " + ("signing file" if two else "key file of one seed, which gives both keys: `rotate_key` "
+                            "passes the account to two seeds"))
     print(f"Address:    {address}")
     print(f"Network:    {pair.network_id.hex()}")
     print(f"Public key: {keys.public_key_text(pair.public_key)}")
+    print(f"Backup key: {keys.backup_key_text(pair.backup_key)}")
 
 
 def cmd_balance(args):
@@ -432,30 +463,37 @@ def cmd_slash(args):
 
 
 def cmd_rotate_key(args):
-    """Rotate the key of an account: a new seed, its key file first, then
-    the rotation signed by the old key and by the new one. The new key file
-    stays when the rotation is not sent, or not taken: the command says what
-    it is then, and which key file is the one of the account."""
-    if Path(args.new_out).exists():
-        die(f"{args.new_out} exists: a key file is never written over; give another name to --new-out")
+    """Rotate the keys of an account: two new seeds, their two files first,
+    then the rotation signed by the old key and by the new one. The new
+    files stay when the rotation is not sent, or not taken: the command says
+    what they are then, and which key file is the one of the account."""
+    for option, path in (("--new-out", args.new_out), ("--new-backup-out", args.new_backup_out)):
+        if Path(path).exists():
+            die(f"{path} exists: a key file is never written over; give another name to {option}")
     pair, address = identity(args.keyfile, args.genesis)
-    seed = secrets.token_bytes(keys.SEED_BYTES)
-    newer = keys.Keypair(seed, pair.network_id)
+    seed, backup_seed = secrets.token_bytes(keys.SEED_BYTES), secrets.token_bytes(keys.SEED_BYTES)
+    newer = keys.Keypair(seed, pair.network_id, keyfile.backup_key_of(backup_seed, pair.network_id))
     fields = {"params": {"new_public_key": keys.public_key_text(newer.public_key),
                          "new_backup_key": keys.backup_key_text(newer.backup_key)}}
     tx, _, _ = build(args, "rotate_key", fields, newer)
     try:
-        keyfile.write(args.new_out, seed, pair.network_id, address)
+        keyfile.write_apart(args.new_out, args.new_backup_out, seed, backup_seed, pair.network_id, address)
     except keyfile.Refused as e:
         die(str(e))
+    before = ("its backup file, which is kept off this machine until that wait is over"
+              if load_key(args.keyfile).backup_key is not None else
+              f"the seed of {args.keyfile}: keep {args.keyfile} too, off this machine, until that wait is over")
     confirm_and_inject(args, tx, [f"Rotating the key of {address}",
-                                  f"  The new key file: {args.new_out}, for this account",
+                                  f"  The new signing file: {args.new_out}, for this account",
+                                  f"  The new backup file:  {args.new_backup_out}",
                                   "  The new public key is current from the next level; the new backup key",
-                                  "  waits the backup_key_delay_blocks of the network (section 9.14)."],
-                       unsent=f"\n  {args.new_out} stays, and signs for nothing: {args.keyfile} is still the key file "
-                              f"of the account.\n  To try again, delete {args.new_out}, or give another name to "
-                              "--new-out.",
-                       in_doubt=f"\n  The node may have taken the rotation: keep the two key files. While the nonce of "
+                                  "  waits the backup_key_delay_blocks of the network (section 9.14). Until then the",
+                                  f"  backup key of the account is the one before, of {before}.",
+                                  what_becomes_of_a_backup_file(args.new_backup_out)],
+                       unsent=f"\n  {args.new_out} and {args.new_backup_out} stay, and sign for nothing: "
+                              f"{args.keyfile} is still the key file of the account.\n  To try again, delete the two, "
+                              "or give other names to --new-out and --new-backup-out.",
+                       in_doubt=f"\n  The node may have taken the rotation: keep every key file. While the nonce of "
                                 f"the account is {tx['nonce']} (`balance`), the rotation is in no block, and "
                                 f"{args.keyfile} is the key file of the account.")
 
@@ -488,20 +526,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command", required=True)
 
-    pk = sub.add_parser("keygen", help="Generate a new keypair for a network")
-    pk.add_argument("--out", required=True, help="Output JSON file path")
+    pk = sub.add_parser("keygen", help="Generate the two keys of a new account for a network")
+    pk.add_argument("--out", required=True, help="The signing file to write, for the machine that signs")
+    pk.add_argument("--backup-out", required=True,
+                    help="The backup file to write, which must leave this machine: on a removable medium if you can")
     pk.add_argument("--network-id", help="The identifier of the network, 64 characters of hexadecimal")
     pk.add_argument("--genesis", help="The genesis of the network, whose identifier the key is for")
-    pk.add_argument("--force", action="store_true", help="Overwrite existing file")
     pk.set_defaults(func=cmd_keygen)
 
     def keyed(name: str, text: str) -> argparse.ArgumentParser:
         command = sub.add_parser(name, help=text)
-        command.add_argument("keyfile", help="Key file of the account")
+        command.add_argument("keyfile", help="Signing file of the account")
         command.add_argument("--genesis", help="The genesis whose network a key file that holds a seed alone is for")
         return command
 
-    pi = keyed("inspect", "Print the address, the network and the public key of a key file")
+    pi = keyed("inspect", "Print which file a key file is, its address, its network and its public keys")
     pi.set_defaults(func=cmd_inspect)
 
     pb = sub.add_parser("balance", help="Show balance and nonce for an address or keyfile")
@@ -547,8 +586,10 @@ def build_parser() -> argparse.ArgumentParser:
     psl.add_argument("--equivocator", required=True, help="The misbehaving validator's kn1... address")
     psl.set_defaults(func=cmd_slash)
 
-    pr = signing("rotate_key", "Replace the keys of an account by those of a new seed")
-    pr.add_argument("--new-out", required=True, help="The key file to write for the new seed")
+    pr = signing("rotate_key", "Replace the keys of an account by those of two new seeds")
+    pr.add_argument("--new-out", required=True, help="The signing file to write, for the machine that signs")
+    pr.add_argument("--new-backup-out", required=True,
+                    help="The backup file to write, which must leave this machine: on a removable medium if you can")
     pr.set_defaults(func=cmd_rotate_key)
 
     prp = signing("release_payment", "Release a payment of the treasury that passed (a guardian)")

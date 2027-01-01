@@ -64,7 +64,7 @@ import devnet_bootstrap
 import genesis_v1
 import identities_v1
 import kern.node
-from kern import keys, nesting, schemas, transition
+from kern import keyfile, keys, nesting, schemas, transition
 from kern import state as kern_state
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -801,8 +801,15 @@ def test_the_node_refuses_a_main_network_whose_validator_is_one_of_the_devnet():
         kern.node.check_genesis_safety(genesis)
 
 
+def _signing_file(directory: Path) -> Path:
+    """The signing file of an account of two seeds that nobody published: what a network that holds value asks for."""
+    path = directory / "signing.json"
+    keyfile.write_apart(path, directory / "backup.json", UNPUBLISHED, UNPUBLISHED[::-1], NETWORK)
+    return path
+
+
 def test_control_a_main_network_of_seeds_nobody_published_is_written(tmp_path, capsys):
-    argv = _with(_mainnet(_given(tmp_path)), "--validator", str(_key_file(tmp_path, 99, UNPUBLISHED)), str(STAKE))
+    argv = _with(_mainnet(_given(tmp_path)), "--validator", str(_signing_file(tmp_path)), str(STAKE))
     code, out, err = _run(argv, capsys)
     assert code == 0, err
     written = _read(tmp_path / "genesis.json")
@@ -893,7 +900,7 @@ def test_a_genesis_that_names_a_main_network_is_written_only_with_holds_value(tm
     """A main network holds value: a run whose `chain_id` holds `mainnet`
     and that does not say the network holds value is refused, and nothing
     is written, as the node refuses to start from such a genesis."""
-    mine = _with(_given(tmp_path), "--validator", str(_key_file(tmp_path, 99, UNPUBLISHED)), str(STAKE))
+    mine = _with(_given(tmp_path), "--validator", str(_signing_file(tmp_path)), str(STAKE))
     argv = _mainnet(mine)[:-1]
     code, out, err = _run(argv, capsys)
     assert code == 1 and out == "" and err.startswith(f"refused: genesis '{MAINNET}' names a main network, and does "

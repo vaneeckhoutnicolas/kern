@@ -6,7 +6,9 @@ A seed gives one identity on each network (docs/hybrid-signatures.md,
 section 3.2). A key file records the network it was made for next to the
 seed (note, section 3.1), the version of the derivation (section 3.2) and
 the address of the account the seed signs for, which a rotation of its
-key does not change (note, section 6.4):
+key does not change (note, section 6.4). The file here is the one of one
+seed, which gives both keys; the two files of two seeds are held by
+tests/test_two_seeds.py:
 
 - what is written is read back, the seed, the network and the address,
   and the file is for its owner alone to read;
@@ -199,9 +201,9 @@ def test_what_is_not_a_key_file_is_refused_by_what_it_lacks_or_holds(tmp_path, n
 
 def test_the_refusal_of_the_key_file_of_an_earlier_version_gives_the_command_that_makes_one_of_this_version(tmp_path):
     """The key files of before structure version 1 held the public key of
-    their seed. The command of the refusal, run as it is written, makes a
-    key file of the same seed on the network of a genesis, and leaves the
-    old one as it is."""
+    their seed. The command of the refusal, run as it is written, makes the
+    two files of a new account on the network of a genesis, and leaves the
+    old file as it is."""
     seed, genesis = identities_v1.seed(0), tmp_path / "genesis.json"
     genesis.write_bytes(keys.canonical_json(node_v1.genesis()))
     old, new = tmp_path / "old.json", tmp_path / "new.json"
@@ -213,12 +215,16 @@ def test_the_refusal_of_the_key_file_of_an_earlier_version_gives_the_command_tha
     assert said.startswith(f"{old} holds a member a key file does not have: public_key. An earlier version ")
     assert "\n" not in said and seed.hex() not in said
     [command] = re.findall(r"`(python scripts/generate_keys\.py [^`]+)`", said)
-    given = {"SEED_HEX": seed.hex(), "GENESIS_FILE": str(genesis), "NEW_FILE": str(new)}
+    given = {"GENESIS_FILE": str(genesis), "NEW_FILE": str(new),
+             "NEW_BACKUP_FILE": str(tmp_path / "backup.json")}
     words = [given.pop(word, word) for word in command.split()[1:]]
     assert given == {}
     done = subprocess.run([sys.executable, "-B", *words], cwd=ROOT, capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stderr
-    assert keyfile.load(new) == keyfile.KeyFile(seed, NETWORK, identities_v1.identity(0).address)
+    kept = keyfile.load_backup(tmp_path / "backup.json")
+    made = keyfile.load(new)
+    assert made == keyfile.KeyFile(made.seed, NETWORK, kept.address, kept.backup_key)
+    assert len({seed, made.seed, kept.seed}) == 3
     assert json.loads(old.read_text(encoding="utf-8")) == held
 
 

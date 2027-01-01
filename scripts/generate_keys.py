@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026-2036 Nicolas Van Eeckhout (founder) and Kern contributors
-"""Generate a Kern key file of structure version 1 and write it to disk.
+"""Generate the two key files of a Kern account of structure version 1.
 
-The key file is the one of kern.keyfile, for one network:
+An account has two seeds, drawn apart, and a file for each (kern.keyfile),
+for one network:
 
-    {
-        "address":    "kn1V...",
-        "derivation": "KERN-KEY-DERIVATION-V2",
-        "network_id": "<64 hex chars>",
-        "seed_hex":   "<64 hex chars>"
-    }
+- `--out`, the signing file: the seed that signs every day, and the public
+  part of the backup key. It goes on the machine that signs;
+- `--backup-out`, the backup file: the backup seed and its public key. It
+  leaves that machine, and is kept offline.
 
-A seed gives one identity on each network (docs/hybrid-signatures.md,
-section 3.2): the network is given by its identifier or by its genesis.
-Without one, the file holds the seed alone, for a network whose identifier
-is not drawn yet: scripts/genesis_v1.py draws it and derives the keys of
-the seed for it, and a node reads the seed on the network of its genesis.
-The seed is the *private* material. Store the resulting file securely;
-anyone with the seed can sign transactions for this account.
+A seed gives one key on each network (docs/hybrid-signatures.md, section
+3.2): the network is given by its identifier or by its genesis. For a
+network whose genesis is not written yet, its identifier is drawn first
+(docs/running-a-node.md). A seed is *private* material, in clear text:
+anyone with the first one signs for this account, and anyone with the
+second one signs for it the day the everyday signature is broken. Neither
+file is written over a file that exists, and no seed is printed.
 
-    python scripts/generate_keys.py --out KEY.json [--network-id HEX | --genesis GENESIS.json]
-        [--from-seed HEX] [--force]
+Both seeds are drawn here, and none is taken from the command line. A chain
+records a public key for one account alone: an account made from the seed
+of another one, with a new backup seed, would have another address, and no
+transaction of it would be taken once the first account has sent one. An
+account of one seed passes to two by a rotation, `kern_wallet.py rotate_key`,
+which keeps its address.
+
+    python scripts/generate_keys.py --out KEY.json --backup-out BACKUP.json
+        (--network-id HEX | --genesis GENESIS.json)
 """
 from __future__ import annotations
 
@@ -36,39 +42,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from kern import keyfile, keys  # noqa: E402
-from kern_wallet import given_network, network_of_genesis  # noqa: E402
+from kern_wallet import given_network, network_of_genesis, what_becomes_of_a_backup_file  # noqa: E402
 
 
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("--out", required=True, help="Path to write the keyfile.")
-    network = p.add_mutually_exclusive_group()
+    p.add_argument("--out", required=True, help="The signing file to write, for the machine that signs.")
+    p.add_argument("--backup-out", required=True,
+                   help="The backup file to write, which must leave this machine: on a removable medium if you can.")
+    network = p.add_mutually_exclusive_group(required=True)
     network.add_argument("--network-id", help="The identifier of the network, 64 characters of hexadecimal.")
     network.add_argument("--genesis", help="The genesis of the network the key is for.")
-    p.add_argument("--from-seed", help="Hex-encoded 32-byte seed (otherwise random).")
-    p.add_argument("--force", action="store_true", help="Overwrite if file exists.")
     args = p.parse_args()
 
-    if os.path.exists(args.out) and not args.force:
-        print(f"refusing to overwrite {args.out} (use --force)", file=sys.stderr)
-        return 1
-    network_id = (network_of_genesis(args.genesis) if args.genesis else
-                  given_network(args.network_id) if args.network_id else None)
-    if args.from_seed:
-        seed = bytes.fromhex(args.from_seed)
-        if len(seed) != keys.SEED_BYTES:
-            print(f"a seed is {keys.SEED_BYTES} bytes, not {len(seed)}", file=sys.stderr)
-            return 1
-    else:
-        seed = secrets.token_bytes(keys.SEED_BYTES)
+    network_id = network_of_genesis(args.genesis) if args.genesis else given_network(args.network_id)
+    # The directory of the backup file is not made: a medium that is not there is refused, and not taken for the disk.
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
-    address = keyfile.write(args.out, seed, network_id, replace=args.force)
-    print(f"Wrote keyfile: {args.out}")
-    if network_id is None:
-        print("  A seed alone: its keys and its address are derived on the network of a genesis")
-        return 0
+    try:
+        address = keyfile.write_apart(args.out, args.backup_out, secrets.token_bytes(keys.SEED_BYTES),
+                                      secrets.token_bytes(keys.SEED_BYTES), network_id)
+    except keyfile.Refused as refusal:
+        print(refusal, file=sys.stderr)
+        return 1
+    print(f"Wrote the signing file: {args.out}")
+    print(f"Wrote the backup file:  {args.backup_out}")
     print(f"  Address:    {address}")
     print(f"  Network:    {network_id.hex()}")
+    print()
+    print(what_becomes_of_a_backup_file(args.backup_out))
     return 0
 
 

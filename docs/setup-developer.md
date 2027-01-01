@@ -74,7 +74,7 @@ pytest tests/ -v
 
 **Verification**: You should see exactly:
 ```
-======================= 6273 passed in several minutes ========================
+======================= 6315 passed in several minutes ========================
 ```
 
 If any test fails on a fresh clone, that's a bug. Open an issue immediately.

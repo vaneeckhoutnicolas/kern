@@ -295,7 +295,7 @@ those two are for two blocks and verify with the key of the level, the node
 reports them once that level is in progress, and not before: a report of a
 level after the one of its block fails.
 
-**A validator that rotates its key** is given both key files at a start,
+**A validator that rotates its key** is given both signing files at a start,
 and signs at each level with the key that the registry names for that
 level. A node that holds only the new one signs nothing until the block of
 the rotation is final.

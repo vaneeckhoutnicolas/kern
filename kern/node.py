@@ -2582,6 +2582,29 @@ def _keyring(paths: List[str], network_id: bytes) -> Keyring:
     return Keyring(address=named[0] if named else pairs[0].address, pairs=pairs)
 
 
+def _one_seed_for_both_keys(paths: List[str], chain: Ledger, address: str) -> Optional[str]:
+    """Why a node of a network that holds value does not start with these
+    key files, or None: the seed of one gives a backup key of the account
+    too, one the file names, one the registry holds for the address, at any
+    level, or one a withdrawal named for it. Whoever takes the machine of
+    such a node has the two keys, and the day the everyday signature is
+    broken its validator has no key of its own left (note, section 3.2)."""
+    entries = chain.state["keys"].get(address, ())
+    lines = chain.state["emergency"]["backup_keys"].get(address, ())
+    known = {held["backup_key"] for held in (*entries, *lines) if "backup_key" in held}
+    for path in paths:
+        held = keyfile.load(path)
+        given = keys.backup_key_text(keyfile.backup_key_of(held.seed, chain.network_id))
+        named = given if held.backup_key is None else keys.backup_key_text(held.backup_key)
+        if given == named or given in known:
+            return (f"the seed of the key file {path} gives the backup key of {address} too, and this network holds "
+                    "value: whoever takes this machine would have both keys. Pass the account to two seeds: `python "
+                    f"scripts/kern_wallet.py rotate_key {path} --new-out SIGNING_FILE --new-backup-out BACKUP_FILE`, "
+                    "sent through another node; then start this one with SIGNING_FILE alone, and keep BACKUP_FILE and "
+                    f"{path} off this machine (docs/setup-validator.md)")
+    return None
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     # The genesis is read in full, and its keys checked, before anything is
     # written, so that a genesis that is refused leaves no half-initialised
@@ -2747,6 +2770,11 @@ def cmd_start(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             storage.close()
             return _refused(f"a key file of {', '.join(args.baker_key)} cannot be read: {exc}")
+        if chain.genesis.get("holds_value") is True:
+            both = _one_seed_for_both_keys(args.baker_key, chain, keyring.address)
+            if both is not None:
+                storage.close()
+                return _refused(both)
         baker = BakerConfig(
             keyring=keyring,
             block_time=args.block_time,
@@ -2844,7 +2872,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="address the peer-to-peer layer listens on (default "
                               "%(default)s, every interface)")
     p_start.add_argument("--baker-key", action="append", default=None, metavar="KEYFILE",
-                         help="the key file of the validator this node signs for; given twice while its key "
+                         help="the signing file of the validator this node signs for; given twice while its key "
                               "rotates: first the key the validator had, then the one its rotation brings. "
                               "The node signs at each level with the one the registry names")
     p_start.add_argument("--sign-from-level", type=_level_to_sign_from, default=None, metavar="LEVEL",
