@@ -81,7 +81,7 @@ nonce, its fee and its size (`verdict`, in `kern/ledger.py`).
 |---|---|---|---|
 | take | Its nonce is the nonce of its account, and the sender holds the fee | Taken | In the block, whether its operation then succeeds or fails |
 | wait | Its nonce is ahead of its account, by 256 at most, and the sender holds the fee | Taken; a creation or a call, only behind an unbroken run (below) | Left in the mempool |
-| drop | Its nonce is consumed, or more than 256 ahead; the sender does not hold the fee; the fee is under the [fee floor](fee-floor.md), when the floor is on; it is more than 131,072 bytes; its sender is the treasury address, which sends nothing | Refused | Removed from the mempool |
+| drop | Its nonce is consumed, or more than 256 ahead; the sender does not hold the fee; the fee is under the [fee floor](fee-floor.md), when the floor is on and the transaction is not free of it (below); it is more than 131,072 bytes; its sender is the treasury address, which sends nothing | Refused | Removed from the mempool |
 
 **At the door.** `Node.admit_transaction` is the one way in, for a
 transaction that a peer sends and for one that a client posts. It checks the
@@ -110,6 +110,35 @@ votes meanwhile ([`consensus-wire.md`](consensus-wire.md), "Message kinds").
 Nothing brings back a transaction that was relayed by that connection meanwhile:
 whoever sent it sends it again, and the node that holds it relays it once more.
 
+**What a validator sends without the floor.** A block takes under the floor the
+proposal of a validator, whose bond is held, and its first vote in a phase of a
+proposal (section 9.16 of [`api-stability.md`](api-stability.md)). The door, the
+mempool and the proposer read that same rule (`free_of_the_floor`, in
+`kern/transition.py`), and they read it only of a transaction whose fee is under
+the floor. Nothing prices the room these take, so it is small. A validator has one
+vote for a proposal and one proposal waiting under the floor at most, and 4 of them in
+all. A second vote for the same proposal is answered `400`: it pays the floor. What
+comes beyond the other bounds is answered `429`: it comes after the next block, or
+pays the floor. One at the nonce of its account is refused for none of these bounds: it
+takes the place of the one of its validator that waits behind it, for the same proposal,
+or the one farthest ahead when the 4 places are taken. A nonce that nothing brings does
+not keep a vote out.
+
+In a mempool that is full, one that the next block can take has the place of a
+transaction that waits for its nonce and pays the floor, the one farthest ahead of its
+account first. It never has the place of what the next block can charge, nor of another
+under the floor. It keeps its place while anything that waits can give way: a mempool
+kept full of transactions that wait, which costs nothing, does not make the votes leave
+when others pay. One under the floor that waits for its nonce is the first to leave. A
+sender has one transaction at the nonce of its account, so a validator takes one place of
+the others for a head this way.
+
+Each leaves with the block that makes it owe the floor again: the vote of its sender is
+taken, the phase is over, the bond is spent, or the sender is a validator no more. When
+the floor rises, what had paid the former one can be under it: of each sender the 4 of the
+lowest nonces stay, and the others leave. Whoever names a validator without its key is
+refused for the signature, and takes none of its places.
+
 **A creation or a call waits behind an unbroken run.** Each nonce from the
 one of its account to the one before its own is held by a transaction that
 waits too, of whatever kind. Otherwise it is refused, `400` for a client,
@@ -135,9 +164,11 @@ is already in the mempool and comes again keeps its row and its place.
 **A mempool that is full.** A transaction the next block can charge is not
 refused for want of room while something else can give way
 (`Node._make_room`). The node first removes what no block could charge any
-more. If the mempool is still full, the transaction takes the place of one
-that waits: the one farthest ahead of its account and, among those as far
-ahead, the one that came last. A transaction that waits takes the place of
+more. If the mempool is still full, the transaction takes the place of one that
+waits for its nonce: one under the floor first, the one that came last, or else the one
+farthest ahead of its account and, among those as far ahead, the one that came last.
+When nothing waits for its nonce, it takes the place of one under the floor that the
+next block could take. A transaction that waits takes the place of
 none, and is answered `429`. A node goes through its mempool once for a head at
 most, and only when it is full: what gives way until the head
 moves is taken from what it found then. A sender that holds its 256 places
@@ -151,10 +182,13 @@ the one the proposer took, for the same nonce. The node then looks again at
 the creations and the calls that wait, and at the start of the run each waits
 behind: what the table now drops leaves with the creations and the calls
 behind it. So does a first transaction whose public key the block recorded for
-another account. When a block changes the key of an account, all that waited
+another account, and a proposal or a vote under the floor that is free of it no
+more. When a block changes the key of an account, all that waited
 of that account leaves: it is signed with the key that is replaced, and its
 sender signs it again with the new one. This look costs what waits in the two
-queues, whose length follows the bounds of the genesis.
+queues, whose length follows the bounds of the genesis, and the 4
+transactions at most that each validator has under the floor: an index tells them from
+the proposals and the votes that pay it, which are not read.
 
 **In front of a proposer.** `Ledger.build` reads the mempool in the order
 of arrival and stops when its block is full: 5,000 transactions
@@ -220,5 +254,7 @@ rule by which a block refuses a transaction, at the door and in a block.
 `tests/test_block_building.py` and `tests/test_block_budget.py` what a proposer
 takes, leaves and removes. `tests/test_mempool_full.py` covers the one
 transaction of a sender for each nonce, what every node removes after a
-block, and what gives way in a mempool that is full. `tests/test_rpc_paths.py`
+block, and what gives way in a mempool that is full.
+`tests/test_votes_that_pay_no_floor.py` covers what a validator sends without the
+floor, up to a floor that the votes bring down. `tests/test_rpc_paths.py`
 covers the bounds of a client.

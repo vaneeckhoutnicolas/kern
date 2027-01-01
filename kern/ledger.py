@@ -43,6 +43,7 @@ import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, Iterable, Mapping, Optional, Union
 
 from . import continuity, emergency, keys, schemas, transition
@@ -366,11 +367,13 @@ class Ledger:
         for row in offered:
             if most is not None and len(building.transactions) >= most:
                 break
-            judged, _ = verdict(building.state, row.sender, row.nonce, row.fee, row.size)
-            if judged == DROP:
+            # Under the floor, what the rule can free goes on to the building, which reads that rule itself.
+            said, _ = verdict(building.state, row.sender, row.nonce, row.fee, row.size,
+                              partial(transition.may_be_free_of_the_floor, building.state, row.sender, row.kind))
+            if said == DROP:
                 evicted.append(row.hash_hex)
                 continue
-            if judged == WAIT:
+            if said == WAIT:
                 continue
             if building.executions.get(row.kind) == 0:
                 continue                # the block has no room for one more creation, or call: it waits, unread
@@ -470,6 +473,10 @@ def proof_rule(network_id: bytes, state: Mapping[str, Any], message: Mapping[str
 #          cannot pay the fee, its fee is under the floor, it is the
 #          treasury's, which sends nothing whatever its nonce.
 #
+# Under the floor, one rule is read of the transaction itself, and only then:
+# the one that frees of the floor the proposal of a validator and its first
+# vote in a phase (kern.transition.free_of_the_floor), a rule of a block.
+#
 # A node refuses at the door of its mempool what a proposer would drop, and
 # what is not of its schema, of another chain or not signed by the key of
 # its sender: what waits there has a chance to be charged. These limits are
@@ -499,20 +506,34 @@ def _proved_keys(state: Mapping[str, Any], holders: Iterable[str]) -> set[str]:
             if kern_state.proved(entry, departed)}
 
 
-def verdict(state: Mapping[str, Any], sender: str, nonce: int, fee: int, size: int) -> tuple[str, str]:
+def _floor(state: Mapping[str, Any], size: int) -> int:
+    """The least fee of a transaction of a size, or 0 while the floor is off."""
+    parameters = state["parameters"]
+    return parameters["fee_floor_base"] + parameters["fee_floor_per_byte"] * size if parameters["fee_floor_enabled"] \
+        else 0
+
+
+def under_the_floor(state: Mapping[str, Any], row: "Waiting") -> bool:
+    """Whether the fee of a transaction is under the floor of a state: one
+    that the door took, or that `judged` does not drop, is then free of it."""
+    return row.fee < _floor(state, row.size)
+
+
+def verdict(state: Mapping[str, Any], sender: str, nonce: int, fee: int, size: int,
+            free: Callable[[], bool] = lambda: False) -> tuple[str, str]:
     """What a block built on `state` can do with a transaction, from its
     four facts: (TAKE, ""), (WAIT, why) or (DROP, why). Each reason begins
     with the name of the rule of section 9.16 it stands for. Pure and
-    cheap: nothing is read of the transaction itself, and no signature is
-    verified. What the treasury address would send is dropped whatever its
-    nonce: no block charges it."""
-    parameters = state["parameters"]
+    cheap: nothing is read of the transaction itself, unless its fee is
+    under the floor, and no signature is verified. `free` says then, and
+    only then, whether it pays no floor: nothing is free unless it is given.
+    What the treasury address would send is dropped whatever its nonce: no
+    block charges it."""
     if size > schemas.LIMITS["transaction_bytes"]:
         return DROP, f"too_long: {size} bytes, a transaction is {schemas.LIMITS['transaction_bytes']} bytes at most"
-    if parameters["fee_floor_enabled"]:
-        floor = parameters["fee_floor_base"] + parameters["fee_floor_per_byte"] * size
-        if fee < floor:
-            return DROP, f"fee_under_floor: fee {fee} below the floor of {floor} for {size} bytes"
+    floor = _floor(state, size)
+    if fee < floor and not free():
+        return DROP, f"fee_under_floor: fee {fee} below the floor of {floor} for {size} bytes"
     if sender == state["treasury_address"]:
         return DROP, "sent_by_treasury: the treasury address sends no transaction"
     account = state["nonces"].get(sender, 0)
@@ -544,7 +565,9 @@ def door(network_id: bytes, state: Mapping[str, Any], tx: Any,
        raised, whatever it holds.
     2. Its chain: the `chain_id` of the state.
     3. Its four facts (`verdict`): what no block built on the head could
-       charge is refused, and what waits for its nonce is taken.
+       charge is refused, and what waits for its nonce is taken. Under the
+       floor, the rule of a block says whether it is free of it
+       (kern.transition.free_of_the_floor).
     4. Its keys and its signature, with the key of its sender that counts
        at the level after the head (section 9.14,
        kern.transition.sender_key): none does while a declaration of the
@@ -563,8 +586,9 @@ def door(network_id: bytes, state: Mapping[str, Any], tx: Any,
         return f"{refusal.rule}: {refusal}"
     if tx["chain_id"] != state["chain_id"]:
         return f"wrong_chain: the transaction is for {tx['chain_id']!r}, this chain is {state['chain_id']!r}"
-    judged, reason = verdict(state, tx["sender"], tx["nonce"], tx["fee"], schemas.transaction_size(tx))
-    if judged == DROP:
+    said, reason = verdict(state, tx["sender"], tx["nonce"], tx["fee"], schemas.transaction_size(tx),
+                           partial(transition.free_of_the_floor, network_id, state, tx))
+    if said == DROP:
         return reason
     account, recorded = state["nonces"].get(tx["sender"], 0), tx["sender"] in state["keys"]
     if "public_key" in tx:
@@ -644,19 +668,40 @@ class Waiting:
         return tx
 
 
-def mempool_pass(rows: Iterable[Waiting], state: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+def judged(network_id: bytes, state: Mapping[str, Any], row: Waiting) -> tuple[str, str]:
+    """The `verdict` of a row. Its text is read only when its fee is under
+    the floor and its sender and its kind are those of what the rule can
+    free: a validator holds few of these (kern.storage,
+    FREE_PLACES_OF_A_VALIDATOR)."""
+    def free() -> bool:
+        if not transition.may_be_free_of_the_floor(state, row.sender, row.kind):
+            return False
+        tx = row.transaction(network_id)
+        return tx is not None and transition.free_of_the_floor(network_id, state, tx)
+    return verdict(state, row.sender, row.nonce, row.fee, row.size, free)
+
+
+def mempool_pass(network_id: bytes, rows: Iterable[Waiting],
+                 state: Mapping[str, Any]) -> tuple[list[str], list[str], list[str], list[str]]:
     """What a node finds when it goes through rows of its mempool, oldest
     first, on top of `state`: the transactions no block could charge any
-    more, and those that wait, the one farthest ahead of its account first
-    and, among those as far ahead, the one that came last. Each is given by
-    its identifier. What the next block can charge is in neither list."""
+    more; those that wait for their nonce under the floor, the one that came
+    last first; the others that wait, the one farthest ahead of its account
+    first and, among those as far ahead, the one that came last; and those
+    under the floor that the next block can take, the one that came last
+    first. Each is given by its identifier. What pays the floor and the next
+    block can charge is in none of the four."""
     dead: list[str] = []
+    free: list[str] = []
+    ready: list[str] = []
     ahead: list[tuple[int, int, str]] = []
     for arrival, row in enumerate(rows):
-        judged, _ = verdict(state, row.sender, row.nonce, row.fee, row.size)
-        if judged == DROP:
+        said, _ = judged(network_id, state, row)
+        if said == DROP:
             dead.append(row.hash_hex)
-        elif judged == WAIT:
+        elif under_the_floor(state, row):
+            (free if said == WAIT else ready).append(row.hash_hex)
+        elif said == WAIT:
             ahead.append((row.nonce - state["nonces"].get(row.sender, 0), arrival, row.hash_hex))
     ahead.sort(reverse=True)
-    return dead, [tx_hash for _distance, _arrival, tx_hash in ahead]
+    return dead, free[::-1], [tx_hash for _distance, _arrival, tx_hash in ahead], ready[::-1]

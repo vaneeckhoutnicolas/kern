@@ -61,13 +61,13 @@ from .bft import (BftEngine, ConsensusMessage, Keyring, MAX_ROUND_DISTANCE, MsgK
                   QuorumCertificate, SlashingEvidence)
 from .consensus import BakerConfig, DEFAULT_BLOCK_TIME_S, HeadWatch, moment, round_reached, round_timeout
 from .ledger import (AHEAD, DROP, NOT_COUNTED, Clock, GenesisRefused, Ledger, Refused as BlockRefused, Waiting, door,
-                     mempool_pass, proof_rule, read_genesis, verdict, wall_clock)
+                     judged, mempool_pass, proof_rule, read_genesis, under_the_floor, wall_clock)
 from .network import Network, StoredTexts
 from .rpc import build_app, runner as rpc_runner, serve
 from .signing_journal import JOURNAL_FILE, JournalError, SigningJournal
 from .skald import hold_the_recursion_limit
-from .storage import (DATABASE_FILE, EXECUTION_QUEUE_BLOCKS, EXECUTIONS_FULL, LEAST_EXECUTIONS_OF_A_SENDER,
-                      MEMPOOL_FULL, OWN_EXECUTIONS_FULL, STORAGE_FORMAT,
+from .storage import (DATABASE_FILE, EXECUTION_QUEUE_BLOCKS, EXECUTIONS_FULL, FREE_PLACES_OF_A_VALIDATOR,
+                      LEAST_EXECUTIONS_OF_A_SENDER, MEMPOOL_FULL, OWN_EXECUTIONS_FULL, OWN_FREE_FULL, STORAGE_FORMAT,
                       Refusal, Storage, last_snapshot_refused, other_format, refused_by_sqlite, stopped_by_sqlite)
 
 LOG = logging.getLogger("kern.node")
@@ -239,7 +239,8 @@ def check_genesis_safety(genesis: Mapping[str, object]) -> None:
     LEAST_EPOCH_BLOCKS, when it would leave an emergency fewer than
     LEAST_EXIT_DELAY_BLOCKS after the votes for the exit, when the phases
     of a track of its governance, up to the end of its last vote, last
-    less together than its backup keys wait, or when its validators, its funded accounts or its guardians are
+    less together than its backup keys wait, when a proposal of one of its
+    tracks holds no bond, or when its validators, its funded accounts or its guardians are
     made from the seeds the repository publishes: whoever
     reads the repository holds their keys. A validator is looked for by its
     key, current from level 0 (section 9.14), among the keys of every
@@ -304,6 +305,10 @@ def check_genesis_safety(genesis: Mapping[str, object]) -> None:
         if whole < delay:
             raise GenesisRefused(f"genesis {chain_id!r} holds value, and a proposal of its {track} track is decided in "
                                  f"{whole:,} levels, fewer than the {delay:,} its backup keys wait")
+        # A validator submits without a fee (section 9.16): the bond alone bounds what it fills a block and a state with.
+        if state["constants"][track + "_bond"] == 0:
+            raise GenesisRefused(f"genesis {chain_id!r} holds value, and a proposal of its {track} track holds no bond, "
+                                 "though a validator submits it without a fee")
     network_id = bytes.fromhex(str(genesis["network_id"]))
     # The registry of a first state holds the keys of its validators, and of nobody else (section 9.15).
     first_keys = {entries[0]["public_key"]: address for address, entries in state["keys"].items()}
@@ -849,6 +854,10 @@ class Node:
         # (see _make_room).
         self._passed_at: Dict[Optional[str], int] = {}
         self._giving_way: Dict[Optional[str], List[str]] = {}
+        # What it found under the fee floor then, and what came in there since: what waits for its nonce gives way
+        # before the rest, and what the next block can take after the rest.
+        self._unpaid: List[str] = []
+        self._unpaid_ready: List[str] = []
         # The senders of what left the mempool without being in a block,
         # until their runs are looked at again (_let_go_behind_a_gap).
         self._lost_one: Set[str] = set()
@@ -1465,6 +1474,12 @@ class Node:
         execution are looked at by their start, which every block meets
         first, whatever its kind.
 
+        And drop what the block made pay the floor again: a proposal or a
+        vote that waits under it, whose bond is spent, whose phase is over,
+        which another vote came before, or whose sender is a validator no
+        more (kern.transition.free_of_the_floor). Of each sender, the few of
+        the lowest nonces alone stay there (_few_under_the_floor).
+
         Of what the door read, a block changes four things for a
         transaction that it does not hold: the floor, or what the sender
         holds, which its facts say (kern.ledger.verdict); the public keys of
@@ -1480,7 +1495,8 @@ class Node:
         state = self.chain.state
         kinds = tuple(transition.EXECUTED)
         queued = [row for kind in kinds for row in self.storage.waiting_of_kind(kind)]
-        gone = mempool_pass([*queued, *self.storage.starts_of_runs(kinds)], state)[0]
+        unpaid, beyond = self._few_under_the_floor(state)
+        gone = mempool_pass(self.network_id, [*queued, *self.storage.starts_of_runs(kinds), *unpaid], state)[0] + beyond
         for sender in {tx["sender"] for tx in sent}:
             # What this block recorded of an account: its first key, from this level, or the one a rotation brought,
             # from the next level, or both.
@@ -1495,6 +1511,27 @@ class Node:
         self._drop(gone)
         self._let_go_behind_a_gap()
 
+    def _few_under_the_floor(self, state: Mapping[str, Any]) -> Tuple[List[Waiting], List[str]]:
+        """The proposals and the votes that wait here under the fee floor of
+        a state: of each sender the FREE_PLACES_OF_A_VALIDATOR of the lowest
+        nonces, and the identifiers of the others, which keep no place. They
+        came in when they paid the floor, which a block has raised or turned
+        on since, and are not read: each of the few is, after every block."""
+        parameters = state["parameters"]
+        if not parameters["fee_floor_enabled"]:
+            return [], []
+        few: List[Waiting] = []
+        beyond: List[str] = []
+        places: Dict[str, int] = {}
+        for row in sorted(self.storage.waiting_under(transition.GOVERNING, parameters["fee_floor_base"],
+                                                     parameters["fee_floor_per_byte"]), key=lambda row: row.nonce):
+            places[row.sender] = places.get(row.sender, 0) + 1
+            if places[row.sender] > FREE_PLACES_OF_A_VALIDATOR:
+                beyond.append(row.hash_hex)
+            else:
+                few.append(row)
+        return few, beyond
+
     def _send_what_is_ready(self, senders: Set[str]) -> None:
         """Send to the peers once more each creation or call that waits here
         and that a block made the next one of its account. A peer that
@@ -1507,7 +1544,7 @@ class Node:
         for sender in senders:
             for held in self.storage.waiting_of(sender, state["nonces"].get(sender, 0)):
                 tx = held.transaction(self.network_id) if held.kind in transition.EXECUTED else None
-                if tx is not None and verdict(state, sender, held.nonce, held.fee, held.size)[0] != DROP:
+                if tx is not None and judged(self.network_id, state, held)[0] != DROP:
                     asyncio.create_task(self.network.broadcast_tx(tx))
 
     def head_behind(self) -> int:
@@ -2312,6 +2349,12 @@ class Node:
         What leaves the mempool on the way takes with it the executions that
         waited behind it.
 
+        A validator has few transactions waiting under the fee floor, which
+        a block frees of it (_room_under_the_floor). When the mempool is
+        full, one that the next block can take has the place of a transaction
+        that waits for its nonce, which may never pay, and not the one of
+        what the next block can charge, nor of another under the floor.
+
         Of the accounts that one public key gives, each with another backup
         key, a block records the first one it meets, and refuses the others:
         the first transaction of one of them waits at a time."""
@@ -2330,10 +2373,10 @@ class Node:
         if self.storage.holds(row.hash_hex):
             return None
         twins = self.storage.waiting_of(row.sender, row.nonce)
-        if any(verdict(state, twin.sender, twin.nonce, twin.fee, twin.size)[0] != DROP for twin in twins):
+        if any(judged(self.network_id, state, twin)[0] != DROP for twin in twins):
             return NONCE_TAKEN
         same_key = [held for held in self.storage.first_with(row.public_key) if held.sender != row.sender]
-        if any(verdict(state, held.sender, held.nonce, held.fee, held.size)[0] != DROP for held in same_key):
+        if any(judged(self.network_id, state, held)[0] != DROP for held in same_key):
             return KEY_WAITS
         # What its sender can no longer pay gives way to this one.
         self._drop([held.hash_hex for held in (*twins, *same_key)])
@@ -2344,19 +2387,26 @@ class Node:
                 return (f"wrong_nonce: nonce {row.nonce} is ahead of the account, at {account}, and nothing waits here "
                         f"with nonce {lacking}: a creation or a call of a contract waits behind an unbroken run of its "
                         "sender")
-        full = self._room_in_its_queue(row, state)
+        unpaid = under_the_floor(state, row)            # the door took it: the rule of a block frees it
+        full = self._room_under_the_floor(tx, state) if unpaid else self._room_in_its_queue(row, state)
         if full is not None:
             return full
-        if self.storage.add_to_mempool(row):
-            return None
-        # What was not refused above can be charged by the next block when
-        # its nonce is the one its account is at. Anything else waits, and
-        # what waits takes the place of none. Nor does a transaction that
-        # no row can hold: nothing gives way to what cannot come in.
-        if row.nonce != state["nonces"].get(row.sender, 0) or not self.storage.has_a_row_for(row):
-            return MEMPOOL_FULL
-        self._make_room(row.sender, state)
-        return None if self.storage.add_to_mempool(row) else MEMPOOL_FULL
+        if not self.storage.add_to_mempool(row):
+            # What was not refused above can be charged by the next block when
+            # its nonce is the one its account is at, or taken under the floor.
+            # Anything else waits, and what waits takes the place of none. Nor
+            # does a transaction that no row can hold: nothing gives way to
+            # what cannot come in.
+            if row.nonce != state["nonces"].get(row.sender, 0) or not self.storage.has_a_row_for(row):
+                return MEMPOOL_FULL
+            self._make_room(row.sender, state, unpaid)
+            if not self.storage.add_to_mempool(row):
+                return MEMPOOL_FULL
+        if unpaid and self._passed_at.get(None) == self.chain.height:
+            # Among the first to give way or among the last, until the head moves.
+            ready = row.nonce == state["nonces"].get(row.sender, 0)
+            (self._unpaid_ready if ready else self._unpaid).append(row.hash_hex)
+        return None
 
     def _door(self, tx: object) -> Optional[str]:
         """Why a transaction finds no place here on top of the head, or
@@ -2437,42 +2487,89 @@ class Node:
                 return EXECUTIONS_FULL[row.kind]
         return None
 
-    def _give_way(self, mine: List[Waiting], state: Mapping[str, object]) -> None:
+    def _room_under_the_floor(self, tx: Mapping[str, Any], state: Mapping[str, Any]) -> Optional[str]:
+        """Whether a transaction that the rule frees of the floor finds a
+        place among those of its validator: nothing when it does, and
+        otherwise the reason why it does not. A validator has
+        FREE_PLACES_OF_A_VALIDATOR of them waiting at most, one proposal
+        among them, whose bond the next one would ask for again, and one
+        vote for a proposal: a block that takes one makes the other pay.
+
+        One at the nonce of its account has its place from those that wait
+        behind it, whose nonce may never come: the one it would be refused
+        for, or, when the places are all taken, the one farthest ahead."""
+        mine = [held for held in self.storage.waiting_of(tx["sender"])
+                if held.kind in transition.GOVERNING and under_the_floor(state, held)]
+        same = [held for held in mine if held.kind == tx["kind"]]
+        if tx["kind"] == "governance_vote":
+            read = [(held, held.transaction(self.network_id)) for held in same]
+            same = [held for held, vote in read
+                    if vote is not None and vote["params"]["proposal_id"] == tx["params"]["proposal_id"]]
+        full = len(mine) >= FREE_PLACES_OF_A_VALIDATOR
+        if tx["nonce"] == state["nonces"].get(tx["sender"], 0):
+            if full and not same:
+                same = [max(mine, key=lambda held: held.nonce)]
+            self._drop([held.hash_hex for held in same])
+            return None
+        if same and tx["kind"] == "governance_vote":
+            return ("fee_under_floor: a vote of this validator for this proposal waits here under the floor, and one "
+                    "alone is free of it")
+        return OWN_FREE_FULL if same or full else None
+
+    def _give_way(self, mine: List[Waiting], state: Mapping[str, object], unpaid: bool = False) -> None:
         """Free places among transactions of one sender: what no block could
-        charge any more, or else the one that waits farthest ahead of its
-        account, the one that came last among those as far ahead."""
-        dead, waits = mempool_pass(mine, state)
-        self._drop(dead or waits[:1])
+        charge any more, or else one that waits under the floor, unless it is
+        for another under it (`unpaid`), or else the one that waits farthest
+        ahead of its account, the one that came last among those as far
+        ahead. None of them is at the nonce of the account: the transaction
+        they give way to is."""
+        dead, free, waits, _ = mempool_pass(self.network_id, mine, state)
+        self._drop(dead or (waits if unpaid else free + waits)[:1])
 
-    def _make_room(self, sender: str, state: Mapping[str, object]) -> None:
+    def _make_room(self, sender: str, state: Mapping[str, object], unpaid: bool) -> None:
         """Free a place, if one can be freed, for a transaction of `sender`
-        that the next block can charge.
+        that the next block can charge, or can take under the fee floor
+        (`unpaid`).
 
-        What goes first is what no block could charge any more. Then the
-        transaction that waits farthest ahead of its account, the one that
-        came last among those as far ahead. When the sender holds all its
-        places, the place is taken among its own transactions."""
+        What goes first is what no block could charge any more. Then, for
+        one that pays the floor alone, what waits for its nonce under it,
+        which a validator alone has here. Then the transaction that waits
+        farthest ahead of its account, the one that came last among those as
+        far ahead. Then, for one that pays the floor alone, what the next
+        block can take under it: a mempool kept full of what waits, which
+        costs nothing, would else make the votes leave as soon as anyone pays.
+        When the sender holds all its places, the place is taken among its
+        own transactions.
+
+        A sender has one transaction at the nonce of its account: a
+        validator takes, and keeps, one place here for a head without
+        paying."""
         mine = self.storage.waiting_of(sender)
         if len(mine) >= self.storage.max_mempool_per_sender:
-            self._give_way(mine, state)
+            self._give_way(mine, state, unpaid)
         else:
             # The sender has places left: it is the mempool that is full.
-            self._make_room_among(None, state)
+            self._make_room_among(None, state, unpaid)
 
-    def _make_room_among(self, kind: Optional[str], state: Mapping[str, object]) -> None:
+    def _make_room_among(self, kind: Optional[str], state: Mapping[str, object], unpaid: bool = False) -> None:
         """Free a place in the mempool, or in the queue of the executions of
-        a kind. Going through it is done once for a head: what gives way
-        until the head moves is taken from what was found then."""
+        a kind, none of which is under the floor. Going through it is done
+        once for a head: what gives way until the head moves is taken from
+        what was found then, and from what came in under the floor since."""
         if self._passed_at.get(kind) != self.chain.height:
             self._passed_at[kind] = self.chain.height
             rows = self.storage.waiting() if kind is None else self.storage.waiting_of_kind(kind)
-            dead, waits = mempool_pass(rows, state)
+            dead, free, waits, ready = mempool_pass(self.network_id, rows, state)
             self._giving_way[kind] = waits[::-1]
+            if kind is None:
+                self._unpaid, self._unpaid_ready = free[::-1], ready[::-1]
             if self._drop(dead):
                 return
-        giving_way = self._giving_way[kind]
-        while giving_way and not self._drop([giving_way.pop()]):
-            pass
+        waiting = self._giving_way[kind]
+        for giving_way in [waiting] if unpaid or kind is not None else [self._unpaid, waiting, self._unpaid_ready]:
+            while giving_way:
+                if self._drop([giving_way.pop()]):
+                    return
 
     async def _on_tx_msg(self, tx_dict: dict) -> None:
         """A transaction, as the member `tx` of a transaction frame: its

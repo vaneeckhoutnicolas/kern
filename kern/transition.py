@@ -451,7 +451,7 @@ def _unpaid(state: Mapping[str, Any], balances: Mapping[str, int], nonces: Mappi
     invalid by each of them, and the document sets no order among them.
     The one named here is the first of this order: the floor, the
     treasury, the chain, the nonce, the fee. The floor is not asked of a
-    transaction that is `free` of it (`_free_of_the_floor`)."""
+    transaction that is `free` of it (`free_of_the_floor`)."""
     parameters, sender, fee = state["parameters"], tx["sender"], tx["fee"]
     if parameters["fee_floor_enabled"] and not free:
         if fee < parameters["fee_floor_base"] + parameters["fee_floor_per_byte"] * schemas.transaction_size(tx):
@@ -1257,15 +1257,26 @@ def _governing_rule(network_id: bytes, tables: Mapping[str, Any], bonds: Mapping
     return "vote_not_open" if named["phase"] not in OPEN_VOTES[track] else None
 
 
-def _free_of_the_floor(network_id: bytes, state: Mapping[str, Any], tx: Mapping[str, Any]) -> bool:
+GOVERNING = ("governance_propose", "governance_vote")
+
+
+def may_be_free_of_the_floor(state: Mapping[str, Any], sender: str, kind: str) -> bool:
+    """What `free_of_the_floor` asks first, and can be asked of a
+    transaction that is not read: it is of a kind of the governance, and
+    its sender is a validator. No other transaction is free."""
+    return kind in GOVERNING and _validating(state, sender) is not None
+
+
+def free_of_the_floor(network_id: bytes, state: Mapping[str, Any], tx: Mapping[str, Any]) -> bool:
     """Whether a transaction pays no fee floor on a state, when its turn
     comes (section 9.16): the proposal of a validator, whose bond is held,
     and its first vote in a phase of a proposal, when the governance takes
     them. A floor that a vote has set out of reach is then undone by a
     vote. What is free is bounded: a bond for each proposal, and one vote of
     each validator in each phase. Any other transaction pays, a second vote
-    and one that would fail among them."""
-    if tx["kind"] not in ("governance_propose", "governance_vote") or _validating(state, tx["sender"]) is None:
+    and one that would fail among them. The mempool of a node reads this
+    rule too (kern.ledger)."""
+    if not may_be_free_of_the_floor(state, tx["sender"], tx["kind"]):
         return False
     held, constants = state["balances"].get(tx["sender"], 0) - tx["fee"], state["constants"]
     if _governing_rule(network_id, state, constants, held, tx) is not None:
@@ -2308,7 +2319,7 @@ def _charged(network_id: bytes, new: Mapping[str, Any], tx: Mapping[str, Any], v
         return REGIME_RULE
     if tx["kind"] == "rescue_key":
         return _rescue_rule(network_id, new, tx, verifier, known)
-    free = _free_of_the_floor(network_id, new, tx)
+    free = free_of_the_floor(network_id, new, tx)
     rule = _unpaid(new, new["balances"], new["nonces"], tx, free) or _key_rule(network_id, new["keys"], tx, known)
     if rule is None and not (_goes_to_a_scheme_that_signs(new, new["level"], tx)
                              and verifier.transaction(network_id, sender_key(new, new["level"], tx), tx)):

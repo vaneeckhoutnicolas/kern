@@ -48,10 +48,12 @@ fee_floor_base + fee_floor_per_byte × size
 where the size is the length of the canonical JSON of the whole transaction, its
 signatures and its keys included (`transaction_size`, in `kern/schemas.py`). A
 block is invalid if one of its transactions pays less, or if their sizes add up to
-more than `max_block_bytes`. Two transactions alone may pay less: a proposal of a
-validator, which holds its bond, and its first vote in a phase of a proposal
-([`api-stability.md`](api-stability.md), section 9.16). The door of a mempool asks
-the floor of these too.
+more than `max_block_bytes`. Beside the rescue of an account, whose fee is a constant
+of the state, two transactions alone may pay less: a proposal of a validator, which
+holds its bond, and its first vote in a phase of a proposal
+([`api-stability.md`](api-stability.md), section 9.16). The door of a mempool
+takes these too, a few at a time for each validator. The fee they name can be 0:
+the `vote` of the wallet takes `--fee 0`.
 
 **A cap on the floor.** On any network, the floor of the largest transaction,
 131,072 bytes, is 100 KRN at most: `fee_floor_base` plus 131,072 times
@@ -99,10 +101,11 @@ largest transaction, 131,072 bytes.
 
 ## The proposer and the mempool follow the rule
 
-A proposer leaves out of its block a transaction that pays under the floor, and
+A proposer leaves out of its block a transaction that owes the floor and pays less, and
 removes it from its mempool; it ends its block at the first transaction that would
 take it past `max_block_bytes`. A node refuses a transaction under the floor at the
-door of its mempool, from a peer as from a client (see
+door of its mempool, from a peer as from a client, but for the proposals and the
+first votes of a validator that a block takes there (see
 [`mempool-rpc-hardening.md`](mempool-rpc-hardening.md), section 4). Every node
 applies the rule to every block, whoever built it.
 

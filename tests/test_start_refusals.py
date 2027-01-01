@@ -34,6 +34,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import chain_v1
+import genesis_v1
 import identities_v1
 import kern.node
 import kern.state
@@ -947,6 +948,36 @@ def test_a_network_that_holds_value_dates_a_first_proposal_10_to_300_seconds_beh
     path.write_bytes(keys.canonical_json(dated(301)))
     assert _init(path, tmp_path / "node") == 1
     _one_line(capsys.readouterr(), f"invalid genesis: genesis '{MAINNET}' holds value, and its validators vote for")
+    assert not (tmp_path / "node").exists()
+
+
+@pytest.mark.parametrize("track", ["protocol", "treasury"])
+def test_a_network_that_holds_value_asks_a_bond_for_a_proposal(tmp_path, capsys, track):
+    """A validator submits a proposal without a fee (section 9.16): its bond
+    alone bounds how many it submits. The node refuses a genesis that asks
+    none when it is given one and when it reads the one it stored, and the
+    genesis program does not write it. A network of tests may ask none."""
+    held = _of_unpublished_seeds()
+
+    def asking(bond: int) -> dict:
+        return {**held, "state": {**held["state"], "constants": {**held["state"]["constants"],
+                                                                 track + "_bond": bond}}}
+
+    said = (f"genesis '{MAINNET}' holds value, and a proposal of its {track} track holds no bond, though a validator "
+            "submits it without a fee")
+    kern.node.check_genesis_safety(asking(1))
+    with pytest.raises(kern.node.GenesisRefused) as refusal:
+        kern.node.check_genesis_safety(asking(0))
+    assert str(refusal.value) == said
+    with pytest.raises(genesis_v1.Refused) as unwritten:
+        genesis_v1._refuse_what_a_network_that_holds_value_refuses(asking(0), [])
+    assert said in str(unwritten.value)
+    tests = {name: value for name, value in asking(0).items() if name != "holds_value"}
+    kern.node.check_genesis_safety({**tests, "state": {**tests["state"], "chain_id": chain_v1.CHAIN}})
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(asking(0)))
+    assert _init(path, tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), f"invalid genesis: {said}")
     assert not (tmp_path / "node").exists()
 
 
