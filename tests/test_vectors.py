@@ -44,7 +44,7 @@ FROZEN = ("profile.json", "ed25519_edge_cases.json", "composite_signatures.json"
 # Built again with what every state holds of an emergency, of its regimes and of its schemes (section 9.12).
 # And what precompile 0x01 answers (docs/hybrid-signatures.md, sections 2.5 and 8), whose program draws nothing:
 # tests/test_precompile_0x01.py builds that file again.
-KEPT = {"signed.json": "736d1b8f751d16686a1ed824ac8ca711ddc40b098e42b68f856c6fa6c2f23280",
+KEPT = {"signed.json": "7260451db55c0cb84b402715b321517bb7a93ea18fd85c8123bda17c8aaa721c",
         "precompile_0x01.json": "181142315ba1aea072e1312e00eb06a86c858f166e0be64fe734f1b51d446872"}
 
 sys.path.insert(0, str(ROOT / "scripts"))

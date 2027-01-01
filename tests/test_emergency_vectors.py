@@ -164,6 +164,7 @@ def test_the_world_of_the_vectors_is_the_world_of_the_tests():
 
 
 SIGNED = {"declaration": emergency.signed_declaration, "withdrawal": emergency.signed_withdrawal,
+          "exit vote": emergency.signed_exit_vote, "exit declaration": emergency.signed_declaration,
           "instance propose message": emergency.signed_message, "instance vote": emergency.signed_message,
           "first emergency header": emergency.signed_first_header,
           "first emergency block": lambda block: emergency.signed_first_header(block["header"]),
@@ -231,11 +232,13 @@ def test_the_witness_leaves_of_transactions_of_an_emergency():
     9.5 signs, in `kern.tx` alone and on one network, or in `kern.rescue`
     for a rescue, and its witness leaf is the one of section 9.33, with its
     flags: 8 for a signature of scheme 3, 4 for one of scheme 2, 5 when it
-    carries the keys of its sender, and 10 for the two signatures of scheme
-    3 of a rotation, whose new key signs in `kern.rotate` alone."""
+    carries the keys of its sender, 37 when the first of them is of scheme
+    2, and 26 for the two signatures of scheme 3 of the rotation of a
+    validator, whose new key signs in `kern.rotate` alone, and its new
+    backup key in `kern.possess` alone."""
     assert set(E.get("witnesses", {})) == {"transactions", "root"}
     witnesses = E["witnesses"]["transactions"]
-    assert len(witnesses) == 5
+    assert len(witnesses) == 6
     for entry in witnesses:
         tx = entry["transaction"]
         assert schemas.signed_transaction(tx).hex() == entry["signs"]
@@ -246,11 +249,13 @@ def test_the_witness_leaves_of_transactions_of_an_emergency():
             if tx["kind"] == "rotate_key":
                 assert _verifies(tx["params"]["new_public_key"], tx["second_signature"], H(entry["signs"]), purpose,
                                  NETWORK) == (purpose == "kern.rotate"), purpose
+                assert _verifies(tx["params"]["new_backup_key"], tx["backup_signature"], H(entry["signs"]), purpose,
+                                 NETWORK) == (purpose == "kern.possess"), purpose
         assert entry["purpose"] == ("kern.rescue" if tx["kind"] == "rescue_key" else "kern.tx")
         assert not _verifies(entry["key"], tx["signature"], H(entry["signs"]), entry["purpose"], OTHER)
     assert emergency.emergency_witness_root(NETWORK, [entry["transaction"] for entry in witnesses]).hex() == (
         E["witnesses"]["root"])
-    assert [entry["why"].rpartition("flags ")[2] for entry in witnesses] == ["8", "4", "5", "10", "4"]
+    assert [entry["why"].rpartition("flags ")[2] for entry in witnesses] == ["8", "4", "5", "26", "4", "37"]
 
 
 def test_the_proposers_of_the_instance():
@@ -403,7 +408,8 @@ TABLED = {"Anchor": emergency.ANCHOR, "Declaration": emergency.DECLARATION, "Wit
           "Backup key line": emergency.BACKUP_KEY_LINE, "Silence": emergency.SILENCE, "Offence": emergency.OFFENCE,
           "Emergency header": emergency.EMERGENCY_HEADER,
           "Emergency propose message": emergency.EMERGENCY_PROPOSE, "Emergency vote": emergency.EMERGENCY_VOTE,
-          "Emergency certificate": emergency.EMERGENCY_CERTIFICATE, "Emergency block": emergency.EMERGENCY_BLOCK}
+          "Emergency certificate": emergency.EMERGENCY_CERTIFICATE, "Emergency block": emergency.EMERGENCY_BLOCK,
+          "Exit vote": emergency.EXIT_VOTE, "Exit declaration": emergency.EXIT_DECLARATION}
 
 
 def test_each_table_of_the_chapter_is_the_schema_of_the_module():

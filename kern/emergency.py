@@ -5,13 +5,13 @@ kern.emergency
 --------------
 
 The objects an emergency signs and carries (docs/api-stability.md,
-sections 9.24 to 9.33, and docs/hybrid-signatures.md, section 6.6): the
+sections 9.24 to 9.33 and 9.37, and docs/hybrid-signatures.md, section 6.6): the
 declaration of a validator, its withdrawal, the pair of declarations of
 one backup key, the messages and the certificate of the instance that
 makes the first emergency block final, that block and its short
-fingerprint, the evidence of a fault of the instance, and the header,
-the messages and the certificate of a block of an emergency after the
-first, with the witness leaf of its transactions.
+fingerprint, the evidence of a fault of the instance, the header, the
+messages and the certificate of a block of an emergency after the first,
+with the witness leaf of its transactions, and the vote for the exit.
 
     check(schema, value, network_id)     raises Refused unless the value is an object of the schema
     receive(schema, data, network_id)    the same for bytes received from outside, which it decodes
@@ -31,7 +31,11 @@ first, with the witness leaf of its transactions.
     declared_in(record, holder, level)   whether it stands for the transactions of the block of a level
     withdrawn_in(record, holder, level)  whether the block of a level included the withdrawal of one
     declaration_rule(...), withdrawal_rule(...), pair_rule(...)   the rule an object breaks on a state
+    last_shown(state, offence)           the last level at which the evidence of a fault is taken, from the exit on
     late_declaration_rule(...)           the same for a declaration in a block of an emergency after the first
+    exit_vote(...), exit_vote_rule(...)  the vote of a validator for the exit, and the rule it breaks on a state
+    declare_after_the_exit(...), exit_declaration_rule(...), exit_pair_rule(...)   the same for a declaration made after
+                                         the exit, and for a pair of them
     instance_message_rule(...), evidence_rule(...)   the same for a message of the instance and an evidence
     first_block_rule(...), final_first_block_rule(...)   the rule a first emergency block breaks, and where
     SCHEMAS, LIMITS, RULES               the schemas of an emergency, their bounds, the names of the rules of a state
@@ -67,7 +71,7 @@ import copy
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Iterator, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from . import continuity, keys, schemas
 from .nesting import json_depth, nests_beyond
@@ -125,7 +129,8 @@ def validator_signature(value: Any, network_id: bytes) -> None:
 # member `crisis`; the header of the first emergency block in `kern.header`, and the header of a block of an
 # emergency after it too (section 9.33).
 PURPOSES = {"declaration": "kern.emergency", "withdrawal": "kern.withdraw", **schemas.PURPOSES,
-            "first emergency header": "kern.header", "emergency header": "kern.header"}
+            "first emergency header": "kern.header", "emergency header": "kern.header", "exit vote": "kern.exit",
+            "exit declaration": "kern.emergency"}
 
 ANCHOR = obj("anchor", [
     ("level", LEVEL, True),
@@ -218,7 +223,36 @@ def withdraw(backup_seed: bytes, network_id: bytes, declaration: Mapping[str, An
     return {**withdrawal, "declaration": dict(declaration), "signature": keys.hash_signature_text(3, signature)}
 
 
+# What a validator that has not declared signs once the network has left the emergency (section 9.38).
+EXIT_DECLARATION = obj("exit declaration", [
+    ("kind", choice("late_declaration"), True),
+    ("validator", address, True),
+    ("emergency_key", validator_emergency_key, True),
+    ("signature", hash_signature, True),
+])
+
+
+def declare_after_the_exit(backup_seed: bytes, network_id: bytes, validator: str, deterministic: bool = False) -> dict:
+    """The declaration of a validator that had made none before its network
+    left the emergency, signed by the backup key of its backup seed: it
+    names the emergency key of scheme 3 of the same seed, and neither an
+    anchor nor a crisis."""
+    emergency_key = keys.emergency_public_key(backup_seed, network_id, 3)
+    declaration = {"kind": "late_declaration", "validator": validator,
+                   "emergency_key": keys.emergency_key_text(3, emergency_key)}
+    signature = keys.BackupKey(backup_seed, network_id).sign(signed_declaration(declaration), PURPOSES["declaration"],
+                                                             deterministic)
+    return {**declaration, "signature": keys.hash_signature_text(2, signature)}
+
+
+def _either_declaration(value: Any, network_id: bytes) -> None:
+    late = isinstance(value, dict) and value.get("kind") == "late_declaration"
+    (EXIT_DECLARATION if late else DECLARATION)(value, network_id)
+
+
 def _two_statements_of_one_validator(pair: dict, network_id: bytes) -> None:
+    if pair["first"]["kind"] != pair["second"]["kind"]:
+        raise Refused("inconsistent", "second.kind", "not the kind of the first")
     if pair["first"]["validator"] != pair["second"]["validator"]:
         raise Refused("inconsistent", "second.validator", "not the validator of the first")
     first, second = signed_declaration(pair["first"]), signed_declaration(pair["second"])
@@ -229,16 +263,19 @@ def _two_statements_of_one_validator(pair: dict, network_id: bytes) -> None:
 DECLARATION_PAIR = obj("declaration pair", [
     ("kind", choice("declaration_pair"), True),
     ("backup_key", backup_key_text, True),
-    ("first", DECLARATION, True),
-    ("second", DECLARATION, True),
+    ("first", _either_declaration, True),
+    ("second", _either_declaration, True),
 ], [_two_statements_of_one_validator])
 
 
 def declaration_pair(backup_key: bytes, one: Mapping[str, Any], other: Mapping[str, Any]) -> dict:
     """The evidence that one backup key signed two declarations: the two,
-    the one whose signed bytes come first in front. Raises ValueError on
-    two declarations of two validators, or on twice the same statement."""
-    if one["validator"] != other["validator"] or signed_declaration(one) == signed_declaration(other):
+    the one whose signed bytes come first in front. Two declarations made
+    after the exit make a pair as two of a crisis do. Raises ValueError on
+    two declarations of two validators or of two kinds, or on twice the
+    same statement."""
+    if (one["kind"], one["validator"]) != (other["kind"], other["validator"]) or \
+            signed_declaration(one) == signed_declaration(other):
         raise ValueError("two statements of one validator make a pair")
     first, second = sorted((dict(one), dict(other)), key=signed_declaration)
     return {"kind": "declaration_pair", "backup_key": keys.backup_key_text(backup_key), "first": first,
@@ -686,6 +723,12 @@ def _lines_in_order(record: dict, network_id: bytes) -> None:
                 raise Refused("inconsistent", f"backup_keys.{holder}.{position}", "not after the line before it")
 
 
+def _exit_after_its_votes(record: dict, network_id: bytes) -> None:
+    votes = record["exit_votes"].values()
+    if "exit_level" in record and not (votes and max(votes) < record["exit_level"]):
+        raise Refused("inconsistent", "exit_level", "not above the level of each vote for the exit, one at least")
+
+
 def is_silenced(record: Mapping[str, Any], holder: str) -> bool:
     """Whether a pair has taken its authority from the emergency key of a
     validator in the crisis of the record (section 9.31): a pair silences
@@ -705,8 +748,10 @@ RECORD = obj("emergency record", [
                            VALIDATORS_MAX), True),
     ("silenced", list_of(SILENCE, 0, VALIDATORS_MAX), True),
     ("punished", list_of(OFFENCE, 0, LIMITS["record_punished"]), True),
+    ("exit_votes", map_of(address, LEVEL, 0, VALIDATORS_MAX), True),         # the level of the block of each vote
+    ("exit_level", LEVEL, False),            # the level at which the exit starts, once they weigh enough
 ], [_declarations_under_their_validator, _silenced_once, _traces_of_the_crisis, _signed_while_they_stand,
-    _numbers_in_order, _lines_in_order])
+    _numbers_in_order, _lines_in_order, _exit_after_its_votes])
 
 
 FIRST_CHECKPOINT = "0" * (2 * keys.HASH_BYTES)
@@ -719,7 +764,7 @@ def first_record() -> dict:
     of level 0 names no parent: that block commits to the root of the
     genesis, and the network identifier names the genesis."""
     return {"crisis": 1, "checkpoint": FIRST_CHECKPOINT, "declarations": {}, "withdrawals": {}, "backup_keys": {},
-            "silenced": [], "punished": []}
+            "silenced": [], "punished": [], "exit_votes": {}}
 
 
 def next_record(state: Mapping[str, Any]) -> dict:
@@ -763,6 +808,13 @@ def record_declaration(record: dict, declaration: Mapping[str, Any], level: int,
     _write_line(record, declaration["validator"], level, written, SIGNED)
 
 
+def record_signature(record: dict, holder: str, level: int, key: bytes) -> None:
+    """Writes in the table that the backup key of an address signed the
+    declaration it made after the exit, in the block of a level (section
+    9.38): it authorizes nothing new from then on."""
+    _write_line(record, holder, level, keys.backup_key_text(key), SIGNED)
+
+
 def record_withdrawal(record: dict, withdrawal: Mapping[str, Any], level: int, key: bytes) -> None:
     """Records a withdrawal that a block of a level included (section
     9.31): the declaration it withdraws loses its signature, the withdrawal
@@ -804,8 +856,9 @@ RULES = ("outside_the_validators", "not_this_crisis", "after_the_exit", "silence
          "no_backup_key", "backup_key_spent", "declared_already", "wrong_backup_signature", "in_emergency",
          "withdrawals_full", "withdrawn_already", "known_backup_key", "wrong_withdrawal_signature",
          "not_its_backup_key", "silenced_already", "not_its_block", "not_its_turn", "not_in_d",
-         "wrong_instance_signature", "punished_already", "faults_full", "not_after_p", "not_on_p", "wrong_checkpoint",
-         "known_emergency_key", "wrong_first_header_signature", "too_close_to_p", "not_its_certificate")
+         "wrong_instance_signature", "evidence_too_old", "punished_already", "faults_full", "not_after_p", "not_on_p",
+         "wrong_checkpoint", "known_emergency_key", "wrong_first_header_signature", "too_close_to_p",
+         "not_its_certificate")
 
 
 class Verified:
@@ -1137,6 +1190,32 @@ def _declared_with(record: Mapping[str, Any], holder: str, written: str) -> bool
         for withdrawal in record["withdrawals"].get(holder, ()))
 
 
+def _turned_in_the_exit(state: Mapping[str, Any], holder: str) -> list[Mapping[str, Any]]:
+    """The entries of the key registry that rotations of the exit recorded
+    for an address, the first one first (section 9.38), and none in another
+    regime. A late declaration brings no backup key, and no rotation of the
+    emergency exists: an entry with one, from a level above the first of the
+    exit, is of a rotation of the exit."""
+    last = state["regimes"][-1]
+    if last["regime"] != continuity.EXIT:
+        return []
+    return [entry for entry in state["keys"].get(holder, ()) if "backup_key" in entry and entry["from"] > last["level"]]
+
+
+def _brought_by_the_exit(state: Mapping[str, Any], holder: str, written: str) -> bool:
+    """Whether a rotation of the exit gave a backup key, as a text, to an
+    address: such a key has nothing to declare in this crisis."""
+    return any(entry["backup_key"] == written for entry in _turned_in_the_exit(state, holder))
+
+
+def _replaced_for_a_window(state: Mapping[str, Any], holder: str, level: int) -> bool:
+    """Whether the first rotation of an address in the exit is more than
+    `report_window_blocks` levels below `level`. The block of a rotation is
+    the one before the first level of the key it brings."""
+    turned = _turned_in_the_exit(state, holder)
+    return bool(turned) and level > turned[0]["from"] - 1 + state["constants"]["report_window_blocks"]
+
+
 def pair_rule(network_id: bytes, state: Mapping[str, Any], record: Mapping[str, Any],
               pair: Mapping[str, Any], level: int) -> Optional[str]:
     """What a node checks of a pair of declarations of one backup key on a
@@ -1152,7 +1231,12 @@ def pair_rule(network_id: bytes, state: Mapping[str, Any], record: Mapping[str, 
       of a rotation that still waits, or that rule 1 of `backup_key` sets
       aside, makes no pair. A key that counts no more at `level` makes one only when the
       record holds, of its crisis, a declaration that this key signed
-      (`_declared_with`).
+      (`_declared_with`). One that a rotation of the exit brought makes
+      none (`_brought_by_the_exit`).
+    - `evidence_too_old`: once its validator has turned its keys in the
+      exit, a pair by a key it had before is taken for the window of a
+      report, counted from the first of those rotations
+      (`_replaced_for_a_window`).
     - `silenced_already`: no pair has taken its authority from the
       emergency key of that validator in the crisis of the record yet: a
       fault is punished once.
@@ -1169,8 +1253,11 @@ def pair_rule(network_id: bytes, state: Mapping[str, Any], record: Mapping[str, 
         return "not_its_backup_key"
     current = backup_key(state, record, holder, level)
     if ((current is None or keys.backup_key_text(current) != pair["backup_key"])
-            and not _declared_with(record, holder, pair["backup_key"])):
+            and not _declared_with(record, holder, pair["backup_key"])) or \
+            _brought_by_the_exit(state, holder, pair["backup_key"]):
         return "not_its_backup_key"
+    if _replaced_for_a_window(state, holder, level):
+        return "evidence_too_old"
     if is_silenced(record, holder):
         return "silenced_already"
     key = keys.backup_key_from_text(pair["backup_key"])
@@ -1239,6 +1326,20 @@ def offence_of(evidence: Mapping[str, Any]) -> dict:
     return {name: vote[name] for name in _offence(vote)}
 
 
+def last_shown(state: Mapping[str, Any], offence: Mapping[str, Any]) -> Optional[int]:
+    """The last level at which a block takes the evidence of a fault of the
+    crisis (section 9.38), or None while the emergency lasts: no fault
+    grows old in it. From the exit on, a fault can be shown for the time a
+    report of two hybrid votes has, `report_window_blocks` levels,
+    counted from its level or from the first level of the exit, whichever
+    is the highest: what backed its validator then is still held. One of
+    the instance is of the first emergency block, below that level."""
+    last = state["regimes"][-1]
+    if last["regime"] != continuity.EXIT:
+        return None
+    return max(offence.get("level", 0), last["level"]) + state["constants"]["report_window_blocks"]
+
+
 def evidence_rule(network_id: bytes, state: Mapping[str, Any], record: Mapping[str, Any],
                   evidence: Mapping[str, Any], level: Optional[int] = None) -> Optional[str]:
     """What a node checks of the evidence of a fault of an emergency on a
@@ -1252,6 +1353,9 @@ def evidence_rule(network_id: bytes, state: Mapping[str, Any], record: Mapping[s
       of the instance are of that crisis. Two votes of a block of an
       emergency after the first are of a level of it: above the one of its
       first emergency block, and not above `level`.
+    - `evidence_too_old`: `level` is not above the last one at which that
+      fault can be shown, which the exit from the emergency gives it
+      (`last_shown`). The record drops it after that level.
     - `punished_already`: the record holds no punished offence of that
       validator, kind and round, of that crisis or of that level: a fault
       is punished once.
@@ -1279,6 +1383,9 @@ def evidence_rule(network_id: bytes, state: Mapping[str, Any], record: Mapping[s
             return "not_this_crisis"
     elif vote["crisis"] != record["crisis"]:
         return "not_this_crisis"
+    shown = last_shown(state, vote)
+    if shown is not None and (state["level"] + 1 if level is None else level) > shown:
+        return "evidence_too_old"
     if offence_of(evidence) in record["punished"]:
         return "punished_already"
     if sum(offence["validator"] == vote["validator"] for offence in record["punished"]) >= \
@@ -1559,6 +1666,13 @@ EMERGENCY_KINDS: dict[str, Any] = {
     "rescue_key": [("params", obj("rescue_key", [("emergency_key", account_emergency_key, True)]))]}
 
 
+def _first_key(value: Any, network_id: bytes) -> None:
+    """The public key that a first transaction carries: a hybrid key, or a
+    key of scheme 2, which opens an address in the exit from an emergency
+    (section 9.38). A rescue carries the hybrid key of its account."""
+    (account_emergency_key if isinstance(value, str) and value.startswith("kpk2.") else schemas.key)(value, network_id)
+
+
 def _one_scheme(tx: dict, network_id: bytes) -> None:
     """The key in force and the new one of a rotation are of one scheme: an
     account keeps scheme 2, and a validator scheme 3."""
@@ -1573,10 +1687,20 @@ def _by_a_backup_key(tx: dict, network_id: bytes) -> None:
         raise Refused("bad_signature", "signature", "not the text of a signature of a backup key")
 
 
-_OF_A_KIND = {"rotate_key": [_one_scheme], "rescue_key": [_by_a_backup_key]}
+def _proof_of_a_validator(tx: dict, network_id: bytes) -> None:
+    """The rotation of a validator carries the signature of its new backup
+    key, and that of an account does not."""
+    of_a_validator = keys.scheme_of_key(tx["params"]["new_public_key"]).number == 3
+    if ("backup_signature" in tx) != of_a_validator:
+        raise Refused("missing_field" if of_a_validator else "unknown_field", "backup_signature")
+
+
+_OF_A_KIND: dict[str, list] = {"rotate_key": [_one_scheme, _proof_of_a_validator], "rescue_key": [_by_a_backup_key]}
+_MORE_OF_A_KIND: dict[str, list] = {"rotate_key": [("backup_signature", hash_signature, False)]}
 _EMERGENCY_TRANSACTION_BY_KIND = schemas.variants("emergency transaction", "kind", {
-    kind: schemas.transaction_of(kind, EMERGENCY_KINDS, schemas.hash_signature,
-                                 _OF_A_KIND.get(kind, ())) for kind in EMERGENCY_KINDS})
+    kind: schemas.transaction_of(kind, EMERGENCY_KINDS, schemas.hash_signature, _OF_A_KIND.get(kind, ()),
+                                 _MORE_OF_A_KIND.get(kind, ()), None if kind == "rescue_key" else _first_key)
+    for kind in EMERGENCY_KINDS})
 
 
 def EMERGENCY_TRANSACTION(value: Any, network_id: bytes) -> None:
@@ -1604,20 +1728,37 @@ def verify_rescue(network_id: bytes, tx: Mapping[str, Any], backup_key: bytes) -
                               keys.hash_signature_from_text(2, tx["signature"]), "kern.rescue", network_id)
 
 
+def proves_possession(network_id: bytes, tx: Mapping[str, Any]) -> bool:
+    """Whether a `rotate_key` proves what it has to (section 9.38): in the
+    rotation of a validator between two keys of scheme 3, the new backup
+    key signs what the transaction signs, in the context `kern.possess`.
+    That signature authorizes nothing, and does not spend the key. Any
+    other rotation proves nothing of its backup key, and carries no such
+    signature."""
+    given = tx.get("backup_signature")
+    if keys.scheme_of_key(tx["params"]["new_public_key"]).number != 3:
+        return given is None
+    return given is not None and keys.verify_backup(
+        keys.backup_key_from_text(tx["params"]["new_backup_key"]), schemas.signed_transaction(tx),
+        keys.hash_signature_from_text(2, given), "kern.possess", network_id)
+
+
 # The flags of the witness leaf of a transaction of an emergency, by the prefix of its signature: bit 2 for a
 # signature of SLH-DSA-SHAKE-192s, bit 3 for one of SLH-DSA-SHAKE-192f. As in normal operation, bit 0 says that the
 # two keys of the sender are carried, and bit 1 that a second signature is, of the same parameter set as the first.
+# Bit 4 says that the signature of the new backup key of a validator follows, one of SLH-DSA-SHAKE-192s, and bit 5
+# that the public key of the sender, when it is carried, is one of scheme 2, of 48 bytes, and not a hybrid key.
 # A leaf of normal operation sets neither bit 2 nor bit 3.
 _WITNESS_SCHEMES = {"ksig2.": (2, 4), "ksig3.": (3, 8)}
 
 
 def emergency_witness_leaf(network_id: bytes, tx: Mapping[str, Any]) -> bytes:
     """H("kern.witness", identifier || flags || [public key || backup key]
-    || signature || [second signature]): the witness leaf of a transaction
-    that a key of FIPS 205 signs in an emergency (section 9.33). Its flags
-    say what is present and the parameter set of the signatures, whose
-    lengths follow: the leaf has one reading, and never the flags of a leaf
-    of normal operation. Raises ValueError for a witness that is no witness
+    || signature || [second signature] || [signature of the new backup
+    key]): the witness leaf of a transaction that a key of FIPS 205 signs in
+    an emergency (section 9.33). Its flags say what is present and the
+    parameter set of the signatures, whose lengths follow: the leaf has one
+    reading, and never the flags of a leaf of normal operation. Raises ValueError for a witness that is no witness
     of an emergency: a signature of normal operation, or a second signature
     of another scheme than the first."""
     written = tx["signature"]
@@ -1628,10 +1769,14 @@ def emergency_witness_leaf(network_id: bytes, tx: Mapping[str, Any]) -> bytes:
     if "second_signature" in tx:
         signatures += keys.hash_signature_from_text(scheme, tx["second_signature"])
         flags |= 2
+    if "backup_signature" in tx:
+        signatures += keys.hash_signature_from_text(2, tx["backup_signature"])
+        flags |= 16
     carried = b""
     if "public_key" in tx:
-        carried = keys.public_key_from_text(tx["public_key"]) + keys.backup_key_from_text(tx["backup_key"])
-        flags |= 1
+        first, public_key = keys.key_of_text(tx["public_key"])
+        carried = public_key + keys.backup_key_from_text(tx["backup_key"])
+        flags |= 1 if first == keys.SCHEME else 33
     return keys.H("kern.witness", network_id, schemas.transaction_id(network_id, tx) + bytes([flags]) + carried
                   + signatures)
 
@@ -1643,10 +1788,197 @@ def emergency_witness_root(network_id: bytes, transactions: Any) -> bytes:
     return keys.merkle_root(network_id, [emergency_witness_leaf(network_id, tx) for tx in transactions])
 
 
+# ---------------------------------------------------------------------------
+# Section 9.37: the vote for the exit
+# ---------------------------------------------------------------------------
+
+EXIT_VOTE = obj("exit vote", [
+    ("kind", choice("exit_vote"), True),
+    ("validator", address, True),
+    ("crisis", CRISIS, True),
+    ("exit_rules", integer(1, 2**32 - 1), True),             # the number of the rules of the exit it asks for
+    ("fingerprint", HASH, True),                             # and their fingerprint
+    ("signature", validator_signature, True),
+])
+
+
+def signed_exit_vote(vote: Mapping[str, Any]) -> bytes:
+    """What the emergency key signs in a vote for the exit: every field but
+    the signature, as canonical JSON, in the context `kern.exit`."""
+    return _without(vote, "signature")
+
+
+def exit_vote(backup_seed: bytes, network_id: bytes, validator: str, crisis: int, deterministic: bool = False) -> dict:
+    """The vote of `validator` for the exit from the emergency of a crisis,
+    signed by the emergency key of scheme 3 of its backup seed. It names
+    the rules of the exit that this client plays, by their number and
+    their fingerprint (`continuity.exit_fingerprint`)."""
+    vote = {"kind": "exit_vote", "validator": validator, "crisis": crisis, "exit_rules": continuity.EXIT_RULES,
+            "fingerprint": continuity.exit_fingerprint(network_id)}
+    signature = keys.EmergencyKey(backup_seed, network_id, 3).sign(signed_exit_vote(vote), PURPOSES["exit vote"],
+                                                                   deterministic)
+    return {**vote, "signature": keys.hash_signature_text(3, signature)}
+
+
+# The rules of a vote for the exit, in the order in which `exit_vote_rule` looks at them.
+EXIT_VOTE_RULES = ("not_this_crisis", "after_the_exit", "no_emergency_key", "not_these_rules", "voted_already",
+                   "silenced", "wrong_exit_signature")
+
+
+def exit_vote_rule(network_id: bytes, state: Mapping[str, Any], record: Mapping[str, Any],
+                   vote: Mapping[str, Any], level: Optional[int] = None) -> Optional[str]:
+    """What a node checks of a vote for the exit on a state (section 9.37):
+    the name of the first rule it breaks, or nothing. `level` is the one
+    of the block that carries it: the level after the state, unless it is
+    given.
+
+    - `not_this_crisis`: an emergency has started, and the vote is of the
+      crisis of the record.
+    - `after_the_exit`: the network has not left that emergency.
+    - `no_emergency_key`: the registry gives its validator a key of scheme
+      3 at the level of the block, by its declaration in D or by a late
+      one (`_key_of_its_level`).
+    - `not_these_rules`: it names the rules of the exit that this client
+      plays, by their number and their fingerprint.
+    - `voted_already`: the record holds no vote of that validator. Nothing
+      withdraws a vote for the exit.
+    - `silenced`: no pair has taken its authority from that key in this
+      crisis.
+    - `wrong_exit_signature`: its signature verifies with that key, in the
+      context `kern.exit`."""
+    holder = vote["validator"]
+    if not continuity.in_emergency(state) or vote["crisis"] != record["crisis"]:
+        return "not_this_crisis"
+    if state["regimes"][-1]["regime"] == continuity.EXIT:
+        return "after_the_exit"
+    key = _key_of_its_level(state, holder, state["level"] + 1 if level is None else level)
+    if key is None:
+        return "no_emergency_key"
+    if (vote["exit_rules"], vote["fingerprint"]) != (continuity.EXIT_RULES, continuity.exit_fingerprint(network_id)):
+        return "not_these_rules"
+    if holder in record["exit_votes"]:
+        return "voted_already"
+    if is_silenced(record, holder):
+        return "silenced"
+    signature = keys.hash_signature_from_text(3, vote["signature"])
+    if not keys.verify_emergency(3, key, signed_exit_vote(vote), signature, PURPOSES["exit vote"], network_id):
+        return "wrong_exit_signature"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Section 9.38: the declaration of a validator after the exit
+# ---------------------------------------------------------------------------
+
+EXIT_DECLARATION_RULES = ("outside_the_validators", "not_in_the_exit", "silenced", "declared_already", "no_backup_key",
+                          "backup_key_spent", "known_emergency_key", "wrong_backup_signature")
+EXIT_PAIR_RULES = ("outside_the_validators", "not_in_the_exit", "not_its_backup_key", "evidence_too_old",
+                   "silenced_already", "wrong_backup_signature")
+
+
+def _says_it_again(record: Mapping[str, Any], holder: str, written: str, emergency_key: str) -> bool:
+    """Whether the one thing that a backup key, as a text, has signed is a
+    declaration of the crisis of the record that stands there, and that
+    names this emergency key: a block took it before the departure, and the
+    first emergency block left it out."""
+    signed = [line for line in record["backup_keys"].get(holder, ())
+              if line["backup_key"] == written and line["role"] == SIGNED]
+    return len(signed) == 1 and any(
+        entry["backup_key"] == written and "signature" in entry["declaration"]
+        and entry["declaration"]["crisis"] == record["crisis"]
+        and entry["declaration"]["emergency_key"] == emergency_key for entry in record["declarations"].get(holder, ()))
+
+
+def exit_declaration_rule(network_id: bytes, state: Mapping[str, Any], record: Mapping[str, Any],
+                          declaration: Mapping[str, Any], level: int) -> Optional[str]:
+    """What a node checks of a declaration made after the exit, in the
+    block of `level` (section 9.38): the name of the first rule it breaks,
+    or nothing.
+
+    - `outside_the_validators`: its validator is one of `validators`.
+    - `not_in_the_exit`: the last regime is an exit. Before it, a validator
+      declares by a declaration of the crisis.
+    - `silenced`: no pair has silenced its validator in this crisis.
+    - `declared_already`: the last key that the registry holds for its
+      validator, at that level or from the next one, is no emergency key:
+      it declares once, in D, late, or here.
+    - `no_backup_key`, `backup_key_spent`: its validator has a backup key
+      at `level`, the one it had at the departure (`backup_key`), and that
+      key has signed no declaration that a block took, but for one of this
+      crisis that stands and names the same emergency key
+      (`_says_it_again`).
+    - `known_emergency_key`: its validator has not had the key it names.
+    - `wrong_backup_signature`: its signature verifies with that backup
+      key, in the context `kern.emergency`."""
+    holder = declaration["validator"]
+    entries: Sequence[Mapping[str, Any]] = state["keys"].get(holder, ())
+    if holder not in _validators(state):
+        return "outside_the_validators"
+    if state["regimes"][-1]["regime"] != continuity.EXIT:
+        return "not_in_the_exit"
+    if is_silenced(record, holder):
+        return "silenced"
+    if entries and keys.scheme_of_key(entries[-1]["public_key"]).number == 3:
+        return "declared_already"
+    key = backup_key(state, record, holder, level)
+    if key is None:
+        return "no_backup_key"
+    written = keys.backup_key_text(key)
+    if _has_signed(record, holder, written) and not _says_it_again(record, holder, written,
+                                                                   declaration["emergency_key"]):
+        return "backup_key_spent"
+    if any(entry["public_key"] == declaration["emergency_key"] for entry in entries):
+        return "known_emergency_key"
+    signature = keys.hash_signature_from_text(2, declaration["signature"])
+    if not keys.verify_backup(key, signed_declaration(declaration), signature, PURPOSES["declaration"], network_id):
+        return "wrong_backup_signature"
+    return None
+
+
+def exit_pair_rule(network_id: bytes, state: Mapping[str, Any], record: Mapping[str, Any],
+                   pair: Mapping[str, Any], level: int) -> Optional[str]:
+    """The same for a pair of declarations made after the exit by one backup
+    key.
+
+    - `outside_the_validators`, `not_in_the_exit`: as for one of them.
+    - `not_its_backup_key`: `backup_key` is the backup key of their
+      validator at `level`, or it signed a declaration that a block of this
+      exit took, and no rotation of the exit brought it.
+    - `evidence_too_old`: as for a pair of the crisis (`pair_rule`). Until
+      that window has passed since the first rotation of its validator,
+      whoever holds the seed it left can still make such a pair.
+    - `silenced_already`: no pair has silenced that validator in this
+      crisis.
+    - `wrong_backup_signature`: each of the two verifies with that key, in
+      the context `kern.emergency`."""
+    holder, written = pair["first"]["validator"], pair["backup_key"]
+    if holder not in _validators(state):
+        return "outside_the_validators"
+    last = state["regimes"][-1]
+    if last["regime"] != continuity.EXIT:
+        return "not_in_the_exit"
+    current = backup_key(state, record, holder, level)
+    if (current is None or keys.backup_key_text(current) != written) and not any(
+            line["backup_key"] == written and line["role"] == SIGNED and line["level"] >= last["level"]
+            for line in record["backup_keys"].get(holder, ())) or _brought_by_the_exit(state, holder, written):
+        return "not_its_backup_key"
+    if _replaced_for_a_window(state, holder, level):
+        return "evidence_too_old"
+    if is_silenced(record, holder):
+        return "silenced_already"
+    key = keys.backup_key_from_text(written)
+    for declaration in (pair["first"], pair["second"]):
+        signature = keys.hash_signature_from_text(2, declaration["signature"])
+        if not keys.verify_backup(key, signed_declaration(declaration), signature, PURPOSES["declaration"], network_id):
+            return "wrong_backup_signature"
+    return None
+
+
 # The objects that a block of an emergency carries beside its transactions. A withdrawal comes joined to the
 # declaration that follows it, and never alone: an emergency refuses it.
 IN_AN_EMERGENCY_BLOCK = schemas.variants("object of a block of an emergency", "kind", {
-    "declaration": JOINED_DECLARATION, "declaration_pair": DECLARATION_PAIR, "emergency_evidence": EMERGENCY_EVIDENCE})
+    "declaration": JOINED_DECLARATION, "declaration_pair": DECLARATION_PAIR, "emergency_evidence": EMERGENCY_EVIDENCE,
+    "exit_vote": EXIT_VOTE, "late_declaration": EXIT_DECLARATION})
 
 
 def _emergency_roots(block: dict, network_id: bytes) -> None:
@@ -1696,6 +2028,8 @@ SCHEMAS: dict[str, Check] = {
     "emergency vote": EMERGENCY_VOTE,
     "emergency certificate": EMERGENCY_CERTIFICATE,
     "emergency transaction": EMERGENCY_TRANSACTION,
+    "exit vote": EXIT_VOTE,
+    "exit declaration": EXIT_DECLARATION,
 }
 IN_A_FRAME: dict[str, Check] = {"emergency block": EMERGENCY_BLOCK}
 
@@ -1713,12 +2047,14 @@ LONGEST = {
     "first emergency header": 49_862,
     "first emergency block": 107_372_270,
     "final first emergency block": 156_154_815,
-    "emergency record": 116_366_544,
+    "emergency record": 116_466_944,
     "emergency header": 48_374,
     "emergency propose message": 47_865,
     "emergency vote": 47_868,
     "emergency certificate": 48_782_556,
     "emergency transaction": 131_072,
+    "exit vote": 47_840,
+    "exit declaration": 21_858,
 }
 
 

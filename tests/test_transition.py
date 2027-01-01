@@ -659,8 +659,9 @@ def test_a_whole_block_leads_to_the_state_and_to_the_root_the_vectors_give(read)
         assert spoken.language == language, record["why"]
         spoken_of += bool(language)
         kinds |= {tx["kind"] for tx in block["transactions"]}
-    assert len(FILE["transitions"]) == 59 and kinds == set(schemas.KINDS) and spoken_of == 7
-    assert invalid == {"wrong_level": 2, "wrong_state_root": 2, "wrong_nonce": 1, "block_too_large": 3,
+    assert len(FILE["transitions"]) == 77 and kinds == set(schemas.KINDS) and spoken_of == 7
+    assert invalid == {"fee_under_floor": 12, "wrong_level": 2, "wrong_state_root": 2, "wrong_nonce": 1,
+                       "block_too_large": 3,
                        "too_many_executions": 2, "contracts_grow_too_much": 1, "key_missing": 1,
                        "key_carried_again": 1, "key_of_another": 1,
                        "not_a_key": 1, "key_known": 2}
@@ -689,7 +690,7 @@ def test_the_signatures_of_a_block_are_verified_unless_a_caller_gives_another_ve
         else:
             assert answer == {"valid": False, "rule": "wrong_signature", "at": 0}, record["why"]
             answers["wrong_signature"] += 1
-    assert answers == {"no signature to look at": 22, "an earlier rule": 4, "wrong_signature": 33}
+    assert answers == {"no signature to look at": 22, "an earlier rule": 12, "wrong_signature": 43}
 
 
 # The order in which the rules that make a block invalid are looked at, for one transaction.

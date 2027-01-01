@@ -25,6 +25,7 @@ has retired, which signs nothing from the level of its retirement on.
     signs(state, holder, scheme, level)  whether a signature of a scheme counts for an address at a level
     PASSAGES                             the closed table of the passages, in data
     admissible(state, asked)             the line of that table that admits a passage, or the rule that refuses it
+    EXIT_RULES, exit_fingerprint(network_id)   the rules of the exit that this client plays: their number, their print
     LIMITS, RULES                        the bound of the history, the names of the rules of the table
 
 It imports kern.keys and kern.schemas; kern.emergency, kern.state and
@@ -155,6 +156,21 @@ def signs(state: Mapping[str, Any], holder: str, scheme: int, level: int) -> boo
         return True
     validates = any(entry["address"] == holder for entry in state["validators"])
     return scheme == (3 if validates else 2)
+
+
+# ---------------------------------------------------------------------------
+# Section 9.37: the rules of the exit, which a vote for the exit names
+# ---------------------------------------------------------------------------
+
+EXIT_RULES = 1                               # the number of the rules of the exit that this client plays
+
+
+def exit_fingerprint(network_id: bytes) -> str:
+    """The fingerprint of the rules of the exit on a network, 96
+    characters: a root of section 4.4 of the note. This function waits for
+    the texts it is the root of, which are not fixed yet: it supposes that
+    there is none, and gives the root of a tree without a leaf."""
+    return keys.merkle_root(network_id, []).hex()
 
 
 # ---------------------------------------------------------------------------

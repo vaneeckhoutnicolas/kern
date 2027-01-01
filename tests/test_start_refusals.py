@@ -812,7 +812,8 @@ def test_a_network_that_holds_value_whose_backup_keys_wait_less_than_the_note_is
     value waits the value of the note at least, 1,209,600 levels."""
     held = _of_unpublished_seeds()
     for delay, refused in ((400, True), (NOTE - 1, True), (NOTE, False), (2**32 - 1, False)):
-        genesis = {**held, "state": {**held["state"], "constants": {**held["state"]["constants"],
+        longest = {"protocol_proposal_blocks": delay, "treasury_proposal_blocks": delay}    # a track lasts that wait
+        genesis = {**held, "state": {**held["state"], "constants": {**held["state"]["constants"], **longest,
                                                                      "backup_key_delay_blocks": delay}}}
         if not refused:
             kern.node.check_genesis_safety(genesis)
@@ -853,6 +854,73 @@ def test_a_network_that_holds_value_reports_an_offence_for_a_day_and_moves_its_w
     _one_line(capsys.readouterr(), f"invalid genesis: genesis '{MAINNET}' holds value, and an offence can be reported")
     assert not (tmp_path / "node").exists()
     assert (kern.node.LEAST_REPORT_WINDOW_BLOCKS, kern.node.MOST_WEIGHT_PERIOD_BLOCKS) == (86_400, 2 * NOTE)
+
+
+def test_a_network_that_holds_value_leaves_an_emergency_86_400_levels_after_the_votes_at_least(tmp_path, capsys):
+    """The time that the votes for the exit leave to whoever has to prepare
+    for it (section 9.37). A network of tests takes a shorter one."""
+    held = _of_unpublished_seeds()
+
+    def leaving(delay: int) -> dict:
+        return {**held, "state": {**held["state"], "constants": {**held["state"]["constants"],
+                                                                 "exit_delay_blocks": delay}}}
+
+    for delay in (86_400, 2**32 - 1):
+        kern.node.check_genesis_safety(leaving(delay))
+    for delay in (1, 86_399):
+        with pytest.raises(kern.node.GenesisRefused) as refusal:
+            kern.node.check_genesis_safety(leaving(delay))
+        assert str(refusal.value) == (f"genesis '{MAINNET}' holds value, and it would leave an emergency {delay:,} "
+                                      "levels after the votes for the exit, fewer than 86,400")
+    tests = {name: value for name, value in leaving(1).items() if name != "holds_value"}
+    kern.node.check_genesis_safety({**tests, "state": {**tests["state"], "chain_id": chain_v1.CHAIN}})
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(leaving(86_399)))
+    assert _init(path, tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), f"invalid genesis: genesis '{MAINNET}' holds value, and it would leave an emergency")
+    assert not (tmp_path / "node").exists()
+    assert kern.node.LEAST_EXIT_DELAY_BLOCKS == 86_400
+
+
+def test_a_network_that_holds_value_refuses_a_governance_track_shorter_than_the_wait(tmp_path, capsys):
+    """What one track of the governance decides takes, from the block of its
+    proposal to the end of its last vote, the wait of a backup key at least:
+    a proposal that comes once votes can be forged is activated or paid in
+    no less time than a backup key that a forged rotation names takes to
+    count (section 9.15). The wait of a payment counts for nothing: the
+    first guardian releases it from the block after the vote on. A network
+    of tests takes shorter ones."""
+    held = _of_unpublished_seeds()
+
+    def governed(**periods: int) -> dict:
+        return {**held, "state": {**held["state"], "constants": {**held["state"]["constants"], **periods}}}
+
+    kern.node.check_genesis_safety(held)
+    tracks = {"protocol": ("proposal", "exploration", "cooldown", "adoption"),
+              "treasury": ("proposal", "vote")}
+    for track, phases in tracks.items():
+        names = [f"{track}_{phase}_blocks" for phase in phases]
+        assert sum(held["state"]["constants"][name] for name in names) == NOTE
+        for name in names:                                  # each phase of the track counts, and the whole alone
+            short = governed(**{name: held["state"]["constants"][name] - 1})
+            with pytest.raises(kern.node.GenesisRefused) as refusal:
+                kern.node.check_genesis_safety(short)
+            assert str(refusal.value) == (f"genesis '{MAINNET}' holds value, and a proposal of its {track} track is "
+                                          "decided in 1,209,599 levels, fewer than the 1,209,600 its backup keys wait")
+            tests = {member: given for member, given in short.items() if member != "holds_value"}
+            kern.node.check_genesis_safety({**tests, "state": {**tests["state"], "chain_id": chain_v1.CHAIN}})
+        kern.node.check_genesis_safety(governed(**{name: 1 for name in names[1:]}, **{names[0]: NOTE}))
+    # The genesis whose payment waits long, and is decided in two levels.
+    with pytest.raises(kern.node.GenesisRefused) as refusal:
+        kern.node.check_genesis_safety(governed(treasury_proposal_blocks=1, treasury_vote_blocks=1,
+                                                treasury_release_blocks=NOTE - 2))
+    assert str(refusal.value) == (f"genesis '{MAINNET}' holds value, and a proposal of its treasury track is decided in "
+                                  "2 levels, fewer than the 1,209,600 its backup keys wait")
+    path = tmp_path / "genesis.json"
+    path.write_bytes(keys.canonical_json(short))
+    assert _init(path, tmp_path / "node") == 1
+    _one_line(capsys.readouterr(), f"invalid genesis: genesis '{MAINNET}' holds value, and a proposal of its treasury")
+    assert not (tmp_path / "node").exists()
 
 
 def test_a_network_that_holds_value_dates_a_first_proposal_10_to_300_seconds_behind(tmp_path, capsys):

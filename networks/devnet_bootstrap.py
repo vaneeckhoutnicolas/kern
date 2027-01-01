@@ -99,7 +99,8 @@ DEVNET_DELEGATION_UNBONDING_BLOCKS = DEVNET_WEIGHT_PERIOD_BLOCKS + DEVNET_REPORT
 DEVNET_RESCUE_FEE = 1_000_000
 DEVNET_RESCUES_PER_BLOCK = 32
 DEVNET_EMERGENCY_MIN_BLOCK_SECONDS = 15
-# The twenty six constants of a devnet: its periods and its bonds, short waits for a payment of the treasury, for a
+DEVNET_EXIT_DELAY_BLOCKS = 100
+# The twenty seven constants of a devnet: its periods and its bonds, short waits for a payment of the treasury, for a
 # backup key and for a declaration, a block a second at most, the 30 seconds of the genesis program by which a
 # first proposal may be dated behind the clock of a validator, its bounds of the creations and the calls of a
 # block and of what they add to the contracts of the state, and what an emergency reads.
@@ -116,7 +117,7 @@ DEVNET_CONSTANTS = {
     "declaration_blocks": DEVNET_DECLARATION_BLOCKS, "emergency_round_ms": DEVNET_EMERGENCY_ROUND_MS,
     "creations_per_block": 1, "calls_per_block": 1, "contract_bytes_per_block": 81_920,
     "rescue_fee": DEVNET_RESCUE_FEE, "rescues_per_block": DEVNET_RESCUES_PER_BLOCK,
-    "emergency_min_block_seconds": DEVNET_EMERGENCY_MIN_BLOCK_SECONDS,
+    "emergency_min_block_seconds": DEVNET_EMERGENCY_MIN_BLOCK_SECONDS, "exit_delay_blocks": DEVNET_EXIT_DELAY_BLOCKS,
 }
 
 

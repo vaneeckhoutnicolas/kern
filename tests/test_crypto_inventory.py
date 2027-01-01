@@ -740,6 +740,7 @@ NAMES_ITS_ADDRESS = {
     ("emergency", "signed_message"): ("validator", "instance vote"),
     ("emergency", "signed_first_header"): ("proposer", "first emergency header"),
     ("emergency", "signed_withdrawal"): ("validator", "withdrawal"),
+    ("emergency", "signed_exit_vote"): ("validator", "exit vote"),
 }
 
 
@@ -749,13 +750,11 @@ def test_everything_a_key_built_on_hash_functions_signs_names_its_address():
     9.14). They are never taken for each other as long as the bytes that
     are signed hold the address: every verification of such a signature in
     the modules reads the bytes of one of the functions above, and each
-    keeps the member that names it, which the form requires. The vote for
-    the exit has no form yet: the day it has one, its line comes here."""
+    keeps the member that names it, which the form requires."""
     from kern import emergency, keys, schemas
     read = set()
     for name in ("continuity", "emergency", "schemas", "state", "transition"):
         source = (ROOT / "kern" / f"{name}.py").read_text(encoding="utf-8")
-        assert '"kern.exit"' not in source, name
         for node in ast.walk(ast.parse(source)):
             if isinstance(node, ast.Call) and _named(node.func) in ("verify_emergency", "verify_text"):
                 signed = node.args[2 if _named(node.func) == "verify_emergency" else 1]

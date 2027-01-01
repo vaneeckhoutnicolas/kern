@@ -96,7 +96,7 @@ def test_the_file_is_what_its_builder_writes():
 
 
 def test_every_accepted_object_is_accepted_and_is_the_object_the_file_pins(read):
-    assert len(read["accepted"]) == 155
+    assert len(read["accepted"]) == 170
     for record, value in read["accepted"]:
         assert sch.verdict(record["schema"], value, NETWORK) == "accepted", record["name"]
         encoding = ref.canonical_json(value)
@@ -107,7 +107,7 @@ def test_every_accepted_object_is_accepted_and_is_the_object_the_file_pins(read)
 
 
 def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
-    assert len(read["refused"]) == 551                    # 3 of them break the rule of the record of a genesis
+    assert len(read["refused"]) == 561                    # 3 of them break the rule of the record of a genesis
     for record, schema, value in read["refused"]:
         assert sch.verdict(schema, value, NETWORK) == record["rule"], record["why"]
         assert sv.pin(ref.canonical_json(value)) == {"bytes": record["bytes"], "pin": record["pin"]}, record["why"]
@@ -117,7 +117,7 @@ def test_a_refused_object_is_a_change_or_two_away_from_an_accepted_one(read):
     """So that it is refused for the reason it gives: what it is made
     from is accepted, and it differs by what its vector says."""
     edited = [record for record in FILE["refused"] if "from" in record]
-    assert len(edited) == 550
+    assert len(edited) == 560
     for record in edited:
         assert 1 <= len(record.get("remove", [])) + len(record.get("set", {})) <= 4, record["why"]
     alone = [record for record in FILE["refused"] if "from" not in record]
@@ -309,7 +309,7 @@ def test_the_document_ties_an_answer_to_its_request():
 
 
 def test_one_change_away_from_an_accepted_object_is_refused(read):
-    """The mutations the file asks for: 3,849 objects, each one change
+    """The mutations the file asks for: 3,873 objects, each one change
     away from an accepted one. All are refused but an accepted object
     without one of its optional members."""
     count = 0
@@ -322,7 +322,7 @@ def test_one_change_away_from_an_accepted_object_is_refused(read):
             answer = sch.verdict(record["schema"], changed, NETWORK)
             assert (answer == "accepted") == (expected == "accepted"), (record["name"], change, path, answer)
             count += 1
-    assert count == 3849                                  # a state holds its record of an emergency and its regimes
+    assert count == 3873                                  # a state holds its record of an emergency and its regimes
     assert f"{count:,} objects" in (test_one_change_away_from_an_accepted_object_is_refused.__doc__ or "")
     optional = {(record["name"], path) for record, _ in read["accepted"] if "mutations" in record
                 for path in record["mutations"]["optional"]}
@@ -728,7 +728,7 @@ def test_the_page_says_of_a_key_and_of_a_signature_what_the_note_decides():
     assert "rule 2 of section 2.5" not in DOCUMENT
     lengths = f"{keys.SIGNATURE_TEXT_MIN_CHARACTERS:,} to {keys.SIGNATURE_TEXT_MAX_CHARACTERS:,}"
     assert f"| 98, 64 or 32, and 36 characters | {lengths}, 96 and 75 characters |" in DOCUMENT
-    assert "the witness leaf is read with the lengths of scheme 1" in DOCUMENT and "has fixed lengths" not in DOCUMENT
+    assert "the witness leaf is read with the lengths of schemes 1, 2 and 3" in DOCUMENT and "has fixed lengths" not in DOCUMENT
     assert DOCUMENT.count("1,209,600") == 1 and "The value of the note is 1,209,600" in DOCUMENT
     assert DOCUMENT.count("`backup_key_delay_blocks`") >= 5
 
@@ -800,11 +800,11 @@ def test_every_table_of_the_document_is_the_table_of_the_reference():
 
 def test_every_rule_of_the_reference_is_a_sentence_of_the_document():
     rules = sch.rules()
-    # Of the 219, five of them are on the regimes and the schemes of a state (section 9.12), one ties the record of an
-    # emergency to its table of backup keys (section 9.31), two tie the objects of an emergency to the block that
-    # carries them (section 9.7), one gives a genesis its record of an emergency (section 9.15), one a key of
-    # scheme 1 its backup key (section 9.14).
-    assert sum(len(sentences) for sentences in rules.values()) == 219
+    # Of the 220, six of them are on the regimes, the schemes and the exit of a state (section 9.12), one ties the
+    # record of an emergency to its table of backup keys (section 9.31), two tie the objects of an emergency to the
+    # block that carries them (section 9.7), one gives a genesis its record of an emergency (section 9.15), one a key
+    # of scheme 1 its backup key (section 9.14).
+    assert sum(len(sentences) for sentences in rules.values()) == 220
     for name, sentences in rules.items():
         listed = [line[2:] for line in PARTS[name].splitlines() if line.startswith("- ")]
         assert listed[:len(sentences)] == sentences, name
@@ -879,7 +879,7 @@ def test_the_root_of_a_state_is_the_one_of_the_note(read):
     the state is hashed as it is; with `trie` the three tables keyed by
     address leave the object, and one hash stands for them."""
     states = _kept(read, "state")
-    assert len(states) == 46
+    assert len(states) == 61
     for name, state in states.items():
         record = by_name(name)
         assert record["accounts_root"] == ref.accounts_root(NETWORK, state).hex(), name
@@ -937,7 +937,7 @@ def test_every_rule_of_chapter_2_is_broken_alone_by_a_refused_object(read):
     sentence the reference accepts it: it breaks no other rule, so it is
     refused for the reason it gives."""
     sentences = [sentence for obj in sch.CHAPTER_2 for sentence, _ in obj.rules]
-    assert len(sentences) == 63 and len(set(sentences)) == 62          # two tables share the sentence on tranches
+    assert len(sentences) == 64 and len(set(sentences)) == 63          # two tables share the sentence on tranches
     broken: collections.Counter = collections.Counter()
     for record, schema, value in read["refused"]:
         if schema in OUTSIDE:
@@ -950,7 +950,7 @@ def test_every_rule_of_chapter_2_is_broken_alone_by_a_refused_object(read):
         with sv.without(record["breaks"]):
             assert sch.verdict(schema, value, NETWORK) == "accepted", record["why"]
         broken[record["breaks"]] += 1
-    assert set(broken) == set(sentences) and sum(broken.values()) == 210     # 3 for the record of a genesis
+    assert set(broken) == set(sentences) and sum(broken.values()) == 219     # 3 for the record of a genesis
     assert min(broken.values()) >= 1 and broken[sv.the_rule("Nothing happened after `level`")] == 11
     # `without` has put every rule back.
     assert [sentence for obj in sch.CHAPTER_2 for sentence, _ in obj.rules] == sentences
@@ -967,7 +967,7 @@ def test_every_rule_of_chapter_2_is_broken_alone_by_a_refused_object(read):
 
 def test_a_state_is_refused_for_its_form_before_its_rules(read):
     refused = collections.Counter(record["rule"] for record, schema, _ in read["refused"] if schema in KEPT)
-    assert refused == {"inconsistent": 210, "out_of_range": 27, "unknown_field": 10, "bad_text": 8, "missing_field": 15,
+    assert refused == {"inconsistent": 219, "out_of_range": 28, "unknown_field": 10, "bad_text": 8, "missing_field": 15,
                        "bad_address": 5, "wrong_type": 2, "bad_key": 1}
     # The names of today are not names of structure version 1.
     for why in ("the level under its name of today", "the parameters of the issuance under their name of today",
@@ -983,7 +983,7 @@ def test_a_state_is_refused_for_its_form_before_its_rules(read):
     assert [name for name, _, _ in sch.STATE_PARAMETERS.fields] == [name for name, _, _ in sch.PARAMETERS.fields]
     assert [type_ for _, type_, _ in sch.STATE_PARAMETERS.fields] == [type_ for _, type_, _ in sch.PARAMETERS.fields]
     # With its record of an emergency, its regimes and its schemes.
-    assert len(sch.STATE.fields) == 27 and len(sch.CONSTANTS.fields) == 26
+    assert len(sch.STATE.fields) == 27 and len(sch.CONSTANTS.fields) == 27
 
 
 def test_a_state_reaches_the_ends_of_its_ranges(read):
@@ -2865,7 +2865,7 @@ def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
     the state a block leads to is the first state with what the vector
     removes and puts in place, it keeps every rule of section 9.12, and its
     root is in the header of the block."""
-    assert len(FILE["transitions"]) == 59 and FILE["whole_block_rules"] == sch.WHOLE_BLOCK_RULES
+    assert len(FILE["transitions"]) == 77 and FILE["whole_block_rules"] == sch.WHOLE_BLOCK_RULES
     vectors, objects = sv.Vectors(NETWORK), dict(read["objects"])
     invalid: collections.Counter = collections.Counter()
     kinds: set[str] = set()
@@ -2921,7 +2921,8 @@ def test_a_whole_block_leads_to_a_state_that_keeps_every_rule(read):
             objects[record["name"]] = after
     assert kinds == set(sch.KINDS) and len(kinds) == 15                  # every kind, a `rotate_key` among them
     assert written == lost == {"0", "1"}                                 # both bits enter, and both fall out
-    assert invalid == {"wrong_level": 2, "wrong_state_root": 2, "wrong_nonce": 1, "block_too_large": 3,
+    assert invalid == {"fee_under_floor": 12, "wrong_level": 2, "wrong_state_root": 2, "wrong_nonce": 1,
+                       "block_too_large": 3,
                        "too_many_executions": 2, "contracts_grow_too_much": 1,
                        **{rule: 1 for rule in sch.KEY_RULES}, "key_known": 2}
     assert set(sch.WHOLE_BLOCK_RULES) <= set(invalid)

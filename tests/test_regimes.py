@@ -29,7 +29,7 @@ import continuity_reference as cr
 import schema_reference as sch
 import schema_vectors as sv
 from emergency_world import (NETWORK, VECTORS, at_level, backup_seed, declared, departed, first_state, formed, genesis,
-                             hybrid, included, record, validator)
+                             hybrid, included, left, record, validator)
 from kern import continuity, keys, schemas, transition
 from kern import state as kern_state
 from kern.schemas import Refused
@@ -48,9 +48,7 @@ def in_regime(regime: str, level: int = 100) -> dict:
         state["regimes"].append({"regime": "emergency", "level": DEPARTURE, "crisis": 1, "first_block": BLOCK})
         state["schemes"] = [{"scheme": 1, "status": "retired", "retired_at": DEPARTURE},
                             {"scheme": 2, "status": "active"}, {"scheme": 3, "status": "active"}]
-    if regime == "exit":
-        state["regimes"].append({"regime": "exit", "level": EXIT, "crisis": 1})
-    return state
+    return left(state, EXIT) if regime == "exit" else state
 
 
 def said(state: dict, schema: str = "state") -> tuple:
@@ -359,8 +357,7 @@ def test_a_rotation_goes_to_no_retired_scheme():
     rotation = {**unsigned, "signature": schemas.sign_transaction(hybrid(1), unsigned),
                 "second_signature": schemas.sign_transaction(hybrid(8), unsigned, "kern.rotate")}
     assert applied(calm, rotation) == ("valid", [])
-    gone = with_hash_keys(departed(calm, 25), 26, 1)
-    gone["regimes"].append({"regime": "exit", "level": 30, "crisis": 1})
+    gone = left(with_hash_keys(departed(calm, 25), 26, 1), 30)
     signed = {**by_hash_key({**unsigned}, 1), "second_signature": rotation["second_signature"]}
     assert applied(gone, signed) == ("bad_key", 0) and by_its_key(gone, signed) == ("wrong_signature", 0)
 

@@ -50,7 +50,8 @@ python scripts/genesis_v1.py --out my-genesis.json --network-id $NETWORK \
     --guardian-delay-blocks 50 --treasury-release-blocks 150 \
     --protocol-bond 100000000 --treasury-bond 10000000 \
     --min-block-seconds 1 --emergency-round-ms 5000 \
-    --rescue-fee 1000000 --rescues-per-block 32 --emergency-min-block-seconds 15
+    --rescue-fee 1000000 --rescues-per-block 32 --emergency-min-block-seconds 15 \
+    --exit-delay-blocks 100
 ```
 
 Amounts are in **mukrn** (1 KRN = 1 000 000 mukrn). The stake of a validator (`1000000000` mukrn = 1 000 KRN) is bonded from the start, and is not in its balance. The periods, in blocks, are those of a devnet. Section 9.12 of [`api-stability.md`](api-stability.md) says what each value does: the parameters can be changed by a protocol vote, the constants never.

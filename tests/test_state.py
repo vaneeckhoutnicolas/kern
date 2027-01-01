@@ -171,8 +171,8 @@ def test_its_tables_are_the_tables_of_the_reference_field_by_field():
             [(name, required) for name, _, required in mine.fields], theirs.name
         assert len(_rules(mine)) == len(theirs.rules), theirs.name
         rules[theirs.name] = len(theirs.rules)
-    assert (rules["state"], rules["genesis"], rules["account"], sum(rules.values())) == (40, 7, 1, 63)
-    assert (len(state.STATE.fields), len(state.CONSTANTS.fields), len(state.STATE_PARAMETERS.fields)) == (27, 26, 9)
+    assert (rules["state"], rules["genesis"], rules["account"], sum(rules.values())) == (41, 7, 1, 64)
+    assert (len(state.STATE.fields), len(state.CONSTANTS.fields), len(state.STATE_PARAMETERS.fields)) == (27, 27, 9)
     assert all(required for _, _, required in state.STATE.fields + state.STATE_PARAMETERS.fields)
 
 
@@ -199,7 +199,7 @@ def test_the_module_reads_neither_the_reference_nor_a_file():
 # ---------------------------------------------------------------------------
 
 def test_every_accepted_object_is_accepted_with_what_the_profile_computes_from_it(read):
-    assert Counter(record["schema"] for record, _ in read["accepted"]) == {"state": 46, "account": 3, "genesis": 6}
+    assert Counter(record["schema"] for record, _ in read["accepted"]) == {"state": 61, "account": 3, "genesis": 6}
     for record, value in read["accepted"]:
         schema, name = record["schema"], record["name"]
         assert said(schema, value) == ("accepted", ""), name
@@ -218,7 +218,7 @@ def test_every_accepted_object_is_accepted_with_what_the_profile_computes_from_i
 
 
 def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
-    assert Counter(schema for _, schema, _ in read["refused"]) == {"state": 235, "account": 5, "genesis": 38}
+    assert Counter(schema for _, schema, _ in read["refused"]) == {"state": 245, "account": 5, "genesis": 38}
     rules: Counter = Counter()
     for record, schema, value in read["refused"]:
         rule, where = said(schema, value)
@@ -227,7 +227,7 @@ def test_every_refused_object_is_refused_by_the_rule_the_file_names(read):
         rules[rule] += 1
     # Eight rules. The others are about bytes, about a signature, or about a size and a nesting no state has.
     assert set(rules) == set(schemas.RULES) - {"not_canonical", "too_deep", "too_long", "bad_signature"}
-    assert rules["inconsistent"] == 210                        # 3 for the record of a genesis
+    assert rules["inconsistent"] == 219                        # 3 for the record of a genesis
 
 
 def test_every_mutation_the_file_asks_for_gets_the_verdict_and_the_rule_of_the_reference(read):
@@ -246,8 +246,8 @@ def test_every_mutation_the_file_asks_for_gets_the_verdict_and_the_rule_of_the_r
             assert (rule == "accepted") == expected, (record["name"], change, path, rule)
             assert (rule, where) == reference(record["schema"], changed), (record["name"], change, path)
             counts[record["name"]] += 1
-    assert counts == {"state_first": 344, "state_full": 929, "state_in_emergency": 359, "account": 8,
-                      "account_contract": 12, "genesis": 358}
+    assert counts == {"state_first": 350, "state_full": 935, "state_in_emergency": 365, "account": 8,
+                      "account_contract": 12, "genesis": 364}
 
 
 def _rules_seen(read, small: int = 200_000) -> dict[tuple[str, str], int]:
@@ -272,7 +272,7 @@ def test_every_rule_of_the_module_is_held_by_a_refused_vector(read):
     without any of its tables being wrong. Each of the 54 rules, taken out
     of the module alone, lets through a vector the file refuses."""
     seen = _rules_seen(read)
-    assert len(seen) == 63
+    assert len(seen) == 64
     assert all(count >= 1 for count in seen.values()), {rule: count for rule, count in seen.items() if not count}
     # Every rule is back in its place.
     for record, schema, value in read["refused"]:
@@ -954,30 +954,55 @@ def _changed(value, rng: random.Random, small: list):
     return out
 
 
+def _signatures(value) -> list[str]:
+    """The places of a value that hold the text of a signature."""
+    return [path for path in _paths(value) if path.endswith("signature")]
+
+
+def _with_a_signature_altered(value, rng: random.Random):
+    """A copy of `value` whose text of one of its signatures is no text of
+    one any more: a character less, another one at its end, in capitals, or
+    the prefix of another scheme."""
+    out = sv.copy(value)
+    holder, step = sv.locate(out, rng.choice(_signatures(out)))
+    text = holder[step]
+    holder[step] = rng.choice([text[:-1], text[:-1] + "!", text.upper(), "ksig1." + text[6:]])
+    return out
+
+
 def test_objects_drawn_at_random_get_the_answer_of_the_reference(read):
     """One to three changes away from an accepted state, account or
     genesis, with a fixed seed: the module and the reference, written
-    apart, name the same rule at the same place, or both accept."""
+    apart, name the same rule at the same place, or both accept. One object
+    in twenty is drawn among those that hold a signature, and it is its text
+    that changes: few states hold one, and a draw over all their places
+    falls on it or not with every change of the vectors."""
     rng = random.Random(20261203)
     small = [(record, value) for record, value in read["accepted"] if record["bytes"] <= 200_000]
-    assert len(small) == 53                     # all but the two that hold 1,024 validators
+    assert len(small) == 68                     # all but the two that hold 1,024 validators
+    signed = [(record, value) for record, value in small if _signatures(value)]
     answers: Counter = Counter()
     places = set()
-    for _ in range(5000):
-        record, value = rng.choice(small)
-        for _ in range(rng.choice([1, 1, 1, 2, 3])):
-            value = _changed(value, rng, small)
+    for turn in range(5000):
+        if turn % 20 == 0:
+            record, value = rng.choice(signed)
+            value = _with_a_signature_altered(value, rng)
+        else:
+            record, value = rng.choice(small)
+            for _ in range(rng.choice([1, 1, 1, 2, 3])):
+                value = _changed(value, rng, small)
         theirs = reference(record["schema"], value)
         assert said(record["schema"], value) == theirs, (record["name"], theirs)
         answers[theirs[0]] += 1
         if theirs[0] == "inconsistent":
             places.add(theirs[1].split(".")[1 if record["schema"] == "genesis" and "." in theirs[1] else 0])
-    # What was drawn is worth the comparison: one object in fifteen is still accepted, nine rules refuse the
+    # What was drawn is worth the comparison: one object in sixteen is still accepted, nine rules refuse the
     # others, and the rules that tie members together refuse at many places. Five thousand objects since the
     # registry holds a backup key beside each public key: a change falls on the text of a key more often, and
     # reaches those rules less often.
-    assert sum(answers.values()) == 5000 and answers["accepted"] == 331
+    assert sum(answers.values()) == 5000 and answers["accepted"] == 295
     assert set(answers) == {"accepted"} | (set(schemas.RULES) - {"not_canonical", "too_deep", "too_long"})
+    assert signed and answers["bad_signature"] >= 250
     assert answers["inconsistent"] >= 200 and len(places) >= 12
 
 
@@ -1016,7 +1041,7 @@ def test_a_member_whose_name_is_empty_is_refused_at_the_place_the_reference_name
     # Of the 584 changed objects, 544 are refused at a place that ends with the dot of the empty name, and 38 at
     # the head of the object, whose place is the empty string; two are accepted, in the claim of an attestation,
     # which holds any member.
-    assert (compared, dotted) == (1614, 1556)
+    assert (compared, dotted) == (2842, 2754)
     first = sv.copy(read["objects"]["state_first"])
     first["balances"][""] = 1
     assert said("state", first) == reference("state", first) == ("bad_address", "balances.")
@@ -1195,7 +1220,7 @@ def test_two_things_wrong_at_once_get_the_answer_of_the_reference(read):
                 assert said("state", value) == theirs, (one["why"], other["why"])
                 compared += 1
                 answers[theirs[0]] += 1
-    assert compared == 1834 and answers["inconsistent"] > compared // 2, answers
+    assert compared == 1846 and answers["inconsistent"] > compared // 2, answers
 
 
 def test_a_state_is_a_state_of_one_network(read):

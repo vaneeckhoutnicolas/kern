@@ -16,7 +16,7 @@ are of its identifier:
    that network, given, or derived here from the seed of their holder; and
    the address of the treasury, which nobody holds a key for, given, or
    made on that network from the hash it holds;
-4. the first state with its nine parameters and its twenty six constants,
+4. the first state with its nine parameters and its twenty seven constants,
    checked by kern.state: its schema on the network it names, and the keys
    that no signature could be verified with (note, section 4.5, rule 4);
 5. the hash of the block of level 0, which two operators compare.
@@ -27,7 +27,7 @@ as it receives a text: one genesis is one sequence of bytes.
 Every value a network fixes at its genesis is an argument, and the
 program has no value of its own for any but six: the moment the network
 starts, the name of the chain, the function of the state root, eight of
-the parameters, twenty of the twenty six constants, the validators, the
+the parameters, twenty one of the twenty seven constants, the validators, the
 guardians and the treasury. Without one it writes nothing and says what is
 missing. The wait of a backup key, `backup_key_delay_blocks`, takes the
 value of the note, 1,209,600 levels, about fourteen days at one level per
@@ -114,7 +114,7 @@ from kern.node import (MEASURED_CALLS_PER_BLOCK, MEASURED_CREATIONS_PER_BLOCK,  
                        MOST_CONTRACT_BYTES_PER_BLOCK, NOTE_BACKUP_KEY_DELAY_BLOCKS, GenesisRefused,
                        check_genesis_safety, public_seeds)
 
-# The nine parameters and the twenty six constants of a state, in the order of their tables (section 9.12). A run
+# The nine parameters and the twenty seven constants of a state, in the order of their tables (section 9.12). A run
 # gives all of them, but the switch of the fee floor and the six constants below.
 PARAMETERS = tuple(name for name, _, _ in kern_state.STATE_PARAMETERS.fields)       # type: ignore[attr-defined]
 CONSTANTS = tuple(name for name, _, _ in kern_state.CONSTANTS.fields)               # type: ignore[attr-defined]
@@ -229,7 +229,7 @@ def build(network_id: bytes, timestamp: int, chain_id: str, state_root_function:
     """The genesis these values give, once it is checked: Refused
     otherwise. `parameters` holds the eight parameters but the switch of
     the fee floor, which is on unless the argument that follows the
-    constants turns it off; `constants` the twenty six constants. An account
+    constants turns it off; `constants` the twenty seven constants. An account
     is funded once. What a network that holds value refuses is looked at by
     the command line, which reads the key files."""
     _all_named("parameters", parameters, GIVEN_PARAMETERS)

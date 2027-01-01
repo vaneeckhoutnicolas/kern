@@ -321,6 +321,7 @@ CONSTANTS = obj("constants", [
     ("rescue_fee", POSITIVE, True),
     ("rescues_per_block", RESCUES, True),
     ("emergency_min_block_seconds", SPACING, True),
+    ("exit_delay_blocks", PERIOD, True),
 ], [_a_period_is_made_of_epochs, _a_period_is_longer_than_a_wait, _unbonding_covers_a_late_report,
     _delay_within_the_wait])
 
@@ -955,6 +956,25 @@ def _traces_have_their_lines(state: dict, network_id: bytes) -> None:
                               "without its lines in the table")
 
 
+def _exit_of_its_votes(state: dict, network_id: bytes) -> None:
+    """The votes for the exit are of validators, cast since the emergency of
+    the crisis started, and the level they give is one to come as long as
+    that emergency lasts, then that of the exit: none starts without them."""
+    record, last, validating = state["emergency"], state["regimes"][-1], set(_validating(state))
+    departed = max(continuity.departures(state), default=state["level"])
+    for holder, level in record["exit_votes"].items():
+        if last["regime"] == continuity.NORMAL or holder not in validating or not departed < level <= state["level"]:
+            raise Refused("inconsistent", f"emergency.exit_votes.{holder}", "not a vote of the emergency")
+    for position, offence in enumerate(record["punished"]):
+        shown = emergency.last_shown(state, offence)
+        if shown is not None and shown <= state["level"]:
+            raise Refused("inconsistent", f"emergency.punished.{position}", "a fault that nothing can show any more")
+    leaves = record.get("exit_level")
+    if last["regime"] == continuity.EXIT and leaves != last["level"] or \
+            last["regime"] == continuity.EMERGENCY and leaves is not None and leaves <= state["level"]:
+        raise Refused("inconsistent", "emergency.exit_level", "not the level the history says")
+
+
 def _keys_of_their_scheme(state: dict, network_id: bytes) -> None:
     """A key is recorded for a level at which its scheme signs, or, by a
     rotation in the block before a departure, for the level of that
@@ -1017,7 +1037,8 @@ STATE = obj("state", [
     _proposals_in_order, _bonds_of_proposals, _phases_are_current, _released_by_another_guardian,
     _released_after_the_delay, _ended_in_time, _closed_by_a_departure, _nothing_in_progress_in_an_emergency,
     _proposals_leave, _voters_are_validators,
-    _regimes_go_forward, _first_blocks_named, _schemes_follow_regimes, _record_of_its_crisis, _keys_of_their_scheme,
+    _regimes_go_forward, _first_blocks_named, _schemes_follow_regimes, _record_of_its_crisis, _exit_of_its_votes,
+    _keys_of_their_scheme,
     _traces_have_their_lines,
 ])
 

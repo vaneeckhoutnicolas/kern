@@ -211,6 +211,9 @@ MOST_CONTRACT_BYTES_PER_BLOCK = 81_920
 # How many levels an epoch of a network that holds value lasts at least, four hours at one level per second: what the
 # choice of a seed gives falls as the epoch grows (section 9.6, the limit of the draw).
 LEAST_EPOCH_BLOCKS = 14_400
+# How many levels a network that holds value leaves between the votes for the exit from an emergency and that exit at
+# least, until the times it leaves are measured (section 9.37).
+LEAST_EXIT_DELAY_BLOCKS = 86_400
 
 
 @lru_cache(maxsize=64)
@@ -233,8 +236,11 @@ def check_genesis_safety(genesis: Mapping[str, object]) -> None:
     calls of contracts than MEASURED_CREATIONS_PER_BLOCK and
     MEASURED_CALLS_PER_BLOCK, or add more bytes to the contracts than
     MOST_CONTRACT_BYTES_PER_BLOCK, when its epochs last fewer levels than
-    LEAST_EPOCH_BLOCKS, or when its validators, its funded accounts or
-    its guardians are made from the seeds the repository publishes: whoever
+    LEAST_EPOCH_BLOCKS, when it would leave an emergency fewer than
+    LEAST_EXIT_DELAY_BLOCKS after the votes for the exit, when the phases
+    of a track of its governance, up to the end of its last vote, last
+    less together than its backup keys wait, or when its validators, its funded accounts or its guardians are
+    made from the seeds the repository publishes: whoever
     reads the repository holds their keys. A validator is looked for by its
     key, current from level 0 (section 9.14), among the keys of every
     published seed on the network of the genesis (public_seeds). Its backup
@@ -288,6 +294,16 @@ def check_genesis_safety(genesis: Mapping[str, object]) -> None:
     if epoch < LEAST_EPOCH_BLOCKS:
         raise GenesisRefused(f"genesis {chain_id!r} holds value, and its epochs last {epoch:,} levels, fewer than "
                              f"{LEAST_EPOCH_BLOCKS:,}")
+    leaving = state["constants"]["exit_delay_blocks"]
+    if leaving < LEAST_EXIT_DELAY_BLOCKS:
+        raise GenesisRefused(f"genesis {chain_id!r} holds value, and it would leave an emergency {leaving:,} levels "
+                             f"after the votes for the exit, fewer than {LEAST_EXIT_DELAY_BLOCKS:,}")
+    for track, phases in kern_state.LENGTHS.items():
+        # The wait of a payment, `passed`, decides nothing: its first guardian releases it from the next block on.
+        whole = sum(state["constants"][blocks] for phase, blocks in phases if phase != "passed")
+        if whole < delay:
+            raise GenesisRefused(f"genesis {chain_id!r} holds value, and a proposal of its {track} track is decided in "
+                                 f"{whole:,} levels, fewer than the {delay:,} its backup keys wait")
     network_id = bytes.fromhex(str(genesis["network_id"]))
     # The registry of a first state holds the keys of its validators, and of nobody else (section 9.15).
     first_keys = {entries[0]["public_key"]: address for address, entries in state["keys"].items()}

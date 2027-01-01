@@ -449,7 +449,7 @@ def vote_of(certificate: Mapping[str, Any], validator: str) -> dict:
 # Section 9.5: transactions
 # ---------------------------------------------------------------------------
 
-WITNESS_FIELDS = ("signature", "public_key", "backup_key", "second_signature")
+WITNESS_FIELDS = ("signature", "public_key", "backup_key", "second_signature", "backup_signature")
 PPM = integer(0, 1_000_000)
 
 
@@ -542,9 +542,12 @@ def _both_keys_or_neither(tx: dict, network_id: bytes) -> None:
 
 
 def transaction_of(kind: str, kinds: Mapping[str, Sequence[tuple[str, Check]]], signed: Check,
-                   rules: Sequence[Rule] = ()) -> Check:
+                   rules: Sequence[Rule] = (), more: Sequence[Field] = (), first: Optional[Check] = None) -> Check:
     """The form of a transaction of a kind: the common fields, those that
-    `kinds` gives to it, and its signatures, each of the form `signed`."""
+    `kinds` gives to it, and its signatures, each of the form `signed`,
+    then the fields of its witness that `more` adds. The public key that a
+    first transaction carries has the form `first`, a hybrid key unless one
+    is given."""
     fields: list[Field] = [
         ("kind", choice(*kinds), True),
         ("sender", address, True),
@@ -554,9 +557,10 @@ def transaction_of(kind: str, kinds: Mapping[str, Sequence[tuple[str, Check]]], 
         ("chain_id", CHAIN, True),
     ]
     fields += [(name, type_, True) for name, type_ in kinds[kind]]
-    fields += [("signature", signed, True), ("public_key", key, False), ("backup_key", backup_key, False)]
+    fields += [("signature", signed, True), ("public_key", first or key, False), ("backup_key", backup_key, False)]
     if kind == "rotate_key":
         fields.append(("second_signature", signed, True))
+    fields += more
     return obj("transaction", fields, [_transaction_size, _both_keys_or_neither, *rules])
 
 

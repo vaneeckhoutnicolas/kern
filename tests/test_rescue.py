@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import chain_v1
 import schema_reference as sch
-from emergency_world import (NETWORK, SHORT, at_level, backup_public_key, backup_seed, hybrid, rotated_since,
+from emergency_world import (NETWORK, SHORT, at_level, backup_public_key, backup_seed, hybrid, left, rotated_since,
                              signed_once, validator)
 from kern import emergency, keys, schemas, transition
 from kern import state as kern_state
@@ -165,8 +165,8 @@ def test_an_account_whose_key_signs_is_not_rescued():
     again, and signs: a rescue would cost it nothing as often as it
     rotates, for as long as its delegation is in force."""
     state = in_emergency()
-    out = {**state, "level": 90, "regimes": [state["regimes"][0], {**state["regimes"][1], "first_block": FIRST_HASH},
-                                             {"regime": "exit", "level": 80, "crisis": 1}]}
+    out = left({**state, "level": 90, "regimes": [state["regimes"][0], {**state["regimes"][1],
+                                                                        "first_block": FIRST_HASH}]}, 80)
     for number in (10, 12):
         holder = account(number)
         assert transition.signing_key(out, holder, 91) is None and rule_of(out, rescue(number)) == (None, None)
@@ -295,8 +295,8 @@ def test_there_is_no_rescue_before_an_emergency():
         assert rule_of(calm, rescue(10)) == ("not_in_this_regime", 0)
     # After the exit it stays open: an account that slept through the emergency has lost nothing.
     state = in_emergency()
-    out = {**state, "level": 90, "regimes": [state["regimes"][0], {**state["regimes"][1], "first_block": FIRST_HASH},
-                                             {"regime": "exit", "level": 80, "crisis": 1}]}
+    out = left({**state, "level": 90, "regimes": [state["regimes"][0], {**state["regimes"][1],
+                                                                        "first_block": FIRST_HASH}]}, 80)
     assert rule_of(out, rescue(10)) == (None, None)
     # And once the network is back in a normal regime, whose blocks have a form that the version which opens it writes.
     back = {**out, "regimes": [*out["regimes"], {"regime": "normal", "level": 85, "crisis": 1}]}

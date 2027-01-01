@@ -86,7 +86,7 @@ PARAMETERS = {
     "treasury_share_ppm": 50_000, "fee_floor_enabled": True, "fee_floor_base": 100,
     "fee_floor_per_byte": 2, "max_block_bytes": 1_048_576,
 }
-# The twenty six constants of a first state when a test names none: those of the vectors, with periods of a few
+# The twenty seven constants of a first state when a test names none: those of the vectors, with periods of a few
 # hundred blocks, and bounds of the creations and the calls of a block, and of what they add to the state, that a test
 # reaches only when it names them.
 CONSTANTS = {
@@ -101,12 +101,18 @@ CONSTANTS = {
     "behind_seconds": 30, "declaration_blocks": 400, "emergency_round_ms": 5_000,
     "creations_per_block": 1_024, "calls_per_block": 1_024, "contract_bytes_per_block": 1_073_741_824,
     "rescue_fee": 1_000_000, "rescues_per_block": 4, "emergency_min_block_seconds": 5,
+    "exit_delay_blocks": 6,
 }
 # The periods of a network that holds value, for the tests of what a node refuses of one: the wait of the note, a period
 # of the weights an epoch longer, a window of reports of a day, and the period and the window, for which a delegation
-# that has stopped weighing is held.
+# that has stopped weighing is held; the time between the votes for the exit from an emergency and that exit; and the
+# phases of the two tracks of the governance up to the end of the last vote, which last that wait together.
 VALUED = {"epoch_blocks": 14_400, "weight_period_blocks": 1_224_000, "delegation_unbonding_blocks": 1_310_400,
-          "report_window_blocks": 86_400, "backup_key_delay_blocks": 1_209_600, "declaration_blocks": 1_209_600}
+          "report_window_blocks": 86_400, "backup_key_delay_blocks": 1_209_600, "declaration_blocks": 1_209_600,
+          "exit_delay_blocks": 86_400,
+          "protocol_proposal_blocks": 302_400, "protocol_exploration_blocks": 302_400,
+          "protocol_cooldown_blocks": 302_400, "protocol_adoption_blocks": 302_400, "treasury_proposal_blocks": 604_800,
+          "treasury_vote_blocks": 604_800}
 # The fee of a transaction built here: above the floor of the largest transaction there is, at the parameters
 # above (100 + 2 * 131,072), so that a block is charged whatever it holds.
 FEE = 300_000

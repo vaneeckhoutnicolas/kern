@@ -19,7 +19,7 @@ KRN is the unit of all four.
 
 | Role               | Mechanism                                                                                  |
 |--------------------|--------------------------------------------------------------------------------------------|
-| Transaction fees   | Every transaction pays a fee in mukrn (10⁻⁶ KRN) to the proposer of its block.               |
+| Transaction fees   | Every transaction pays a fee in mukrn (10⁻⁶ KRN) to the proposer of its block, which may be 0 for the proposal of a validator and its first vote in a phase. |
 | Staking collateral | The genesis gives each validator its stake. Delegators bond KRN to a validator, held by the protocol. |
 | Governance weight  | On-chain votes are weighted by active stake (own + delegated).                             |
 | Bonds              | A proposal and an attestation hold a bond.                                                  |

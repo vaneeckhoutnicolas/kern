@@ -180,8 +180,8 @@ def test_every_whole_block_of_the_vectors_built_one_transaction_at_a_time_is_a_b
             assert sum(schemas.transaction_size(tx) for tx in sent[:first + 1]) > room >= \
                 sum(schemas.transaction_size(tx) for tx in sent[:first])
             seen[record["rule"]] += 1
-    assert len(FILE["transitions"]) == 59 and seen["valid"] == 41
-    assert seen == {"valid": 41, "valid, and built otherwise": 1, "wrong_level": 2,
+    assert len(FILE["transitions"]) == 77 and seen["valid"] == 47
+    assert seen == {"valid": 47, "valid, and built otherwise": 1, "fee_under_floor": 12, "wrong_level": 2,
                     "wrong_state_root": 2, "wrong_nonce": 1, "block_too_large": 1, "too large, and another rule": 2,
                     "too_many_executions": 2, "contracts_grow_too_much": 1, "key_missing": 1,
                     "key_carried_again": 1, "key_of_another": 1,

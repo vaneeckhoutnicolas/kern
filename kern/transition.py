@@ -228,7 +228,8 @@ def _takes_a_snapshot(state: Mapping[str, Any]) -> bool:
 
 def _opened(new: dict) -> None:
     """Step 1 of a block, on the copy of the state before it: `level`
-    becomes the level of the block. When that level is a boundary, a
+    becomes the level of the block, and the exit from an emergency opens at
+    the level its votes gave (`_open_the_exit`). When that level is a boundary, a
     multiple of `weight_period_blocks`, the block takes the snapshot of the
     weights (`_takes_a_snapshot`), and what each validator weighed until
     here is kept as `previous_consensus_set`, the weights of the period
@@ -239,6 +240,7 @@ def _opened(new: dict) -> None:
     it. Nothing else writes the two (section 9.16)."""
     constants = new["constants"]
     new["level"] += 1
+    _open_the_exit(new)
     if _takes_a_snapshot(new):
         new["previous_consensus_set"] = new["consensus_set"]
         new["consensus_set"] = copy.deepcopy(new["consensus_set"])
@@ -440,7 +442,7 @@ class _Growth:
 
 
 def _unpaid(state: Mapping[str, Any], balances: Mapping[str, int], nonces: Mapping[str, int],
-            tx: Mapping[str, Any]) -> Optional[str]:
+            tx: Mapping[str, Any], free: bool = False) -> Optional[str]:
     """The rule of what a block charges that one transaction breaks when
     its turn comes, which makes its block invalid, or nothing: it changes
     nothing, and `_pay` charges it.
@@ -448,9 +450,10 @@ def _unpaid(state: Mapping[str, Any], balances: Mapping[str, int], nonces: Mappi
     A transaction that breaks several of these rules makes its block
     invalid by each of them, and the document sets no order among them.
     The one named here is the first of this order: the floor, the
-    treasury, the chain, the nonce, the fee."""
+    treasury, the chain, the nonce, the fee. The floor is not asked of a
+    transaction that is `free` of it (`_free_of_the_floor`)."""
     parameters, sender, fee = state["parameters"], tx["sender"], tx["fee"]
-    if parameters["fee_floor_enabled"]:
+    if parameters["fee_floor_enabled"] and not free:
         if fee < parameters["fee_floor_base"] + parameters["fee_floor_per_byte"] * schemas.transaction_size(tx):
             return "fee_under_floor"
     if sender == state["treasury_address"]:
@@ -592,10 +595,10 @@ def _key_rule(network_id: bytes, registry: Mapping[str, Any], tx: Mapping[str, A
         return None if sender in registry else "key_missing"
     if sender in registry:
         return "key_carried_again"
-    public_key = keys.public_key_from_text(tx["public_key"])
-    if keys.account_address(network_id, public_key, keys.backup_key_from_text(tx["backup_key"])) != sender:
+    scheme, public_key = keys.key_of_text(tx["public_key"])
+    if keys.account_address(network_id, public_key, keys.backup_key_from_text(tx["backup_key"]), scheme) != sender:
         return "key_of_another"
-    if not keys.public_key_is_valid(public_key):
+    if not keys.SCHEMES[scheme].key_is_valid(public_key):
         return "not_a_key"
     # The public key alone: two addresses may have the same backup key.
     if known is not None and known.holds(tx["public_key"]):
@@ -750,14 +753,17 @@ def _signed(network_id: bytes, key: Optional[bytes], tx: Mapping[str, Any]) -> b
     """The eighth rule of what a block charges: the signature of a
     transaction verifies with the key of its sender at the level of the
     block, and in a `rotate_key` the second signature verifies with the new
-    key, in the context `kern.rotate` (note, sections 6.3 and 6.4). A
-    `rescue_key` verifies with the backup key of its sender, in the context
-    `kern.rescue` (note, section 6.6)."""
+    key, in the context `kern.rotate` (note, sections 6.3 and 6.4), and,
+    for a validator between two keys built on hash functions, the new
+    backup key proves that it is held (`emergency.proves_possession`). A
+    `rescue_key` verifies with the backup key of its sender, in the
+    context `kern.rescue` (note, section 6.6)."""
     if tx["kind"] == "rescue_key":
         return key is not None and emergency.verify_rescue(network_id, tx, key)
     if key is None or not schemas.verify_transaction(network_id, tx, key):
         return False
-    return tx["kind"] != "rotate_key" or schemas.verify_rotation(network_id, tx)
+    return tx["kind"] != "rotate_key" or (
+        schemas.verify_rotation(network_id, tx) and emergency.proves_possession(network_id, tx))
 
 
 # ---------------------------------------------------------------------------
@@ -789,17 +795,16 @@ def _rotate(registry: dict, level: int, tx: Mapping[str, Any], known: _Known,
     mine = registry.get(sender)
     if not mine:
         raise ValueError("a sender without a key: no block applies its rotation")
-    new_key = keys.public_key_from_text(params["new_public_key"])
-    if not keys.public_key_is_valid(new_key):
+    fresh, new_key = keys.key_of_text(params["new_public_key"])
+    if not keys.SCHEMES[fresh].key_is_valid(new_key):
         raise ValueError("a new key that passes no check: its second signature verifies nothing, and no block holds it")
     if _has_had(registry, sender, params["new_public_key"]) or known.holds(params["new_public_key"]):
         return "key_recorded"
-    new_parts = kern_state.key_parts(new_key)
     for entry in mine:
         scheme, earlier = keys.key_of_text(entry["public_key"])
-        if scheme != keys.SCHEME:
+        if scheme != keys.SCHEME or fresh != keys.SCHEME:
             continue                                        # a key built on hash functions has no parts
-        had = kern_state.key_parts(earlier)
+        new_parts, had = kern_state.key_parts(new_key), kern_state.key_parts(earlier)
         if new_parts[0] == had[0] or new_parts[1] == had[1]:
             return "earlier_part"
     if any(entry.get("backup_key") == params["new_backup_key"] for entry in mine) or params["new_backup_key"] in named:
@@ -1223,6 +1228,56 @@ def departure_cancels(state: Mapping[str, Any]) -> dict:
 OPEN_VOTES = {"protocol": ("exploration", "adoption"), "treasury": ("voting",)}
 
 
+def _governing_rule(network_id: bytes, tables: Mapping[str, Any], bonds: Mapping[str, Any], held: int,
+                    tx: Mapping[str, Any]) -> Optional[str]:
+    """The rule that makes a `governance_propose` or a `governance_vote`
+    fail on the tables of a state, the first one broken in the order of the
+    document, or nothing. `held` is the balance of its sender once it has
+    paid. It changes nothing."""
+    params, track = tx["params"], tx["params"]["track"]
+    proposals = tables["governance"][track]
+    validates = _validating(tables, tx["sender"]) is not None
+    if tx["kind"] == "governance_propose":
+        if track == "protocol" and not validates:
+            return "not_by_a_validator"
+        identifier = schemas.proposal_id(network_id, tx).hex()
+        if any(proposal["proposal_id"] == identifier for proposal in proposals):
+            return "known_proposal"
+        rates: Mapping[str, Any] = params["payload"].get("params", {})
+        if "i_min_ppm" in rates and "i_max_ppm" in rates and rates["i_min_ppm"] > rates["i_max_ppm"]:
+            return "crossed_rates"
+        if kern_state.largest_floor(rates) > kern_state.FEE_FLOOR_CAP:
+            return "floor_above_its_cap"
+        return "bond_not_held" if held < bonds[track + "_bond"] else None
+    if not validates:
+        return "voter_not_a_validator"
+    named = next((proposal for proposal in proposals if proposal["proposal_id"] == params["proposal_id"]), None)
+    if named is None:
+        return "unknown_proposal"
+    return "vote_not_open" if named["phase"] not in OPEN_VOTES[track] else None
+
+
+def _free_of_the_floor(network_id: bytes, state: Mapping[str, Any], tx: Mapping[str, Any]) -> bool:
+    """Whether a transaction pays no fee floor on a state, when its turn
+    comes (section 9.16): the proposal of a validator, whose bond is held,
+    and its first vote in a phase of a proposal, when the governance takes
+    them. A floor that a vote has set out of reach is then undone by a
+    vote. What is free is bounded: a bond for each proposal, and one vote of
+    each validator in each phase. Any other transaction pays, a second vote
+    and one that would fail among them."""
+    if tx["kind"] not in ("governance_propose", "governance_vote") or _validating(state, tx["sender"]) is None:
+        return False
+    held, constants = state["balances"].get(tx["sender"], 0) - tx["fee"], state["constants"]
+    if _governing_rule(network_id, state, constants, held, tx) is not None:
+        return False
+    if tx["kind"] == "governance_propose":
+        return True
+    params = tx["params"]
+    named = next(proposal for proposal in state["governance"][params["track"]]
+                 if proposal["proposal_id"] == params["proposal_id"])
+    return tx["sender"] not in (named["votes"] if params["track"] == "treasury" else named[named["phase"] + "_votes"])
+
+
 def _govern(network_id: bytes, tables: dict, bonds: Mapping[str, Any], level: int, tx: Mapping[str, Any]) -> str:
     """A `governance_propose` or a `governance_vote` on the tables of a
     state, in the block of a level: `submitted`, `voted`, or the rule that
@@ -1231,21 +1286,12 @@ def _govern(network_id: bytes, tables: dict, bonds: Mapping[str, Any], level: in
     sender, params, balances = tx["sender"], tx["params"], tables["balances"]
     track = params["track"]
     proposals = tables["governance"][track]
-    validates = _validating(tables, sender) is not None
+    rule = _governing_rule(network_id, tables, bonds, balances.get(sender, 0), tx)
+    if rule is not None:
+        return rule
     if tx["kind"] == "governance_propose":
         payload, bond = params["payload"], bonds[track + "_bond"]
         identifier = schemas.proposal_id(network_id, tx).hex()
-        if track == "protocol" and not validates:
-            return "not_by_a_validator"
-        if any(proposal["proposal_id"] == identifier for proposal in proposals):
-            return "known_proposal"
-        rates = payload.get("params", {})
-        if "i_min_ppm" in rates and "i_max_ppm" in rates and rates["i_min_ppm"] > rates["i_max_ppm"]:
-            return "crossed_rates"
-        if kern_state.largest_floor(rates) > kern_state.FEE_FLOOR_CAP:
-            return "floor_above_its_cap"
-        if balances.get(sender, 0) < bond:
-            return "bond_not_held"
         _move(balances, sender, -bond)
         proposal = {"proposal_id": identifier, "submitter": sender, "payload": copy.deepcopy(payload),
                     "submitted_at": level, "phase": "submitted"}
@@ -1255,14 +1301,8 @@ def _govern(network_id: bytes, tables: dict, bonds: Mapping[str, Any], level: in
             proposal["votes"] = {}
         proposals.append({**proposal, "bond": bond})
         return "submitted"
-    if not validates:
-        return "voter_not_a_validator"
-    named = next((proposal for proposal in proposals if proposal["proposal_id"] == params["proposal_id"]), None)
-    if named is None:
-        return "unknown_proposal"
+    named = next(proposal for proposal in proposals if proposal["proposal_id"] == params["proposal_id"])
     phase = named["phase"]
-    if phase not in OPEN_VOTES[track]:
-        return "vote_not_open"
     if track == "treasury":
         named["votes"][sender] = params["vote"]         # the last vote of a validator replaces its first
         return "voted"
@@ -1869,6 +1909,11 @@ def _carried(network_id: bytes, new: dict, objects: Sequence[Mapping[str, Any]],
       its validator too (`_late`), after the withdrawal it joins is
       recorded, when it joins one; and an evidence of a fault takes from
       the validator it accuses (`_punish`).
+    - In the exit from one, a declaration of its own kind opens the same
+      entry (section 9.38). The record keeps the line of the backup key
+      that signed it, and nothing else of it.
+    - A vote for the exit is kept with the level of its block
+      (`_count_exit_votes` counts them once the block has taken all).
     - A pair of declarations of one backup key silences the emergency key
       of its validator for the crisis of the pair, which the record keeps
       with the validator, and takes 30 parts of 100 of its stake and of
@@ -1900,14 +1945,41 @@ def _carried(network_id: bytes, new: dict, objects: Sequence[Mapping[str, Any]],
             rule = emergency.evidence_rule(network_id, new, record, item, level)
             if rule is None:
                 _punish(new, item, backers)
-        else:
-            rule = emergency.pair_rule(network_id, new, record, item, level)
+        elif item["kind"] == "exit_vote":
+            rule = emergency.exit_vote_rule(network_id, new, record, item, level)
             if rule is None:
-                record["silenced"].append({"validator": holder, "crisis": item["first"]["crisis"]})
+                record["exit_votes"][holder] = level
+        elif item["kind"] == "late_declaration":
+            rule = emergency.exit_declaration_rule(network_id, new, record, item, level)
+            key = emergency.backup_key(new, record, holder, level)
+            if rule is None and key is not None:
+                _late(new, item)
+                emergency.record_signature(record, holder, level, key)
+        else:
+            of_the_exit = item["first"]["kind"] == "late_declaration"
+            pair_judge = emergency.exit_pair_rule if of_the_exit else emergency.pair_rule
+            rule = pair_judge(network_id, new, record, item, level)
+            if rule is None:
+                record["silenced"].append({"validator": holder, "crisis": record["crisis"]})
                 slash_now(new, holder, level, backers)
         if rule is not None:
             return rule, position
     return None
+
+
+def _count_exit_votes(new: dict) -> None:
+    """The end of step 1 of a block of an emergency (section 9.37): once
+    the block has taken its objects, the votes for the exit that the
+    record holds are counted, on the weights as those objects leave them.
+    When they pass two thirds, the exit starts `exit_delay_blocks` levels
+    after this block, and the record keeps that level: a later block can
+    change the weights, and never the level. No exit starts above the last
+    level there is."""
+    record, constants = new["emergency"], new["constants"]
+    reached = new["level"] + constants["exit_delay_blocks"]
+    if "exit_level" not in record and record["exit_votes"] and reached <= INT_MAX \
+            and two_thirds(new, record["exit_votes"]):
+        record["exit_level"] = reached
 
 
 # ---------------------------------------------------------------------------
@@ -2087,15 +2159,17 @@ STOPPED = ("delegate_stake", "undelegate_stake", "governance_propose", "governan
 REGIME_RULE = "not_in_this_regime"
 
 
-def _open_in_the_regime(state: Mapping[str, Any], kind: str) -> bool:
-    """Whether a block of the level of the state holds transactions of a
-    kind: every kind of section 9.5 in normal operation, and in an
-    emergency those that it does not stop. A rescue is for the accounts
-    whose scheme an emergency has retired: it is open from the first
-    departure on, without an end."""
-    if kind == "rescue_key":
+def _open_in_the_regime(state: Mapping[str, Any], tx: Mapping[str, Any]) -> bool:
+    """Whether a block of the level of the state holds a transaction of
+    this kind: every kind of section 9.5 in normal operation, and in an
+    emergency those that it does not stop. Neither does an emergency open
+    an address whose first public key is of scheme 2: the exit from it does
+    (section 9.38). A rescue is for the accounts whose scheme an emergency
+    has retired: it is open from the first departure on, without an end."""
+    if tx["kind"] == "rescue_key":
         return bool(continuity.departures(state))
-    return kind not in STOPPED or continuity.regime_at(state, state["level"]) != continuity.EMERGENCY
+    stopped = tx["kind"] in STOPPED or "public_key" in tx and keys.scheme_of_key(tx["public_key"]).family == keys.HASH
+    return not stopped or continuity.regime_at(state, state["level"]) != continuity.EMERGENCY
 
 
 # The rules of a rescue, each of which makes its block invalid, in the order in which `_rescue_rule` looks at them,
@@ -2230,11 +2304,12 @@ def _charged(network_id: bytes, new: Mapping[str, Any], tx: Mapping[str, Any], v
     the signature; or nothing. Nothing changes
     here, so that a transaction that a block cannot take leaves the state
     as it found it."""
-    if not _open_in_the_regime(new, tx["kind"]):
+    if not _open_in_the_regime(new, tx):
         return REGIME_RULE
     if tx["kind"] == "rescue_key":
         return _rescue_rule(network_id, new, tx, verifier, known)
-    rule = _unpaid(new, new["balances"], new["nonces"], tx) or _key_rule(network_id, new["keys"], tx, known)
+    free = _free_of_the_floor(network_id, new, tx)
+    rule = _unpaid(new, new["balances"], new["nonces"], tx, free) or _key_rule(network_id, new["keys"], tx, known)
     if rule is None and not (_goes_to_a_scheme_that_signs(new, new["level"], tx)
                              and verifier.transaction(network_id, sender_key(new, new["level"], tx), tx)):
         rule = SIGNATURE_RULE
@@ -2294,6 +2369,10 @@ def _closed(new: dict, proposer: str, parent_hash: Optional[str], backers: _Back
         new["governance"][track] = [proposal for proposal in new["governance"][track]
                                     if "ended_at" not in proposal or proposal["ended_at"] + window != level]
     new["consensus_slashes"] = [vote for vote in new["consensus_slashes"] if vote["level"] + window != level]
+    if continuity.regime_at(new, level) == continuity.EXIT:
+        record = new["emergency"]
+        record["punished"] = [offence for offence in record["punished"]
+                              if (emergency.last_shown(new, offence) or 0) > level]
     if parent_hash is None:                                                              # step 9
         raise ValueError("a block writes the last bit of the hash of its parent, and none is given")
     new["draw_bits"] = _with_its_bit(new["draw_bits"], parent_hash)
@@ -2344,6 +2423,21 @@ def _name_the_first_block(new: dict, parent_hash: Optional[str]) -> None:
         if parent_hash is None:
             raise ValueError("the block after a first emergency block names it: its hash is to be given")
         new["regimes"] = [*new["regimes"][:-1], {**last, "first_block": parent_hash}]
+
+
+def _open_the_exit(new: dict) -> None:
+    """The passage from an emergency to its exit (section 9.37), at the
+    start of the block of the level that the votes for the exit gave: the
+    history gains the regime `exit`, of the crisis of that emergency. It
+    does nothing else, and no scheme changes. That comes before the weights
+    are looked at: the block is of the exit, and takes the snapshot of a
+    boundary as any block of the exit does. The table of the passages
+    admits it, and the history has room for it (`continuity.admissible`)."""
+    last = new["regimes"][-1]
+    if last["regime"] == continuity.EMERGENCY and new["emergency"].get("exit_level") == new["level"]:
+        new["regimes"] = [*new["regimes"],
+                          {"regime": continuity.EXIT, "level": new["level"], "crisis": last["crisis"]}]
+
 
 
 def transition(network_id: bytes, state: Mapping[str, Any], block: Mapping[str, Any], language: Any = None) -> dict:
@@ -2415,6 +2509,7 @@ def transition_verified_by(verifier: Any, network_id: bytes, state: Mapping[str,
     broken = _carried(network_id, new, objects, backers)
     if broken is not None:
         return {"valid": False, "rule": broken[0], "object": broken[1]}
+    _count_exit_votes(new)
     failed = []
     for position, tx in enumerate(transactions):                                         # step 2
         rule = _charged(network_id, new, tx, verifier, known)
@@ -2626,6 +2721,7 @@ class Building:
         constants = state["constants"]
         self.executions = {kind: constants[bound] for kind, bound in EXECUTED.items()}
         self.growth = _Growth(self.state["contracts"], constants["contract_bytes_per_block"])
+        _count_exit_votes(self.state)
         self.transactions: list[Mapping[str, Any]] = []
         self.failed: list[int] = []
         self.finished = False
