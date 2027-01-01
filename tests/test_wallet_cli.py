@@ -190,15 +190,29 @@ def test_help_works():
         assert cmd in out, cmd
 
 
+def _made(path: Path) -> tuple:
+    """The options that write the two files of an account: the signing file at a path, and the backup file beside it."""
+    return "--out", str(path), "--backup-out", str(_beside(path))
+
+
+def _beside(path: Path) -> Path:
+    return path.with_name(path.stem + "-backup.json")
+
+
+def _rotates(old_key: Path, new_path: Path) -> tuple:
+    return "rotate_key", str(old_key), "--new-out", str(new_path), "--new-backup-out", str(_beside(new_path))
+
+
 def test_keygen_writes_a_key_file_of_structure_version_1_that_inspect_reads(tmp_path):
     keyfile_path = tmp_path / "test.json"
-    rc, out, _ = run_cli("keygen", "--out", str(keyfile_path), "--network-id", NETWORK.hex())
-    assert rc == 0 and "Generated new keypair" in out
+    rc, out, _ = run_cli("keygen", *_made(keyfile_path), "--network-id", NETWORK.hex())
+    assert rc == 0 and "Generated the two keys of a new account" in out
     if sys.platform != "win32":
         assert os.stat(keyfile_path).st_mode & 0o777 == 0o600
     data = json.loads(keyfile_path.read_text(encoding="utf-8"))
-    assert set(data) == {"address", "derivation", "network_id", "seed_hex"} and data["network_id"] == NETWORK.hex()
-    pair = keys.Keypair(bytes.fromhex(data["seed_hex"]), NETWORK)
+    assert set(data) == {"address", "backup_key", "derivation", "file", "network_id", "seed_hex", "version"}
+    assert data["network_id"] == NETWORK.hex()
+    pair = keys.Keypair(bytes.fromhex(data["seed_hex"]), NETWORK, keys.backup_key_from_text(data["backup_key"]))
     assert data["address"] == pair.address and len(data["address"]) == keys.ADDRESS_CHARACTERS
     assert data["address"] in out
     rc, out, _ = run_cli("inspect", str(keyfile_path))
@@ -208,26 +222,31 @@ def test_keygen_writes_a_key_file_of_structure_version_1_that_inspect_reads(tmp_
 def test_keygen_takes_the_network_of_a_genesis_it_is_given(tmp_path):
     genesis = tmp_path / "genesis.json"
     genesis.write_bytes(keys.canonical_json(_genesis()))
-    run_cli("keygen", "--out", str(tmp_path / "k.json"), "--genesis", str(genesis))
+    run_cli("keygen", *_made(tmp_path / "k.json"), "--genesis", str(genesis))
     assert json.loads((tmp_path / "k.json").read_text(encoding="utf-8"))["network_id"] == NETWORK.hex()
-    rc, _, err = run_cli("keygen", "--out", str(tmp_path / "none.json"), expect_success=False)
-    assert rc != 0 and not (tmp_path / "none.json").exists()
+    rc, _, err = run_cli("keygen", *_made(tmp_path / "none.json"), expect_success=False)
+    assert rc == 1 and "keygen needs the network the key is for" in err and not (tmp_path / "none.json").exists()
 
 
-def test_keygen_refuses_overwrite_without_force(tmp_path):
-    keyfile_path = str(tmp_path / "test.json")
-    run_cli("keygen", "--out", keyfile_path, "--network-id", NETWORK.hex())
-    rc, _, stderr = run_cli("keygen", "--out", keyfile_path, "--network-id", NETWORK.hex(), expect_success=False)
-    assert rc != 0 and "Refusing to overwrite" in stderr
-
-
-def test_keygen_force_overrides(tmp_path):
+def test_keygen_refuses_to_write_over_a_file(tmp_path):
     keyfile_path = tmp_path / "test.json"
-    run_cli("keygen", "--out", str(keyfile_path), "--network-id", NETWORK.hex())
-    first = json.loads(keyfile_path.read_text(encoding="utf-8"))
-    run_cli("keygen", "--out", str(keyfile_path), "--network-id", NETWORK.hex(), "--force")
-    second = json.loads(keyfile_path.read_text(encoding="utf-8"))
-    assert first["address"] != second["address"]
+    run_cli("keygen", *_made(keyfile_path), "--network-id", NETWORK.hex())
+    before = keyfile_path.read_bytes(), _beside(keyfile_path).read_bytes()
+    rc, _, stderr = run_cli("keygen", *_made(keyfile_path), "--network-id", NETWORK.hex(), expect_success=False)
+    assert rc == 1 and "exists: a key file is never written over" in stderr
+    assert (keyfile_path.read_bytes(), _beside(keyfile_path).read_bytes()) == before
+
+
+def test_keygen_has_no_option_that_writes_over_a_file(tmp_path):
+    """The seed of a file that is written over is lost, and with it what
+    only that seed signs for: no option asks for it."""
+    keyfile_path = tmp_path / "test.json"
+    run_cli("keygen", *_made(keyfile_path), "--network-id", NETWORK.hex())
+    before = keyfile_path.read_bytes(), _beside(keyfile_path).read_bytes()
+    rc, _, stderr = run_cli("keygen", *_made(keyfile_path), "--network-id", NETWORK.hex(), "--force",
+                            expect_success=False)
+    assert rc == 2 and "unrecognized arguments: --force" in stderr
+    assert (keyfile_path.read_bytes(), _beside(keyfile_path).read_bytes()) == before
 
 
 def test_inspect_handles_missing_file(tmp_path):
@@ -404,11 +423,12 @@ def test_rotate_key_writes_the_new_key_file_first_and_the_new_seed_alone_signs_f
     written over, and nothing is signed then."""
     old_key = _key(tmp_path, VALIDATOR)
     new_path = tmp_path / "rotated.json"
-    rc, out, err = run_cli("rotate_key", str(old_key), "--new-out", str(new_path), "--yes", rpc=interface.url)
+    rc, out, err = run_cli(*_rotates(old_key, new_path), "--yes", rpc=interface.url)
     assert rc == 0, err
     held = keyfile.load(new_path)
     assert held.network_id == NETWORK and held.address == VALIDATOR_ADDRESS
-    newer = keys.Keypair(held.seed, NETWORK)
+    newer = keys.Keypair(held.seed, NETWORK, held.backup_key)
+    assert keyfile.load_backup(_beside(new_path)).backup_key == newer.backup_key
     [tx] = interface.waiting()
     assert tx["kind"] == "rotate_key" and tx["sender"] == VALIDATOR_ADDRESS
     assert tx["params"]["new_public_key"] == keys.public_key_text(newer.public_key)
@@ -424,7 +444,7 @@ def test_rotate_key_writes_the_new_key_file_first_and_the_new_seed_alone_signs_f
     assert sent["sender"] == VALIDATOR_ADDRESS and sent["nonce"] == 1 and "public_key" not in sent
     assert schemas.verify_transaction(NETWORK, sent, newer.public_key)
     before = new_path.read_bytes()
-    rc, _, err = run_cli("rotate_key", str(new_path), "--new-out", str(new_path), "--yes", rpc=interface.url,
+    rc, _, err = run_cli(*_rotates(new_path, new_path), "--yes", rpc=interface.url,
                          expect_success=False)
     assert rc == 1 and "never written over" in err and new_path.read_bytes() == before
     assert len(interface.waiting()) == 1
@@ -436,15 +456,16 @@ def test_a_rotation_whose_new_key_file_cannot_be_written_is_not_sent(tmp_path, i
     the key whose seed its holder has."""
     old_key = _key(tmp_path, VALIDATOR)
     new_path = tmp_path / "no-such-directory" / "rotated.json"
-    rc, out, err = run_cli("rotate_key", str(old_key), "--new-out", str(new_path), "--yes", rpc=interface.url,
-                           expect_success=False)
-    assert rc == 1 and f"{new_path} cannot be written" in err, err
+    backup = tmp_path / "backup.json"
+    rc, out, err = run_cli("rotate_key", str(old_key), "--new-out", str(new_path), "--new-backup-out", str(backup),
+                           "--yes", rpc=interface.url, expect_success=False)
+    assert rc == 1 and f"{new_path} cannot be written" in err and not backup.exists(), err
     assert "Injected" not in out and interface.waiting() == [] and not new_path.parent.exists()
 
 
 def _stays(new_path: Path, old_key: Path) -> str:
-    return (f"  {new_path} stays, and signs for nothing: {old_key} is still the key file of the account.\n"
-            f"  To try again, delete {new_path}, or give another name to --new-out.")
+    return (f"  {new_path} and {_beside(new_path)} stay, and sign for nothing: {old_key} is still the key file of the "
+            "account.\n  To try again, delete the two, or give other names to --new-out and --new-backup-out.")
 
 
 @pytest.mark.parametrize("answer, code", [("n\n", 0), ("\n", 0), ("", 1)], ids=["no", "nothing said", "no answer"])
@@ -453,7 +474,7 @@ def test_a_rotation_that_is_not_sent_says_what_becomes_of_the_new_key_file(tmp_p
     key file stays: the command says so, that the key of the account is the
     one it was, and how to try again. What it says to do works."""
     old_key, new_path = _key(tmp_path, VALIDATOR), tmp_path / "rotated.json"
-    rotate = ("rotate_key", str(old_key), "--new-out", str(new_path))
+    rotate = _rotates(old_key, new_path)
     rc, out, err = run_cli(*rotate, rpc=interface.url, answer=answer, expect_success=False)
     assert rc == code and "Traceback" not in err, err
     assert ("Aborted.\n" if code == 0 else "no answer: nothing is sent\n") + _stays(new_path, old_key) in out + err
@@ -461,12 +482,13 @@ def test_a_rotation_that_is_not_sent_says_what_becomes_of_the_new_key_file(tmp_p
     rc, _, err = run_cli(*rotate, "--yes", rpc=interface.url, expect_success=False)
     assert rc == 1 and f"{new_path} exists: a key file is never written over; give another name to --new-out" in err
     new_path.unlink()
+    _beside(new_path).unlink()
     assert run_cli(*rotate, rpc=interface.url, answer="y\n")[0] == 0 and len(interface.waiting()) == 1
 
 
 def test_a_rotation_the_node_refuses_says_what_becomes_of_the_new_key_file(tmp_path, interface):
     old_key, new_path = _key(tmp_path, VALIDATOR), tmp_path / "rotated.json"
-    rc, _, err = run_cli("rotate_key", str(old_key), "--new-out", str(new_path), "--fee", "1", "--yes",
+    rc, _, err = run_cli(*_rotates(old_key, new_path), "--fee", "1", "--yes",
                          rpc=interface.url, expect_success=False)
     assert rc == 1 and "the node refuses the transaction (400): fee_under_floor" in err
     assert _stays(new_path, old_key) in err and new_path.exists() and interface.waiting() == []
@@ -499,13 +521,13 @@ def test_a_rotation_whose_answer_is_lost_says_to_keep_the_two_key_files(tmp_path
     old_key, new_path = _key(tmp_path, VALIDATOR), tmp_path / "rotated.json"
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Between) as between:
         threading.Thread(target=between.serve_forever, daemon=True).start()
-        rc, out, err = run_cli("rotate_key", str(old_key), "--new-out", str(new_path), "--yes",
+        rc, out, err = run_cli(*_rotates(old_key, new_path), "--yes",
                                rpc=f"http://127.0.0.1:{between.server_port}", expect_success=False)
         between.shutdown()
     assert rc == 1 and "Injected" not in out and "Traceback" not in err, err
-    assert ("  The node may have taken the rotation: keep the two key files. While the nonce of the account is 0 "
+    assert ("  The node may have taken the rotation: keep every key file. While the nonce of the account is 0 "
             f"(`balance`), the rotation is in no block, and {old_key} is the key file of the account.") in err
-    assert "delete" not in err and new_path.exists()
+    assert "delete" not in err and new_path.exists() and _beside(new_path).exists()
     [tx] = interface.waiting()
     assert tx["kind"] == "rotate_key"
 
@@ -521,22 +543,26 @@ def test_the_wallet_signs_nothing_for_a_node_of_another_network(tmp_path, interf
 
 
 def test_the_two_scripts_of_the_wallet_write_a_key_file_and_send_a_transfer(tmp_path, interface):
-    """scripts/generate_keys.py writes a key file for a network, and
-    scripts/send_transfer.py sends a transfer with it, as the wallet does."""
+    """scripts/generate_keys.py writes the two files of an account for a
+    network, and scripts/send_transfer.py sends a transfer with the first
+    one, as the wallet does, once the account holds KRN."""
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     out = tmp_path / "generated.json"
-    done = subprocess.run([sys.executable, "-B", str(REPO_ROOT / "scripts" / "generate_keys.py"), "--out", str(out),
-                           "--network-id", NETWORK.hex(), "--from-seed", identities_v1.seed(USER).hex()],
+    done = subprocess.run([sys.executable, "-B", str(REPO_ROOT / "scripts" / "generate_keys.py"), *_made(out),
+                           "--network-id", NETWORK.hex()],
                           capture_output=True, text=True, timeout=120, env=env)
     assert done.returncode == 0, done.stderr
-    assert keyfile.load(out) == keyfile.KeyFile(identities_v1.seed(USER), NETWORK, identities_v1.identity(USER).address)
+    made = keyfile.load(out)
+    assert made == keyfile.KeyFile(made.seed, NETWORK, *keyfile.load_backup(_beside(out))[2:])
+    run_cli("transfer", str(_key(tmp_path, USER)), "--to", made.address, "--amount", "100", "--yes", rpc=interface.url)
+    interface.block()
     done = subprocess.run([sys.executable, "-B", str(REPO_ROOT / "scripts" / "send_transfer.py"), "--rpc",
                            interface.url, "--key", str(out), "--to", PAYEE_ADDRESS, "--amount", "7"],
                           capture_output=True, text=True, timeout=120, env=env)
     assert done.returncode == 0, done.stderr
     [tx] = interface.waiting()
     sent = (tx["kind"], tx["sender"], tx["recipient"], tx["amount"])
-    assert sent == ("transfer", identities_v1.identity(USER).address, PAYEE_ADDRESS, 7)
+    assert sent == ("transfer", made.address, PAYEE_ADDRESS, 7)
     assert f"Injected transaction: {schemas.transaction_id(NETWORK, tx).hex()}" in done.stdout
 
 

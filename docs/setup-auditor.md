@@ -46,7 +46,7 @@ python3 -c "from cryptography.hazmat.backends.openssl.backend import backend; pr
 
 ```bash
 pytest tests/ -v
-# Expected: 6273 passed, none skipped — record exact counts in your audit notes
+# Expected: 6315 passed, none skipped — record exact counts in your audit notes
 # Record the test run time and resource usage too
 
 python -c "import kern; print(kern.__file__)"
@@ -113,7 +113,7 @@ The rules of the protocol are written in [api-stability.md](api-stability.md), s
 | `kern/ledger.py` | The chain a node holds, the building of a block, the door of the mempool | Where every rule is applied |
 | `kern/bft.py`, `kern/consensus.py` | The three phases of a round, votes, locks, certificates, the dates of blocks | Safety and liveness |
 | `kern/signing_journal.py` | What a validator remembers of what it signed | A validator that forgets can vote twice |
-| `kern/keyfile.py` | The key file of an identity | It holds the seed, in clear text |
+| `kern/keyfile.py` | The two key files of an account, one for each seed | They hold the seeds, in clear text; a machine that signs needs the signing file alone |
 | `kern/skald/` | The reader, the type checker and the interpreter of the contracts | Contract execution correctness |
 
 ### In scope — medium priority
@@ -284,6 +284,7 @@ The following are explicit must-cover items. Do not omit any:
 
 ### Genesis
 
+- [ ] A node of a network that holds value does not start with a key file whose seed gives the backup key of its validator too, and the genesis program of such a network refuses one
 - [ ] A genesis that says it holds value is refused with the fee floor off, with a short wait of the backup keys, with fewer than 86,400 levels to report an offence, with a period of the weights above 2,419,200 levels, with a `behind_seconds` under 10 or above 300, with more than 1 creation, 1 call or 81,920 bytes of contracts a block, with epochs under 14,400 levels, with a validator whose key is made from one of the public seeds that section 9.15 of [api-stability.md](api-stability.md) names, or with a backup key of a validator, a funded account or a guardian made from a seed of the placeholder accounts or of a devnet of four validators
 - [ ] Every node computes the same hash of the block of level 0
 - [ ] The table `genesis.json` adds up to 100 000 000 KRN, the schedules of `genesis_vesting.json` name pools of that table, and both agree with [tokenomics.md](tokenomics.md) §4

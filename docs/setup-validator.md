@@ -106,9 +106,9 @@ python -c "import kern; print(kern.__file__)"
 
 ---
 
-## Step 4 — Generate validator keypair
+## Step 4 — Generate the two keys of the validator
 
-**Critical**: this key is your validator identity. If it's compromised, your validator can be slashed by an attacker. Treat it with extreme care.
+**Critical**: the first key is your validator identity. If it's compromised, your validator can be slashed by an attacker. Treat it with extreme care.
 
 A key is made for one network. The network gives its identifier, 64 characters of hexadecimal, before its genesis is built:
 
@@ -117,10 +117,14 @@ cd ~/kern
 mkdir -p ~/.kern/keys
 chmod 700 ~/.kern/keys
 
-python scripts/generate_keys.py --out ~/.kern/keys/baker.json --network-id <network identifier>
+python scripts/generate_keys.py --out ~/.kern/keys/baker.json \
+    --backup-out <removable medium>/baker-backup.json --network-id <network identifier>
 ```
 
-This produces a JSON file containing the seed, in clear text, the network and your address. The file is readable by its owner alone. **Back this up immediately** to a secure location not on the server (encrypted USB, password manager).
+This produces two JSON files, each readable by its owner alone:
+
+- `baker.json`, the **signing file**: the seed that signs every day, in clear text, the public part of your backup key, the network and your address. The node reads this one. Keep an encrypted copy of it in a secure location not on the server.
+- `baker-backup.json`, the **backup file**: the backup seed, for the day the everyday signature is broken. **It must not stay on the server.** Write it on a removable medium, or make both files on a machine that is never connected and bring only `baker.json` to the server. Keep it offline, on two media in two places. The node never asks for it, and refuses it. Whoever takes the server must not find it there; and if you lose it, your validator has no recourse that day.
 
 **Verification**:
 
@@ -228,7 +232,7 @@ jq '.state.constants.behind_seconds' ~/.kern/genesis.json
 
 The validators of a network are those of its genesis. No transaction registers a validator, adds to its stake or takes it back: your validator is in the genesis of the network before it starts, or it is not one of its validators.
 
-The genesis program takes each validator by its key file and its stake (`--validator KEYFILE STAKE`, [running-a-node.md](running-a-node.md)): whoever builds the genesis this way reads the seed of the key file. For a network that others join, do not send your key file to anyone: how such a network takes its validators is decided with its operators before its genesis is built. See [setup-foundation.md](setup-foundation.md) and [contributors-program.md](contributors-program.md) for what is planned.
+The genesis program takes each validator by its key file and its stake (`--validator KEYFILE STAKE`, [running-a-node.md](running-a-node.md)): whoever builds the genesis this way reads the everyday seed of the signing file, and never the backup seed. For a network that holds value, a key file of one seed is refused. For a network that others join, do not send either of your files to anyone: how such a network takes its validators is decided with its operators before its genesis is built. See [setup-foundation.md](setup-foundation.md) and [contributors-program.md](contributors-program.md) for what is planned.
 
 **Verification**: `curl -s http://127.0.0.1:8732/chain/validators` lists your address.
 
@@ -377,14 +381,17 @@ python -m kern.node start \
 
 The validator catches up without signing below that level, and signs from it on. A higher level is safe too: the validator only waits longer. That holds where other validators finalize the levels below the one you give. A validator alone on its chain, as on a test chain of one validator, has no one to do that, and a level above the next one would make it wait for good: give it the level above the head of the network. The level is written in the journal, and you do not give it again: at the next start the journal says it, and a level that is not above the head of the node is ignored. A validator that runs as a service is stopped, started once by hand with the level, stopped, and given back to its service. What the journal says only goes up. Do this for every data directory that does not come from the last stop of its validator: a backup that was put back, with its journal or without it, a directory made again from genesis, a journal that was lost or could not be read. A validator that joins a chain past genesis for the first time has no journal either: its key has signed nothing, and the level above the head of the network is enough. A data directory made again from genesis starts at level 0 and waits there as well: a new database does not say that a key is new.
 
-**Rotate the key of a validator.** A rotation replaces the keys of an account and keeps its address, and with it the place of the validator.
+**Rotate the key of a validator.** A rotation replaces the two keys of an account and keeps its address, and with it the place of the validator.
 
-1. Run `python scripts/kern_wallet.py rotate_key ~/.kern/keys/baker.json --new-out ~/.kern/keys/baker-new.json`. It writes the new key file, which names the address of the validator, then asks whether to send the rotation. Leave the question open.
-2. In another terminal, restart the node with both key files, the old one first: `--baker-key ~/.kern/keys/baker.json --baker-key ~/.kern/keys/baker-new.json`. At each level the node signs with the key that the registry names.
-3. Answer yes. The new key signs from the level after the block that holds the rotation. After a no, or a refusal of the node, the new key file stays and signs for nothing, and the command says how to try again.
-4. Once that block is final, restart the node with the new key file alone, and put the old one away.
+1. Run `python scripts/kern_wallet.py rotate_key ~/.kern/keys/baker.json --new-out ~/.kern/keys/baker-new.json --new-backup-out <removable medium>/baker-new-backup.json`. It writes the new signing file and the new backup file, which name the address of the validator, then asks whether to send the rotation. Take the backup file off the machine, and leave the question open.
+2. In another terminal, restart the node with both signing files, the old one first: `--baker-key ~/.kern/keys/baker.json --baker-key ~/.kern/keys/baker-new.json`. At each level the node signs with the key that the registry names.
+3. Answer yes. The new key signs from the level after the block that holds the rotation. After a no, or a refusal of the node, the new files stay and sign for nothing, and the command says how to try again.
+4. Once that block is final, restart the node with the new signing file alone, and put the old one away.
+5. Keep the old backup file, offline, until the new backup key has waited the `backup_key_delay_blocks` of the network: until then the old one is the backup key of the validator.
 
-A node that has the new key file alone before the rotation is final signs nothing until it is.
+A node that has the new signing file alone before the rotation is final signs nothing until it is.
+
+**Pass a validator from one seed to two.** A key file without `"file": "signing"` was written before the two files: its one seed gives both keys, and whoever takes the server has both. On a network that holds value, a node does not start with it, and says so. The way out is the rotation above, with two differences. The node does not run meanwhile, so the command is sent through another node that you trust: set `KERN_RPC` to its address. And the node is then started with the new signing file alone, once the rotation is in a block. The validator misses the blocks between. Until the new backup key has waited, the old seed still gives the backup key of the validator: keep the old key file, offline, and off the server. `python scripts/kern_wallet.py inspect <key file>` says which file a key file is.
 
 **Do not restart a node during a stop of the chain without a reason**, and compare your head with other operators when your node says that blocks come dated behind its clock: [running-a-node.md](running-a-node.md), "Common operations", says what that line means and what it does not.
 

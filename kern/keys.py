@@ -596,7 +596,10 @@ class Keypair:
     The object signs with both components, for one of the seven purposes
     of a hybrid key, and gives no access to a component key.
 
-    The same seed gives the backup key of the identity. Building it
+    The backup key of the identity comes from another seed, the backup
+    seed, which is kept apart from this one (note, section 3.2):
+    `backup_key` is its public key, and this object knows nothing more of
+    it. Without one, the same seed gives the backup key too. Building it
     computes one tree of SLH-DSA-SHAKE-192s, a third of a second in this
     module: it is built the first time the backup key or the address is
     asked for, and kept. The object keeps the three values it is built
@@ -605,15 +608,17 @@ class Keypair:
 
     __slots__ = ("_key", "_network_id", "_backup_values", "_backup_key", "_address")
 
-    def __init__(self, seed: bytes, network_id: bytes) -> None:
+    def __init__(self, seed: bytes, network_id: bytes, backup_key: bytes | None = None) -> None:
+        if backup_key is not None and not backup_key_is_valid(backup_key):
+            raise ValueError("not a backup key")
         prk = _prk(seed)
         scalar = _p384_scalar(_output(prk, _info(network_id, "ecdsap384"), _P384_MATERIAL_BYTES))
         self._key = composite.CompositePrivateKey(
             _output(prk, _info(network_id, "mldsa65")) + composite.p384_private_key(scalar))
         self._network_id = network_id
         self._backup_values = tuple(_output(prk, _info(network_id, component), 24)
-                                    for component in _BACKUP_COMPONENTS)
-        self._backup_key: bytes | None = None
+                                    for component in _BACKUP_COMPONENTS) if backup_key is None else ()
+        self._backup_key: bytes | None = backup_key
         self._address: str | None = None
 
     @property
@@ -753,8 +758,9 @@ class _HashKey:
 
 
 class BackupKey(_HashKey):
-    """The backup key of one seed on one network: the key that
-    `Keypair(seed, network_id).backup_key` is the public key of. It signs
+    """The backup key of one seed on one network: the backup seed of an
+    account, or the one seed of an account that has one for both keys, whose
+    `Keypair(seed, network_id).backup_key` is its public key. It signs
     in the three purposes of a backup key, `kern.emergency`, `kern.rescue`
     and `kern.possess`, and in no other: 16,224 bytes, written `ksig2.`
     (section 5). That a backup key authorizes once is a rule of the chain,

@@ -20,12 +20,13 @@ A network is identified by 32 random bytes. Every key and every address is made 
 
 ```bash
 NETWORK=$(python -c "import secrets; print(secrets.token_hex(32))")
+mkdir -p backup
 for name in baker1 alice bob guardian1 guardian2 guardian3; do
-  python scripts/generate_keys.py --out keys/$name.json --network-id $NETWORK
+  python scripts/generate_keys.py --out keys/$name.json --backup-out backup/$name.json --network-id $NETWORK
 done
 ```
 
-Each key file holds a seed, the network and the address of the account. The seed is the private signing material, in clear text. Keep it secret; anyone with it controls the account.
+Each account has two files. The one in `keys/` is its signing file: the seed that signs every day, in clear text, the public backup key, the network and the address. Keep it secret; anyone with it controls the account. The one in `backup/` is its backup file, whose seed is for the day the everyday signature is broken. No node and no command of this guide reads it: on a network that matters, move it off this machine at once and keep it offline. Without it, an account has no recourse that day.
 
 ### 2. Build a genesis
 
@@ -116,7 +117,7 @@ A multi-node setup is useful for testing P2P gossip and validator-set scenarios.
 
 ### 1. Generate the key of the baker, and a shared genesis
 
-Only one of the three is a baker in this setup: the keys and the genesis are those of the first part. A genesis with several validators takes one `--validator KEYFILE STAKE` for each, and each of them runs a node with its own key file.
+Only one of the three is a baker in this setup: the keys and the genesis are those of the first part. A genesis with several validators takes one `--validator KEYFILE STAKE` for each, and each of them runs a node with its own signing file.
 
 ### 2. Initialize each data directory
 

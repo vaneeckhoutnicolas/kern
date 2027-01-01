@@ -232,15 +232,15 @@ The 10M KRN founder pool (10% of genesis) is held under a 2-of-3 rule and vests 
 
 **Setup steps**:
 
-1. On a machine that is never connected to a network, make the key of the account, for the network of the genesis ceremony (Step 8 draws its identifier):
+1. On a machine that is never connected to a network, make the two keys of the account, for the network of the genesis ceremony (Step 8 draws its identifier):
 
 ```bash
 python /path/to/kern/scripts/generate_keys.py \
-    --out founder.json --network-id <network identifier>
+    --out founder.json --backup-out founder-backup.json --network-id <network identifier>
 jq '.address' founder.json
 ```
 
-2. The file holds the seed of the key in clear text. Keep it encrypted, on two media in two places, and write down who can open each.
+2. Each file holds a seed in clear text: `founder.json` the one that signs every day, and `founder-backup.json` the one for the day the everyday signature is broken. Keep each encrypted, on two media in two places, never the two on one medium, and write down who can open each.
 3. Write the custody rule: who must agree, how the agreement is recorded, and who operates the machine that signs.
 4. Rehearse it on a test network, with a key of that network: a transfer, the loss of one medium, and the replacement of the key with `kern_wallet.py rotate_key`.
 
@@ -361,7 +361,7 @@ python scripts/genesis_v1.py --holds-value --out candidate.json \
     ...
 ```
 
-[running-a-node.md](running-a-node.md), "Build a genesis", gives a whole command. `--holds-value` writes in the genesis that the network holds value: the program and every node then ask for the fee floor on, for the full wait of the backup key, for a day at least to report an offence, for weights that change every 2,419,200 levels at most, for bounds on the contracts of a block, for epochs of 14,400 levels at least and for a `behind_seconds` of 10 to 300, and refuse a validator whose key is made from one of the public seeds that section 9.15 of [api-stability.md](api-stability.md) names, and a backup key of a validator, a funded account or a guardian made from a seed of the placeholder accounts or of a devnet of four validators. The program reads a validator by its key file, which holds a seed: how the validators bring theirs to the ceremony is to be decided with them.
+[running-a-node.md](running-a-node.md), "Build a genesis", gives a whole command. `--holds-value` writes in the genesis that the network holds value: the program and every node then ask for the fee floor on, for the full wait of the backup key, for a day at least to report an offence, for weights that change every 2,419,200 levels at most, for bounds on the contracts of a block, for epochs of 14,400 levels at least and for a `behind_seconds` of 10 to 300, and refuse a validator whose key is made from one of the public seeds that section 9.15 of [api-stability.md](api-stability.md) names, and a backup key of a validator, a funded account or a guardian made from a seed of the placeholder accounts or of a devnet of four validators. The program reads a validator by its signing file, which holds its everyday seed and its public backup key, and refuses a key file of one seed: how the validators bring theirs to the ceremony is to be decided with them.
 
 The `genesis.json` and `genesis_vesting.json` at the root of the repository are tables of the planned distribution. No node starts from them.
 

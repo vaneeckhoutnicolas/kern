@@ -56,7 +56,7 @@ This document describes how the reference Kern node is organized. The code is in
 - **`network.py`** — The connections between peers. They are neither encrypted nor authenticated: what is signed is.
 - **`rpc.py`** — The interface for clients ([`api.md`](api.md)).
 - **`storage.py`** — SQLite: the final blocks with their certificates, the snapshots of the state, the mempool.
-- **`keyfile.py`** — The key file of an identity.
+- **`keyfile.py`** — The two key files of an account, one for each of its seeds.
 - **`node.py`** — The `Node` that holds these together, and the two commands `init` and `start`.
 - **`observability.py`**, **`nesting.py`**, **`failpoints.py`** — Metrics, the nesting of a text measured before it is decoded, and the crash points of the tests.
 

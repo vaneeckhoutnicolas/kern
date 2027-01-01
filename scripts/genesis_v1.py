@@ -10,8 +10,9 @@ are of its identifier:
 
 1. the network identifier, drawn here from the generator of the operating
    system, 32 bytes (note, section 3.1), unless it is given;
-2. for that network, the two keys of each validator, derived from its seed
-   (note, section 3.2);
+2. for that network, the two keys of each validator: the one of every day,
+   derived from the seed of its signing file, and the public backup key
+   that file names (note, section 3.2);
 3. the addresses of the funded accounts and of the guardians: addresses of
    that network, given, or derived here from the seed of their holder; and
    the address of the treasury, which nobody holds a key for, given, or
@@ -55,7 +56,8 @@ A network that holds value says so by `--holds-value`, which writes the
 member `holds_value` of its genesis (docs/api-stability.md, section
 9.15). Such a genesis is refused when a key file it reads holds a seed
 that the repository publishes, whoever reads the repository holding the
-keys of those seeds, and when the node would refuse to start from it
+keys of those seeds, or a seed that gives the backup key too, which a node
+of such a network does not start with, and when the node would refuse to start from it
 (kern.node.check_genesis_safety): its fee floor off or of 0, its backup keys
 waiting fewer levels than the note asks, a `report_window_blocks` under
 86,400, a `weight_period_blocks` above 2,419,200, a `behind_seconds` under 10
@@ -68,11 +70,14 @@ A genesis whose chain names a main network, its `chain_id` holding
 it out, and may use short waits and public seeds on purpose.
 
 Nothing secret is written. A seed is read from a key file (kern.keyfile):
-one of structure version 1, which names its network, read on that network
-only, or one that holds a seed alone. The seed goes no further than the
-keys derived from it: the genesis holds addresses, public keys and backup
-keys, and the program says where it wrote, the network, what the first
-state holds and the hash of the block of level 0. A key file that signs
+the signing file of an account, which names its network, read on that
+network only, and gives the public part of the backup key; the backup seed
+is not in it, and the program refuses a backup file. A key file of one
+seed, whose seed gives both keys, is read for a network of tests, and
+refused for one that holds value. The seed goes no further than the keys
+derived from it: the genesis holds addresses, public keys and backup keys,
+and the program says where it wrote, the network, what the first state
+holds and the hash of the block of level 0. A key file that signs
 for another address than the one of its own keys, the key file of a
 rotated key, is refused: a genesis records the first keys of an account.
 
@@ -290,8 +295,8 @@ def _whole(text: str, what: str) -> int:
 
 
 def _key_file(path: str) -> keyfile.KeyFile:
-    """What a key file holds (kern.keyfile): a seed, and the network and
-    the address it names, if it names them. The file is measured before it
+    """What a key file holds (kern.keyfile): a seed, and the network, the
+    address and the public backup key it names, if it names them. The file is measured before it
     is decoded, as a node measures a text it receives; what else it holds,
     and the seed, are said nowhere."""
     try:
@@ -303,14 +308,16 @@ def _key_file(path: str) -> keyfile.KeyFile:
 
 
 def _refuse_what_a_network_that_holds_value_refuses(value: Mapping[str, Any],
-                                                    seeds: Sequence[tuple[str, bytes]]) -> None:
+                                                    seeds: Sequence[tuple[str, bytes, bytes]]) -> None:
     """A genesis of a network that holds value is refused when a key file
-    it read holds a seed the repository publishes; such a genesis, and one
+    it read holds a seed the repository publishes, and when one holds a seed
+    that gives the backup key of its account too; such a genesis, and one
     that names a main network, are refused when the node would refuse them
-    (kern.node.check_genesis_safety)."""
+    (kern.node.check_genesis_safety). `seeds` gives the path, the seed and
+    the backup key of each key file."""
     if value.get("holds_value") is True:
         published = set(public_seeds())
-        held = sorted({path for path, seed in seeds if seed in published})
+        held = sorted({path for path, seed, _ in seeds if seed in published})
         if held:
             raise Refused(f"genesis {value['state']['chain_id']!r} holds value, and the key files {', '.join(held)} "
                           "hold public seeds: whoever reads the repository holds their keys")
@@ -318,6 +325,14 @@ def _refuse_what_a_network_that_holds_value_refuses(value: Mapping[str, Any],
         check_genesis_safety(value)
     except GenesisRefused as refusal:
         raise Refused(str(refusal)) from None
+    if value.get("holds_value") is True:
+        network_id = bytes.fromhex(value["network_id"])
+        both = sorted({path for path, seed, backup_key in seeds
+                       if keyfile.backup_key_of(seed, network_id) == backup_key})
+        if both:
+            raise Refused(f"genesis {value['state']['chain_id']!r} holds value, and the key files {', '.join(both)} "
+                          "hold one seed for both keys: a node of such a network does not start with one. Make the two "
+                          "files of each account with scripts/generate_keys.py")
 
 
 class _InOrder(argparse.Action):
@@ -463,20 +478,20 @@ def run(given: argparse.Namespace) -> list[str]:
                       "give its identifier with --network-id, or give the key file of its holder")
     drawn = given.network_id is None
     network_id = draw_network_id() if drawn else _hex(given.network_id, keys.NETWORK_ID_BYTES, "--network-id")
-    derived: dict[bytes, keys.Keypair] = {}           # one derivation for each seed of this run
-    seeds: list[tuple[str, bytes]] = []                # the seed each key file holds
+    derived: dict[tuple[bytes, Optional[bytes]], keys.Keypair] = {}      # one derivation for each account
+    seeds: list[tuple[str, bytes, bytes]] = []         # the seed each key file holds, and its backup key
 
     def pair_of(path: str) -> keys.Keypair:
         held = _key_file(path)
         if held.network_id is not None and held.network_id != network_id:
             raise Refused(f"the key file {path} is of the network {held.network_id.hex()}, not of {network_id.hex()}")
-        if held.seed not in derived:
-            derived[held.seed] = keys.Keypair(held.seed, network_id)
-        pair = derived[held.seed]
+        if (held.seed, held.backup_key) not in derived:
+            derived[held.seed, held.backup_key] = keys.Keypair(held.seed, network_id, held.backup_key)
+        pair = derived[held.seed, held.backup_key]
         if held.address is not None and held.address != pair.address:
             raise Refused(f"the key file {path} signs for {held.address}, which is not the address of its own keys: "
                           "a genesis records the first keys of an account")
-        seeds.append((path, held.seed))
+        seeds.append((path, held.seed, pair.backup_key))
         return pair
 
     validators = []

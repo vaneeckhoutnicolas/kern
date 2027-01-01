@@ -62,10 +62,10 @@ If the command fails, the address is wrong or the node is down: try another.
 A key is made for one network, and its address is good on that network alone:
 
 ```bash
-python scripts/kern_wallet.py keygen --out mykey.json --network-id <network identifier>
+python scripts/kern_wallet.py keygen --out mykey.json --backup-out mybackup.json --network-id <network identifier>
 ```
 
-The file holds the seed of your key in clear text, and is readable by you alone. **Back it up offline.** Whoever holds it can spend your KRN, and nobody can give it back to you. If you already have a key file for this network, use it.
+It writes two files, in clear text, readable by you alone. `mykey.json` is the one you sign with. **Keep a copy of it offline.** Whoever holds it can spend your KRN, and nobody can give it back to you. `mybackup.json` is for the day the everyday signature is broken. **Move it off this machine now**, and keep it offline: without it you would have no recourse that day. If you already have a key file for this network, use it; one made before the two files still signs, and the `rotate_key` command of the wallet passes its account to two files.
 
 Receive KRN at the address the command prints, then:
 

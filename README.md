@@ -88,7 +88,7 @@ The genesis distribution is specified: **100 000 000 KRN** genesis supply, broad
 
 ## What's in this repository
 
-This is a **working reference implementation** in Python: **about 25 000 lines of code and 100 000 of tests, ~70 markdown specifications, 6273 tests passing.**
+This is a **working reference implementation** in Python: **about 25 000 lines of code and 100 000 of tests, ~70 markdown specifications, 6315 tests passing.**
 
 ```
 kern/
@@ -103,7 +103,7 @@ kern/
 │   ├── consensus.py            # Rounds, the moment of a block, the dates of the head
 │   ├── bft.py                  # Multi-validator BFT engine
 │   ├── signing_journal.py      # What a validator signed, on disk before it is sent
-│   ├── keyfile.py              # The key file of an identity
+│   ├── keyfile.py              # The two key files of an account
 │   ├── network.py              # asyncio P2P frames
 │   ├── nesting.py              # JSON nesting measured on the bytes, before decoding
 │   ├── rpc.py                  # JSON-over-HTTP RPC + /metrics + /chain/governance
@@ -142,7 +142,7 @@ kern/
 │   ├── generate_keys.py
 │   ├── kern_wallet.py
 │   └── devnet.py               # The Docker devnet in one command
-├── tests/                      # 6273 tests, none skipped
+├── tests/                      # 6315 tests, none skipped
 ├── docker/
 ├── genesis.json                # Table of the planned distribution, 100M KRN; no node starts from it
 └── genesis_vesting.json        # Off-chain vesting schedules
@@ -212,7 +212,7 @@ Run the test suite:
 
 ```bash
 pytest tests/
-# 6273 passed in several minutes (the multi-process consensus tests start real nodes)
+# 6315 passed in several minutes (the multi-process consensus tests start real nodes)
 ```
 
 ### A multi-node devnet in one command (Docker)
@@ -259,8 +259,10 @@ For a multi-node local network, see [`docs/devnet.md`](docs/devnet.md) (Docker, 
 A minimal reference wallet CLI ships in `scripts/kern_wallet.py`. It builds, signs and injects transfers, delegations, votes, reports of a double vote, key rotations, and what a guardian of the treasury sends:
 
 ```bash
-# Generate a new keypair, for the network of a genesis
-python scripts/kern_wallet.py keygen --out ~/my-wallet.json --genesis data/devnet/genesis.json
+# Generate the two keys of a new account, for the network of a genesis.
+# The second file leaves this machine: it is for the day the everyday signature is broken
+python scripts/kern_wallet.py keygen --out ~/my-wallet.json --backup-out ~/my-backup.json \
+    --genesis data/devnet/genesis.json
 
 # Inspect and balance
 python scripts/kern_wallet.py inspect ~/my-wallet.json
@@ -289,10 +291,11 @@ python scripts/kern_wallet.py slash ~/my-wallet.json \
     --proposal <proposal id> --equivocator kn1misbehaving...
 
 # Replace the keys of an account; its address does not change
-python scripts/kern_wallet.py rotate_key ~/my-wallet.json --new-out ~/my-new-wallet.json
+python scripts/kern_wallet.py rotate_key ~/my-wallet.json \
+    --new-out ~/my-new-wallet.json --new-backup-out ~/my-new-backup.json
 ```
 
-A key file is of one network: the wallet signs nothing when the node runs another. The fee is the fee floor of the state the node reads, unless `--fee` gives another.
+An account has two key files. The wallet signs with the first one. Keep the second one, the backup file, offline and away from this machine: without it, an account has no recourse if the everyday signature is broken. No file is written over another. A key file is of one network: the wallet signs nothing when the node runs another. The fee is the fee floor of the state the node reads, unless `--fee` gives another.
 
 Set `KERN_RPC=<url>` to point at a public RPC instead of localhost.
 
@@ -311,7 +314,7 @@ def get(path):
 
 # The key of the delegator, on the network its key file names
 held = keyfile.load("data/devnet/keys/faucet.json")
-alice = keys.Keypair(held.seed, held.network_id)
+alice = keys.Keypair(held.seed, held.network_id, held.backup_key)
 health, nonce = get("/chain/health"), get(f"/chain/nonce/{alice.address}")
 assert health["network_id"] == held.network_id.hex()
 
@@ -375,7 +378,7 @@ G2_X_R = 10857046999023057135944570762232829481370756359578518086990519993285655
 G2_X_I = 11559732032986387107991004021392285783925812861821192530917403151452391805634
 G2_Y_R = 8495653923123431417604973247489272438418190587263600148770280649306958101930
 G2_Y_I = 4082367875863433681332203403145435568316851327593401208105741076214120093531
-P = 21888242871839275222246405745257275088696311157297823662739037894645226208583
+P = 21888242871839275222246405745257275088696311157297823663159037894645226208583
 
 g2 = (G2_X_I.to_bytes(32, "big") + G2_X_R.to_bytes(32, "big")
       + G2_Y_I.to_bytes(32, "big") + G2_Y_R.to_bytes(32, "big"))

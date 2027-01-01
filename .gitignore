@@ -17,6 +17,7 @@ data/
 
 # Secrets — never commit signing material or credentials
 keys/
+backup/
 *.key
 *.pem
 *.p12

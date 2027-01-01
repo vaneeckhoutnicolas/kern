@@ -636,7 +636,8 @@ class _Shell:
     use, and refuses the rest: words, quotes, a line that goes on after a
     backslash, `NAME=value`, `$NAME`, `$(command)`, a `for` over words, and
     a text given to a program by `<<WORD`. A command is `python`, the
-    interpreter of the tests, or `date +%s`; one that fails ends the run."""
+    interpreter of the tests, `date +%s`, or `mkdir -p` of one directory
+    under the one it runs in; one that fails ends the run."""
 
     def __init__(self, here: Path, **environment: str):
         # A text given to a program is UTF-8, as the page is, whatever the code page of the system.
@@ -672,6 +673,11 @@ class _Shell:
     def _command(self, words: list, given) -> str:
         if words == ["date", "+%s"]:
             return f"{int(time.time())}\n"
+        if words[:2] == ["mkdir", "-p"] and len(words) == 3:
+            made = (self.here / words[2]).resolve()
+            assert made.is_relative_to(self.here.resolve()), words
+            made.mkdir(parents=True, exist_ok=True)
+            return ""
         assert words[0] == "python", words
         done = subprocess.run([sys.executable, *words[1:]], cwd=self.here, input=given, capture_output=True,
                               encoding="utf-8", env=self.environment)
