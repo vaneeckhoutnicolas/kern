@@ -62,7 +62,8 @@ of such a network does not start with, and when the node would refuse to start f
 waiting fewer levels than the note asks, a `report_window_blocks` under
 86,400, a `weight_period_blocks` above 2,419,200, a `behind_seconds` under 10
 or above 300, a `creations_per_block` or a `calls_per_block` above 1, a
-`contract_bytes_per_block` above 81,920, an `epoch_blocks` under 14,400, or
+`contract_bytes_per_block` above 81,920, an `epoch_blocks` under 14,400, a
+`protocol_bond` or a `treasury_bond` of 0, or
 a validator, a funded account or a guardian made from those of the seeds it
 looks for.
 A genesis whose chain names a main network, its `chain_id` holding

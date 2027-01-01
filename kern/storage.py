@@ -121,7 +121,17 @@ EXECUTIONS_FULL = {"originate": "the queue of the creations of contracts is full
                    "call": "the queue of the calls of contracts is full"}
 OWN_EXECUTIONS_FULL = {"originate": "this sender has as many creations of contracts waiting as one sender can",
                        "call": "this sender has as many calls of contracts waiting as one sender can"}
-NO_ROOM = frozenset({MEMPOOL_FULL, *EXECUTIONS_FULL.values(), *OWN_EXECUTIONS_FULL.values()})
+# A validator can have transactions waiting under the fee floor: its proposals
+# and its first votes, which a block takes there (section 9.16). Nothing prices
+# them, so they are few: FREE_PLACES_OF_A_VALIDATOR for one validator, among
+# them one vote for a proposal and one proposal at most. In a mempool that is
+# full, one that the next block can take has the place of one that waits for
+# its nonce and pays, and of no other, and leaves after all that waits; those
+# that wait for their nonce leave first. The next ones come after a block, or
+# pay the floor.
+FREE_PLACES_OF_A_VALIDATOR = 4
+OWN_FREE_FULL = "this validator has as many transactions under the fee floor waiting as one validator can"
+NO_ROOM = frozenset({MEMPOOL_FULL, OWN_FREE_FULL, *EXECUTIONS_FULL.values(), *OWN_EXECUTIONS_FULL.values()})
 
 # The columns added to the mempool since its first form, in the order they
 # came. SQLite has no "ADD COLUMN IF NOT EXISTS": each is added to a database
@@ -138,10 +148,14 @@ _MEMPOOL_COLUMNS = (
     ("kind", "TEXT NOT NULL DEFAULT ''"),
     ("public_key", "TEXT NOT NULL DEFAULT ''"),
 )
+# The index by kind holds the fee and the size too: what is under the fee floor is told from it, and the rows that pay
+# the floor, which anyone can send, are not read (Storage.waiting_under). It has another name than the index by kind
+# alone that it replaces, so that a database that holds that one is given it, under the same format number.
 _MEMPOOL_INDEXES = """
 CREATE INDEX IF NOT EXISTS mempool_arrival ON mempool(received_at);
 CREATE INDEX IF NOT EXISTS mempool_sender ON mempool(sender);
-CREATE INDEX IF NOT EXISTS mempool_kind ON mempool(kind);
+DROP INDEX IF EXISTS mempool_kind;
+CREATE INDEX IF NOT EXISTS mempool_kind_fee_size ON mempool(kind, fee, size);
 CREATE INDEX IF NOT EXISTS mempool_public_key ON mempool(public_key) WHERE public_key <> '';
 """
 _SQLITE_INTEGER_MAX = 2**63 - 1
@@ -712,6 +726,17 @@ class Storage:
         rows = self.conn.execute(
             "SELECT hash, sender, nonce, fee, size, kind FROM mempool WHERE kind = ? ORDER BY received_at, rowid",
             (kind,)
+        ).fetchall()
+        return [self._row(*row) for row in rows]
+
+    def waiting_under(self, kinds: Tuple[str, ...], base: int, per_byte: int) -> List[Waiting]:
+        """The transactions of these kinds that wait here and pay less than
+        `base` and `per_byte` for each of their bytes, oldest first, as rows.
+        The others are passed by in the index (_MEMPOOL_INDEXES)."""
+        qmarks = ",".join("?" for _ in kinds)
+        rows = self.conn.execute(
+            f"SELECT hash, sender, nonce, fee, size, kind FROM mempool WHERE kind IN ({qmarks}) "
+            "AND fee < ? + ? * size ORDER BY received_at, rowid", (*kinds, base, per_byte)
         ).fetchall()
         return [self._row(*row) for row in rows]
 

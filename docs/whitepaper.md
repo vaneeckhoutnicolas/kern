@@ -16,7 +16,7 @@ This document describes the design, says what the code of the repository does to
 
 Every signature the node makes or checks is a composite of ML-DSA-65 and ECDSA on P-384, valid only if both are. One exception: an object of an emergency that a block carries is signed with SLH-DSA, which the node checks and never makes. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum computers until one has ([`cryptographic-inventory.md`](cryptographic-inventory.md)).
 
-The reference implementation is open-source under Apache-2.0 and ships with 6315 passing tests, none skipped. It has had no professional audit. A review by a cryptographer and a professional security audit come before any network that holds value.
+The reference implementation is open-source under Apache-2.0 and ships with 6340 passing tests, none skipped. It has had no professional audit. A review by a cryptographer and a professional security audit come before any network that holds value.
 
 ### Table of contents
 
@@ -219,7 +219,7 @@ Each block mints a reward (§11):
 
 A validator that endorses a block receives nothing for it: a block does not say who signed the one before it. With half the supply staked, and the parameters of a devnet, the reward is 7,922 mukrn a block on 100,000,000 KRN ([`adaptive-issuance.md`](adaptive-issuance.md)).
 
-The fee of a transaction goes to the proposer of its block, whether the operation succeeds or fails, and is not shared. The sender chooses it, above a floor when the network has one on. Skald has no loop and no recursion, and the interpreter bounds every execution; the L1 layer does not meter compute, and the fee does not depend on it. The fee floor is there to add a fee component that grows with the size of a transaction and a spam bound ([`fee-floor.md`](fee-floor.md)): a genesis that says it holds value has it on.
+The fee of a transaction goes to the proposer of its block, whether the operation succeeds or fails, and is not shared. The sender chooses it, above a floor when the network has one on, which the rescue of an account, the proposal of a validator and its first vote in each phase of a proposal alone do not owe. Skald has no loop and no recursion, and the interpreter bounds every execution; the L1 layer does not meter compute, and the fee does not depend on it. The fee floor is there to add a fee component that grows with the size of a transaction and a spam bound ([`fee-floor.md`](fee-floor.md)): a genesis that says it holds value has it on.
 
 > An animated walk-through of these steps is published at **kern_site/how-it-works.html**.
 
@@ -507,7 +507,7 @@ If you are about to write code: [`setup-developer.md`](setup-developer.md), then
 git clone https://github.com/vaneeckhoutnicolas/kern
 cd kern
 pip install -e ".[dev,explorer,docs]"
-pytest tests/                # 6315 tests should pass in several minutes
+pytest tests/                # 6340 tests should pass in several minutes
 python networks/devnet_bootstrap.py    # local 3-validator devnet
 python scripts/kern_wallet.py keygen --out ~/.kern/my-wallet.json --backup-out ~/.kern/my-backup.json \
     --genesis networks/devnet/genesis.json
@@ -547,7 +547,7 @@ The Kern reference implementation is open-source under Apache-2.0, at https://gi
 - About 25,000 lines of code, and 100,000 of tests
 - About 70 markdown specifications and guides
 - 10 Skald example contracts (vault, counter, 3 STOs, QF, RPGF, 3 oracle/marketplace)
-- **6315 passing tests**, none skipped
+- **6340 passing tests**, none skipped
 
 Run the test suite:
 ```bash

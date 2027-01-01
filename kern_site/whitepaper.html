@@ -744,7 +744,7 @@
     </div>
     <div class="meta-item">
       <span class="meta-label">Words</span>
-      <span class="meta-value">5 917</span>
+      <span class="meta-value">5 942</span>
     </div>
     <div class="meta-item">
       <span class="meta-label">License</span>
@@ -771,7 +771,7 @@
 <p class="lede"><span class="dropcap">K</span>ern is a Layer-1 blockchain protocol designed around one idea, which we call <strong>institutional legibility</strong>: the rules of an application stand in its contract, apart from its functions, in a form that someone other than its author can read, and the chain checks them after every call.</p>
 <p>This document describes the design, says what the code of the repository does today, and says what is a target. The chain has a BFT consensus with bonded Proof-of-Stake delegation, a small contract language with declared invariants, a governance in two tracks, and attestations with a bond. Beside the chain, the repository holds a model of optimistic rollups and a verifier of zero-knowledge claims, which no block uses.</p>
 <p>Every signature the node makes or checks is a composite of ML-DSA-65 and ECDSA on P-384, valid only if both are. One exception: an object of an emergency that a block carries is signed with SLH-DSA, which the node checks and never makes. No cryptographer has reviewed this implementation yet, and Kern claims no resistance to quantum computers until one has (<a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/cryptographic-inventory.md" target="_blank" rel="noopener"><code>cryptographic-inventory.md</code></a>).</p>
-<p>The reference implementation is open-source under Apache-2.0 and ships with 6315 passing tests, none skipped. It has had no professional audit. A review by a cryptographer and a professional security audit come before any network that holds value.</p>
+<p>The reference implementation is open-source under Apache-2.0 and ships with 6340 passing tests, none skipped. It has had no professional audit. A review by a cryptographer and a professional security audit come before any network that holds value.</p>
 <hr />
 <h2 id="1-ambition"><span class="hash">§&nbsp;01</span><span class="htext">Ambition</span></h2>
 <h3 id="11-why-the-conviction-that-drives-kern">1.1 WHY — the conviction that drives Kern</h3>
@@ -914,7 +914,7 @@
                  and each delegation to it
 </code></pre>
 <p>A validator that endorses a block receives nothing for it: a block does not say who signed the one before it. With half the supply staked, and the parameters of a devnet, the reward is 7,922 mukrn a block on 100,000,000 KRN (<a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/adaptive-issuance.md" target="_blank" rel="noopener"><code>adaptive-issuance.md</code></a>).</p>
-<p>The fee of a transaction goes to the proposer of its block, whether the operation succeeds or fails, and is not shared. The sender chooses it, above a floor when the network has one on. Skald has no loop and no recursion, and the interpreter bounds every execution; the L1 layer does not meter compute, and the fee does not depend on it. The fee floor is there to add a fee component that grows with the size of a transaction and a spam bound (<a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/fee-floor.md" target="_blank" rel="noopener"><code>fee-floor.md</code></a>): a genesis that says it holds value has it on.</p>
+<p>The fee of a transaction goes to the proposer of its block, whether the operation succeeds or fails, and is not shared. The sender chooses it, above a floor when the network has one on, which the rescue of an account, the proposal of a validator and its first vote in each phase of a proposal alone do not owe. Skald has no loop and no recursion, and the interpreter bounds every execution; the L1 layer does not meter compute, and the fee does not depend on it. The fee floor is there to add a fee component that grows with the size of a transaction and a spam bound (<a href="https://github.com/vaneeckhoutnicolas/kern/blob/main/docs/fee-floor.md" target="_blank" rel="noopener"><code>fee-floor.md</code></a>): a genesis that says it holds value has it on.</p>
 <blockquote>
 <p>An animated walk-through of these steps is published at <strong>kern_site/how-it-works.html</strong>.</p>
 </blockquote>
@@ -1196,7 +1196,7 @@
 <pre><code class="language-bash">git clone https://github.com/vaneeckhoutnicolas/kern
 cd kern
 pip install -e &quot;.[dev,explorer,docs]&quot;
-pytest tests/                # 6315 tests should pass in several minutes
+pytest tests/                # 6340 tests should pass in several minutes
 python networks/devnet_bootstrap.py    # local 3-validator devnet
 python scripts/kern_wallet.py keygen --out ~/.kern/my-wallet.json --backup-out ~/.kern/my-backup.json \
     --genesis networks/devnet/genesis.json
@@ -1224,7 +1224,7 @@ python scripts/kern_wallet.py keygen --out ~/.kern/my-wallet.json --backup-out ~
 <li>About 25,000 lines of code, and 100,000 of tests</li>
 <li>About 70 markdown specifications and guides</li>
 <li>10 Skald example contracts (vault, counter, 3 STOs, QF, RPGF, 3 oracle/marketplace)</li>
-<li><strong>6315 passing tests</strong>, none skipped</li>
+<li><strong>6340 passing tests</strong>, none skipped</li>
 </ul>
 <p>Run the test suite:</p>
 <pre><code class="language-bash">git clone https://github.com/vaneeckhoutnicolas/kern

@@ -108,7 +108,7 @@ The Foundation is for things that need legal/operational accountability (signing
 
 A transaction gives its `fee`, in mukrn, and a `gas_limit`, which no rule reads today. The fee is charged once, whether the operation succeeds or fails, and goes to the proposer of the block.
 
-**The fee floor.** When it is on, a transaction pays at least a fixed part and a part for each of its bytes: 100 mukrn and 2 a byte on a devnet, so about 10,000 mukrn, a hundredth of a KRN, for a transfer. A genesis that says it holds value has it on, and a protocol vote can change its values ([`fee-floor.md`](fee-floor.md)).
+**The fee floor.** When it is on, a transaction pays at least a fixed part and a part for each of its bytes: 100 mukrn and 2 a byte on a devnet, so about 10,000 mukrn, a hundredth of a KRN, for a transfer. Beside the rescue of an account, whose fee is a constant of the state, two transactions alone may pay less, the proposal of a validator, which holds its bond, and its first vote in each phase of a proposal, so that votes can bring down a floor set too high. A genesis that says it holds value has it on, and a protocol vote can change its values ([`fee-floor.md`](fee-floor.md)).
 
 **What a contract costs.** Its transaction, by its size. There is no rent for the storage of a contract, and no price for what an execution computes: a block holds few creations and few calls, and bounds what they add to the state ([`skald-language.md`](skald-language.md), "What a block carries"). That bound is not enough for a network that holds value: a price for each byte that a contract writes comes before one.
 

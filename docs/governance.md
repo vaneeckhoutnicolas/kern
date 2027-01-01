@@ -38,7 +38,7 @@ What a vote does not change: the rules of the chain, the language of the contrac
                      └────────► rejected ◄───────┘
 ```
 
-1. **Submitted.** A validator sends a `governance_propose` with its bond. Nobody votes yet, and nothing withdraws a proposal.
+1. **Submitted.** A validator sends a `governance_propose` with its bond. Nobody votes yet, and nothing withdraws a proposal. The proposal of a validator and its first vote in each phase pay no [fee floor](fee-floor.md): a floor that a vote has set too high is brought down by votes whose fee can be 0.
 2. **Exploration.** The validators vote `yes`, `no` or `abstain`.
 3. **Cooldown.** If the first vote passes, the proposal rests.
 4. **Adoption.** The validators vote a second time.
